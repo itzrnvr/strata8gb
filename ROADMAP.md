@@ -6,22 +6,26 @@ State lives in three places, this file is the durable truth:
 - Rule: the manager flips labels AND checkboxes in the SAME action.
 - Dependency: `Blocked by: #N` in issue bodies; workers only get `status/ready`.
 
-## Measured state (master `1d0517a`, 2 Dec 2026, RTX 3070 Ti Laptop 8 GB, one fan)
+## Measured state (master `cb388f0`, 2 Dec 2026, RTX 3070 Ti Laptop 8 GB, one fan)
 
-All numbers below are cold-cache runs of the shipped binary through `scripts/tier1.ps1` or `bench/run_chat_ab.ps1`.
+All numbers are cold-cache runs of the shipped binary through `scripts/tier1.ps1` or `bench/run_chat_ab.ps1`.
 Copy-replay prompts (the model echoing text already in context) inflate acceptance and are never quoted as acceptance.
 
-| metric | before this wave (`a87bea6`) | now (`1d0517a`) | C++ reference (perf/v3-speed) |
+| metric | start of 2 Dec (`a87bea6`) | now (`cb388f0`) | C++ reference (perf/v3-speed) |
 |---|---|---|---|
-| 2K prefill, 2048-row chunk | 173 tok/s | **459–478 tok/s** | ~672 (provenance to be re-measured like-for-like: warm cache / graphs era) |
-| 16K prefill | ~124 tok/s | **436 tok/s** (37.6 s) | not measured here |
-| 2K decode, greedy, id fixture | 28–32 tok/s @ 45–55% | 24.5–30 tok/s @ 47–60% | ~39–50 @ ~69% |
+| 2K prefill, 2048-row chunk | 173 tok/s | **468–501 tok/s** | ~672 (provenance unverified: warm cache / graphs era; needs a like-for-like run) |
+| 16K prefill | ~124 tok/s | **472 tok/s** (34.7 s) | not measured here |
+| 2K decode, greedy, id fixture | 28–32 tok/s @ 45–55% | 25–30 tok/s @ 47–60% | ~39–50 @ ~69% |
 | generative chat, temp 0.7, 1.1K ctx, 350 tok | 20.6 tok/s | **22–24 tok/s** | not measured |
-| short decode (API, 8 tok) | ~75 tok/s | unchanged path | ~45–47 |
+| expert slots resident at 2048 rows | 837 | 959 | — |
 
-Where the 2K prefill wall is now: the GPU does ~80 ms of real work (MoE 43–73 ms, dense/attn/route/pack 15–37 ms).
-The other ~4.2 s is expert staging: 15.9 GB per 2K prompt (48 visits × non-resident experts) at 3.6–3.9 GB/s
-in situ, while `STRATA8GB_DMA_BENCH=1` shows the same box moving 12.2 GB/s. Link is PCIe Gen4 ×8, no downtrain.
+### Where the 2K prefill wall is (measured with CUDA-event probes, branch `wt/issue21-dma-probe`)
+Per visit (48 per 2K prompt): copy-stream DMA chain busy 24.3–25.6 ms (≈13.5 GB/s, near link speed), then IDLE
+~25 ms before the next chain; fill 24 ms at ≈14 GB/s while busy (1.14 s total); GPU compute ≈2 ms. Real work ≈1.8 s,
+wall 4.2–4.4 s. **The limiter is the host cadence plus the 4-slot device ring**: each chain is enqueued ~25 ms after
+the previous one finished and the slot fence (previous compute) keeps the copy engine from running a visit ahead.
+Falsified: Windows timer quantization, per-copy event ops, PCIe downtrain under load, scattered pinned source.
+The "dense+attn+conv" bucket is host wall (launch back-pressure and pageable uploads forcing stream syncs), not GPU time.
 
 ## M1 — Stable harness (DONE)
 - [x] Engine baseline, self-tests green, Strata Studio deployed (Tailscale)
@@ -35,10 +39,10 @@ in situ, while `STRATA8GB_DMA_BENCH=1` shows the same box moving 12.2 GB/s. Link
 - [x] #11 fused int8 tensor-core MoE, port of `moe_fused_iq.cu` (PR 20): MoE compute 3.5–7 s → 43–73 ms
 - [x] #13 speculative sampling with sampled drafts, port of `batch.cpp:105-217` (PR 19)
 - [x] stream-ahead fills + per-visit GPU/host span probes + DMA bench (PR 20)
-- [ ] #21 staging throughput: in-situ DMA 3.65 vs 12.2 GB/s bench; fix pipeline + pinned-pool ordering race → **the 2K prefill lever**
-- [ ] #22 attention tiling port (64-row tiles, per-row conv) → **the long-context lever** (16K dense section ≈ 16 s)
-- [ ] #23 VRAM residency: retire dead pick-indexed scratch → more expert slots (837 now)
-- [ ] #24 reject prompts > max-context with an error (today CUDA 700)
+- [ ] #21 staging: diagnosis complete (host cadence + 4-slot ring, see issue comment); branch `wt/issue21-staging` (ticket fill 14 GB/s, hang fixed, w+1 flag protocol) is NOT faster than master and not merged; probes on `wt/issue21-dma-probe` → **the 2K prefill lever**
+- [x] #22 attention tiling (16-row × 1-key-head blocks, bit-identical) (PR 28): 2K 468→501, 16K 436→472 tok/s; conv left as is
+- [x] #23 VRAM residency: dead scratch retired, 837→959 slots (PR 27, bounced once by the text gate); next lever = planner big-slot pool split (#29)
+- [x] #24 prompt-length guard (PR 27)
 - [ ] #25 drafter accuracy on generative output (22–24 tok/s at temp 0.7)
 - [ ] #26 upstream orchestration ports: float recency ranking, expected-value verify depth, one sync per decode round
 - [ ] like-for-like C++ re-measurement (cold vs warm, same fixtures) for the proof card
@@ -53,6 +57,9 @@ in situ, while `STRATA8GB_DMA_BENCH=1` shows the same box moving 12.2 GB/s. Link
 - [ ] Studio: bench-ladder integration, BasinKV toggles
 
 ## Incidents that changed the process
+- 2 Dec (evening): the stream-ahead rewrite dropped the host wait before the pack counts are read (`d25fd33` hotfix).
+  Every read for about an hour was ordered only by the copy path's fill waits; found by the issue 21 worker by reading.
+  Rule: a branch test that changes stager ordering must include the direct/pinned path, where nothing throttles the host.
 - 2 Dec: a partial expert fill (each worker copied 1/11 of a window) produced `!` loops at "100% acceptance, 94 tok/s".
   Numbers-only testing passed it; the prose text gate now exists and catches that class in 30 s.
 - 2 Dec: replay-mode prompts gave 85–90% "acceptance" at temp 0.7; generative chat (`bench/run_chat_ab.ps1`) is the
