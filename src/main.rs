@@ -8161,7 +8161,15 @@ extern "C" __global__ void df2_norm_rope_qk_kernel(
     int i = d & 63;
     int32_t p = pos0 + r;
     double inv_f = pow((double)theta, -2.0 * (double)i / 128.0);
-    float ang = (float)((double)p * inv_f);
+    // PolyStrata range-reduces the angle in DOUBLE and only then takes the float sine and cosine: see
+    // kernels/cuda/dflash2.cu, rope_table_inv_kernel, which subtracts two_pi * rint of the angle over two_pi
+    // before one sincosf.  Near position 0 the two forms agree to within a bit and the 36-token prompt cannot
+    // tell them apart; a float angle already holds 2.4e-4 rad at position 2048 and 0.03 rad at 500000, a tenth
+    // of a cycle of the fastest RoPE frequency.
+    double ang_d = (double)p * inv_f;
+    const double two_pi = 6.283185307179586476925286766559;
+    ang_d -= two_pi * floor(ang_d / two_pi + 0.5);
+    float ang = (float)ang_d;
     float cs = cosf(ang), sn = sinf(ang);
     float res = (d < 64) ? (v * cs - y[d + 64] * sn) : (v * cs + y[d - 64] * sn);
     if (write_ring != 0) {
@@ -10959,12 +10967,17 @@ mod engine {
                 cu.dtoh_async(&mut self.h_xd_pin.as_mut_slice()[..nb * 8 * 4], self.d_xdc.ptr, cu.st_main)?;
                 cu.sync()?;
 
-                if cur_pos < self.log_pos_start || cur_pos > self.log_pos_start + (self.log_d.len() / nb) {
-                    if self.log_d.is_empty() || cur_pos < self.log_pos_start {
-                        self.log_pos_start = cur_pos;
-                        self.log_q.clear();
-                        self.log_d.clear();
-                    }
+                // Any position that does not continue the log restarts it here: behind its start, or past its end
+                // after a restored checkpoint whose tail log was missing - restore_tail_log truncates but does not
+                // move log_pos_start forward.  The old code restarted only on a backward move and let resize() pad a
+                // forward gap with zeros; ensure_ring_window then rebuilt those positions from a zero hidden row,
+                // and a key of zeros scores 0 against every query, so the window at 2K gained bogus keys instead of
+                // being shorter.
+                let log_end = self.log_pos_start + (self.log_d.len() / nb);
+                if self.log_d.is_empty() || cur_pos < self.log_pos_start || cur_pos > log_end {
+                    self.log_pos_start = cur_pos;
+                    self.log_q.clear();
+                    self.log_d.clear();
                 }
                 let rel = cur_pos - self.log_pos_start;
                 self.log_q.resize((rel + chunk) * self.n_embd, 0);
@@ -11204,16 +11217,18 @@ mod engine {
             if proposed == 0 {
                 return;
             }
-            if accepted_drafts >= proposed && self.width < self.max_draft {
-                self.width += 1;
+            // PolyStrata's adaptive DFlash2 width, note_draft_accept in poly/inkling2.cpp: a cold round - fewer
+            // than two drafts kept - narrows by TWO down to a floor of 3; every other round widens by one up to the
+            // cap.  The acceptance a run reports is kept over the drafts a round really proposes - poly/main.cpp
+            // adds use.t - 1 to r.guessed - so a window of 3 that keeps 2 reads 67% where a window of 7 that keeps
+            // the same 2 reads 29%.  At a 2K diverse prompt that ladder alone is the 30%-against-68% difference,
+            // and the accepted tokens a round, the thing that makes speed, are unchanged.  A hot drafter widens
+            // every round, so the 36-token prompt at 96% keeps its full width and that path is untouched.
+            if accepted_drafts < 2 {
+                self.width = self.width.saturating_sub(2).max(3).min(self.max_draft).max(1);
                 self.cold_streak = 0;
-            } else if accepted_drafts < 2 && proposed >= 3 {
-                self.cold_streak += 1;
-                if self.cold_streak >= 2 && self.width > 3 {
-                    self.width -= 1;
-                    self.cold_streak = 0;
-                }
-            } else {
+            } else if self.width < self.max_draft {
+                self.width += 1;
                 self.cold_streak = 0;
             }
         }
@@ -13328,7 +13343,14 @@ mod engine {
                     self.kernels.launch(&self.cu, self.kernels.ink_conv_update, (((n_embd + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut psnp), cptr(&mut pw), cptr(&mut po), cptr(&mut pacc), cptr(&mut pk), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i), cptr(&mut nm_f), cptr(&mut md_i)])?;
                 }
                 if let Some(ref tt) = self.scratch.d_taps_tmp {
-                    let tap_slot = if v_idx == 5 { Some(0usize) } else if v_idx == 23 { Some(1usize) } else if v_idx == 41 { Some(2usize) } else { None };
+                    // PolyStrata copies these three taps at the START of the visit, before layer il runs: head_part
+                    // does `if (visit == ds_visit_[k]) copy_rows(r_, ds_tap_ + ...)`, so a tap is the residual
+                    // ENTERING visits 5/23/41, which inkling2.hpp states as kDsTaps: "three layer runs' inputs, the
+                    // final state".  This copy sits at the END of the visit, after that layer's attention and FFN
+                    // have added their deltas to d_r, so the same residual is the one from before the layer:
+                    // v_idx - 1.  The fourth tap is the post-output_norm state after the last layer in both engines
+                    // and does not move.
+                    let tap_slot = if v_idx == 4 { Some(0usize) } else if v_idx == 22 { Some(1usize) } else if v_idx == 40 { Some(2usize) } else { None };
                     if let Some(ts) = tap_slot {
                         self.cu.dtod_async(tt[ts].ptr, self.scratch.d_r.ptr, rows * n_embd * 4, self.cu.st_main)?;
                     }
