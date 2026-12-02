@@ -582,7 +582,13 @@ mod cu {
             }
         }
 
+        #[inline]
+        pub fn bind(&self) -> Result<(), String> {
+            unsafe { self.api.ck((self.api.cu_ctx_set_current)(self.ctx), "cuCtxSetCurrent") }
+        }
+
         pub fn free_vram(&self) -> usize {
+            let _ = self.bind();
             unsafe {
                 let mut free = 0usize;
                 let mut total = 0usize;
@@ -10680,6 +10686,7 @@ mod engine {
         }
 
         pub fn reset(&mut self) -> Result<(), String> {
+            self.cu.bind()?;
             self.cu.memset_zero_async(self.scratch.d_conv_states.ptr, self.scratch.d_conv_states.bytes, self.cu.st_main)?;
             self.cu.sync()?;
             for kv in &mut self.kvs {
@@ -11271,6 +11278,7 @@ mod engine {
         }
 
         pub fn eval_rows(&mut self, ids: &[i32], want_logits: bool, snap_conv: bool) -> Result<(), String> {
+            self.cu.bind()?;
             let rows = ids.len();
             if rows == 0 || rows > self.scratch.max_rows {
                 return Err(format!("eval_rows invalid batch size {} (max {})", rows, self.scratch.max_rows));
@@ -12170,6 +12178,7 @@ mod engine {
         }
 
         pub fn trim_kv(&mut self, keep_pos: usize, clear_parked: bool) -> Result<usize, String> {
+            self.cu.bind()?;
             if clear_parked {
                 self.sessions.parked.clear();
             }
@@ -12311,6 +12320,7 @@ mod engine {
             stop_tokens: &[i32],
             mut on_token: F,
         ) -> Result<(Vec<i32>, usize, f64, f64, usize, usize), String> {
+            self.cu.bind()?;
             let t_pf = Instant::now();
             let reused = self.prefill_prompt(prompt_ids)?;
             let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
