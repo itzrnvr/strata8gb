@@ -43,4 +43,13 @@ git push origin wt/issue<N>-<slug>
   (python `count()==1` for any patch you apply).
 - Hardware (engine binary execution, benchmarks, GPU lock) is manager-only, on the PC, via SSH.
 - Never edit: `master`, `.github/`, other workers' branches, or regions outside your Allowed Regions.
+- **Handoff file (required)**: every worker branch commits `docs/handoffs/issue<N>-<slug>.md` — max ~40
+  lines, four fixed sections, no prose beyond them:
+  1. **Decisions** — each one line: `decision — why` (alternatives only if the "why" needs them).
+  2. **Measured vs inferred** — what you verified against real data/code vs what you reasoned about.
+  3. **Untested risks** — and how the manager's test round would reveal each.
+  4. **Next step** — the single most valuable follow-up for whoever inherits this issue.
+  The squash merge preserves it in master; it is how the next worker (and the manager) picks up
+  context without re-reading your whole session. Branches ARE deleted with their worktrees — if a
+  decision is not in this file, it is gone.
 - Report back: commit hash, what changed, risks for the manager's test round.
