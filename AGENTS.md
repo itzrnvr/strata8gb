@@ -97,7 +97,7 @@ If a bot/machine account is later provided, switch `git push` + `gh` to it whole
 ## Testing ladder (fast and cheap; hard rule)
 Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED by short wins.
 - **Tier 0 (~30s)**: `cargo build --release` + `--self-test-cuda`. Runs on every change; any fail = stop.
-- **Tier 1 (~15s)**: 2K smoke prefill (`ids-smoke2k.txt`, `--profile`) + short Fibonacci text check. The ONLY benchmark during iteration. One run decides keep/revert.
+- **Tier 1 (~30s)**: `scripts/tier1.ps1` = 2K prefill profile + PROSE TEXT GATE (greedy 48 tokens on `bench/prose.txt` must read as prose: alphabetic share, no 6+ identical-char run, >=10 distinct words). The ONLY benchmark during iteration. Numbers alone NEVER pass a round: a garbage loop looks like 100% acceptance at high tok/s (2 Dec incident). Acceptance/speed claims for regular use come from prose at temp 0.7, not synthetic id files.
 - **Tier 2 (~1 min)**: 16K run. Only before a merge decision, and only if Tier 1 shows a real gain.
 - **Tier 3 (long)**: 32K, paced 128K/500K/1M. Only after Tiers 0+1+2 are all green on the same binary, and only when the change targets long-context behavior. Never as exploration.
 - Hard rules: no repeated/parallel benchmark runs on the same binary (one cold run is the number); never launch a long run to "see what happens"; if a test exceeds its tier budget, kill it and shrink the test first.
