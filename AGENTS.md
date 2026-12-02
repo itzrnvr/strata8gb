@@ -36,6 +36,22 @@ State machine the manager runs; nothing else is a valid flow.
 Hard rules of the loop: one issue = one worktree = one branch = one PR; master only ever receives the
 manager's squash merges; two open issues never claim the same Allowed Region; every merge cites numbers.
 
+## Parallel waves (how work runs FAST)
+The loop is wave-parallel, not one-issue-at-a-time:
+- The manager dispatches up to ~3 workers per wave, each on a pairwise-DISJOINT Allowed Region, so
+  their branches never textually collide and all merge mechanically.
+- All workers in a wave start from the SAME base commit named in their brief - usually master, or an
+  explicitly named unmerged branch when the issue EXTENDS that branch's work (iteration on an open PR).
+  The brief's base is authoritative; never guess or rebase onto a different base.
+- Workers never wait on, review, or coordinate with each other - the manager is the only coordination
+  point. Their only synchronization is the batched test round at wave end.
+- ONE test round per wave: the manager builds and Tiers each finished branch serially (hardware is
+  single-instance), worst branch first if timings matter. No branch gets a second round before every
+  branch in the wave got its first.
+- A wave's issues may be filed before the previous wave merges when their Allowed Regions are disjoint
+  from every open issue's; the roadmap's `Blocked by:` links are the only serialization edges.
+
+
 ## Roles
 - **Manager**: writes issues with explicit Allowed Regions, assigns one worker + one worktree per issue,
   opens PRs, runs ALL builds and benchmarks on the target hardware (one round per merge wave),
