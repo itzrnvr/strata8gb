@@ -14724,10 +14724,30 @@ mod engine {
             Ok(out)
         }
 
+        // Issue #24: the KV ring is max_context deep and everything below (prefix reuse, the drafter's
+        // context feed, the MoE stager) assumes the prompt fits in it. Without this check the first
+        // launch past the ring raises CUDA error 700 (illegal address) out of cuLaunchKernel instead of
+        // naming the lengths. Two tokens are held back: generate_tokens' loop needs pos + 1 < max_context
+        // and the verify window one row of headroom.
+        pub fn check_prompt_fits(&self, n_tokens: usize) -> Result<(), String> {
+            let max_context = self.opts.max_context;
+            if n_tokens + 2 < max_context {
+                return Ok(());
+            }
+            Err(format!(
+                "prompt {} tokens exceeds max-context {} (room for {} new tokens)",
+                n_tokens,
+                max_context,
+                max_context.saturating_sub(n_tokens + 2)
+            ))
+        }
+
         pub fn prefill_prompt(&mut self, all_tokens: &[i32]) -> Result<usize, String> {
             if all_tokens.is_empty() {
                 return Err("Empty token prompt".to_string());
             }
+            // before resume_prefix: a reused KV prefix still ends up in eval_rows for the new tail
+            self.check_prompt_fits(all_tokens.len())?;
             let reused = self.resume_prefix(all_tokens)?;
             let total = all_tokens.len();
             if reused == total {
@@ -15009,6 +15029,7 @@ mod engine {
             stop_tokens: &[i32],
             mut on_token: F,
         ) -> Result<(Vec<i32>, usize, f64, f64, usize, usize), String> {
+            self.check_prompt_fits(prompt_ids.len())?;
             self.cu.bind()?;
             let t_pf = Instant::now();
             let reused = self.prefill_prompt(prompt_ids)?;
@@ -17267,12 +17288,8 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                 return;
             }
         };
-        if prompt_ids.len() + 2 >= st.engine.opts.max_context {
-            write_err(
-                &mut stream,
-                "400 Bad Request",
-                &format!("Prompt length {} exceeds max_context {}", prompt_ids.len(), st.engine.opts.max_context),
-            );
+        if let Err(e) = st.engine.check_prompt_fits(prompt_ids.len()) {
+            write_err(&mut stream, "400 Bad Request", &e);
             return;
         }
         st.req_counter += 1;
@@ -17633,8 +17650,12 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                 return;
             }
         };
-        if prompt_ids.is_empty() || prompt_ids.len() + 2 >= st.engine.opts.max_context {
-            write_err(&mut stream, "400 Bad Request", "Prompt empty or exceeds max_context");
+        if prompt_ids.is_empty() {
+            write_err(&mut stream, "400 Bad Request", "Prompt is empty");
+            return;
+        }
+        if let Err(e) = st.engine.check_prompt_fits(prompt_ids.len()) {
+            write_err(&mut stream, "400 Bad Request", &e);
             return;
         }
         st.req_counter += 1;
