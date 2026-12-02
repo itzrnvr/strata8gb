@@ -5346,6 +5346,58 @@ mmvq_mixed_kernel(MixedMatDesc d, const Q81Block* __restrict__ x_q8, int n_in, i
     }
 }
 
+__device__ __forceinline__ float q8_0_row_dot_c1(const uint8_t* __restrict__ w_row, const Q81Block* __restrict__ x_q8, int n_in) {
+    int lane = (int)threadIdx.x & 31;
+    int nb = n_in >> 5;
+    float acc = 0.0f;
+    for (int t = lane; t < nb * 2; t += 32) {
+        int kbx = t >> 1, half_b = (t & 1) * 4;
+        const uint8_t* b = w_row + (size_t)kbx * 34;
+        float dw = f16_to_f32(*(const uint16_t*)b);
+        const Q81Block* yc = x_q8 + kbx;
+        const int* q8 = (const int*)yc->qs + half_b;
+        const uint16_t* u = (const uint16_t*)(b + 2) + half_b * 2;
+        int sumi = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int wv = (int)((uint32_t)u[2 * k] | ((uint32_t)u[2 * k + 1] << 16));
+            sumi = __dp4a(wv, q8[k], sumi);
+        }
+        acc += dw * f16_to_f32(yc->d) * (float)sumi;
+    }
+    return warp_sum(acc);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+mmvq_q8_0_c1_kernel(const void* __restrict__ w, const Q81Block* __restrict__ x_q8,
+                    float* __restrict__ y, int n_in, int n_out) {
+    int row = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const uint8_t* w_row = (const uint8_t*)w + (size_t)row * (size_t)(n_in >> 5) * 34;
+    float s = q8_0_row_dot_c1(w_row, x_q8, n_in);
+    if (((int)threadIdx.x & 31) == 0) y[row] = s;
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+mmvq_mixed_c1_kernel(MixedMatDesc d, const Q81Block* __restrict__ x_q8, int n_in) {
+    int gx = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+    if (gx >= d.first[d.count]) return;
+    int j = 0;
+    while (j + 1 < d.count && gx >= d.first[j + 1]) ++j;
+    int row = gx - d.first[j];
+    int ty = d.ty[j];
+    const uint8_t* w_row = (const uint8_t*)(uintptr_t)d.w[j] + (size_t)row * type_row_bytes_dev(ty, n_in);
+    float s;
+    if (ty == 8) {
+        s = q8_0_row_dot_c1(w_row, x_q8, n_in);
+    } else {
+        float acc[1];
+        mmvq_compute_row_t<1>(ty, w_row, x_q8, n_in, acc, d_iq3s_grid);
+        s = warp_sum(acc[0]);
+    }
+    if (((int)threadIdx.x & 31) == 0) ((float*)(uintptr_t)d.y[j])[row] = s;
+}
+
 extern "C" __global__ void __launch_bounds__(128)
 moe_ids_mmvq_kernel(int ty, const uint64_t* __restrict__ slots, const int32_t* __restrict__ ids,
                     const Q81Block* __restrict__ x_q8, float* __restrict__ y,
@@ -6398,6 +6450,11 @@ extern "C" __global__ void moe_sum_add_prefill_kernel(
         for (int k = 0; k < n_used; ++k) t += wr[k] * xr[(size_t)k * n + i];
     }
     acc[idx] = hy ? (t + hy[idx]) : t;
+}
+
+extern "C" __global__ void decay_uses_kernel(int32_t* __restrict__ uses, int n) {
+    int i = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) uses[i] >>= 1;
 }
 
 extern "C" __global__ void ink_softcap_kernel(float* __restrict__ logits, int n_keep, int n_all, int rows, float cap) {
@@ -7579,7 +7636,9 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub f32_to_f16: CuFunction,
         pub dequant_to_f16: CuFunction,
         pub mmvq: CuFunction,
+        pub mmvq_q8_0_c1: CuFunction,
         pub mmvq_mixed: CuFunction,
+        pub mmvq_mixed_c1: CuFunction,
         pub moe_ids_mmvq: CuFunction,
         pub moe_group_gpu: CuFunction,
         pub moe_grouped_mmvq: CuFunction,
@@ -7597,6 +7656,7 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub bell_sum_add: CuFunction,
         pub route_rows_only: CuFunction,
         pub moe_sum_add_prefill: CuFunction,
+        pub decay_uses: CuFunction,
         pub ink_softcap: CuFunction,
         pub argmax_f32: CuFunction,
         pub zha_store_q4: CuFunction,
@@ -7674,7 +7734,9 @@ extern "C" __global__ void df2_select_q4_kernel(
                 f32_to_f16: get_fn("f32_to_f16_kernel")?,
                 dequant_to_f16: get_fn("dequant_to_f16_kernel")?,
                 mmvq: get_fn("mmvq_kernel")?,
+                mmvq_q8_0_c1: get_fn("mmvq_q8_0_c1_kernel")?,
                 mmvq_mixed: get_fn("mmvq_mixed_kernel")?,
+                mmvq_mixed_c1: get_fn("mmvq_mixed_c1_kernel")?,
                 moe_ids_mmvq: get_fn("moe_ids_mmvq_kernel")?,
                 moe_group_gpu: get_fn("moe_group_gpu_kernel")?,
                 moe_grouped_mmvq: get_fn("moe_grouped_mmvq_kernel")?,
@@ -7692,6 +7754,7 @@ extern "C" __global__ void df2_select_q4_kernel(
                 bell_sum_add: get_fn("bell_sum_add_kernel")?,
                 route_rows_only: get_fn("route_rows_only_kernel")?,
                 moe_sum_add_prefill: get_fn("moe_sum_add_prefill_kernel")?,
+                decay_uses: get_fn("decay_uses_kernel")?,
                 ink_softcap: get_fn("ink_softcap_kernel")?,
                 argmax_f32: get_fn("argmax_f32_kernel")?,
                 zha_store_q4: get_fn("zha_store_q4_kernel")?,
@@ -8629,9 +8692,9 @@ mod engine {
                 .collect();
             let max_cap_total = opts.gpu_experts_limit.unwrap_or(total_model_exps).min(total_model_exps);
 
-            // Reserve dedicated large (Q5_0) slots for hot experts in L0..5 (~36/layer), rest in tight IQ4_NL slots.
+            // Reserve ~22 large (Q5_0) slots/layer for hot L0..5 experts; give maximum tight slots to 3x-visited core L6..17.
             let mut n_big = if !big_layers.is_empty() && max_stride > slot_stride {
-                (big_layers.len() * 36).min(avail_for_exps / max_stride / 4).min(max_cap_total)
+                (big_layers.len() * 22).min(avail_for_exps / max_stride / 5).min(max_cap_total)
             } else {
                 0
             };
@@ -8734,10 +8797,10 @@ mod engine {
                 }
                 if (e & 15) == 15 { cu.sync()?; }
             }
-            // 2) Seed ~36 slots/layer across L18..23 (IQ4_NL outer), then ALL remaining tight slots across L6..17 (core)
+            // 2) Seed ~22 slots/layer across L18..23 (IQ4_NL outer), then ALL remaining tight slots across L6..17 (core)
             let mut cur_small = n_big_alloc;
             let mut seeded_outer = vec![vec![false; spec.n_expert]; spec.n_layer];
-            let outer_target = (small_outer.len() * 36).min((n_slots - n_big_alloc) / 4);
+            let outer_target = (small_outer.len() * 22).min((n_slots - n_big_alloc) / 5);
             let outer_end = n_big_alloc + outer_target;
             'seed_outer: for e in 0..spec.n_expert {
                 for &il in &small_outer {
@@ -9299,7 +9362,8 @@ mod engine {
                     }
                 };
                 let Some((cold_u, cold_slot, from_big)) = pick else { continue; };
-                if best_u < (cold_u.saturating_mul(2)).max(cold_u + 2) {
+                let margin = if max_swaps >= 64 { 1 } else { 2 };
+                if best_u < cold_u + margin {
                     if need <= self.slot_stride { break; }
                     continue;
                 }
@@ -9633,8 +9697,9 @@ mod engine {
             let rank = pack.cfg_usize("rank", 256);
             let top_k = pack.cfg_usize("top_k", 16);
             let mask_token = pack.cfg_usize("mask_token", 200056) as i32;
-            let theta = pack.cfg_f32("rope_theta", 10000.0);
+            let theta = pack.cfg_f32("rope_theta", pack.cfg_f32("theta", 10000.0));
             let eps = pack.cfg_f32("eps", 1e-6);
+            eprintln!("[strata8gb] DF2 cfg: window={} block={} theta={} eps={} mask={}", window, block, theta, eps, mask_token);
             if n_embd != 2304 || n_head != 32 || n_kv != 8 || head_dim != 128 || block != 8 || rank != 256 || top_k != 16 {
                 return Err(format!(
                     "DF2 unsupported config H={} L={} NH={} NKV={} HD={} block={} rank={}",
@@ -10092,9 +10157,9 @@ mod engine {
                 let (mut ew, mut ty_i, mut idp, mut outp, mut ne, mut nr) =
                     (tok_embd.gpu.ptr, tok_embd.ty as i32, self.d_blk_ids.ptr, self.d_emb_tmp.ptr, h as i32, b as i32);
                 kernels.launch(cu, kernels.embed_lookup, (b as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ew), cptr(&mut ty_i), cptr(&mut idp), cptr(&mut outp), cptr(&mut ne), cptr(&mut nr)])?;
-                let (mut rx, mut rw, mut ro, mut rq, mut rn, mut re, mut rr) =
-                    (self.d_emb_tmp.ptr, tok_embd_norm.gpu.ptr, self.d_h.ptr, 0u64, h as i32, self.eps, b as i32);
-                kernels.launch(cu, kernels.rms_norm, (b as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut rx), cptr(&mut rw), cptr(&mut ro), cptr(&mut rq), cptr(&mut rn), cptr(&mut re), cptr(&mut rr)])?;
+                let (mut rx, mut rw, mut ro, mut rq, mut rn, mut rr, mut re) =
+                    (self.d_emb_tmp.ptr, tok_embd_norm.gpu.ptr, self.d_h.ptr, 0u64, h as i32, b as i32, self.eps);
+                kernels.launch(cu, kernels.rms_norm, (b as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut rx), cptr(&mut rw), cptr(&mut ro), cptr(&mut rq), cptr(&mut rn), cptr(&mut rr), cptr(&mut re)])?;
             }
 
             // Initial layers.0.input_layernorm -> d_xn + (d_xqp, d_xdp)
@@ -10481,7 +10546,7 @@ mod engine {
             for &(il, pass) in &visits {
                 let is_full = !spec.sw_pattern[il];
                 if !is_full {
-                    let ring = (spec.swa + 16).min(opts.max_context.max(spec.swa + 16));
+                    let ring = spec.swa + opts.prefill_batch.clamp(8, 256) + 16;
                     let k_rb = opts.kv_fmt.k_row_bytes(spec.n_kv, spec.head_dim);
                     let v_rb = opts.kv_fmt.v_row_bytes(spec.n_kv, spec.head_dim);
                     kvs.push(VisitKv::Swa {
@@ -11229,6 +11294,13 @@ mod engine {
         }
 
         fn launch_mmvq(&self, w: &DenseMat, x_act: CuDevPtr, y: CuDevPtr, rows: usize) -> Result<(), String> {
+            if rows == 1 && w.ty == GgmlType::Q8_0 {
+                let (mut wp, mut xp, mut yp, mut ni, mut no) = (w.gpu.ptr, x_act, y, w.n_in as i32, w.n_out as i32);
+                return self.kernels.launch(
+                    &self.cu, self.kernels.mmvq_q8_0_c1, (((w.n_out + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, self.cu.st_main,
+                    &mut [cptr(&mut wp), cptr(&mut xp), cptr(&mut yp), cptr(&mut ni), cptr(&mut no)],
+                );
+            }
             let (mut ty_i, mut wp, mut xp, mut yp, mut ni, mut no, mut nc) =
                 (w.ty as i32, w.gpu.ptr, x_act, y, w.n_in as i32, w.n_out as i32, rows as i32);
             self.kernels.launch(
@@ -11254,6 +11326,12 @@ mod engine {
             }
             d.first[mats.len()] = tot;
             let (mut xp, mut ni, mut nc) = (x_q8, n_in as i32, rows as i32);
+            if rows == 1 {
+                return self.kernels.launch(
+                    &self.cu, self.kernels.mmvq_mixed_c1, (((tot + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, self.cu.st_main,
+                    &mut [cptr(&mut d), cptr(&mut xp), cptr(&mut ni)],
+                );
+            }
             self.kernels.launch(
                 &self.cu,
                 self.kernels.mmvq_mixed,
@@ -12246,7 +12324,7 @@ mod engine {
             let end_ck = self.capture_prompt_checkpoint(self.pos)?;
             self.sessions.push_ckpt(end_ck);
             if self.opts.expert_swaps && !self.opts.freeze_experts {
-                let burst = ((total - reused) / 4).clamp(64, 400);
+                let burst = ((total - reused) / 2).clamp(64, 900);
                 let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, burst);
             }
             Ok(reused)
@@ -12521,9 +12599,16 @@ mod engine {
                         spec_drafted += w;
                         spec_accepted += m;
 
-                        if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1200 && (step_idx & 1) == 1) || (step_idx & 15) == 15) {
+                        if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1600 && (step_idx & 1) == 1) || (step_idx & 7) == 7) {
                             let tsw = Instant::now();
-                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 12);
+                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 24);
+                            if (step_idx & 7) == 7 {
+                                let mut ne_i = self.spec.n_expert as i32;
+                                for il in 0..self.spec.n_layer {
+                                    let mut pu = self.moe.d_uses[il].ptr;
+                                    let _ = self.kernels.launch(&self.cu, self.kernels.decay_uses, (1, 1, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pu), cptr(&mut ne_i)]);
+                                }
+                            }
                             if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                         }
                         step_idx += 1;
@@ -12556,9 +12641,16 @@ mod engine {
                 cur = self.sample_row(0, temp, top_k, top_p, &mut rng)?;
                 if self.prof_active { self.prof.sample_ms += ts2.elapsed().as_secs_f64() * 1000.0; }
                 out.push(cur);
-                if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1200 && (step_idx & 3) == 3) || (step_idx & 15) == 15) {
+                if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1600 && (step_idx & 3) == 3) || (step_idx & 15) == 15) {
                     let tsw = Instant::now();
-                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 8);
+                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 20);
+                    if (step_idx & 31) == 31 {
+                        let mut ne_i = self.spec.n_expert as i32;
+                        for il in 0..self.spec.n_layer {
+                            let mut pu = self.moe.d_uses[il].ptr;
+                            let _ = self.kernels.launch(&self.cu, self.kernels.decay_uses, (1, 1, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pu), cptr(&mut ne_i)]);
+                        }
+                    }
                     if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                 }
                 step_idx += 1;
