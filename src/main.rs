@@ -6684,33 +6684,54 @@ extern "C" __global__ void route_rows_only_kernel(
     }
 }
 
+// Issue #10: route+pack in three launches, all on st_main, replacing one 256-thread block that did the
+// count, the 128-expert prefix and the emit over every pick, and ended with __threadfence_system()
+// after storing the counts and the header straight into host-mapped pinned memory.  The C++ reference
+// never fences the routing path to the host: no __threadfence_system appears in any file of
+// reference/polystrata-v3speed/engine/src/poly/prefill/ (perf/v3-speed, read here as the local
+// snapshot perf500k/engine-src/prefill/) - the routing tables are built once, kernels write them
+// where they are, and the host copy is read after a single stream sync (prefill.cpp:1647-1653,
+// 5867-5871).  Same here: the counters and the header stay in device memory, the stream orders the
+// pack behind the router, and two small cuMemcpyDtoHAsync calls fill the pinned host copies before the
+// event the caller already syncs on.
+// Each expert is owned by exactly one warp (grid: ceil(n_expert / 8) blocks of 256), so a pick's slot
+// is a plain running count in ascending pick order - the same `slot[i] = fill[e]++` the reference
+// builds serially (prefill.cpp:6121-6127), and therefore the same array, run to run.  Nothing here is
+// an atomic and nothing is order-dependent on block scheduling.
+// Layout is unchanged: resident picks (gu_slots[e] != 0) ascending from 0, then miss picks ascending
+// from res_total; each expert's picks contiguous; pf_rows/pf_wts/pf_eid in the same positions.
+// 1) count: one warp per expert ballots its picks, lane 0 stores the total
 extern "C" __global__ void __launch_bounds__(256)
-moe_pack_prefill_kernel(
-    const int32_t* __restrict__ ids, const float* __restrict__ wts,
-    int rows, int n_used, int n_expert,
-    int32_t* __restrict__ pf_rows, float* __restrict__ pf_wts,
-    int32_t* __restrict__ h_cnt_out,
-    const uint64_t* __restrict__ gu_slots, int32_t* __restrict__ pf_eid,
-    int32_t* __restrict__ h_hdr_out) {
-    __shared__ int32_t s_cnt[256];
+moe_pack_count_kernel(
+    const int32_t* __restrict__ ids, int total, int n_expert, int32_t* __restrict__ d_cnt) {
+    int warp = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31);
+    int e = (int)blockIdx.x * (int)(blockDim.x >> 5) + warp;
+    if (e >= n_expert) return;
+    int c = 0;
+    // Converged loop: lanes that fall past `total` vote with -1, so every ballot sees all 32 lanes.
+    for (int i0 = 0; i0 < total; i0 += 32) {
+        int i = i0 + lane;
+        int ie = (i < total) ? ids[i] : -1;
+        c += __popc(__ballot_sync(0xffffffffu, ie == e));
+    }
+    if (lane == 0) d_cnt[e] = c;
+}
+
+// 2) one block: the 128-expert two-segment exclusive scan.  Warp-wide inclusive scan of resident and
+// miss counts separately, warp totals combined by one short pass in thread 0 (PR #8's shape, now
+// reading the device counters instead of a shared histogram).  d_off[e] is expert e's first slot and
+// d_hdr holds the two totals; the counts stay in d_cnt for the host copy.
+extern "C" __global__ void __launch_bounds__(256)
+moe_pack_prefix_kernel(
+    const int32_t* __restrict__ d_cnt, int n_expert,
+    const uint64_t* __restrict__ gu_slots,
+    int32_t* __restrict__ d_off, int32_t* __restrict__ d_hdr) {
     __shared__ int32_t s_scan[64];
     __shared__ int32_t s_rt;
     int tid = (int)threadIdx.x;
     int warp = tid >> 5, lane = tid & 31;
     int nwarp = (int)(blockDim.x >> 5);
-    int total = rows * n_used;
-    if (tid < 256) s_cnt[tid] = 0;
-    __syncthreads();
-    for (int idx = tid; idx < total; idx += (int)blockDim.x) {
-        int e = ids[idx];
-        if (e >= 0 && e < n_expert) atomicAdd(&s_cnt[e], 1);
-    }
-    __syncthreads();
-    // Offsets, parallel: one thread per expert instead of one serial 128-expert pass in thread 0.
-    // Warp-wide inclusive scan of the per-expert counts, warp totals combined by one short pass in
-    // thread 0. Same two-start layout as the serial version: resident experts (gu_slots[e] != 0)
-    // ascending from 0, then miss experts ascending from res_total.
-    int ec = (tid < 256) ? s_cnt[tid] : 0;
+    int ec = (tid < n_expert) ? d_cnt[tid] : 0;
     int res = (ec > 0 && tid < n_expert && gu_slots[tid] != 0ull) ? ec : 0;
     int mis = (ec > 0 && res == 0) ? ec : 0;
     int rs = res, ms = mis;
@@ -6732,28 +6753,43 @@ moe_pack_prefill_kernel(
             am += t1;
         }
         s_rt = ar;
-        h_hdr_out[0] = ar;
-        h_hdr_out[1] = am;
+        d_hdr[0] = ar;
+        d_hdr[1] = am;
     }
     __syncthreads();
-    // s_cnt[e] becomes the write cursor of expert e (-1 when this visit has no pick of e).
-    if (tid < 256) {
-        s_cnt[tid] = (res > 0) ? (s_scan[warp * 2] + rs - res)
+    // -1 for an expert this visit has no pick of: the emit never writes it (its ballot is empty).
+    if (tid < n_expert) {
+        d_off[tid] = (res > 0) ? (s_scan[warp * 2] + rs - res)
                    : (mis > 0) ? (s_rt + s_scan[warp * 2 + 1] + ms - mis) : -1;
-        if (tid < n_expert) h_cnt_out[tid] = ec;
     }
-    __syncthreads();
-    for (int idx = tid; idx < total; idx += (int)blockDim.x) {
-        int e = ids[idx];
-        if (e >= 0 && e < n_expert) {
-            int pos = atomicAdd(&s_cnt[e], 1);
-            pf_rows[pos] = idx / n_used;
-            pf_wts[pos] = wts[idx];
-            pf_eid[pos] = e;
+}
+
+// 3) emit: the same per-expert ballot, each matching pick writing at d_off[e] + its rank among that
+// expert's earlier picks, so within an expert the picks stay in ascending pick order.
+extern "C" __global__ void __launch_bounds__(256)
+moe_pack_emit_kernel(
+    const int32_t* __restrict__ ids, const float* __restrict__ wts,
+    int total, int n_used, int n_expert,
+    int32_t* __restrict__ pf_rows, float* __restrict__ pf_wts, int32_t* __restrict__ pf_eid,
+    const int32_t* __restrict__ d_off) {
+    int warp = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31);
+    int e = (int)blockIdx.x * (int)(blockDim.x >> 5) + warp;
+    if (e >= n_expert) return;
+    int pos = d_off[e];
+    // Converged loop: lanes past `total` vote with -1 and write nothing, so the ballot always has all 32
+    // lanes and `pos` stays the warp's uniform running count.
+    for (int i0 = 0; i0 < total; i0 += 32) {
+        int i = i0 + lane;
+        int ie = (i < total) ? ids[i] : -1;
+        unsigned m = __ballot_sync(0xffffffffu, ie == e);
+        if (i < total && ((m >> lane) & 1u)) {
+            int p = pos + __popc(m & ((1u << lane) - 1u));
+            pf_rows[p] = i / n_used;
+            pf_wts[p] = wts[i];
+            pf_eid[p] = e;
         }
+        pos += __popc(m);
     }
-    __syncthreads();
-    __threadfence_system();
 }
 
 extern "C" __global__ void moe_sum_add_prefill_kernel(
@@ -8490,7 +8526,9 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub route_rows_ring: CuFunction,
         pub bell_sum_add: CuFunction,
         pub route_rows_only: CuFunction,
-        pub moe_pack_prefill: CuFunction,
+        pub moe_pack_count: CuFunction,
+        pub moe_pack_prefix: CuFunction,
+        pub moe_pack_emit: CuFunction,
         pub moe_sum_add_prefill: CuFunction,
         pub decay_uses: CuFunction,
         pub ink_softcap: CuFunction,
@@ -8601,7 +8639,9 @@ extern "C" __global__ void df2_select_q4_kernel(
                 route_rows_ring: get_fn("route_rows_ring_kernel")?,
                 bell_sum_add: get_fn("bell_sum_add_kernel")?,
                 route_rows_only: get_fn("route_rows_only_kernel")?,
-                moe_pack_prefill: get_fn("moe_pack_prefill_kernel")?,
+                moe_pack_count: get_fn("moe_pack_count_kernel")?,
+                moe_pack_prefix: get_fn("moe_pack_prefix_kernel")?,
+                moe_pack_emit: get_fn("moe_pack_emit_kernel")?,
                 moe_sum_add_prefill: get_fn("moe_sum_add_prefill_kernel")?,
                 decay_uses: get_fn("decay_uses_kernel")?,
                 ink_softcap: get_fn("ink_softcap_kernel")?,
@@ -11414,6 +11454,7 @@ mod engine {
         pub d_eid_ids: GpuAlloc,
         pub d_pf_x_q8: GpuAlloc,
         pub d_pf_eid: GpuAlloc,
+        pub d_pf_sort: GpuAlloc,
         pub h_pf_hdr: PinnedAlloc,
         pub d_bank_gu: GpuAlloc,
         pub d_bank_dn: GpuAlloc,
@@ -11858,6 +11899,8 @@ mod engine {
                 d_eid_ids: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_pf_x_q8: GpuAlloc::zero(&cu, max_rows * spec.n_used * ((n_embd / 32) * 36))?,
                 d_pf_eid: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
+                // issue #10 pack scratch: [cnt[n_expert] | off[n_expert] | hdr(2) | pad(2)] int32s
+                d_pf_sort: GpuAlloc::zero(&cu, (2 * spec.n_expert + 4) * 4)?,
                 h_pf_hdr: PinnedAlloc::new(&cu, 8)?,
                 d_bank_gu: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
                 d_bank_dn: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
@@ -13259,16 +13302,46 @@ mod engine {
                         &self.cu, self.kernels.route_rows_only, (rows as u32, 1, 1), (32, 1, 1), 0, self.cu.st_main,
                         &mut [cptr(&mut p_rl), cptr(&mut ne_e), cptr(&mut nu_e), cptr(&mut nr_e), cptr(&mut p_bi), cptr(&mut ws_e), cptr(&mut p_ids), cptr(&mut p_rw), cptr(&mut p_us)],
                     )?;
-                    // Fused GPU bucketing into d_pf_rows/d_pf_wts + 512B mapped-host counts (zero 16KB DtoH/HtoD, zero Vec allocs)
-                    let (mut p_ids2, mut p_rw2, mut nr2, mut nu2, mut ne2, mut p_pfr, mut p_pfw, mut p_hcnt) = (
-                        self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, rows as i32, n_used as i32,
-                        self.spec.n_expert as i32, self.scratch.d_pf_rows.ptr, self.scratch.d_pf_wts.ptr, self.scratch.h_pf_ids.dev,
-                    );
-                    let (mut p_gus, mut p_peid, mut p_hhdr) =
-                        (self.moe.d_gu_slots[il].ptr, self.scratch.d_pf_eid.ptr, self.scratch.h_pf_hdr.dev);
+                    // Route+pack (issue #10): one warp per expert counts its picks, one small block scans the 128
+                    // counts into the two segments, then one warp per expert emits its picks in ascending pick
+                    // order - three launches on st_main, no atomics, no memset, and no kernel store to host
+                    // memory (so no __threadfence_system). One DtoH of the counters and one of the header fill the
+                    // existing pinned host buffers; the event below orders them for the single host sync that
+                    // follows. Layout and host reads are unchanged.
+                    let sort_cnt = self.scratch.d_pf_sort.ptr;
+                    let sort_off = sort_cnt + (self.spec.n_expert * 4) as u64;
+                    let sort_hdr = sort_cnt + (2 * self.spec.n_expert * 4) as u64;
+                    let total_picks = count_u as i32;
+                    let pack_blocks = (((self.spec.n_expert + 7) / 8).max(1)) as u32;
+                    let (mut p_cids, mut p_ctot, mut p_cne, mut p_ccnt) =
+                        (self.scratch.d_moe_ids.ptr, total_picks, self.spec.n_expert as i32, sort_cnt);
                     self.kernels.launch(
-                        &self.cu, self.kernels.moe_pack_prefill, (1, 1, 1), (256, 1, 1), 0, self.cu.st_main,
-                        &mut [cptr(&mut p_ids2), cptr(&mut p_rw2), cptr(&mut nr2), cptr(&mut nu2), cptr(&mut ne2), cptr(&mut p_pfr), cptr(&mut p_pfw), cptr(&mut p_hcnt), cptr(&mut p_gus), cptr(&mut p_peid), cptr(&mut p_hhdr)],
+                        &self.cu, self.kernels.moe_pack_count, (pack_blocks, 1, 1), (256, 1, 1), 0, self.cu.st_main,
+                        &mut [cptr(&mut p_cids), cptr(&mut p_ctot), cptr(&mut p_cne), cptr(&mut p_ccnt)],
+                    )?;
+                    let (mut p_pcnt, mut p_pne, mut p_pgus, mut p_poff, mut p_phdr) =
+                        (sort_cnt, self.spec.n_expert as i32, self.moe.d_gu_slots[il].ptr, sort_off, sort_hdr);
+                    self.kernels.launch(
+                        &self.cu, self.kernels.moe_pack_prefix, (1, 1, 1), (256, 1, 1), 0, self.cu.st_main,
+                        &mut [cptr(&mut p_pcnt), cptr(&mut p_pne), cptr(&mut p_pgus), cptr(&mut p_poff), cptr(&mut p_phdr)],
+                    )?;
+                    let (mut p_eids, mut p_ewts, mut p_etot, mut p_enu, mut p_ene, mut p_er, mut p_ew, mut p_ee, mut p_eoff) = (
+                        self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, total_picks, n_used as i32,
+                        self.spec.n_expert as i32, self.scratch.d_pf_rows.ptr, self.scratch.d_pf_wts.ptr,
+                        self.scratch.d_pf_eid.ptr, sort_off,
+                    );
+                    self.kernels.launch(
+                        &self.cu, self.kernels.moe_pack_emit, (pack_blocks, 1, 1), (256, 1, 1), 0, self.cu.st_main,
+                        &mut [cptr(&mut p_eids), cptr(&mut p_ewts), cptr(&mut p_etot), cptr(&mut p_enu), cptr(&mut p_ene), cptr(&mut p_er), cptr(&mut p_ew), cptr(&mut p_ee), cptr(&mut p_eoff)],
+                    )?;
+                    // d_cnt and d_hdr are untouched by the emit, so the copies carry exactly the prefix's numbers.
+                    self.cu.dtoh_async(
+                        unsafe { std::slice::from_raw_parts_mut(self.scratch.h_pf_ids.host as *mut u8, self.spec.n_expert * 4) },
+                        sort_cnt, self.cu.st_main,
+                    )?;
+                    self.cu.dtoh_async(
+                        unsafe { std::slice::from_raw_parts_mut(self.scratch.h_pf_hdr.host as *mut u8, 8) },
+                        sort_hdr, self.cu.st_main,
                     )?;
                     unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(self.cu.ev_swap, self.cu.st_main), "ev_pk")?; }
                     // Queue delta zero + single layer-wide FP16 gather BEFORE syncing ev_swap!
@@ -13395,6 +13468,35 @@ mod engine {
                         let hdr = unsafe { std::slice::from_raw_parts(self.scratch.h_pf_hdr.host as *const i32, 2) };
                         (hdr[0].max(0) as usize, hdr[1].max(0) as usize)
                     };
+                    // Issue #10: the two header words are the prefix's own totals, so this holds by construction;
+                    // a mismatch means the DtoH copy or the counter scratch was misordered (the pack's one contract).
+                    if res_u + miss_u != count_u {
+                        eprintln!(
+                            "[strata8gb] pack invariant broken at layer {}: res={} miss={} picks={}",
+                            il, res_u, miss_u, count_u
+                        );
+                    }
+                    // Test hook (issue #10): STRATA8GB_PACK_DUMP=<base> writes this layer-chunk's packing arrays
+                    // {picks, res, miss, n_expert, pf_rows, pf_wts, pf_eid} to <base>.L<layer>.p<pos>.pack, so two
+                    // binaries can be diffed on the same prompt. One env lookup per layer-chunk, nothing else unless set.
+                    if let Some(dump) = std::env::var_os("STRATA8GB_PACK_DUMP") {
+                        let mut rows_b = vec![0u8; count_u * 4];
+                        let mut wts_b = vec![0u8; count_u * 4];
+                        let mut eid_b = vec![0u8; count_u * 4];
+                        self.cu.dtoh(&mut rows_b, self.scratch.d_pf_rows.ptr)?;
+                        self.cu.dtoh(&mut wts_b, self.scratch.d_pf_wts.ptr)?;
+                        self.cu.dtoh(&mut eid_b, self.scratch.d_pf_eid.ptr)?;
+                        let mut all = Vec::with_capacity(16 + rows_b.len() + wts_b.len() + eid_b.len());
+                        all.extend_from_slice(&(count_u as u32).to_le_bytes());
+                        all.extend_from_slice(&(res_u as u32).to_le_bytes());
+                        all.extend_from_slice(&(miss_u as u32).to_le_bytes());
+                        all.extend_from_slice(&(self.spec.n_expert as u32).to_le_bytes());
+                        all.extend_from_slice(&rows_b);
+                        all.extend_from_slice(&wts_b);
+                        all.extend_from_slice(&eid_b);
+                        let path = format!("{}.L{}.p{}.pack", std::path::Path::new(&dump).display(), il, pos0);
+                        fs::write(&path, &all).map_err(|e| format!("pack dump {}: {}", path, e))?;
+                    }
 
                     // Pick lists per STAGED window (the windows themselves were built pre-sync from
                     // the resident mask; here we only map this layer's picks onto them).
