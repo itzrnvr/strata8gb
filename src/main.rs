@@ -11918,9 +11918,9 @@ mod engine {
     //   d_bank                    9,216       18.00  dense (Core Loop pass snapshot)
     //   d_msg_s0                  9,216       18.00  dense (Core Loop pass-0 message)
     //   d_loop_msg[4]            36,864       72.00  dense (4 live Core Loop messages)
-    //   d_mix_out[0],[2]         18,432       36.00  dense ([1],[3] are never referenced: 16 B guards)
-    //   d_cur_buf[0],[2]         18,432       36.00  dense ([1],[3] are never referenced: 16 B guards)
-    //   d_ch[0],[2]                 512        1.00  dense ([1] is never referenced: 16 B guard)
+    //   d_mix_out[0..2]          27,648       54.00  dense (3 outputs of the blk-start mix; [3] unused)
+    //   d_cur_buf[0..2]          27,648       54.00  dense (3 outputs of the 3-rank ctrl launch; [3] unused)
+    //   d_ch[0..2]                  768        1.50  dense (3 rank buffers, count: 3)
     //   d_x_norm[3]              27,648       54.00  dense ([q,k,v] normed)
     //   d_x_q8[3]                10,368       20.25  dense ([q,k,v] Q8_1)
     //   d_q                      12,288       24.00  dense
@@ -11944,12 +11944,15 @@ mod engine {
     //   d_x_f16                   6,144       12.00  dense (cuBLAS f16 activation)
     //   --------------------------------------------------------------------------------------------
     //   row-scaled total        604,196    1,180.10  before issue #23
-    //                           491,044      959.10  after, on a model with a fallback layer
-    //                           343,588      671.10  after, on the fully fused model (+1.1 MiB fixed)
-    // Deleted as dead (no path reads or writes them): d_bank_out 18.00 MiB, d_hy_prefill 18.00,
-    // d_pf_x_f16 72.00, d_pf_gu_f32 18.00, d_pf_situ_f16 4.50, d_pf_dn_f32 18.00, d_moe_situ_y 0.28,
-    // d_bank_slots (256 B) and h_pf_wts (64 KiB pinned host). Freed on the fused model at
-    // --prefill-batch 2048: 508 MiB, i.e. ~150 expert slots at a 3.42 MB stride.
+    //                           528,164    1,031.60  after, on a model with a fallback layer
+    //                           380,708      743.50  after, on the fully fused model (+1.1 MiB fixed)
+    // Deleted as dead, each named exactly twice in master (declaration + this literal) and nowhere
+    // else: d_bank_out 18.00 MiB, d_hy_prefill 18.00, d_pf_x_f16 72.00, d_pf_gu_f32 18.00,
+    // d_pf_situ_f16 4.50, d_pf_dn_f32 18.00, d_moe_situ_y 0.28, d_bank_slots (256 B), h_pf_wts
+    // (64 KiB pinned host). Freed on the fused model at --prefill-batch 2048: 435.7 MiB, ~130 slots
+    // at a 3.42 MB stride. Every Vec-indexed buffer keeps its master size: d_mix_out[1], d_cur_buf[1]
+    // and d_ch[1] are WRITTEN by the blk-start mix and the 3-rank ctrl launches (count: 3), so a
+    // smaller entry is silent heap corruption, not a saving (this branch was bounced once for it).
     pub struct EngineScratch {
         pub max_rows: usize,
         pub d_ids: GpuAlloc,
@@ -12397,18 +12400,13 @@ mod engine {
             let mut d_ch = Vec::with_capacity(3);
             let mut d_x_norm = Vec::with_capacity(3);
             let mut d_x_q8 = Vec::with_capacity(3);
-            // Issue #23: every path indexes d_mix_out, d_cur_buf and d_ch by the literal 0 and 2 only
-            // (no [1]/[3] and no dynamic index anywhere in the file), so the unreferenced entries stay
-            // at 16 bytes instead of a max_rows-sized buffer: 76.9 MiB back at 2048 rows. A future use
-            // of one of those slots must give it its real size here first.
-            for i in 0..4 {
-                let live = i == 0 || i == 2;
-                d_mix_out.push(GpuAlloc::zero(&cu, if live { max_rows * n_embd * 4 } else { 16 })?);
-                d_cur_buf.push(GpuAlloc::zero(&cu, if live { max_rows * n_embd * 4 } else { 16 })?);
+            for _ in 0..4 {
+                d_mix_out.push(GpuAlloc::zero(&cu, max_rows * n_embd * 4)?);
+                d_cur_buf.push(GpuAlloc::zero(&cu, max_rows * n_embd * 4)?);
             }
             let q8_cols_max = n_embd.max(q_chan).max(n_ff);
-            for i in 0..3 {
-                d_ch.push(GpuAlloc::zero(&cu, if i == 1 { 16 } else { max_rows * spec.gate_rank * 4 })?);
+            for _ in 0..3 {
+                d_ch.push(GpuAlloc::zero(&cu, max_rows * spec.gate_rank * 4)?);
                 d_x_norm.push(GpuAlloc::zero(&cu, max_rows * n_embd * 4)?);
                 d_x_q8.push(GpuAlloc::zero(&cu, max_rows * (q8_cols_max / 32) * 36)?);
             }
