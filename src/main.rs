@@ -13467,6 +13467,7 @@ mod engine {
                 self.prof = ProfileStats::default();
             }
             let mut idx = reused;
+            let mut chunk_i = 0usize;
             let mut next_ckpt = if self.sessions.ckpt_every > 0 {
                 ((reused / self.sessions.ckpt_every) + 1) * self.sessions.ckpt_every
             } else {
@@ -13480,6 +13481,13 @@ mod engine {
                 if self.opts.profile {
                     self.prof.pf_tokens += step;
                     self.prof.pf_chunks += 1;
+                }
+                chunk_i += 1;
+                // Warm the expert cache DURING prefill (C++ natural-cache advantage): promote hot
+                // non-resident experts between chunks so later chunks hit resident slots.
+                let warm_every = if total <= 8192 { 1 } else { 16 };
+                if self.opts.expert_swaps && !self.opts.freeze_experts && (chunk_i % warm_every == 0) {
+                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 96);
                 }
                 if let (Some(ref mut df2), Some(ref ta)) = (&mut self.df2, &self.scratch.d_taps_all) {
                     let tf = Instant::now();
