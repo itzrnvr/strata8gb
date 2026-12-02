@@ -6892,13 +6892,13 @@ ink_flash_gqa3_kernel(const float* __restrict__ q, const float* __restrict__ r, 
         for (int hp = 0; hp < 3; ++hp) { \
             const float dot = ql[hp][0] * kf.x + ql[hp][1] * kf.y + ql[hp][2] * kf.z + ql[hp][3] * kf.w + rb * rl[hp]; \
             const float sc = warp_sum(dot) - skv[hp]; \
-            const float mn = fmaxf(pm[P], sc), corr = expf(pm[P] - mn), pw = expf(sc - mn); \
-            pl[P] = pl[P] * corr + pw; \
+            const float mn = fmaxf(pm[P][hp], sc), corr = expf(pm[P][hp] - mn), pw = expf(sc - mn); \
+            pl[P][hp] = pl[P][hp] * corr + pw; \
             po[P][hp][0] = po[P][hp][0] * corr + pw * vf.x; \
             po[P][hp][1] = po[P][hp][1] * corr + pw * vf.y; \
             po[P][hp][2] = po[P][hp][2] * corr + pw * vf.z; \
             po[P][hp][3] = po[P][hp][3] * corr + pw * vf.w; \
-            pm[P] = mn; \
+            pm[P][hp] = mn; \
         } \
     }
 
@@ -6924,15 +6924,16 @@ ink_flash_gqa3_tile_kernel(const float* __restrict__ q, const float* __restrict_
     if (kts < 0) kts = 0;
 
     float ql[3][4], rl[3], skv[3];
-    float pm[4], pl[4], po[4][3][4];
+    float pm[4][3], pl[4][3], po[4][3][4];   // one softmax per (partial, head), as wm/wl/wo are per (warp, head)
 #pragma unroll
     for (int pp = 0; pp < 4; ++pp) {
-        pm[pp] = 0.0f;
-        pl[pp] = (pp == 0) ? 1.0f : 0.0f;   // partial 0 carries the virtual sink exp(0 - m) = 1, as warp 0 does today
 #pragma unroll
-        for (int hh = 0; hh < 3; ++hh)
+        for (int hh = 0; hh < 3; ++hh) {
+            pm[pp][hh] = 0.0f;
+            pl[pp][hh] = (pp == 0) ? 1.0f : 0.0f;   // partial 0 carries the virtual sink exp(0 - m) = 1, as warp 0 does today
 #pragma unroll
             for (int cc = 0; cc < 4; ++cc) po[pp][hh][cc] = 0.0f;
+        }
     }
     if (t < rows) {
 #pragma unroll
@@ -6984,9 +6985,9 @@ ink_flash_gqa3_tile_kernel(const float* __restrict__ q, const float* __restrict_
     if (t < rows) {
 #pragma unroll
         for (int hp = 0; hp < 3; ++hp) {
-            const float m_all = fmaxf(fmaxf(pm[0], pm[1]), fmaxf(pm[2], pm[3]));
-            const float c0 = expf(pm[0] - m_all), c1 = expf(pm[1] - m_all), c2 = expf(pm[2] - m_all), c3 = expf(pm[3] - m_all);
-            const float inv_l = 1.0f / (pl[0] * c0 + pl[1] * c1 + pl[2] * c2 + pl[3] * c3);
+            const float m_all = fmaxf(fmaxf(pm[0][hp], pm[1][hp]), fmaxf(pm[2][hp], pm[3][hp]));
+            const float c0 = expf(pm[0][hp] - m_all), c1 = expf(pm[1][hp] - m_all), c2 = expf(pm[2][hp] - m_all), c3 = expf(pm[3][hp] - m_all);
+            const float inv_l = 1.0f / (pl[0][hp] * c0 + pl[1][hp] * c1 + pl[2][hp] * c2 + pl[3][hp] * c3);
             float* op = out + ((size_t)t * n_head + (g * 3 + hp)) * dim + lane * 4;
             op[0] = (po[0][hp][0] * c0 + po[1][hp][0] * c1 + po[2][hp][0] * c2 + po[3][hp][0] * c3) * inv_l;
             op[1] = (po[0][hp][1] * c0 + po[1][hp][1] * c1 + po[2][hp][1] * c2 + po[3][hp][1] * c3) * inv_l;
