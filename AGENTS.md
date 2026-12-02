@@ -61,3 +61,10 @@ If a bot/machine account is later provided, switch `git push` + `gh` to it whole
   context without re-reading your whole session. Branches ARE deleted with their worktrees — if a
   decision is not in this file, it is gone.
 - Report back: commit hash, what changed, risks for the manager's test round.
+
+## Reference code (C++ PolyStrata upstream)
+The canonical C++ reference engine is pinned as a **git submodule** at `reference/polystrata`
+(upstream: simplexai-labs/PolyStrata). Workers `git submodule update --init` after bootstrap.
+- Allowed: read any file, cite line numbers in handoffs/PRs as `reference/polystrata/engine/src/poly/<file>:<line>`.
+- Forbidden: never commit changes into the submodule, never fork/branch it, never push to upstream.
+- When an issue says "match the C++ behavior of X", the citation target is this submodule.
