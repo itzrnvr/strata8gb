@@ -13384,15 +13384,16 @@ mod engine {
                     let mut bg_pins: Vec<usize> = Vec::with_capacity(8);
                     for pi in 0..8 { bg_pins.push(self.scratch.h_stream_pin[pi].host as usize); }
                     let flags_host = self.scratch.h_fill_flags.host as usize;
-                    let win_cur = AtomicUsize::new(win_base);
-                    let win_end = win_base + n_windows;
                     let gu_host_p = lw.gu_host_ptr;
                     let dn_host_p = lw.dn_host_ptr;
+                    // All pool workers fill ONE window cooperatively (segments striped by tid), meet at a
+                    // two-counter barrier, and the last arriver raises that window's fill flag. A worker
+                    // must never claim a window alone: it would copy only its 1/nt stripe of segments.
+                    let bg_bar = [AtomicUsize::new(0), AtomicUsize::new(0)];
                     let bg_fill = |tid: usize, nt: usize| {
-                        loop {
-                            let w = win_cur.fetch_add(1, AtomicOrd::AcqRel);
-                            if w >= win_end { break; }
-                            let wl = w - win_base;
+                        let nt = nt.max(1);
+                        for wl in 0..n_windows {
+                            let w = win_base + wl;
                             let st = woff[wl];
                             let en = woff[wl + 1];
                             let pin = bg_pins[w & 7] as *mut u8;
@@ -13412,8 +13413,19 @@ mod engine {
                                 }
                                 seg += nt;
                             }
-                            let fl = unsafe { &*(flags_host as *const AtomicU64).add(w & 7) };
-                            fl.store(w as u64, AtomicOrd::Release);
+                            // barrier for window wl: counter of parity wl&1 is reused every 2 windows,
+                            // so its target is nt * (number of times it has been used)
+                            let bar = &bg_bar[wl & 1];
+                            let target = nt * ((wl >> 1) + 1);
+                            let c = bar.fetch_add(1, AtomicOrd::AcqRel);
+                            if c + 1 == target {
+                                let fl = unsafe { &*(flags_host as *const AtomicU64).add(w & 7) };
+                                fl.store(w as u64, AtomicOrd::Release);
+                            } else {
+                                while bar.load(AtomicOrd::Acquire) < target {
+                                    std::hint::spin_loop();
+                                }
+                            }
                         }
                     };
                     let mut bg_seq = 0u64;
@@ -13447,7 +13459,7 @@ mod engine {
                                 let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
                             }
                         }
-                        self.scratch.pf_win_seq = win_end;
+                        self.scratch.pf_win_seq = win_base + n_windows;
                     }
 
                     unsafe { self.cu.api.ck((self.cu.api.cu_event_sync)(self.cu.ev_swap), "ev_pk_s")?; }
