@@ -14154,6 +14154,9 @@ mod engine {
                     let (gu_ty_p, dn_ty_p) = (lw.gu_ty as i32, lw.dn_ty as i32);
                     let (beta_sp, lb_sp) = (self.spec.situ_beta, self.spec.situ_lb);
 
+                    // Host wait for THIS visit's pack: the counts/header below are a DtoH on st_main ordered by
+                    // ev_swap. The fill kick for the next visit is already in flight, so this wait overlaps it.
+                    unsafe { self.cu.api.ck((self.cu.api.cu_event_sync)(self.cu.ev_swap), "ev_pk_s")?; }
                     if self.opts.profile { if let Some(pe) = &self.prof_events { let ev = pe.evs[v_idx * 6 + 4]; self.cu.record_event(ev)?; } }
 
                     let cnts = unsafe { std::slice::from_raw_parts(self.scratch.h_pf_ids.host as *const i32, self.spec.n_expert) };
