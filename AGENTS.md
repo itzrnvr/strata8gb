@@ -68,3 +68,12 @@ The canonical C++ reference engine is pinned as a **git submodule** at `referenc
 - Allowed: read any file, cite line numbers in handoffs/PRs as `reference/polystrata/engine/src/poly/<file>:<line>`.
 - Forbidden: never commit changes into the submodule, never fork/branch it, never push to upstream.
 - When an issue says "match the C++ behavior of X", the citation target is this submodule.
+
+## Reference code — TWO pinned submodules, different roles
+1. `reference/polystrata` — upstream `main` branch (the API contract, stable architecture).
+2. `reference/polystrata-v3speed` — the fork's `perf/v3-speed` branch (**the measured-reference**).
+   All C++ comparison numbers in ROADMAP.md / docs/FINAL_STATUS.md / legs were measured against this
+   branch's code (`D:\PolyStrata-v3` on the PC). Cite it when an issue says "beat the C++ number X".
+   Key files: engine/src/poly/inkling2.{cpp,hpp} (note_draft_accept ladder), core/dflash2.cpp
+   (specs/ring/theta semantics), kernels/cuda/dflash2.cu (rounding), engine/src/poly/generate.cpp (MoE
+   doorbell). Read-only for all agents; never commit into either submodule.
