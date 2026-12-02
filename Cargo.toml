@@ -1,0 +1,11 @@
+[package]
+name = "strata8gb"
+version = "0.1.0"
+edition = "2021"
+description = "Single-file Rust + NVRTC/CUDA engine for Inkling 2 Mini (8GB RTX 3070 Ti + Ryzen 6800H)"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
