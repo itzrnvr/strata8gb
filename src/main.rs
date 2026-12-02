@@ -4923,6 +4923,39 @@ extern "C" __global__ void situ_rows_kernel(const float* __restrict__ gu, float*
     }
 }
 
+extern "C" __global__ void moe_gather_f16_kernel(
+    const float* __restrict__ x, const int32_t* __restrict__ ridx,
+    uint16_t* __restrict__ out_f16, int n_in, int k_rows) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)k_rows * n_in) return;
+    int r = (int)(idx / n_in);
+    int c = (int)(idx - (size_t)r * n_in);
+    out_f16[idx] = f32_to_f16(x[(size_t)ridx[r] * n_in + c]);
+}
+
+extern "C" __global__ void situ_to_f16_kernel(
+    const float* __restrict__ gu, uint16_t* __restrict__ out_f16,
+    int n_ff, int k_rows, float beta, float lb) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)k_rows * n_ff) return;
+    int r = (int)(idx / n_ff);
+    int c = (int)(idx - (size_t)r * n_ff);
+    const float* row = gu + (size_t)r * (2 * n_ff);
+    float g = row[c], u = row[n_ff + c];
+    float ga = beta * tanhf(g / beta) / (1.0f + expf(-g));
+    out_f16[idx] = f32_to_f16(ga * (lb * tanhf(u / lb)));
+}
+
+extern "C" __global__ void moe_scatter_add_kernel(
+    const float* __restrict__ dn, const int32_t* __restrict__ ridx,
+    const float* __restrict__ wts, float* __restrict__ delta, int n_embd, int k_rows) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)k_rows * n_embd) return;
+    int r = (int)(idx / n_embd);
+    int c = (int)(idx - (size_t)r * n_embd);
+    delta[(size_t)ridx[r] * n_embd + c] += wts[r] * dn[idx];
+}
+
 extern "C" __global__ void f32_to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = f32_to_f16(x[i]);
@@ -7633,6 +7666,9 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub quantize_q8_1: CuFunction,
         pub rms_norm: CuFunction,
         pub situ_rows: CuFunction,
+        pub moe_gather_f16: CuFunction,
+        pub situ_to_f16: CuFunction,
+        pub moe_scatter_add: CuFunction,
         pub f32_to_f16: CuFunction,
         pub dequant_to_f16: CuFunction,
         pub mmvq: CuFunction,
@@ -7731,6 +7767,9 @@ extern "C" __global__ void df2_select_q4_kernel(
                 quantize_q8_1: get_fn("quantize_q8_1_kernel")?,
                 rms_norm: get_fn("rms_norm_kernel")?,
                 situ_rows: get_fn("situ_rows_kernel")?,
+                moe_gather_f16: get_fn("moe_gather_f16_kernel")?,
+                situ_to_f16: get_fn("situ_to_f16_kernel")?,
+                moe_scatter_add: get_fn("moe_scatter_add_kernel")?,
                 f32_to_f16: get_fn("f32_to_f16_kernel")?,
                 dequant_to_f16: get_fn("dequant_to_f16_kernel")?,
                 mmvq: get_fn("mmvq_kernel")?,
@@ -8035,6 +8074,7 @@ mod engine {
         pub tail_skip: usize,
         pub freeze_experts: bool,
         pub prefill_batch: usize,
+        pub parity_dump: bool,
     }
 
     impl Default for RunOptions {
@@ -8061,7 +8101,8 @@ mod engine {
                 profile: false,
                 tail_skip: 5,
                 freeze_experts: false,
-                prefill_batch: 64,
+                prefill_batch: 128,
+                parity_dump: false,
             }
         }
     }
@@ -10413,6 +10454,14 @@ mod engine {
         pub d_w_f16: GpuAlloc,
         pub d_x_f16: GpuAlloc,
         pub d_hy_prefill: GpuAlloc,
+        pub d_stream_exp: [GpuAlloc; 2],
+        pub d_pf_gu_f32: GpuAlloc,
+        pub d_pf_situ_f16: GpuAlloc,
+        pub d_pf_dn_f32: GpuAlloc,
+        pub d_pf_rows: GpuAlloc,
+        pub d_pf_wts: GpuAlloc,
+        pub h_pf_ids: PinnedAlloc,
+        pub h_pf_wts: PinnedAlloc,
     }
 
     pub struct InklingEngine {
@@ -10566,7 +10615,7 @@ mod engine {
                     let max_chunks = ((opts.max_context + csz - 1) / csz).clamp(1, 8192);
                     let pool_chunks = opts.zha_pool.min(max_chunks.max(16)).max(16).min(384);
                     let max_sel = opts.zha_max_sel.min(pool_chunks).max(1);
-                    let recent_ring = 256 + csz + opts.prefill_batch.clamp(8, 64) + 16;
+                    let recent_ring = 256 + csz + opts.prefill_batch.clamp(8, 256) + 16;
                     let k_q8_rb = KvFmt::Q8_0.k_row_bytes(spec.n_kv, spec.head_dim);
                     let v_q8_rb = KvFmt::Q8_0.v_row_bytes(spec.n_kv, spec.head_dim);
                     let d_refs = GpuAlloc::from_bytes(&cu, unsafe {
@@ -10643,7 +10692,12 @@ mod engine {
             }
 
             // Allocate runtime scratch BEFORE expert cache so cu.free_vram() reflects exact budget for experts
-            let max_rows = opts.prefill_batch.clamp(8, 64);
+            let max_rows = opts.prefill_batch.clamp(8, 256);
+            let max_exp_bytes = layers
+                .iter()
+                .map(|l| (l.gu_exp_bytes + l.dn_exp_bytes + 255) & !255)
+                .max()
+                .unwrap_or(4_105_984);
             let n_embd = spec.n_embd;
             let n_ff = spec.n_ff;
             let kv_chan = spec.n_kv * spec.head_dim;
@@ -10716,10 +10770,10 @@ mod engine {
                 d_moe_ids: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_moe_w: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_moe_groups: GpuAlloc::zero(&cu, 24576)?,
-                d_moe_gu_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * (2 * n_ff) * 4)?,
-                d_moe_situ_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * n_ff * 4)?,
-                d_moe_situ_q8: GpuAlloc::zero(&cu, max_rows * spec.n_used * (n_ff / 32) * 36)?,
-                d_moe_dn_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * n_embd * 4)?,
+                d_moe_gu_y: GpuAlloc::zero(&cu, 8 * spec.n_used * (2 * n_ff) * 4)?,
+                d_moe_situ_y: GpuAlloc::zero(&cu, 8 * spec.n_used * n_ff * 4)?,
+                d_moe_situ_q8: GpuAlloc::zero(&cu, 8 * spec.n_used * (n_ff / 32) * 36)?,
+                d_moe_dn_y: GpuAlloc::zero(&cu, 8 * spec.n_used * n_embd * 4)?,
                 d_logits: GpuAlloc::zero(&cu, 8 * spec.n_vocab * 4)?,
                 d_argmax: GpuAlloc::zero(&cu, 8 * 4)?,
                 d_conv_states,
@@ -10761,6 +10815,14 @@ mod engine {
                 d_w_f16: GpuAlloc::zero(&cu, 3072 * 2304 * 2)?,
                 d_x_f16: GpuAlloc::zero(&cu, max_rows * 3072 * 2)?,
                 d_hy_prefill: GpuAlloc::zero(&cu, max_rows * n_embd * 4)?,
+                d_stream_exp: [GpuAlloc::zero(&cu, max_exp_bytes)?, GpuAlloc::zero(&cu, max_exp_bytes)?],
+                d_pf_gu_f32: GpuAlloc::zero(&cu, max_rows * (2 * n_ff) * 4)?,
+                d_pf_situ_f16: GpuAlloc::zero(&cu, max_rows * n_ff * 2)?,
+                d_pf_dn_f32: GpuAlloc::zero(&cu, max_rows * n_embd * 4)?,
+                d_pf_rows: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
+                d_pf_wts: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
+                h_pf_ids: PinnedAlloc::new(&cu, max_rows * spec.n_used * 4)?,
+                h_pf_wts: PinnedAlloc::new(&cu, max_rows * spec.n_used * 4)?,
             };
 
             let df2 = if let Some(ref dp) = opts.draft_model {
@@ -14103,6 +14165,7 @@ mod server {
             match a {
                 "-h" | "--help" => cfg.help = true,
                 "--profile" => cfg.run_opts.profile = true,
+                "--parity-dump" => cfg.run_opts.parity_dump = true,
                 "--self-test-cpu" => cfg.self_test_cpu = true,
                 "--self-test-cuda" => cfg.self_test_cuda = true,
                 "--smoke" => {
@@ -15317,6 +15380,13 @@ fn main() {
             }
             if eng.opts.profile {
                 eng.print_profile();
+            }
+            if eng.opts.parity_dump {
+                let csv: Vec<String> = gen_ids.iter().map(|x| x.to_string()).collect();
+                eprintln!("PARITY_IDS ({}): {}", gen_ids.len(), csv.join(","));
+                if let Some(ref d) = eng.df2 {
+                    eprintln!("DF2_PARITY: theta={} window={} drafts={} accepted={} rounds={}", d.theta, d.window, d.total_drafts, d.total_accepted, d.total_rounds);
+                }
             }
         }
         Err(e) => {
