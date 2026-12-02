@@ -13,5 +13,6 @@ gh issue close 16 --repo %R% --comment "[manager] Falsified by A/B: raising the 
 gh issue close 12 --repo %R% --comment "[manager] Instrumentation superseded (buckets read zero); structural port filed as a follow-up issue. Closing."
 gh issue close 13 --repo %R% --comment "[manager] Landed below target (22-24 tok/s generative); remaining drafter gap filed as a follow-up."
 git -C D:\strata8gb checkout -q -f master
+git -C D:\strata8gb clean -fdq bench scripts
 git -C D:\strata8gb pull -q origin master
 git -C D:\strata8gb log --oneline -n 4
