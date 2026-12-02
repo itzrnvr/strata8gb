@@ -3,7 +3,17 @@
 Manager = the orchestrating agent (owns merges, hardware, PRs). Worker = any agent
 (subagent or external) assigned an issue.
 
-## Orchestration loop (THE workflow - locked)
+## READ THIS FIRST: which section applies to you
+- **If you are a WORKER (you were handed an issue + a worktree path):** you do exactly four things -
+  edit your Allowed Regions in YOUR worktree, commit as `<slug>-worker`, push YOUR branch, commit your
+  handoff file. Then STOP and report. You do not build, benchmark, test, merge, open/close issues or PRs,
+  or read further into the orchestration loop - it is the manager's state machine, not yours. Your complete
+  rule set is "The four guardrails" + "Standing worker rules" below. If your brief and this file conflict,
+  your brief wins for your task's scope; this file wins for process.
+- **If you are the MANAGER:** run the Orchestration Loop below as your state machine; you own everything
+  the workers are forbidden (hardware, merges, PRs, issue states, ROADMAP.md).
+
+## Orchestration loop (THE workflow - locked; MANAGER ONLY)
 State machine the manager runs; nothing else is a valid flow.
 1. **Plan**: manager updates ROADMAP.md, then opens one GitHub issue per well-scoped task with:
    measurable acceptance criteria, `Allowed Regions` (source regions, never shared with another open issue),
