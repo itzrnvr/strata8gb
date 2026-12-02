@@ -39,3 +39,7 @@ Milestone: `Phase-4-Integration`
 ## Label semantics (enforced on every issue)
 `status/ready` = worker may take it now · `status/in-worktree` = assigned, branch exists ·
 `status/blocked` = waiting on dependency (body says `Blocked by: #N`) · `status/done` = merged, measured, closed
+
+## Reference pins (for every worker brief)
+- `reference/polystrata` = upstream main (architecture contract)
+- `reference/polystrata-v3speed` = perf/v3-speed (**the code our C++ numbers came from**) — cite this when a target says "beat C++ X"
