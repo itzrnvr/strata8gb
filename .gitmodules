@@ -1,0 +1,3 @@
+[submodule "reference/polystrata"]
+	path = reference/polystrata
+	url = https://github.com/simplexai-labs/PolyStrata
