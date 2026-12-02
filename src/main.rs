@@ -11903,13 +11903,59 @@ mod engine {
         }
     }
 
+    // ---- EngineScratch byte accounting (issue #23) -----------------------------------------------
+    // max_rows = --prefill-batch clamped to 2048; the numbers use this model's spec (n_embd 2304,
+    // n_ff 1152, n_used 8, q_chan 3072, kv_chan 1024, gate_rank 64). Every allocation that scales
+    // with max_rows is listed with the path that still needs it: "dense" = the attention/dense
+    // section at all rows; "pick" = the MoE pick workspace (rows * n_used picks); "fused" =
+    // moe_fused_gu_tc/dn_tc only; "fallback" = the grouped-MMVQ path (fx_ok == false) only;
+    // "decode" = rows <= 8 only; "draft" = only with --draft-model.
+    //
+    //   field                     B/row    MiB@2048  needed by
+    //   d_ids                         4        0.01  dense
+    //   d_r                       9,216       18.00  dense
+    //   d_bl[4]                  36,864       72.00  dense (4 AttnRes block summaries)
+    //   d_bank                    9,216       18.00  dense (Core Loop pass snapshot)
+    //   d_msg_s0                  9,216       18.00  dense (Core Loop pass-0 message)
+    //   d_loop_msg[4]            36,864       72.00  dense (4 live Core Loop messages)
+    //   d_mix_out[0],[2]         18,432       36.00  dense ([1],[3] are never referenced: 16 B guards)
+    //   d_cur_buf[0],[2]         18,432       36.00  dense ([1],[3] are never referenced: 16 B guards)
+    //   d_ch[0],[2]                 512        1.00  dense ([1] is never referenced: 16 B guard)
+    //   d_x_norm[3]              27,648       54.00  dense ([q,k,v] normed)
+    //   d_x_q8[3]                10,368       20.25  dense ([q,k,v] Q8_1)
+    //   d_q                      12,288       24.00  dense
+    //   d_k d_v d_kraw d_vraw    16,384       32.00  dense
+    //   d_kdyn d_vdyn               256        0.50  dense
+    //   d_gate                   12,288       24.00  dense
+    //   d_rel                     1,536        3.00  dense
+    //   d_sink                       96        0.19  dense
+    //   d_attn_o                 12,288       24.00  dense
+    //   d_delta                   9,216       18.00  dense (MoE residue target)
+    //   d_r_logits                  512        1.00  dense (router logits)
+    //   d_moe_ids d_moe_w            64        0.12  decode
+    //   d_pf_x_q8                20,736       40.50  pick, pack -> fused gu
+    //   d_moe_situ_q8            10,368       20.25  pick, fused gu -> fused dn
+    //   d_pf_rows d_pf_wts d_pf_eid  96        0.19  pick, pack output
+    //   d_eid_ids                    32        0.06  pick, expert id table (<= 768 picks are used)
+    //   d_moe_gu_y               73,728      144.00  fallback + decode: 8 rows (0.56 MiB total) when
+    //   d_moe_dn_y               73,728      144.00  every layer runs fused, else max_rows (unchanged)
+    //   d_taps_tmp[3]            27,648       54.00  draft
+    //   d_taps_all               36,864       72.00  draft
+    //   d_x_f16                   6,144       12.00  dense (cuBLAS f16 activation)
+    //   --------------------------------------------------------------------------------------------
+    //   row-scaled total        604,196    1,180.10  before issue #23
+    //                           491,044      959.10  after, on a model with a fallback layer
+    //                           343,588      671.10  after, on the fully fused model (+1.1 MiB fixed)
+    // Deleted as dead (no path reads or writes them): d_bank_out 18.00 MiB, d_hy_prefill 18.00,
+    // d_pf_x_f16 72.00, d_pf_gu_f32 18.00, d_pf_situ_f16 4.50, d_pf_dn_f32 18.00, d_moe_situ_y 0.28,
+    // d_bank_slots (256 B) and h_pf_wts (64 KiB pinned host). Freed on the fused model at
+    // --prefill-batch 2048: 508 MiB, i.e. ~150 expert slots at a 3.42 MB stride.
     pub struct EngineScratch {
         pub max_rows: usize,
         pub d_ids: GpuAlloc,
         pub d_r: GpuAlloc,
         pub d_bl: Vec<GpuAlloc>,   // 4 block summaries
         pub d_bank: GpuAlloc,      // saved previous pass output for Core Loop
-        pub d_bank_out: GpuAlloc,  // residual / scratch
         pub d_mix_out: Vec<GpuAlloc>,
         pub d_msg_s0: GpuAlloc,
         pub d_loop_msg: Vec<GpuAlloc>,
@@ -11933,8 +11979,7 @@ mod engine {
         pub d_moe_ids: GpuAlloc,
         pub d_moe_w: GpuAlloc,
         pub d_moe_groups: GpuAlloc,
-        pub d_moe_gu_y: GpuAlloc,
-        pub d_moe_situ_y: GpuAlloc,
+        pub d_moe_gu_y: GpuAlloc,   // fallback/decode y workspace, sized by pf_pick_rows (issue #23)
         pub d_moe_situ_q8: GpuAlloc,
         pub d_moe_dn_y: GpuAlloc,
         pub d_logits: GpuAlloc,
@@ -11956,7 +12001,6 @@ mod engine {
         pub d_basin_scores: Option<GpuAlloc>,
         pub d_w_f16: GpuAlloc,
         pub d_x_f16: GpuAlloc,
-        pub d_hy_prefill: GpuAlloc,
         pub d_stream_exp: [GpuAlloc; 4],
         pub h_stream_pin: [PinnedAlloc; 8],
         pub h_fill_flags: PinnedAlloc,
@@ -11968,7 +12012,6 @@ mod engine {
         pub pf_ev_cmp: [usize; 4],
         pub pf_win_seq: usize,
         pub stream_bank_exps: usize,
-        pub d_bank_slots: GpuAlloc,
         pub d_eid_ids: GpuAlloc,
         pub d_pf_x_q8: GpuAlloc,
         pub d_pf_eid: GpuAlloc,
@@ -11976,14 +12019,9 @@ mod engine {
         pub h_pf_hdr: PinnedAlloc,
         pub d_bank_gu: GpuAlloc,
         pub d_bank_dn: GpuAlloc,
-        pub d_pf_x_f16: GpuAlloc,
-        pub d_pf_gu_f32: GpuAlloc,
-        pub d_pf_situ_f16: GpuAlloc,
-        pub d_pf_dn_f32: GpuAlloc,
         pub d_pf_rows: GpuAlloc,
         pub d_pf_wts: GpuAlloc,
         pub h_pf_ids: PinnedAlloc,
-        pub h_pf_wts: PinnedAlloc,
     }
 
     pub struct InklingEngine {
@@ -12359,13 +12397,18 @@ mod engine {
             let mut d_ch = Vec::with_capacity(3);
             let mut d_x_norm = Vec::with_capacity(3);
             let mut d_x_q8 = Vec::with_capacity(3);
-            for _ in 0..4 {
-                d_mix_out.push(GpuAlloc::zero(&cu, max_rows * n_embd * 4)?);
-                d_cur_buf.push(GpuAlloc::zero(&cu, max_rows * n_embd * 4)?);
+            // Issue #23: every path indexes d_mix_out, d_cur_buf and d_ch by the literal 0 and 2 only
+            // (no [1]/[3] and no dynamic index anywhere in the file), so the unreferenced entries stay
+            // at 16 bytes instead of a max_rows-sized buffer: 76.9 MiB back at 2048 rows. A future use
+            // of one of those slots must give it its real size here first.
+            for i in 0..4 {
+                let live = i == 0 || i == 2;
+                d_mix_out.push(GpuAlloc::zero(&cu, if live { max_rows * n_embd * 4 } else { 16 })?);
+                d_cur_buf.push(GpuAlloc::zero(&cu, if live { max_rows * n_embd * 4 } else { 16 })?);
             }
             let q8_cols_max = n_embd.max(q_chan).max(n_ff);
-            for _ in 0..3 {
-                d_ch.push(GpuAlloc::zero(&cu, max_rows * spec.gate_rank * 4)?);
+            for i in 0..3 {
+                d_ch.push(GpuAlloc::zero(&cu, if i == 1 { 16 } else { max_rows * spec.gate_rank * 4 })?);
                 d_x_norm.push(GpuAlloc::zero(&cu, max_rows * n_embd * 4)?);
                 d_x_q8.push(GpuAlloc::zero(&cu, max_rows * (q8_cols_max / 32) * 36)?);
             }
@@ -12373,13 +12416,26 @@ mod engine {
             let mut d_loop_msg = Vec::with_capacity(4);
             for _ in 0..4 { d_loop_msg.push(GpuAlloc::zero(&cu, max_rows * n_embd * 4)?); }
 
+            // Issue #23: the fused MoE (moe_fused_gu_tc/dn_tc) never touches the pick-sized y buffers -
+            // it carries d_pf_x_q8 -> d_moe_situ_q8 -> d_delta through shared memory and registers - and
+            // the grouped-MMVQ fallback is chosen per layer by exactly the predicate eval_rows uses as
+            // fx_ok (IQ3_S/Q5_0/IQ4_NL experts and dims divisible by 256/128/64). Decode (rows <= 8) is
+            // then the only user left and it indexes rows*n_used <= 64 picks, so both buffers shrink
+            // from max_rows*n_used (288 MiB at 2048) to 8*n_used (1.1 MiB); on a model where any layer
+            // has to fall back they keep their old max_rows size, which is what rc/off index them with.
+            let fx_ty = |t: i32| t == 21 || t == 6 || t == 20;
+            let pf_all_fused = n_embd % 256 == 0
+                && n_embd % 128 == 0
+                && n_ff % 64 == 0
+                && layers.iter().all(|lw| fx_ty(lw.gu_ty as i32) && fx_ty(lw.dn_ty as i32));
+            let pf_pick_rows = if pf_all_fused { 8 } else { max_rows };
+
             let scratch = EngineScratch {
                 max_rows,
                 d_ids: GpuAlloc::zero(&cu, max_rows * 4)?,
                 d_r: GpuAlloc::zero(&cu, max_rows * n_embd * 4)?,
                 d_bl,
                 d_bank: GpuAlloc::zero(&cu, max_rows * n_embd * 4)?,
-                d_bank_out: GpuAlloc::zero(&cu, max_rows * n_embd * 4)?,
                 d_mix_out,
                 d_msg_s0,
                 d_loop_msg,
@@ -12403,10 +12459,9 @@ mod engine {
                 d_moe_ids: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_moe_w: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_moe_groups: GpuAlloc::zero(&cu, 24576)?,
-                d_moe_gu_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * (2 * n_ff) * 4)?,
-                d_moe_situ_y: GpuAlloc::zero(&cu, 8 * spec.n_used * n_ff * 4)?,
+                d_moe_gu_y: GpuAlloc::zero(&cu, pf_pick_rows * spec.n_used * (2 * n_ff) * 4)?,
                 d_moe_situ_q8: GpuAlloc::zero(&cu, max_rows * spec.n_used * (n_ff / 32) * 36)?,
-                d_moe_dn_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * n_embd * 4)?,
+                d_moe_dn_y: GpuAlloc::zero(&cu, pf_pick_rows * spec.n_used * n_embd * 4)?,
                 d_logits: GpuAlloc::zero(&cu, 8 * spec.n_vocab * 4)?,
                 d_argmax: GpuAlloc::zero(&cu, 8 * 4)?,
                 target_topk: if opts.draft_model.is_some() {
@@ -12456,7 +12511,6 @@ mod engine {
                 } else { None },
                 d_w_f16: GpuAlloc::zero(&cu, 3072 * 2304 * 2)?,
                 d_x_f16: GpuAlloc::zero(&cu, max_rows * 3072 * 2)?,
-                d_hy_prefill: GpuAlloc::zero(&cu, max_rows * n_embd * 4)?,
                 d_stream_exp: [
                     GpuAlloc::zero(&cu, stream_bank_exps * max_exp_bytes)?,
                     GpuAlloc::zero(&cu, stream_bank_exps * max_exp_bytes)?,
@@ -12483,7 +12537,6 @@ mod engine {
                 pf_ev_cmp: [_pf_ev_cmp[0] as usize, _pf_ev_cmp[1] as usize, _pf_ev_cmp[2] as usize, _pf_ev_cmp[3] as usize],
                 pf_win_seq: 0,
                 stream_bank_exps,
-                d_bank_slots: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
                 d_eid_ids: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_pf_x_q8: GpuAlloc::zero(&cu, max_rows * spec.n_used * ((n_embd / 32) * 36))?,
                 d_pf_eid: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
@@ -12492,14 +12545,9 @@ mod engine {
                 h_pf_hdr: PinnedAlloc::new(&cu, 8)?,
                 d_bank_gu: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
                 d_bank_dn: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
-                d_pf_x_f16: GpuAlloc::zero(&cu, max_rows * spec.n_used * n_embd * 2)?,
-                d_pf_gu_f32: GpuAlloc::zero(&cu, max_rows * (2 * n_ff) * 4)?,
-                d_pf_situ_f16: GpuAlloc::zero(&cu, max_rows * n_ff * 2)?,
-                d_pf_dn_f32: GpuAlloc::zero(&cu, max_rows * n_embd * 4)?,
                 d_pf_rows: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_pf_wts: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 h_pf_ids: PinnedAlloc::new(&cu, max_rows * spec.n_used * 4)?,
-                h_pf_wts: PinnedAlloc::new(&cu, max_rows * spec.n_used * 4)?,
             };
 
             let df2 = if let Some(ref dp) = opts.draft_model {
