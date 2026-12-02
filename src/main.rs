@@ -5775,6 +5775,348 @@ moe_grouped_mmvq_kernel(int ty, const uint64_t* __restrict__ slots, const MoeGpu
         default: moe_grouped_finish_t<8>(ty, w_row, x_q8, y, n_in, n_out, row, x_idx, y_idx, tbl); break;
     }
 }
+
+// ---- issue #11: fused int8 tensor-core MoE (port of the C++ reference's moe_fused_iq) ------------------
+// Reference (reference/polystrata/engine/src/prefill/):
+//   moe_fused_iq.cu:3-21    the arithmetic: w = d_w q, x = d_x a, sum w x = d_w d_x sum(q a), |sum| < 2^22, so the
+//                          mma starts from C = 0x4B400000 (1.5 * 2^23) and as_float(D) - 1.5*2^23 is the dot
+//   moe_fused_iq.cu:76-78,326-337,339-343   MAGIC / MAGICF, mma32 (mma.sync.m16n8k32.row.col.s32.s8.s8.s32), dotf
+//   moe_fused_iq.cu:82-99   the work item: a warp holds 64 weight rows (32 features of gate/up) x 16 routed rows as
+//                          4 m16 tiles x 2 n8 tiles, acc[4][2][4]; lane (g, lane&3) holds row g and row g+8 of each
+//                          m tile and the two columns 2*(lane&3), +1
+//   moe_fused_iq.cu:954-958 the fragments' lane geometry (A by ldmatrix over 16-byte rows)
+//   moe_fused_iq.cu:1119-1147  put(): one 32-value sub-block per thread, int8 codes + per-32 scale into shared
+//   moe_fused_iq.cu:1152-1298  the 64-value stage loop with the decoded weights double-buffered
+//   moe_fused_iq.cu:1306-1372  gate/up epilogue: SiTU/SwiGLU in registers, per-32-feature amax over the 8 row lanes
+//   moe_fused_iq.cu:1373-1390  down epilogue into the per-slot rows
+//   moe_fused.cu:382-386    the int8 H requant (127/amax, __float2int_rn)
+// Our contracts instead of the reference's: the activations are this engine's Q81Block (f16 d, f16 s, 32 int8 = 36
+// bytes per 32 values, 4-byte aligned), read where they lie - 8 warps share them through L1, ~1.7x amplification -
+// so no activation copy and no cp.async ring; the decoded weight tile keeps the reference's 80-byte row stride so
+// its A fragments do come by ldmatrix. That is the one structural difference from moe_fused_iq.
+#define FX_NT 256
+#define FX_ROWS 128
+#define FX_PICKS 64
+#define FX_WLD 80
+#define FX_MAGIC 0x4B400000
+#define FX_MAGICF 12582912.0f
+#define FX_WT_BYTES (FX_ROWS * FX_WLD)
+#define FX_SMEM_BYTES (2 * FX_WT_BYTES + 2 * (2 * FX_ROWS) * 4 + 512 * 4)
+
+__device__ __forceinline__ void fx_mma32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"((uint32_t) FX_MAGIC));
+}
+
+__device__ __forceinline__ float fx_dotf(int d) { return __int_as_float(d) - FX_MAGICF; }
+
+// four 8 x 16-byte matrices: lane (g, t) gets bytes 4t..4t+3 of row g of each - an mma A fragment
+// (moe_fused_iq.cu:355-361)
+__device__ __forceinline__ void fx_ldsm4(uint32_t (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((unsigned) __cvta_generic_to_shared(p))
+                 : "memory");
+}
+
+__device__ __forceinline__ void fx_pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
+
+// one 32-value sub-block of one weight row -> 8 int8x4 words in natural order (word k = values 4k..4k+3) and its
+// d_w.  The per-format unpack is this engine's own (mmvq_compute_row_t ty == 6 / 20 / 21 above); the sub-block
+// addressing is moe_fused_iq.cu:1095-1101 (unit/sub): 32-value blocks take two sub-blocks a stage, IQ3_S's
+// 256-value blocks 16 a block.
+__device__ __forceinline__ void fx_decode(int ty, const uint8_t* __restrict__ wrow, int sb,
+                                          const uint32_t* __restrict__ tbl, uint32_t (&q)[8], float& dw) {
+    if (ty == 21) {                                    // IQ3_S: 110 bytes per 256 values, 8 sub-blocks of 32
+        const int ib = sb & 7;
+        const uint8_t* b = wrow + (size_t)(sb >> 3) * 110;
+        int2 qp;
+        qp.x = ld_i32_b2(b + 2, 2 * ib);
+        qp.y = ld_i32_b2(b + 2, 2 * ib + 1);
+        const uint8_t* qs = (const uint8_t*)&qp;
+        const int qh = b[66 + ib];
+        const int sg32 = ld_i32_b2(b + 74, ib);
+        const uint8_t* sg = (const uint8_t*)&sg32;
+        const int ls = (b[106 + (ib >> 1)] >> ((ib & 1) * 4)) & 0xF;
+        dw = f16_to_f32(*(const uint16_t*)b) * (float)(1 + 2 * ls);
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t g0 = tbl[(int)qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
+            const uint32_t g1 = tbl[(int)qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+            const uint8_t sbb = sg[l0 >> 1];
+            const int s0 = __vcmpne4(((sbb & 0x03u) << 7) | ((sbb & 0x0Cu) << 21), 0u);
+            const int s1 = __vcmpne4(((sbb & 0x30u) << 3) | ((sbb & 0xC0u) << 17), 0u);
+            q[l0 + 0] = (uint32_t)__vsub4((int)g0 ^ s0, s0);
+            q[l0 + 1] = (uint32_t)__vsub4((int)g1 ^ s1, s1);
+        }
+    } else if (ty == 6) {                              // Q5_0: 22 bytes per 32 values, w = d (q - 16)
+        const uint8_t* b = wrow + (size_t)sb * 22;
+        const int qh_raw = ld_i32_b2(b + 2, 0);
+        dw = f16_to_f32(*(const uint16_t*)b);
+#pragma unroll
+        for (int i32 = 0; i32 < 4; ++i32) {
+            const int vl = ld_i32_b2(b + 6, i32);
+            const int vh = qh_raw >> (4 * i32);
+            q[i32] = (uint32_t)__vsub4((vl & 0x0f0f0f0f) | ((vh << 4) & 0x10) | ((vh << 11) & 0x1000)
+                                           | ((vh << 18) & 0x100000) | ((vh << 25) & 0x10000000), 0x10101010);
+            q[i32 + 4] = (uint32_t)__vsub4(((vl >> 4) & 0x0f0f0f0f) | ((vh >> 12) & 0x10) | ((vh >> 5) & 0x1000)
+                                               | ((vh << 2) & 0x100000) | ((vh << 9) & 0x10000000), 0x10101010);
+        }
+    } else {                                           // IQ4_NL: 18 bytes per 32 values, signed codebook
+        const uint8_t* b = wrow + (size_t)sb * 18;
+        dw = f16_to_f32(*(const uint16_t*)b);
+#pragma unroll
+        for (int i32 = 0; i32 < 4; ++i32) {
+            const int2 v = table16_lookup(c_kvalues_iq4nl, ld_i32_b2(b + 2, i32));
+            q[i32] = (uint32_t)v.x;
+            q[i32 + 4] = (uint32_t)v.y;
+        }
+    }
+}
+
+// the blob row of a local weight row: gate/up interleaves 8 gate features then their 8 up rows inside each m tile
+// (moe_fused_iq.cu:1072-1076), down walks the tile linearly
+template <int GU>
+__device__ __forceinline__ int fx_wrow_index(int bx, int ur, int n_out) {
+    if (GU) {
+        const int wfg = ur >> 6, ir = ur & 63, i0 = ir >> 4, rr = ir & 15;
+        const int feat = 64 * bx + 32 * wfg + 8 * i0 + (rr & 7);
+        return (rr >> 3) ? (n_out + feat) : feat;
+    }
+    return FX_ROWS * bx + ur;
+}
+
+// the fused tile: one expert (table row y), one tile of FX_ROWS weight rows, up to FX_PICKS picks of that expert.
+// grid = (row tiles, expert table, 64-pick chunks).  GU: gate/up + SiTU + the int8 requant of the row.  Else: the
+// down projection + the weighted scatter into d_delta.
+template <int GU>
+__device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, const int32_t* __restrict__ eid_tab,
+                                        const int32_t* __restrict__ cnt_tab, const int32_t* __restrict__ off_tab,
+                                        const uint8_t* __restrict__ x_q8, float* __restrict__ delta,
+                                        uint8_t* __restrict__ hq8, const int32_t* __restrict__ rowmap,
+                                        const float* __restrict__ wts, int ty, int n_in, int n_out, float beta,
+                                        float lb) {
+    const int y = (int)blockIdx.y;
+    const int e = eid_tab ? (int)eid_tab[y] : y;
+    const int cnt = (int)cnt_tab[e];
+    const int p0 = (int)blockIdx.z * FX_PICKS;
+    const int np = (cnt - p0) < FX_PICKS ? (cnt - p0) : FX_PICKS;
+    if (np <= 0) return;
+    const uint64_t slot = slots[y];
+    if (slot == 0ull) return;
+    const uint8_t* blob = (const uint8_t*)(uintptr_t)slot;
+    const int first = (int)off_tab[e];
+    const int bx = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wf = warp & 1, nb0 = 16 * (warp >> 1);
+    const int lm = lane >> 3, l8 = lane & 7, gg = lane >> 2, tig = lane & 3;
+    const int ns = n_in >> 6;                                // 64-value stages along K
+
+    __shared__ __align__(16) uint8_t sm[FX_SMEM_BYTES];
+    uint8_t* wt = sm;                                         // [2][FX_ROWS][80] decoded int8 codes
+    float* ws = (float*)(sm + 2 * FX_WT_BYTES);               // [2][FX_ROWS][2] their scale per 32 values
+    uint32_t* sgrid = (uint32_t*)(ws + 2 * (2 * FX_ROWS));    // IQ3_S codebook, 2 KiB
+    if (ty == 21) {
+        for (int i = tid; i < 512; i += FX_NT) sgrid[i] = __ldg(&d_iq3s_grid[i]);
+        __syncthreads();
+    }
+    const uint32_t* tbl = (ty == 21) ? sgrid : d_iq3s_grid;
+
+    // this thread's decode unit: one 32-value sub-block of one of the tile's FX_ROWS rows, per stage
+    const int ur = tid >> 1, uj = tid & 1;
+    const size_t row_bytes = type_row_bytes_dev(ty, n_in);
+    const uint8_t* wrow = blob + (size_t)fx_wrow_index<GU>(bx, ur, n_out) * row_bytes;
+    const int a_off = (64 * wf + 8 * (lm & 1) + l8) * FX_WLD + 16 * (lm >> 1);
+
+    float acc[4][2][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
+
+    // the first stage's weights, then per stage: this stage's products, the next stage's decode, one barrier
+    {
+        uint32_t q[8];
+        float dw;
+        fx_decode(ty, wrow, uj, tbl, q, dw);
+        uint4* d = (uint4*)(wt + (size_t)ur * FX_WLD + 32 * uj);
+        d[0] = make_uint4(q[0], q[1], q[2], q[3]);
+        d[1] = make_uint4(q[4], q[5], q[6], q[7]);
+        ws[ur * 2 + uj] = dw;
+    }
+    __syncthreads();
+
+    const int on0 = nb0 < np, on1 = nb0 + 8 < np;
+    const size_t xrb = (size_t)(n_in >> 5) * 36;               // a pick's row of Q81Blocks
+    const int pbase = first + p0;
+    for (int s = 0; s < ns; ++s) {
+        const uint8_t* W = wt + (size_t)(s & 1) * FX_WT_BYTES;
+        const float* S = ws + (s & 1) * (2 * FX_ROWS);
+        // the pick of each D column (2 tig + c) and of each B column (g), clamped at the chunk's end so no read
+        // leaves this expert's picks; the epilogue below drops the columns past np
+        int rd[2][2], rbq[2];
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            rbq[n] = nb0 + 8 * n + gg;
+            if (rbq[n] >= np) rbq[n] = np - 1;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                rd[n][c] = nb0 + 8 * n + 2 * tig + c;
+                if (rd[n][c] >= np) rd[n][c] = np - 1;
+            }
+        }
+        float dx[2][2][2];                                     // [n8 tile][column][32-value half]
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+#pragma unroll
+            for (int c = 0; c < 2; ++c)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const Q81Block* qb =
+                        (const Q81Block*)(x_q8 + (size_t)(pbase + rd[n][c]) * xrb + (size_t)(2 * s + h) * 36);
+                    dx[n][c][h] = f16_to_f32(qb->d);
+                }
+        if (on0) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint32_t bq[2][2];                             // [n8 tile] x {values 0-15, 16-31} of column g
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const uint32_t* w4 = (const uint32_t*)(x_q8 + (size_t)(pbase + rbq[n]) * xrb
+                                                           + (size_t)(2 * s + h) * 36 + 4);
+                    bq[n][0] = w4[tig];
+                    bq[n][1] = w4[tig + 4];
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t a[4];
+                    fx_ldsm4(a, W + (size_t)(a_off + 16 * i * FX_WLD + 32 * h));
+                    const float swa = S[(64 * wf + 16 * i + gg) * 2 + h];
+                    const float swb = S[(64 * wf + 16 * i + 8 + gg) * 2 + h];
+#pragma unroll
+                    for (int n = 0; n < 2; ++n) {
+                        if (n == 1 && !on1) break;
+                        int d[4];
+                        fx_mma32(d, a, bq[n][0], bq[n][1]);
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const float p = (q < 2 ? swa : swb) * dx[n][q & 1][h];
+                            acc[i][n][q] = __fadd_rn(acc[i][n][q], __fmul_rn(p, fx_dotf(d[q])));
+                        }
+                    }
+                }
+            }
+        }
+        if (s + 1 < ns) {
+            uint32_t q[8];
+            float dw;
+            fx_decode(ty, wrow, 2 * (s + 1) + uj, tbl, q, dw);
+            uint4* d = (uint4*)(wt + (size_t)((s + 1) & 1) * FX_WT_BYTES + (size_t)ur * FX_WLD + 32 * uj);
+            d[0] = make_uint4(q[0], q[1], q[2], q[3]);
+            d[1] = make_uint4(q[4], q[5], q[6], q[7]);
+            ws[((s + 1) & 1) * (2 * FX_ROWS) + ur * 2 + uj] = dw;
+            if (s + 2 < ns) {   // the stage after next into L2: the decode's loads are plain, one stage ahead
+                const int sb2 = 2 * (s + 2) + uj;
+                if (ty == 21) fx_pf_l2(wrow + (size_t)(sb2 >> 3) * 110);
+                else fx_pf_l2(wrow + (size_t)sb2 * (ty == 6 ? 22 : 18));
+            }
+            __syncthreads();
+        }
+    }
+
+    if (!on0) return;
+    if (GU) {
+        // SiTU of feature 64 bx + 32 wf + 8 i + g for the picks this lane holds, then the per-32-feature int8
+        // requant of that row (moe_fused_iq.cu:1306-1372, moe_fused.cu:382-386).  The 32 features of one pick sit
+        // in 4 features x the 8 row lanes, so amax and the sum reduce over g only - the same value situ_rows'
+        // warp reduction gives, in another order (max is exact; the written sum is the one that is not).
+        const size_t qrb = (size_t)(n_out >> 5) * 36;
+        const int blk = 2 * bx + wf;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            if (n == 1 && !on1) break;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                float h[4];
+                float am = 0.0f, sum = 0.0f;
+                int qv[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float gt = acc[i][n][c], up = acc[i][n][2 + c];
+                    const float sig = 1.0f / (1.0f + expf(-gt));
+                    const float ga = beta * tanhf(gt / beta) * sig;
+                    const float ua = lb * tanhf(up / lb);
+                    h[i] = ga * ua;
+                    am = fmaxf(am, fabsf(h[i]));
+                    sum += h[i];
+                }
+#pragma unroll
+                for (int o = 4; o < 32; o <<= 1) {
+                    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                }
+                const float dd = q8_1_finite(q8_1_div(am, 127.0f));
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    qv[i] = 0;
+                    if (am != 0.0f) {
+                        const float qf = roundf(q8_1_div(h[i], dd));
+                        qv[i] = (int)(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
+                    }
+                }
+                const int r = nb0 + 8 * n + 2 * tig + c;
+                if (r < np) {
+                    Q81Block* qb = (Q81Block*)(hq8 + (size_t)(pbase + r) * qrb + (size_t)blk * 36);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) qb->qs[8 * i + gg] = (int8_t)qv[i];
+                    if (gg == 0) {
+                        qb->d = f32_to_f16(dd);
+                        qb->s = f32_to_f16(q8_1_finite(sum));
+                    }
+                }
+            }
+        }
+    } else {
+        // the down rows of this tile, weighted, summed into the row's delta.  atomicAdd is not an optimisation
+        // here: two picks of one row (from different experts) meet in the same float, and moe_scatter_add_kernel's
+        // read-modify-write loses one of them (the pack keeps a row's picks apart inside a launch segment, not
+        // across the experts of a chunk).
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                if (n == 1 && !on1) break;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int r = nb0 + 8 * n + 2 * tig + (q & 1);
+                    if (r >= np) continue;
+                    const int p = pbase + r;
+                    atomicAdd(&delta[(size_t)(int)rowmap[p] * n_out + FX_ROWS * bx + 64 * wf + 16 * i + 8 * (q >> 1) + gg],
+                              wts[p] * acc[i][n][q]);
+                }
+            }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(FX_NT, 2)
+moe_fused_gu_tc_kernel(const uint64_t* __restrict__ slots, const int32_t* __restrict__ eid_tab,
+                       const int32_t* __restrict__ cnt_tab, const int32_t* __restrict__ off_tab,
+                       const uint8_t* __restrict__ x_q8, uint8_t* __restrict__ hq8, int ty, int n_in, int n_out,
+                       float beta, float lb) {
+    fx_body<1>(slots, eid_tab, cnt_tab, off_tab, x_q8, (float*)0, hq8, (const int32_t*)0, (const float*)0, ty, n_in,
+               n_out, beta, lb);
+}
+
+extern "C" __global__ void __launch_bounds__(FX_NT, 2)
+moe_fused_dn_tc_kernel(const uint64_t* __restrict__ slots, const int32_t* __restrict__ eid_tab,
+                       const int32_t* __restrict__ cnt_tab, const int32_t* __restrict__ off_tab,
+                       const uint8_t* __restrict__ x_q8, float* __restrict__ delta,
+                       const int32_t* __restrict__ rowmap, const float* __restrict__ wts, int ty, int n_in, int n_out) {
+    fx_body<0>(slots, eid_tab, cnt_tab, off_tab, x_q8, delta, (uint8_t*)0, rowmap, wts, ty, n_in, n_out, 0.0f, 0.0f);
+}
 "#;
 
     pub const CUDA_KERNEL_INKLING: &str = r#"
@@ -8512,6 +8854,8 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub moe_gather_q8: CuFunction,
         pub moe_group_gpu: CuFunction,
         pub moe_grouped_mmvq: CuFunction,
+        pub moe_fused_gu_tc: CuFunction,
+        pub moe_fused_dn_tc: CuFunction,
         pub embed_lookup: CuFunction,
         pub ink_mix: CuFunction,
         pub ink_ctrl_down: CuFunction,
@@ -8625,6 +8969,8 @@ extern "C" __global__ void df2_select_q4_kernel(
                 moe_gather_q8: get_fn("moe_gather_q8_kernel")?,
                 moe_group_gpu: get_fn("moe_group_gpu_kernel")?,
                 moe_grouped_mmvq: get_fn("moe_grouped_mmvq_kernel")?,
+                moe_fused_gu_tc: get_fn("moe_fused_gu_tc_kernel")?,
+                moe_fused_dn_tc: get_fn("moe_fused_dn_tc_kernel")?,
                 embed_lookup: get_fn("embed_lookup_kernel")?,
                 ink_mix: get_fn("ink_mix_kernel")?,
                 ink_ctrl_down: get_fn("ink_ctrl_down_kernel")?,
@@ -13682,8 +14028,54 @@ mod engine {
                     }
                     debug_assert_eq!(win_picks.iter().map(|p| p.1).sum::<usize>(), miss_u);
 
-                    // ---- Resident experts: grouped-quantized passes straight off d_gu_slots (no f16 dequant, no gemm) ----
+                    // ---- Resident experts: fused int8 tensor-core passes straight off d_gu_slots (issue #11) ----
+                    // The fused kernel decodes an expert's weight blocks to int8 in shared memory once per
+                    // (128-row tile, 64-pick chunk) instead of once per group of <= 8 picks, and runs the
+                    // products on mma.sync.m16n8k32 (see moe_fused_gu_tc_kernel's header). It needs IQ3_S /
+                    // Q5_0 / IQ4_NL experts and the tile arithmetic to divide - IQ3_S's 256-value blocks, the
+                    // 64-value stage, 128 down rows, 64 gate/up features; anything else keeps the grouped
+                    // integer MMVQ passes below unchanged.
+                    let fx_ty = |t: i32| t == 21 || t == 6 || t == 20;
+                    let fx_ok = fx_ty(gu_ty_i) && fx_ty(dn_ty_i) && n_embd % 256 == 0 && n_embd % 128 == 0 && n_ff % 64 == 0;
+                    if !fx_ok && il == 0 && pos0 == 0 {
+                        eprintln!(
+                            "[strata8gb] fused TC MoE off at layer {}: gu_ty={} dn_ty={} n_embd={} n_ff={}",
+                            il, gu_ty_i, dn_ty_i, n_embd, n_ff
+                        );
+                    }
                     let t_res = if pf_prof { Some(Instant::now()) } else { None };
+                    if fx_ok {
+                        // one launch pair for the whole resident segment: grid.y walks the expert table,
+                        // grid.z the 64-pick chunks of each expert (an expert past its last chunk exits at once)
+                        if res_u > 0 {
+                            let mut c_max = 0usize;
+                            for e in 0..self.spec.n_expert {
+                                let k = cnts[e].max(0) as usize;
+                                if self.moe.resident[il][e] >= 0 && k > c_max { c_max = k; }
+                            }
+                            let gz = (((c_max + 63) / 64).max(1)) as u32;
+                            let ny = self.spec.n_expert as u32;
+                            let (mut p_sl, mut p_et, mut p_ct, mut p_ot) =
+                                (self.moe.d_gu_slots[il].ptr, 0u64, sort_cnt, sort_off);
+                            let (mut p_xq, mut p_hq, mut ty_g, mut nin_g, mut nout_g, mut bt, mut lbt) = (
+                                self.scratch.d_pf_x_q8.ptr, self.scratch.d_moe_situ_q8.ptr, gu_ty_i,
+                                n_embd as i32, n_ff as i32, beta_s, lb_s,
+                            );
+                            self.kernels.launch(
+                                &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &mut [cptr(&mut p_sl), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_xq), cptr(&mut p_hq), cptr(&mut ty_g), cptr(&mut nin_g), cptr(&mut nout_g), cptr(&mut bt), cptr(&mut lbt)],
+                            )?;
+                            let (mut p_sd, mut p_dl, mut p_rm, mut p_wt, mut ty_d, mut nin_d, mut nout_d) = (
+                                self.moe.d_dn_slots[il].ptr, self.scratch.d_delta.ptr, self.scratch.d_pf_rows.ptr,
+                                self.scratch.d_pf_wts.ptr, dn_ty_i, n_ff as i32, n_embd as i32,
+                            );
+                            self.kernels.launch(
+                                &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_hq), cptr(&mut p_dl), cptr(&mut p_rm), cptr(&mut p_wt), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d)],
+                            )?;
+                            self.cu.kick();
+                        }
+                    } else {
                     let mut rc = 0usize;
                     while rc < res_u {
                         let cc = pf_grp_chunk.min(res_u - rc);
@@ -13710,6 +14102,7 @@ mod engine {
                         rc += cc;
                     }
                     if res_u > 0 { self.cu.kick(); }
+                    }
                     if let Some(t) = t_res { self.prof.pf_res_moe_ms += t.elapsed().as_secs_f64() * 1000.0; }
 
                     // ---- Miss experts: compute only. Staging was queued pre-sync behind GPU-gated
@@ -13730,6 +14123,37 @@ mod engine {
                         for ei in 0..nb { let p = base_ptr + (ei * exp_stride) as u64; hg.push(p); hd.push(p + gu_len as u64); }
                         self.cu.htod_async(self.scratch.d_bank_gu.ptr, unsafe { std::slice::from_raw_parts(hg.as_ptr() as *const u8, nb * 8) }, self.cu.st_main)?;
                         self.cu.htod_async(self.scratch.d_bank_dn.ptr, unsafe { std::slice::from_raw_parts(hd.as_ptr() as *const u8, nb * 8) }, self.cu.st_main)?;
+                        if fx_ok {
+                            // one launch pair for the window: grid.y is the window's expert slot (its blob
+                            // pointer from d_bank_gu/d_bank_dn), eid_tab the global expert of each slot, so the
+                            // kernel reads the pack's own count/offset tables and no pick slicing is needed
+                            self.cu.htod_async(self.scratch.d_eid_ids.ptr, unsafe { std::slice::from_raw_parts(win_exps[bi].as_ptr() as *const u8, nb * 4) }, self.cu.st_main)?;
+                            let mut c_max = 0usize;
+                            for &e in win_exps[bi].iter() {
+                                let k = cnts[e as usize].max(0) as usize;
+                                if k > c_max { c_max = k; }
+                            }
+                            let gz = (((c_max + 63) / 64).max(1)) as u32;
+                            let ny = nb as u32;
+                            let (mut p_sl, mut p_et, mut p_ct, mut p_ot) =
+                                (self.scratch.d_bank_gu.ptr, self.scratch.d_eid_ids.ptr, sort_cnt, sort_off);
+                            let (mut p_xq, mut p_hq, mut ty_g, mut nin_g, mut nout_g, mut bt, mut lbt) = (
+                                self.scratch.d_pf_x_q8.ptr, self.scratch.d_moe_situ_q8.ptr, gu_ty_i,
+                                n_embd as i32, n_ff as i32, beta_s, lb_s,
+                            );
+                            self.kernels.launch(
+                                &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &mut [cptr(&mut p_sl), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_xq), cptr(&mut p_hq), cptr(&mut ty_g), cptr(&mut nin_g), cptr(&mut nout_g), cptr(&mut bt), cptr(&mut lbt)],
+                            )?;
+                            let (mut p_sd, mut p_dl, mut p_rm, mut p_wt, mut ty_d, mut nin_d, mut nout_d) = (
+                                self.scratch.d_bank_dn.ptr, self.scratch.d_delta.ptr, self.scratch.d_pf_rows.ptr,
+                                self.scratch.d_pf_wts.ptr, dn_ty_i, n_ff as i32, n_embd as i32,
+                            );
+                            self.kernels.launch(
+                                &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_hq), cptr(&mut p_dl), cptr(&mut p_rm), cptr(&mut p_wt), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d)],
+                            )?;
+                        } else {
                         // Compute in <= pf_grp_chunk pick slices: a window carries whole experts'
                         // picks (up to rows*n_used), but a grouped launch fits the 256-group table.
                         let mut p0 = 0usize;
@@ -13757,6 +14181,7 @@ mod engine {
                                 (dy, self.scratch.d_pf_rows.ptr + (off * 4) as u64, self.scratch.d_pf_wts.ptr + (off * 4) as u64, self.scratch.d_delta.ptr, n_embd as i32, cc as i32);
                             self.kernels.launch(&self.cu, self.kernels.moe_scatter_add, ((((cc * n_embd) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pdn), cptr(&mut pr2), cptr(&mut pw2), cptr(&mut pdel), cptr(&mut ne_s), cptr(&mut kr_d)])?;
                             p0 += cc;
+                        }
                         }
                         unsafe {
                             self.cu.api.ck((self.cu.api.cu_event_record)(self.scratch.pf_ev_cmp[bank] as *mut c_void, self.cu.st_main), "ev_pc_r")?;
