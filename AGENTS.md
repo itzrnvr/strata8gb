@@ -3,6 +3,29 @@
 Manager = the orchestrating agent (owns merges, hardware, PRs). Worker = any agent
 (subagent or external) assigned an issue.
 
+## Orchestration loop (THE workflow - locked)
+State machine the manager runs; nothing else is a valid flow.
+1. **Plan**: manager updates ROADMAP.md, then opens one GitHub issue per well-scoped task with:
+   measurable acceptance criteria, `Allowed Regions` (source regions, never shared with another open issue),
+   the reference citation (which submodule + file:line the answer lives in), and `status/ready` label.
+2. **Dispatch**: for each `status/ready` issue up to the concurrency limit (~3), the manager creates a
+   per-worker worktree+branch (`wt/issue<N>-<slug>`) and spawns ONE worker with a brief that contains
+   the issue body + worktree path + "port from the reference, do not invent". Label flips to `status/in-worktree`.
+3. **Deliver**: worker edits ONLY its Allowed Regions, commits (author `...-worker`), pushes its branch,
+   opens NOTHING (manager opens the PR), commits its REQUIRED handoff file, and reports commit hash + risks.
+4. **Test**: batch test rounds - the manager accumulates finished worker branches, then runs ONE round:
+   Tier 0 build+self-tests per branch, Tier 1 2K bench + text-parity, only promotions reach Tier 2/3.
+   Workers NEVER run hardware; a test round is a shared resource consumed in batches, one build per branch.
+5. **Decide**: measured better + self-tests green + parity intact -> manager merges (squash, delete branch),
+   comments the measured numbers on the issue/PR, closes the issue, updates ROADMAP.md, cleans the worktree.
+   Measured worse or broken -> manager comments the falsifier, either reverts (branch dies silently after
+   the comment) or dispatches an ITERATION worker (same worktree, new brief referencing the handoff).
+6. **Repeat** until the milestone's issues close; new follow-up issues get filed from the handoffs' "Next step"
+   sections before the next dispatch wave.
+
+Hard rules of the loop: one issue = one worktree = one branch = one PR; master only ever receives the
+manager's squash merges; two open issues never claim the same Allowed Region; every merge cites numbers.
+
 ## Roles
 - **Manager**: writes issues with explicit Allowed Regions, assigns one worker + one worktree per issue,
   opens PRs, runs ALL builds and benchmarks on the target hardware (one round per merge wave),
