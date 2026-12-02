@@ -2879,6 +2879,9 @@ mod quant {
         sleepers: AtomicUsize,
         task_ptr: std::sync::atomic::AtomicPtr<()>,
         task_fn: AtomicUsize,
+        bg_finished: AtomicUsize,
+        bg_mark: AtomicU64,
+        bg_done_gen: AtomicU64,
         cv: Condvar,
         mu: Mutex<()>,
     }
@@ -2894,6 +2897,9 @@ mod quant {
                 sleepers: AtomicUsize::new(0),
                 task_ptr: std::sync::atomic::AtomicPtr::new(ptr::null_mut()),
                 task_fn: AtomicUsize::new(0),
+                bg_finished: AtomicUsize::new(0),
+                bg_mark: AtomicU64::new(0),
+                bg_done_gen: AtomicU64::new(0),
                 cv: Condvar::new(),
                 mu: Mutex::new(()),
             });
@@ -2925,11 +2931,21 @@ mod quant {
                         last_seq = cur;
                         let fp = s.task_ptr.load(AtomicOrd::Acquire) as *const ();
                         let faddr = s.task_fn.load(AtomicOrd::Acquire);
+                        // A bg task is marked by its own seq generation: it runs on the workers only,
+                        // so worker tid 1..n_threads-1 maps to logical 0..n_threads-2 with nt-1 shards.
+                        let bg = cur == s.bg_mark.load(AtomicOrd::Acquire);
                         if faddr != 0 {
                             let call: unsafe fn(*const (), usize, usize) = unsafe { std::mem::transmute(faddr) };
-                            unsafe { call(fp, tid, s.n_threads) };
+                            if bg {
+                                unsafe { call(fp, tid - 1, s.n_threads - 1) };
+                            } else {
+                                unsafe { call(fp, tid, s.n_threads) };
+                            }
                         }
                         s.done.fetch_add(1, AtomicOrd::Release);
+                        if bg && s.bg_finished.fetch_add(1, AtomicOrd::AcqRel) + 1 >= s.n_threads - 1 {
+                            s.bg_done_gen.store(cur, AtomicOrd::Release);
+                        }
                     }
                 }));
             }
@@ -2966,6 +2982,42 @@ mod quant {
             }
             self.shared.task_fn.store(0, AtomicOrd::Release);
             self.shared.task_ptr.store(ptr::null_mut(), AtomicOrd::Release);
+        }
+
+        /// Dispatch `f` to the worker threads ONLY (never the calling thread) and return at once
+        /// with a token; poll `bg_done(tok)` for completion. `run` is untouched: its dispatch seq
+        /// never matches `bg_mark`, so workers keep tid 0..n_threads-1 there.
+        /// The caller must keep `f` (and everything it borrows) alive until `bg_done(tok)` is true,
+        /// and must not call `run` or `run_bg` again on this pool before that.
+        pub fn run_bg<F>(&self, f: &F) -> u64
+        where
+            F: Fn(usize, usize) + Send + Sync,
+        {
+            if self.shared.n_threads <= 1 {
+                f(0, 1);
+                return self.shared.bg_done_gen.load(AtomicOrd::Acquire);
+            }
+            unsafe fn call_f<F: Fn(usize, usize) + Send + Sync>(p: *const (), tid: usize, nt: usize) {
+                unsafe { (&*(p as *const F))(tid, nt) };
+            }
+            let fn_ptr: unsafe fn(*const (), usize, usize) = call_f::<F>;
+            let seq = self.shared.seq.load(AtomicOrd::Acquire) + 1;
+            self.shared.bg_finished.store(0, AtomicOrd::Release);
+            self.shared.bg_mark.store(seq, AtomicOrd::Release);
+            self.shared.task_fn.store(fn_ptr as usize, AtomicOrd::Release);
+            self.shared.task_ptr.store(f as *const F as *mut (), AtomicOrd::Release);
+            self.shared.seq.store(seq, AtomicOrd::Release);
+            if self.shared.sleepers.load(AtomicOrd::Acquire) > 0 {
+                let _g = self.shared.mu.lock().unwrap();
+                self.shared.cv.notify_all();
+            }
+            seq
+        }
+
+        /// True once every worker finished the bg task that returned `seq`.
+        #[inline]
+        pub fn bg_done(&self, seq: u64) -> bool {
+            self.shared.bg_done_gen.load(AtomicOrd::Acquire) >= seq
         }
     }
 
@@ -13223,28 +13275,55 @@ mod engine {
 
                     let mut ev_dma = [ptr::null_mut(); 2];
                     let mut ev_cmp = [ptr::null_mut(); 2];
-                    // Contiguous non-temporal AVX2 streaming copy: 1 thread per whole gu/dn segment (eliminates RFO!)
-                    let fill_bank = |pool: &quant::WorkerPool, pin_addr: usize, exps: &[i32]| {
-                        let b_cnt = exps.len();
-                        let total_segs = b_cnt * 2;
-                        pool.run(|tid, nt| {
-                            let mut seg = tid;
-                            while seg < total_segs {
-                                let ei = seg >> 1;
-                                let is_dn = (seg & 1) != 0;
-                                let e = exps[ei] as usize;
-                                unsafe {
-                                    let dst_base = (pin_addr as *mut u8).add(ei * exp_stride);
-                                    if !is_dn {
-                                        quant::fast_stream_copy((gu_host as *const u8).add(e * gu_len), dst_base, gu_len);
-                                    } else {
-                                        quant::fast_stream_copy((dn_host as *const u8).add(e * dn_len), dst_base.add(gu_len), dn_len);
-                                    }
+                    // Miss banks: the copy runs on the workers only. ONE long-lived job record and ONE
+                    // long-lived closure: run_bg keeps a raw pointer to `bg_fill` for the whole block, so
+                    // nothing may be rebuilt per bank (a per-bank closure would dangle once run_bg returns).
+                    // Per-bank parameters travel through bg_job = (pin_addr, bank_index, np); the expert ids
+                    // are read from banks[bank].3 at call time, never from a captured slice.
+                    let bg_job = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+                    // Contiguous non-temporal AVX2 streaming copy: 1 shard per whole gu/dn segment (eliminates RFO!)
+                    let fill_exps = |pin_addr: usize, exps: &[i32], tid: usize, nt: usize| {
+                        let total_segs = exps.len() * 2;
+                        let mut seg = tid;
+                        while seg < total_segs {
+                            let ei = seg >> 1;
+                            let is_dn = (seg & 1) != 0;
+                            let e = exps[ei] as usize;
+                            unsafe {
+                                let dst_base = (pin_addr as *mut u8).add(ei * exp_stride);
+                                if !is_dn {
+                                    quant::fast_stream_copy((gu_host as *const u8).add(e * gu_len), dst_base, gu_len);
+                                } else {
+                                    quant::fast_stream_copy((dn_host as *const u8).add(e * dn_len), dst_base.add(gu_len), dn_len);
                                 }
-                                seg += nt;
                             }
-                        });
+                            seg += nt;
+                        }
                     };
+                    let bg_fill = |tid: usize, nt: usize| {
+                        let pin_a = bg_job[0].load(AtomicOrd::Acquire);
+                        let bi_bg = bg_job[1].load(AtomicOrd::Acquire);
+                        debug_assert_eq!(bg_job[2].load(AtomicOrd::Acquire), banks[bi_bg].1);
+                        fill_exps(pin_a, &banks[bi_bg].3, tid, nt);
+                    };
+                    let mut bg_seq = 0u64;
+
+                    // Miss banks: create the two ping-pong event pairs, then hand bank 0's pinned copy to
+                    // the workers BEFORE the resident pass is queued, so both fill the same window.
+                    if n_batches > 0 {
+                        unsafe {
+                            for b in 0..2 {
+                                self.cu.api.ck((self.cu.api.cu_event_create)(&mut ev_dma[b], crate::cu::CU_EVENT_DISABLE_TIMING), "ev_pd")?;
+                                self.cu.api.ck((self.cu.api.cu_event_create)(&mut ev_cmp[b], crate::cu::CU_EVENT_DISABLE_TIMING), "ev_pc")?;
+                            }
+                        }
+                        bg_job[0].store(self.scratch.h_stream_pin[0].host as usize, AtomicOrd::Release);
+                        bg_job[1].store(0, AtomicOrd::Release);
+                        bg_job[2].store(banks[0].1, AtomicOrd::Release);
+                        let tc0 = if pf_prof { Some(Instant::now()) } else { None };
+                        bg_seq = self.moe.pool.run_bg(&bg_fill);
+                        if let Some(t) = tc0 { self.prof.pf_miss_copy_ms += t.elapsed().as_secs_f64() * 1000.0; }
+                    }
 
                     // ---- Resident experts: grouped-quantized passes straight off d_gu_slots (no f16 dequant, no gemm) ----
                     let t_res = if pf_prof { Some(Instant::now()) } else { None };
@@ -13279,31 +13358,29 @@ mod engine {
                     // ---- Miss experts: the same grouped path over DMA'd host experts, 2-bank ping-pong pipeline ----
                     let t_miss = if pf_prof { Some(Instant::now()) } else { None };
                     let mut copy_ms_local = 0.0f64;
-                    if n_batches > 0 {
-                        unsafe {
-                            for b in 0..2 {
-                                self.cu.api.ck((self.cu.api.cu_event_create)(&mut ev_dma[b], crate::cu::CU_EVENT_DISABLE_TIMING), "ev_pd")?;
-                                self.cu.api.ck((self.cu.api.cu_event_create)(&mut ev_cmp[b], crate::cu::CU_EVENT_DISABLE_TIMING), "ev_pc")?;
-                            }
-                        }
-                        let np0 = banks[0].1;
-                        let tc0 = if pf_prof { Some(Instant::now()) } else { None };
-                        fill_bank(&self.moe.pool, self.scratch.h_stream_pin[0].host as usize, &banks[0].3);
-                        if let Some(t) = tc0 { self.prof.pf_miss_copy_ms += t.elapsed().as_secs_f64() * 1000.0; }
-                        self.cu.htod_async(self.scratch.d_stream_exp[0].ptr, &self.scratch.h_stream_pin[0].as_slice()[..banks[0].3.len() * exp_stride], self.cu.st_swap)?;
-                        unsafe {
-                            self.cu.api.ck((self.cu.api.cu_event_record)(ev_dma[0], self.cu.st_swap), "ev_pd0")?;
-                            let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
-                        }
-                    }
                     for bi in 0..n_batches {
                         let bank = bi & 1;
                         let nbank = bank ^ 1;
-                        // 1) Queue the grouped passes for this bank FIRST so st_main runs while the CPU fills nbank
-                        unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_main, ev_dma[bank], 0), "wait_pd")?; }
                         let off0 = res_u + banks[bi].0;
                         let np = banks[bi].1;
                         let nb = banks[bi].3.len();
+                        // 1) Wait for THIS bank's copy on the workers, never on the main thread, then DMA it
+                        //    into its device bank, fenced against the compute that last read that same bank.
+                        let tw = if pf_prof { Some(Instant::now()) } else { None };
+                        while !self.moe.pool.bg_done(bg_seq) {
+                            std::hint::spin_loop();
+                        }
+                        if let Some(t) = tw { copy_ms_local += t.elapsed().as_secs_f64() * 1000.0; }
+                        if bi >= 2 {
+                            unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_swap, ev_cmp[bank], 0), "wait_pc")?; }
+                        }
+                        self.cu.htod_async(self.scratch.d_stream_exp[bank].ptr, &self.scratch.h_stream_pin[bank].as_slice()[..nb * exp_stride], self.cu.st_swap)?;
+                        unsafe {
+                            self.cu.api.ck((self.cu.api.cu_event_record)(ev_dma[bank], self.cu.st_swap), "ev_pd_n")?;
+                            let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
+                        }
+                        // Queue the grouped passes behind this bank's own DMA, then kick so WDDM starts now.
+                        unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_main, ev_dma[bank], 0), "wait_pd")?; }
                         let base_ptr = self.scratch.d_stream_exp[bank].ptr;
                         self.cu.htod_async(self.scratch.d_eid_ids.ptr, unsafe { std::slice::from_raw_parts(banks[bi].2.as_ptr() as *const u8, np * 4) }, self.cu.st_main)?;
                         let mut hg: Vec<u64> = Vec::with_capacity(nb);
@@ -13334,23 +13411,16 @@ mod engine {
                             self.cu.api.ck((self.cu.api.cu_event_record)(ev_cmp[bank], self.cu.st_main), "ev_pc_r")?;
                             self.cu.kick();
                         }
-                        // 2) While the GPU runs the grouped passes, fill h_stream_pin[nbank] and queue the async DMA
+                        // 3) Start the NEXT bank's copy on the workers while this bank computes: the pinned
+                        //    buffer's previous reader (its own DMA, two banks back) must have finished first.
                         if bi + 1 < n_batches {
                             if bi >= 1 {
                                 unsafe { self.cu.api.ck((self.cu.api.cu_event_sync)(ev_dma[nbank]), "ev_pd_s")?; }
                             }
-                            let np_next = banks[bi + 1].1;
-                            let tc = if pf_prof { Some(Instant::now()) } else { None };
-                            fill_bank(&self.moe.pool, self.scratch.h_stream_pin[nbank].host as usize, &banks[bi + 1].3);
-                            if let Some(t) = tc { copy_ms_local += t.elapsed().as_secs_f64() * 1000.0; }
-                            if bi >= 1 {
-                                unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_swap, ev_cmp[nbank], 0), "wait_pc")?; }
-                            }
-                            self.cu.htod_async(self.scratch.d_stream_exp[nbank].ptr, &self.scratch.h_stream_pin[nbank].as_slice()[..banks[bi + 1].3.len() * exp_stride], self.cu.st_swap)?;
-                            unsafe {
-                                self.cu.api.ck((self.cu.api.cu_event_record)(ev_dma[nbank], self.cu.st_swap), "ev_pd_n")?;
-                                let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
-                            }
+                            bg_job[0].store(self.scratch.h_stream_pin[nbank].host as usize, AtomicOrd::Release);
+                            bg_job[1].store(bi + 1, AtomicOrd::Release);
+                            bg_job[2].store(banks[bi + 1].1, AtomicOrd::Release);
+                            bg_seq = self.moe.pool.run_bg(&bg_fill);
                         }
                     }
                     if n_batches > 0 {
