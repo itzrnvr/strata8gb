@@ -13290,7 +13290,7 @@ mod engine {
                         let tc0 = if pf_prof { Some(Instant::now()) } else { None };
                         fill_bank(&self.moe.pool, self.scratch.h_stream_pin[0].host as usize, &banks[0].3);
                         if let Some(t) = tc0 { self.prof.pf_miss_copy_ms += t.elapsed().as_secs_f64() * 1000.0; }
-                        self.cu.htod_async(self.scratch.d_stream_exp[0].ptr, &self.scratch.h_stream_pin[0].as_slice()[..np0 * exp_stride], self.cu.st_swap)?;
+                        self.cu.htod_async(self.scratch.d_stream_exp[0].ptr, &self.scratch.h_stream_pin[0].as_slice()[..banks[0].3.len() * exp_stride], self.cu.st_swap)?;
                         unsafe {
                             self.cu.api.ck((self.cu.api.cu_event_record)(ev_dma[0], self.cu.st_swap), "ev_pd0")?;
                             let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
@@ -13346,7 +13346,7 @@ mod engine {
                             if bi >= 1 {
                                 unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_swap, ev_cmp[nbank], 0), "wait_pc")?; }
                             }
-                            self.cu.htod_async(self.scratch.d_stream_exp[nbank].ptr, &self.scratch.h_stream_pin[nbank].as_slice()[..np_next * exp_stride], self.cu.st_swap)?;
+                            self.cu.htod_async(self.scratch.d_stream_exp[nbank].ptr, &self.scratch.h_stream_pin[nbank].as_slice()[..banks[bi + 1].3.len() * exp_stride], self.cu.st_swap)?;
                             unsafe {
                                 self.cu.api.ck((self.cu.api.cu_event_record)(ev_dma[nbank], self.cu.st_swap), "ev_pd_n")?;
                                 let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
