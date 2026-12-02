@@ -1,0 +1,92 @@
+[
+ {
+  "label": "",
+  "anchor": "pub fn total_ram_bytes() -> u64 {\n        unsafe {\n            let mut ms: MemoryStatusEx = std::mem::zeroed();\n            ms.dwLength = std::mem::size_of::<MemoryStatusEx>() as u32;\n            if GlobalMemoryStatusEx(&mut ms) != 0 {\n                ms.ullTotalPhys\n            } else {\n                32u64 << 30\n            }\n        }\n    }",
+  "replacement": "pub fn total_ram_bytes() -> u64 {\n        unsafe {\n            let mut ms: MemoryStatusEx = std::mem::zeroed();\n            ms.dwLength = std::mem::size_of::<MemoryStatusEx>() as u32;\n            if GlobalMemoryStatusEx(&mut ms) != 0 {\n                ms.ullTotalPhys\n            } else {\n                32u64 << 30\n            }\n        }\n    }\n\n    #[repr(C)]\n    pub struct Win32MemRange {\n        pub virtual_address: *mut c_void,\n        pub number_of_bytes: usize,\n    }\n\n    pub fn prefetch_ranges(ranges: &[(usize, usize)]) {\n        if ranges.is_empty() { return; }\n        type PrefetchFn = extern \"system\" fn(*mut c_void, usize, *const Win32MemRange, u32) -> c_int;\n        static INIT: std::sync::Once = std::sync::Once::new();\n        static mut PF_FN: Option<PrefetchFn> = None;\n        INIT.call_once(|| unsafe {\n            if let Ok(k32) = load_dll(&[\"kernel32.dll\"]) {\n                if let Ok(sym) = load_sym(k32, \"PrefetchVirtualMemory\") {\n                    *ptr::addr_of_mut!(PF_FN) = Some(std::mem::transmute(sym));\n                }\n            }\n        });\n        let Some(f) = (unsafe { *ptr::addr_of!(PF_FN) }) else { return; };\n        let mut entries: Vec<Win32MemRange> = Vec::with_capacity(ranges.len());\n        for &(addr, len) in ranges {\n            if addr != 0 && len > 0 {\n                entries.push(Win32MemRange { virtual_address: addr as *mut c_void, number_of_bytes: len });\n            }\n        }\n        if !entries.is_empty() {\n            let cur_proc = (-1isize) as *mut c_void;\n            let _ = f(cur_proc, entries.len(), entries.as_ptr(), 0);\n        }\n    }\n1B \u2014 Non-Temporal AVX2 Streaming Copy in mod quant"
+ },
+ {
+  "label": "",
+  "anchor": "#[inline(always)]\n    pub fn bf16_to_f32(h: u16) -> f32 {",
+  "replacement": "#[cfg(target_arch = \"x86_64\")]\n    #[target_feature(enable = \"avx2\")]\n    pub unsafe fn stream_copy_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {\n        let head = ((32 - ((dst as usize) & 31)) & 31).min(len);\n        if head > 0 {\n            ptr::copy_nonoverlapping(src, dst, head);\n            src = src.add(head); dst = dst.add(head); len -= head;\n        }\n        while len >= 128 {\n            let v0 = _mm256_loadu_si256(src as *const __m256i);\n            let v1 = _mm256_loadu_si256(src.add(32) as *const __m256i);\n            let v2 = _mm256_loadu_si256(src.add(64) as *const __m256i);\n            let v3 = _mm256_loadu_si256(src.add(96) as *const __m256i);\n            _mm256_stream_si256(dst as *mut __m256i, v0);\n            _mm256_stream_si256(dst.add(32) as *mut __m256i, v1);\n            _mm256_stream_si256(dst.add(64) as *mut __m256i, v2);\n            _mm256_stream_si256(dst.add(96) as *mut __m256i, v3);\n            src = src.add(128); dst = dst.add(128); len -= 128;\n        }\n        while len >= 32 {\n            _mm256_stream_si256(dst as *mut __m256i, _mm256_loadu_si256(src as *const __m256i));\n            src = src.add(32); dst = dst.add(32); len -= 32;\n        }\n        if len > 0 { ptr::copy_nonoverlapping(src, dst, len); }\n        _mm_sfence();\n    }\n\n    #[inline(always)]\n    pub unsafe fn fast_stream_copy(src: *const u8, dst: *mut u8, len: usize) {\n        #[cfg(target_arch = \"x86_64\")]\n        if is_x86_feature_detected!(\"avx2\") {\n            stream_copy_avx2(src, dst, len);\n            return;\n        }\n        ptr::copy_nonoverlapping(src, dst, len);\n    }\n\n    #[inline(always)]\n    pub fn bf16_to_f32(h: u16) -> f32 {\n1C \u2014 Background NVMe Page-Cache Warmer + Whole-Layer h_miss_pin + Zero Inner-Loop Syncs + Mid-Prefill Hot-Swap"
+ },
+ {
+  "label": "",
+  "anchor": "Ok(Self {\n                slot_pools,\n                slot_addrs,\n                slot_cap,\n                slot_stride,",
+  "replacement": "// Background async NVMe page-cache warmer for non-resident experts (0 startup latency; respects RAM >= 4 GiB)\n            {\n                let stop_w = Arc::clone(&stop_flag);\n                let mut warm_ranges: Vec<(usize, usize)> = Vec::new();\n                for il in 0..spec.n_layer {\n                    let lw = &layers[il];\n                    let mut e = 0usize;\n                    while e < spec.n_expert {\n                        if resident[il][e] >= 0 { e += 1; continue; }\n                        let e0 = e;\n                        while e < spec.n_expert && resident[il][e] < 0 { e += 1; }\n                        let cnt = e - e0;\n                        warm_ranges.push((lw.gu_host_ptr + e0 * lw.gu_exp_bytes, cnt * lw.gu_exp_bytes));\n                        warm_ranges.push((lw.dn_host_ptr + e0 * lw.dn_exp_bytes, cnt * lw.dn_exp_bytes));\n                    }\n                }\n                std::thread::spawn(move || {\n                    for chunk in warm_ranges.chunks(16) {\n                        if stop_w.load(AtomicOrd::Acquire) || win::available_ram_bytes() < (4u64 << 30) {\n                            break;\n                        }\n                        win::prefetch_ranges(chunk);\n                    }\n                });\n            }\n\n            Ok(Self {\n                slot_pools,\n                slot_addrs,\n                slot_cap,\n                slot_stride,"
+ },
+ {
+  "label": "",
+  "anchor": "pub d_stream_exp: [GpuAlloc; 2],\n        pub h_stream_pin: [PinnedAlloc; 2],\n        pub stream_bank_exps: usize,",
+  "replacement": "pub d_stream_exp: [GpuAlloc; 2],\n        pub h_miss_pin: PinnedAlloc,\n        pub ev_pf_dma: [crate::cu::CuEvent; 2],\n        pub ev_pf_cmp: [crate::cu::CuEvent; 2],\n        pub stream_bank_exps: usize,"
+ },
+ {
+  "label": "",
+  "anchor": "// Allocate runtime scratch BEFORE expert cache so cu.free_vram() reflects exact budget for experts\n            let max_rows = opts.prefill_batch.clamp(8, 512);\n            let stream_bank_exps = 8usize;\n            let max_exp_bytes = layers\n                .iter()\n                .map(|l| (l.gu_exp_bytes + l.dn_exp_bytes + 255) & !255)\n                .max()\n                .unwrap_or(4_105_984);",
+  "replacement": "// Allocate runtime scratch BEFORE expert cache so cu.free_vram() reflects exact budget for experts\n            let max_rows = opts.prefill_batch.clamp(8, 512);\n            let stream_bank_exps = 8usize;\n            let max_exp_bytes = layers\n                .iter()\n                .map(|l| (l.gu_exp_bytes + l.dn_exp_bytes + 255) & !255)\n                .max()\n                .unwrap_or(4_105_984);\n            let mut ev_pf_dma = [ptr::null_mut(); 2];\n            let mut ev_pf_cmp = [ptr::null_mut(); 2];\n            unsafe {\n                for b in 0..2 {\n                    cu.api.ck((cu.api.cu_event_create)(&mut ev_pf_dma[b], crate::cu::CU_EVENT_DISABLE_TIMING), \"ev_pfd\")?;\n                    cu.api.ck((cu.api.cu_event_create)(&mut ev_pf_cmp[b], crate::cu::CU_EVENT_DISABLE_TIMING), \"ev_pfc\")?;\n                }\n            }"
+ },
+ {
+  "label": "",
+  "anchor": "h_stream_pin: [\n                    PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,\n                    PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,\n                ],\n                stream_bank_exps,",
+  "replacement": "h_miss_pin: PinnedAlloc::new(&cu, spec.n_expert * max_exp_bytes)?,\n                ev_pf_dma,\n                ev_pf_cmp,\n                stream_bank_exps,"
+ },
+ {
+  "label": "",
+  "anchor": "self.sessions.active_tokens.extend_from_slice(&all_tokens[idx..idx + step]);\n                idx += step;\n                if !is_last && self.pos >= next_ckpt {",
+  "replacement": "self.sessions.active_tokens.extend_from_slice(&all_tokens[idx..idx + step]);\n                idx += step;\n                // Warm the GPU expert cache right after Chunk 0 so Chunks 1..N prefill at ~76-85% GPU hit rate!\n                if !is_last && idx == reused + step && self.opts.expert_swaps && !self.opts.freeze_experts && step >= 128 {\n                    let ts = Instant::now();\n                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 350);\n                    if self.opts.profile { self.prof.pf_swap_ms += ts.elapsed().as_secs_f64() * 1000.0; }\n                }\n                if !is_last && self.pos >= next_ckpt {\nFix (2) \u2014 DFlash2 2K Acceptance (~30% \u2192 >= 60%, Un-Softcapped Unary Logits + Adaptive Confidence Gating + Exact pack.cfg Theta/Taps + --df2-head native|selector)"
+ },
+ {
+  "label": "",
+  "anchor": "pub draft_model: Option<PathBuf>,\n        pub draft_conf: f32,\n        pub max_draft: usize,",
+  "replacement": "pub draft_model: Option<PathBuf>,\n        pub draft_conf: f32,\n        pub max_draft: usize,\n        pub df2_native_head: bool,"
+ },
+ {
+  "label": "",
+  "anchor": "draft_model: None,\n                draft_conf: 0.0,\n                max_draft: 7,",
+  "replacement": "draft_model: None,\n                draft_conf: 0.45,\n                max_draft: 7,\n                df2_native_head: false,"
+ },
+ {
+  "label": "",
+  "anchor": "pub fn filter_drafts(&self, toks: &[i32], probs: &[f32], n_unpadded: usize) -> usize {\n            let cap = self.width.min(toks.len()).min(probs.len());\n            let mut keep = 0usize;\n            for i in 0..cap {\n                if toks[i] < 0 || (toks[i] as usize) >= n_unpadded {\n                    break;\n                }\n                if self.draft_conf > 0.0 && probs[i] < self.draft_conf {\n                    break;\n                }\n                keep += 1;\n            }\n            keep\n        }",
+  "replacement": "pub fn filter_drafts(&self, toks: &[i32], probs: &[f32], n_unpadded: usize) -> usize {\n            let cap = self.width.min(toks.len()).min(probs.len());\n            let mut keep = 0usize;\n            let mut cum_p = 1.0f32;\n            for i in 0..cap {\n                if toks[i] < 0 || (toks[i] as usize) >= n_unpadded {\n                    break;\n                }\n                if self.draft_conf > 0.0 {\n                    let min_p = if i == 0 { (self.draft_conf * 0.55).min(0.25) } else { self.draft_conf };\n                    cum_p *= probs[i];\n                    if probs[i] < min_p || (i >= 1 && cum_p < self.draft_conf * 0.65) {\n                        break;\n                    }\n                }\n                keep += 1;\n            }\n            keep\n        }"
+ },
+ {
+  "label": "",
+  "anchor": "pub theta: f32,\n        pub eps: f32,",
+  "replacement": "pub theta: f32,\n        pub eps: f32,\n        pub tap_visits: [usize; 3],\n        pub use_native_head: bool,"
+ },
+ {
+  "label": "",
+  "anchor": "let theta = pack.cfg_f32(\"rope_theta\", pack.cfg_f32(\"theta\", 10000.0));\n            let eps = pack.cfg_f32(\"eps\", 1e-6);\n            eprintln!(\"[strata8gb] DF2 cfg: window={} block={} theta={} eps={} mask={}\", window, block, theta, eps, mask_token);",
+  "replacement": "let theta = pack.cfg_f32(\n                \"rope_theta\",\n                pack.cfg_f32(\"theta\", pack.cfg_f32(\"rope_base\", pack.cfg_f32(\"freq_base\", pack.cfg_f32(\"rope\", 10000.0)))),\n            );\n            let eps = pack.cfg_f32(\"eps\", 1e-6);\n            let mut tap_visits = [5usize, 23, 41];\n            if let Some(ts) = pack.cfg.get(\"taps\").or_else(|| pack.cfg.get(\"tap_layers\")).or_else(|| pack.cfg.get(\"tap_visits\")) {\n                let nums: Vec<usize> = ts.split(|c: char| c == ',' || c == ' ' || c == '[' || c == ']')\n                    .filter_map(|s| s.trim().parse::<usize>().ok())\n                    .collect();\n                if nums.len() >= 3 { tap_visits = [nums[0], nums[1], nums[2]]; }\n            }\n            let mut cfg_pairs: Vec<(&String, &String)> = pack.cfg.iter().collect();\n            cfg_pairs.sort_by_key(|(k, _)| *k);\n            eprintln!(\"[strata8gb] DF2 cfg: {:?} -> theta={} taps={:?}\", cfg_pairs, theta, tap_visits);"
+ },
+ {
+  "label": "",
+  "anchor": "theta,\n                eps,",
+  "replacement": "theta,\n                eps,\n                tap_visits,\n                use_native_head: false,"
+ },
+ {
+  "label": "",
+  "anchor": "let df2 = if let Some(ref dp) = opts.draft_model {\n                Some(Dflash2Drafter::load(&cu, &kernels, dp, spec.n_unpadded, spec.n_vocab)?)\n            } else {\n                None\n            };",
+  "replacement": "let df2 = if let Some(ref dp) = opts.draft_model {\n                let mut d = Dflash2Drafter::load(&cu, &kernels, dp, spec.n_unpadded, spec.n_vocab)?;\n                d.use_native_head = opts.df2_native_head;\n                Some(d)\n            } else {\n                None\n            };"
+ },
+ {
+  "label": "",
+  "anchor": "if let Some(ref tt) = self.scratch.d_taps_tmp {\n                    let tap_slot = if v_idx == 5 { Some(0usize) } else if v_idx == 23 { Some(1usize) } else if v_idx == 41 { Some(2usize) } else { None };",
+  "replacement": "if let Some(ref tt) = self.scratch.d_taps_tmp {\n                    let tv = self.df2.as_ref().map(|d| d.tap_visits).unwrap_or([5, 23, 41]);\n                    let tap_slot = if v_idx == tv[0] { Some(0usize) } else if v_idx == tv[1] { Some(1usize) } else if v_idx == tv[2] { Some(2usize) } else { None };"
+ },
+ {
+  "label": "",
+  "anchor": "pub fn ensure_ring_window(&mut self, cu: &CuContextState, kernels: &CudaKernels, s_ctx: usize) -> Result<usize, String> {\n            let lo = s_ctx.saturating_sub(self.window - 1);",
+  "replacement": "pub fn ensure_ring_window(&mut self, cu: &CuContextState, kernels: &CudaKernels, s_ctx: usize) -> Result<usize, String> {\n            let lo = s_ctx.saturating_sub(self.window);"
+ },
+ {
+  "label": "",
+  "anchor": "{\n                let (mut php, mut pun, mut ptki, mut ppr, mut psu, mut rnk_i, mut tk_i, mut nr_i, mut anc_i, mut pot, mut pop) = (\n                    self.d_hsel.ptr, self.d_topv.ptr, self.d_toptok.ptr, self.pred_cb.dev, self.succ_cb.dev,\n                    self.rank as i32, self.top_k as i32, ndraft as i32, anchor_tok, self.d_out_tok.ptr, self.d_out_prob.ptr,\n                );\n                kernels.launch(cu, kernels.df2_select_q4, (1, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [\n                    cptr(&mut php), cptr(&mut pun), cptr(&mut ptki), cptr(&mut ppr), cptr(&mut psu),\n                    cptr(&mut rnk_i), cptr(&mut tk_i), cptr(&mut nr_i), cptr(&mut anc_i), cptr(&mut pot), cptr(&mut pop),\n                ])?;\n            }\n\n            let mut out_tok = vec![0i32; ndraft];\n            let mut out_prob = vec![0.0f32; ndraft];\n            cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(out_tok.as_mut_ptr() as *mut u8, ndraft * 4) }, self.d_out_tok.ptr, cu.st_main)?;\n            cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(out_prob.as_mut_ptr() as *mut u8, ndraft * 4) }, self.d_out_prob.ptr, cu.st_main)?;\n            cu.sync()?;",
+  "replacement": "let mut out_tok = vec![0i32; ndraft];\n            let mut out_prob = vec![0.0f32; ndraft];\n            if self.use_native_head {\n                let mut h_toptok = vec![0i32; ndraft * self.top_k];\n                let mut h_topv = vec![0.0f32; ndraft * self.top_k];\n                cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(h_toptok.as_mut_ptr() as *mut u8, h_toptok.len() * 4) }, self.d_toptok.ptr, cu.st_main)?;\n                cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(h_topv.as_mut_ptr() as *mut u8, h_topv.len() * 4) }, self.d_topv.ptr, cu.st_main)?;\n                cu.sync()?;\n                for i in 0..ndraft {\n                    let row_v = &h_topv[i * self.top_k..(i + 1) * self.top_k];\n                    let bv = row_v[0];\n                    let z: f32 = row_v.iter().map(|&v| (v - bv).exp()).sum();\n                    out_tok[i] = h_toptok[i * self.top_k];\n                    out_prob[i] = if z > 0.0 { 1.0 / z } else { 0.0 };\n                }\n            } else {\n                let (mut php, mut pun, mut ptki, mut ppr, mut psu, mut rnk_i, mut tk_i, mut nr_i, mut anc_i, mut pot, mut pop) = (\n                    self.d_hsel.ptr, self.d_topv.ptr, self.d_toptok.ptr, self.pred_cb.dev, self.succ_cb.dev,\n                    self.rank as i32, self.top_k as i32, ndraft as i32, anchor_tok, self.d_out_tok.ptr, self.d_out_prob.ptr,\n                );\n                kernels.launch(cu, kernels.df2_select_q4, (1, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [\n                    cptr(&mut php), cptr(&mut pun), cptr(&mut ptki), cptr(&mut ppr), cptr(&mut psu),\n                    cptr(&mut rnk_i), cptr(&mut tk_i), cptr(&mut nr_i), cptr(&mut anc_i), cptr(&mut pot), cptr(&mut pop),\n                ])?;\n                cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(out_tok.as_mut_ptr() as *mut u8, ndraft * 4) }, self.d_out_tok.ptr, cu.st_main)?;\n                cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(out_prob.as_mut_ptr() as *mut u8, ndraft * 4) }, self.d_out_prob.ptr, cu.st_main)?;\n                cu.sync()?;\n            }"
+ },
+ {
+  "label": "",
+  "anchor": "\"--max-draft\" => cfg.run_opts.max_draft = next_val(args, &mut i, a)?.parse().map_err(|_| \"Bad --max-draft\")?,",
+  "replacement": "\"--max-draft\" => cfg.run_opts.max_draft = next_val(args, &mut i, a)?.parse().map_err(|_| \"Bad --max-draft\")?,\n                \"--df2-head\" => {\n                    let v = next_val(args, &mut i, a)?;\n                    cfg.run_opts.df2_native_head = match v.trim().to_ascii_lowercase().as_str() {\n                        \"native\" | \"argmax\" | \"unary\" => true,\n                        \"selector\" | \"q4\" | \"default\" => false,\n                        _ => return Err(format!(\"Bad --df2-head '{}' (expected selector|native)\", v)),\n                    };\n                }"
+ }
+]

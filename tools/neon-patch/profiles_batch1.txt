@@ -1,0 +1,34 @@
+Batch 1 measured profiles — 2 Dec 2026, RTX 3070 Ti Laptop, fixed Fibonacci prompt, 32 new tokens
+Baseline before Batch 1: 19.52 tok/s (df2), prefill 1981 ms
+
+=== WITH --use-df2: 18.86 tok/s, prefill 3957 ms, dflash2=27/29 (93.1%), swaps=0 ===
+  Total decode wall :   53.03 ms/tok (18.86 tok/s)
+  eval_rows wall    :   51.87 ms/tok (GPU event sum  51.86 ms/tok)
+    attn_proj+mix   :    2.99 ms/tok
+    attn_kernel     :    0.19 ms/tok
+    moe_gpu         :   11.06 ms/tok
+    bell_wait (GPU) :   37.15 ms/tok  <-- unoverlapped CPU stall on GPU
+    post_conv+loop  :    0.10 ms/tok
+    logits+argmax   :    0.36 ms/tok
+  CPU Bell MoE wall :   46.50 ms/tok (gu=35.89, quant=0.57, dn=10.01) | rings=238 jobs=5486 uniq=2123 (batch 2.58x)
+  Drafter (DF2)     :    1.11 ms/tok (draft=0.92, feed=0.12, rewind=0.07)
+  Host sample/swap  :    0.02 ms/tok
+layers: L0-5 IQ3_S/Q5_0 g=0; L6-17 IQ3_S/IQ4_NL g=94-95; L18-23 IQ3_S/IQ4_NL g=0; MoE GPU=1130/3072
+
+=== WITHOUT df2: 15.46 tok/s, prefill 1927 ms, swaps=4 ===
+  Total decode wall :   64.67 ms/tok (15.46 tok/s)
+    attn_proj+mix   :   14.40 ms/tok
+    attn_kernel     :    1.20 ms/tok
+    moe_gpu         :   11.94 ms/tok
+    bell_wait (GPU) :   35.28 ms/tok
+    post_conv+loop  :    0.31 ms/tok
+    logits+argmax   :    1.12 ms/tok
+  CPU Bell MoE wall :   41.71 ms/tok (gu=31.55, quant=0.42, dn=9.66) | rings=1149 jobs=4288 uniq=4288 (batch 1.00x)
+  Host sample/swap  :    0.19 ms/tok
+MoE GPU=1258/3072
+
+Reference C++ strata-poly, same box: 45.4 tok/s, CPU experts 20.3 ms/tok overlapped, router wait 0.4 ms/tok, 11 threads.
+
+Fixes made during application:
+- unsafe impl Send/Sync for TimingEvents (ServerState thread spawn)
+- worker alloc upper bound: Q8_K.row_bytes(n_ff) asserts 256-divisibility; n_ff=1152 -> replaced with ((n_ff+255)/256)*292

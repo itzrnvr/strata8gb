@@ -1,5 +1,15 @@
 /target
 *.ptx
 *.cubin
-*.exe
 *.pdb
+/dist/
+/node_modules/
+*.log
+config.json
+untracked/
+ids*.txt
+ladder_*.json
+paced_*.json
+parity_*.txt
+server-test.err
+._*

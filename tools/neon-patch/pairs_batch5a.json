@@ -1,0 +1,27 @@
+[
+ {
+  "label": "",
+  "anchor": "pub fn free_vram(&self) -> usize {\n            unsafe {\n                let mut free = 0usize;\n                let mut total = 0usize;\n                if (self.api.cu_mem_get_info)(&mut free, &mut total) == 0 {\n                    free\n                } else {\n                    0\n                }\n            }\n        }",
+  "replacement": "#[inline]\n        pub fn bind(&self) -> Result<(), String> {\n            unsafe { self.api.ck((self.api.cu_ctx_set_current)(self.ctx), \"cuCtxSetCurrent\") }\n        }\n\n        pub fn free_vram(&self) -> usize {\n            let _ = self.bind();\n            unsafe {\n                let mut free = 0usize;\n                let mut total = 0usize;\n                if (self.api.cu_mem_get_info)(&mut free, &mut total) == 0 {\n                    free\n                } else {\n                    0\n                }\n            }\n        }"
+ },
+ {
+  "label": "",
+  "anchor": "pub fn reset(&mut self) -> Result<(), String> {\n            self.cu.memset_zero_async(self.scratch.d_conv_states.ptr, self.scratch.d_conv_states.bytes, self.cu.st_main)?;",
+  "replacement": "pub fn reset(&mut self) -> Result<(), String> {\n            self.cu.bind()?;\n            self.cu.memset_zero_async(self.scratch.d_conv_states.ptr, self.scratch.d_conv_states.bytes, self.cu.st_main)?;"
+ },
+ {
+  "label": "",
+  "anchor": "pub fn eval_rows(&mut self, ids: &[i32], want_logits: bool, snap_conv: bool) -> Result<(), String> {\n            let rows = ids.len();",
+  "replacement": "pub fn eval_rows(&mut self, ids: &[i32], want_logits: bool, snap_conv: bool) -> Result<(), String> {\n            self.cu.bind()?;\n            let rows = ids.len();"
+ },
+ {
+  "label": "",
+  "anchor": "pub fn trim_kv(&mut self, keep_pos: usize, clear_parked: bool) -> Result<usize, String> {\n            if clear_parked {",
+  "replacement": "pub fn trim_kv(&mut self, keep_pos: usize, clear_parked: bool) -> Result<usize, String> {\n            self.cu.bind()?;\n            if clear_parked {"
+ },
+ {
+  "label": "",
+  "anchor": "let t_pf = Instant::now();\n            let reused = self.prefill_prompt(prompt_ids)?;",
+  "replacement": "self.cu.bind()?;\n            let t_pf = Instant::now();\n            let reused = self.prefill_prompt(prompt_ids)?;"
+ }
+]

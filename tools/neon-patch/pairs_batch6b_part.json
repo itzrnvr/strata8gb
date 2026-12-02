@@ -1,0 +1,62 @@
+[
+ {
+  "label": "Edit 1 (Diagnostics + Prefill Batch Default 128): --parity-dump + max_rows up to 256 + Shrink Decode-Only MoE Scratch to 8 Rows",
+  "anchor": "pub tail_skip: usize,\n        pub freeze_experts: bool,\n        pub prefill_batch: usize,\n    }\n\n    impl Default for RunOptions {",
+  "replacement": "pub tail_skip: usize,\n        pub freeze_experts: bool,\n        pub prefill_batch: usize,\n        pub parity_dump: bool,\n    }\n\n    impl Default for RunOptions {"
+ },
+ {
+  "label": "Edit 1 (Diagnostics + Prefill Batch Default 128): --parity-dump + max_rows up to 256 + Shrink Decode-Only MoE Scratch to 8 Rows",
+  "anchor": "tail_skip: 5,\n                freeze_experts: false,\n                prefill_batch: 64,\n            }",
+  "replacement": "tail_skip: 5,\n                freeze_experts: false,\n                prefill_batch: 128,\n                parity_dump: false,\n            }"
+ },
+ {
+  "label": "Edit 1 (Diagnostics + Prefill Batch Default 128): --parity-dump + max_rows up to 256 + Shrink Decode-Only MoE Scratch to 8 Rows",
+  "anchor": "\"--profile\" => cfg.run_opts.profile = true,",
+  "replacement": "\"--profile\" => cfg.run_opts.profile = true,\n                \"--parity-dump\" => cfg.run_opts.parity_dump = true,"
+ },
+ {
+  "label": "Edit 1 (Diagnostics + Prefill Batch Default 128): --parity-dump + max_rows up to 256 + Shrink Decode-Only MoE Scratch to 8 Rows",
+  "anchor": "if eng.opts.profile {\n                eng.print_profile();\n            }",
+  "replacement": "if eng.opts.profile {\n                eng.print_profile();\n            }\n            if eng.opts.parity_dump {\n                let csv: Vec<String> = gen_ids.iter().map(|x| x.to_string()).collect();\n                eprintln!(\"PARITY_IDS ({}): {}\", gen_ids.len(), csv.join(\",\"));\n                if let Some(ref d) = eng.df2 {\n                    eprintln!(\"DF2_PARITY: theta={} window={} drafts={} accepted={} rounds={}\", d.theta, d.window, d.total_drafts, d.total_accepted, d.total_rounds);\n                }\n            }"
+ },
+ {
+  "label": "Edit 2 (5\u20138\u00d7 Faster Prefill: ~58 \u2192 300\u2013500+ tok/s): PCIe-Streamed cuBLAS FP16 Tensor Core Prefill MoE (moe_gather_f16 + situ_to_f16 + moe_scatter_add + Double-Buffered d_stream_exp[2])",
+  "anchor": "extern \"C\" __global__ void f32_to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, size_t n) {",
+  "replacement": "extern \"C\" __global__ void moe_gather_f16_kernel(\n    const float* __restrict__ x, const int32_t* __restrict__ ridx,\n    uint16_t* __restrict__ out_f16, int n_in, int k_rows) {\n    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;\n    if (idx >= (size_t)k_rows * n_in) return;\n    int r = (int)(idx / n_in);\n    int c = (int)(idx - (size_t)r * n_in);\n    out_f16[idx] = f32_to_f16(x[(size_t)ridx[r] * n_in + c]);\n}\n\nextern \"C\" __global__ void situ_to_f16_kernel(\n    const float* __restrict__ gu, uint16_t* __restrict__ out_f16,\n    int n_ff, int k_rows, float beta, float lb) {\n    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;\n    if (idx >= (size_t)k_rows * n_ff) return;\n    int r = (int)(idx / n_ff);\n    int c = (int)(idx - (size_t)r * n_ff);\n    const float* row = gu + (size_t)r * (2 * n_ff);\n    float g = row[c], u = row[n_ff + c];\n    float ga = beta * tanhf(g / beta) / (1.0f + expf(-g));\n    out_f16[idx] = f32_to_f16(ga * (lb * tanhf(u / lb)));\n}\n\nextern \"C\" __global__ void moe_scatter_add_kernel(\n    const float* __restrict__ dn, const int32_t* __restrict__ ridx,\n    const float* __restrict__ wts, float* __restrict__ delta, int n_embd, int k_rows) {\n    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;\n    if (idx >= (size_t)k_rows * n_embd) return;\n    int r = (int)(idx / n_embd);\n    int c = (int)(idx - (size_t)r * n_embd);\n    delta[(size_t)ridx[r] * n_embd + c] += wts[r] * dn[idx];\n}\n\nextern \"C\" __global__ void f32_to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, size_t n) {"
+ },
+ {
+  "label": "Edit 2 (5\u20138\u00d7 Faster Prefill: ~58 \u2192 300\u2013500+ tok/s): PCIe-Streamed cuBLAS FP16 Tensor Core Prefill MoE (moe_gather_f16 + situ_to_f16 + moe_scatter_add + Double-Buffered d_stream_exp[2])",
+  "anchor": "pub situ_rows: CuFunction,\n        pub f32_to_f16: CuFunction,",
+  "replacement": "pub situ_rows: CuFunction,\n        pub moe_gather_f16: CuFunction,\n        pub situ_to_f16: CuFunction,\n        pub moe_scatter_add: CuFunction,\n        pub f32_to_f16: CuFunction,"
+ },
+ {
+  "label": "Edit 2 (5\u20138\u00d7 Faster Prefill: ~58 \u2192 300\u2013500+ tok/s): PCIe-Streamed cuBLAS FP16 Tensor Core Prefill MoE (moe_gather_f16 + situ_to_f16 + moe_scatter_add + Double-Buffered d_stream_exp[2])",
+  "anchor": "situ_rows: get_fn(\"situ_rows_kernel\")?,\n                f32_to_f16: get_fn(\"f32_to_f16_kernel\")?,",
+  "replacement": "situ_rows: get_fn(\"situ_rows_kernel\")?,\n                moe_gather_f16: get_fn(\"moe_gather_f16_kernel\")?,\n                situ_to_f16: get_fn(\"situ_to_f16_kernel\")?,\n                moe_scatter_add: get_fn(\"moe_scatter_add_kernel\")?,\n                f32_to_f16: get_fn(\"f32_to_f16_kernel\")?,"
+ },
+ {
+  "label": "Edit 2 (5\u20138\u00d7 Faster Prefill: ~58 \u2192 300\u2013500+ tok/s): PCIe-Streamed cuBLAS FP16 Tensor Core Prefill MoE (moe_gather_f16 + situ_to_f16 + moe_scatter_add + Double-Buffered d_stream_exp[2])",
+  "anchor": "pub d_w_f16: GpuAlloc,\n        pub d_x_f16: GpuAlloc,\n        pub d_hy_prefill: GpuAlloc,\n    }",
+  "replacement": "pub d_w_f16: GpuAlloc,\n        pub d_x_f16: GpuAlloc,\n        pub d_hy_prefill: GpuAlloc,\n        pub d_stream_exp: [GpuAlloc; 2],\n        pub d_pf_gu_f32: GpuAlloc,\n        pub d_pf_situ_f16: GpuAlloc,\n        pub d_pf_dn_f32: GpuAlloc,\n        pub d_pf_rows: GpuAlloc,\n        pub d_pf_wts: GpuAlloc,\n        pub h_pf_ids: PinnedAlloc,\n        pub h_pf_wts: PinnedAlloc,\n    }"
+ },
+ {
+  "label": "Edit 2 (5\u20138\u00d7 Faster Prefill: ~58 \u2192 300\u2013500+ tok/s): PCIe-Streamed cuBLAS FP16 Tensor Core Prefill MoE (moe_gather_f16 + situ_to_f16 + moe_scatter_add + Double-Buffered d_stream_exp[2])",
+  "anchor": "let recent_ring = 256 + csz + opts.prefill_batch.clamp(8, 64) + 16;",
+  "replacement": "let recent_ring = 256 + csz + opts.prefill_batch.clamp(8, 256) + 16;"
+ },
+ {
+  "label": "Edit 2 (5\u20138\u00d7 Faster Prefill: ~58 \u2192 300\u2013500+ tok/s): PCIe-Streamed cuBLAS FP16 Tensor Core Prefill MoE (moe_gather_f16 + situ_to_f16 + moe_scatter_add + Double-Buffered d_stream_exp[2])",
+  "anchor": "// Allocate runtime scratch BEFORE expert cache so cu.free_vram() reflects exact budget for experts\n            let max_rows = opts.prefill_batch.clamp(8, 64);",
+  "replacement": "// Allocate runtime scratch BEFORE expert cache so cu.free_vram() reflects exact budget for experts\n            let max_rows = opts.prefill_batch.clamp(8, 256);\n            let max_exp_bytes = layers\n                .iter()\n                .map(|l| (l.gu_exp_bytes + l.dn_exp_bytes + 255) & !255)\n                .max()\n                .unwrap_or(4_105_984);"
+ },
+ {
+  "label": "Edit 2 (5\u20138\u00d7 Faster Prefill: ~58 \u2192 300\u2013500+ tok/s): PCIe-Streamed cuBLAS FP16 Tensor Core Prefill MoE (moe_gather_f16 + situ_to_f16 + moe_scatter_add + Double-Buffered d_stream_exp[2])",
+  "anchor": "d_moe_groups: GpuAlloc::zero(&cu, 24576)?,\n                d_moe_gu_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * (2 * n_ff) * 4)?,\n                d_moe_situ_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * n_ff * 4)?,\n                d_moe_situ_q8: GpuAlloc::zero(&cu, max_rows * spec.n_used * (n_ff / 32) * 36)?,\n                d_moe_dn_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * n_embd * 4)?,",
+  "replacement": "d_moe_groups: GpuAlloc::zero(&cu, 24576)?,\n                d_moe_gu_y: GpuAlloc::zero(&cu, 8 * spec.n_used * (2 * n_ff) * 4)?,\n                d_moe_situ_y: GpuAlloc::zero(&cu, 8 * spec.n_used * n_ff * 4)?,\n                d_moe_situ_q8: GpuAlloc::zero(&cu, 8 * spec.n_used * (n_ff / 32) * 36)?,\n                d_moe_dn_y: GpuAlloc::zero(&cu, 8 * spec.n_used * n_embd * 4)?,"
+ },
+ {
+  "label": "Edit 2 (5\u20138\u00d7 Faster Prefill: ~58 \u2192 300\u2013500+ tok/s): PCIe-Streamed cuBLAS FP16 Tensor Core Prefill MoE (moe_gather_f16 + situ_to_f16 + moe_scatter_add + Double-Buffered d_stream_exp[2])",
+  "anchor": "d_w_f16: GpuAlloc::zero(&cu, 3072 * 2304 * 2)?,\n                d_x_f16: GpuAlloc::zero(&cu, max_rows * 3072 * 2)?,\n                d_hy_prefill: GpuAlloc::zero(&cu, max_rows * n_embd * 4)?,\n            };",
+  "replacement": "d_w_f16: GpuAlloc::zero(&cu, 3072 * 2304 * 2)?,\n                d_x_f16: GpuAlloc::zero(&cu, max_rows * 3072 * 2)?,\n                d_hy_prefill: GpuAlloc::zero(&cu, max_rows * n_embd * 4)?,\n                d_stream_exp: [GpuAlloc::zero(&cu, max_exp_bytes)?, GpuAlloc::zero(&cu, max_exp_bytes)?],\n                d_pf_gu_f32: GpuAlloc::zero(&cu, max_rows * (2 * n_ff) * 4)?,\n                d_pf_situ_f16: GpuAlloc::zero(&cu, max_rows * n_ff * 2)?,\n                d_pf_dn_f32: GpuAlloc::zero(&cu, max_rows * n_embd * 4)?,\n                d_pf_rows: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,\n                d_pf_wts: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,\n                h_pf_ids: PinnedAlloc::new(&cu, max_rows * spec.n_used * 4)?,\n                h_pf_wts: PinnedAlloc::new(&cu, max_rows * spec.n_used * 4)?,\n            };"
+ }
+]

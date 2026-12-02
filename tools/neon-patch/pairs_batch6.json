@@ -1,0 +1,82 @@
+[
+ {
+  "label": "",
+  "anchor": "if !is_full {\n                    let ring = (spec.swa + 16).min(opts.max_context.max(spec.swa + 16));",
+  "replacement": "if !is_full {\n                    let ring = spec.swa + opts.prefill_batch.clamp(8, 256) + 16;"
+ },
+ {
+  "label": "",
+  "anchor": "let theta = pack.cfg_f32(\"rope_theta\", 10000.0);\n            let eps = pack.cfg_f32(\"eps\", 1e-6);",
+  "replacement": "let theta = pack.cfg_f32(\"rope_theta\", pack.cfg_f32(\"theta\", 10000.0));\n            let eps = pack.cfg_f32(\"eps\", 1e-6);\n            eprintln!(\"[strata8gb] DF2 cfg: window={} block={} theta={} eps={} mask={}\", window, block, theta, eps, mask_token);"
+ },
+ {
+  "label": "",
+  "anchor": "let (mut rx, mut rw, mut ro, mut rq, mut rn, mut re, mut rr) =\n                    (self.d_emb_tmp.ptr, tok_embd_norm.gpu.ptr, self.d_h.ptr, 0u64, h as i32, self.eps, b as i32);\n                kernels.launch(cu, kernels.rms_norm, (b as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut rx), cptr(&mut rw), cptr(&mut ro), cptr(&mut rq), cptr(&mut rn), cptr(&mut re), cptr(&mut rr)])?;",
+  "replacement": "let (mut rx, mut rw, mut ro, mut rq, mut rn, mut rr, mut re) =\n                    (self.d_emb_tmp.ptr, tok_embd_norm.gpu.ptr, self.d_h.ptr, 0u64, h as i32, b as i32, self.eps);\n                kernels.launch(cu, kernels.rms_norm, (b as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut rx), cptr(&mut rw), cptr(&mut ro), cptr(&mut rq), cptr(&mut rn), cptr(&mut rr), cptr(&mut re)])?;"
+ },
+ {
+  "label": "",
+  "anchor": "extern \"C\" __global__ void ink_softcap_kernel(float* __restrict__ logits, int n_keep, int n_all, int rows, float cap) {",
+  "replacement": "extern \"C\" __global__ void decay_uses_kernel(int32_t* __restrict__ uses, int n) {\n    int i = (int)blockIdx.x * blockDim.x + threadIdx.x;\n    if (i < n) uses[i] >>= 1;\n}\n\nextern \"C\" __global__ void ink_softcap_kernel(float* __restrict__ logits, int n_keep, int n_all, int rows, float cap) {"
+ },
+ {
+  "label": "",
+  "anchor": "pub route_rows_only: CuFunction,\n        pub moe_sum_add_prefill: CuFunction,",
+  "replacement": "pub route_rows_only: CuFunction,\n        pub moe_sum_add_prefill: CuFunction,\n        pub decay_uses: CuFunction,"
+ },
+ {
+  "label": "",
+  "anchor": "route_rows_only: get_fn(\"route_rows_only_kernel\")?,\n                moe_sum_add_prefill: get_fn(\"moe_sum_add_prefill_kernel\")?,",
+  "replacement": "route_rows_only: get_fn(\"route_rows_only_kernel\")?,\n                moe_sum_add_prefill: get_fn(\"moe_sum_add_prefill_kernel\")?,\n                decay_uses: get_fn(\"decay_uses_kernel\")?,"
+ },
+ {
+  "label": "",
+  "anchor": "// Reserve dedicated large (Q5_0) slots for hot experts in L0..5 (~36/layer), rest in tight IQ4_NL slots.\n            let mut n_big = if !big_layers.is_empty() && max_stride > slot_stride {\n                (big_layers.len() * 36).min(avail_for_exps / max_stride / 4).min(max_cap_total)\n            } else {\n                0\n            };",
+  "replacement": "// Reserve ~22 large (Q5_0) slots/layer for hot L0..5 experts; give maximum tight slots to 3x-visited core L6..17.\n            let mut n_big = if !big_layers.is_empty() && max_stride > slot_stride {\n                (big_layers.len() * 22).min(avail_for_exps / max_stride / 5).min(max_cap_total)\n            } else {\n                0\n            };"
+ },
+ {
+  "label": "",
+  "anchor": "// 2) Seed ~36 slots/layer across L18..23 (IQ4_NL outer), then ALL remaining tight slots across L6..17 (core)\n            let mut cur_small = n_big_alloc;\n            let mut seeded_outer = vec![vec![false; spec.n_expert]; spec.n_layer];\n            let outer_target = (small_outer.len() * 36).min((n_slots - n_big_alloc) / 4);",
+  "replacement": "// 2) Seed ~22 slots/layer across L18..23 (IQ4_NL outer), then ALL remaining tight slots across L6..17 (core)\n            let mut cur_small = n_big_alloc;\n            let mut seeded_outer = vec![vec![false; spec.n_expert]; spec.n_layer];\n            let outer_target = (small_outer.len() * 22).min((n_slots - n_big_alloc) / 5);"
+ },
+ {
+  "label": "",
+  "anchor": "if best_u < (cold_u.saturating_mul(2)).max(cold_u + 2) {\n                    if need <= self.slot_stride { break; }\n                    continue;\n                }",
+  "replacement": "let margin = if max_swaps >= 64 { 1 } else { 2 };\n                if best_u < cold_u + margin {\n                    if need <= self.slot_stride { break; }\n                    continue;\n                }"
+ },
+ {
+  "label": "",
+  "anchor": "if self.opts.expert_swaps && !self.opts.freeze_experts {\n                let burst = ((total - reused) / 4).clamp(64, 400);\n                let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, burst);\n            }",
+  "replacement": "if self.opts.expert_swaps && !self.opts.freeze_experts {\n                let burst = ((total - reused) / 2).clamp(64, 900);\n                let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, burst);\n            }"
+ },
+ {
+  "label": "",
+  "anchor": "if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1200 && (step_idx & 1) == 1) || (step_idx & 15) == 15) {\n                            let tsw = Instant::now();\n                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 12);\n                            if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }\n                        }",
+  "replacement": "if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1600 && (step_idx & 1) == 1) || (step_idx & 7) == 7) {\n                            let tsw = Instant::now();\n                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 24);\n                            if (step_idx & 7) == 7 {\n                                let mut ne_i = self.spec.n_expert as i32;\n                                for il in 0..self.spec.n_layer {\n                                    let mut pu = self.moe.d_uses[il].ptr;\n                                    let _ = self.kernels.launch(&self.cu, self.kernels.decay_uses, (1, 1, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pu), cptr(&mut ne_i)]);\n                                }\n                            }\n                            if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }\n                        }"
+ },
+ {
+  "label": "",
+  "anchor": "if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1200 && (step_idx & 3) == 3) || (step_idx & 15) == 15) {\n                    let tsw = Instant::now();\n                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 8);\n                    if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }\n                }",
+  "replacement": "if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1600 && (step_idx & 3) == 3) || (step_idx & 15) == 15) {\n                    let tsw = Instant::now();\n                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 20);\n                    if (step_idx & 31) == 31 {\n                        let mut ne_i = self.spec.n_expert as i32;\n                        for il in 0..self.spec.n_layer {\n                            let mut pu = self.moe.d_uses[il].ptr;\n                            let _ = self.kernels.launch(&self.cu, self.kernels.decay_uses, (1, 1, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pu), cptr(&mut ne_i)]);\n                        }\n                    }\n                    if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }\n                }"
+ },
+ {
+  "label": "",
+  "anchor": "extern \"C\" __global__ void __launch_bounds__(128)\nmoe_ids_mmvq_kernel(",
+  "replacement": "__device__ __forceinline__ float q8_0_row_dot_c1(const uint8_t* __restrict__ w_row, const Q81Block* __restrict__ x_q8, int n_in) {\n    int lane = (int)threadIdx.x & 31;\n    int nb = n_in >> 5;\n    float acc = 0.0f;\n    for (int t = lane; t < nb * 2; t += 32) {\n        int kbx = t >> 1, half_b = (t & 1) * 4;\n        const uint8_t* b = w_row + (size_t)kbx * 34;\n        float dw = f16_to_f32(*(const uint16_t*)b);\n        const Q81Block* yc = x_q8 + kbx;\n        const int* q8 = (const int*)yc->qs + half_b;\n        const uint16_t* u = (const uint16_t*)(b + 2) + half_b * 2;\n        int sumi = 0;\n#pragma unroll\n        for (int k = 0; k < 4; ++k) {\n            int wv = (int)((uint32_t)u[2 * k] | ((uint32_t)u[2 * k + 1] << 16));\n            sumi = __dp4a(wv, q8[k], sumi);\n        }\n        acc += dw * f16_to_f32(yc->d) * (float)sumi;\n    }\n    return warp_sum(acc);\n}\n\nextern \"C\" __global__ void __launch_bounds__(128)\nmmvq_q8_0_c1_kernel(const void* __restrict__ w, const Q81Block* __restrict__ x_q8,\n                    float* __restrict__ y, int n_in, int n_out) {\n    int row = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);\n    if (row >= n_out) return;\n    const uint8_t* w_row = (const uint8_t*)w + (size_t)row * (size_t)(n_in >> 5) * 34;\n    float s = q8_0_row_dot_c1(w_row, x_q8, n_in);\n    if (((int)threadIdx.x & 31) == 0) y[row] = s;\n}\n\nextern \"C\" __global__ void __launch_bounds__(128)\nmmvq_mixed_c1_kernel(MixedMatDesc d, const Q81Block* __restrict__ x_q8, int n_in) {\n    int gx = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);\n    if (gx >= d.first[d.count]) return;\n    int j = 0;\n    while (j + 1 < d.count && gx >= d.first[j + 1]) ++j;\n    int row = gx - d.first[j];\n    int ty = d.ty[j];\n    const uint8_t* w_row = (const uint8_t*)(uintptr_t)d.w[j] + (size_t)row * type_row_bytes_dev(ty, n_in);\n    float s;\n    if (ty == 8) {\n        s = q8_0_row_dot_c1(w_row, x_q8, n_in);\n    } else {\n        float acc[1];\n        mmvq_compute_row_t<1>(ty, w_row, x_q8, n_in, acc, d_iq3s_grid);\n        s = warp_sum(acc[0]);\n    }\n    if (((int)threadIdx.x & 31) == 0) ((float*)(uintptr_t)d.y[j])[row] = s;\n}\n\nextern \"C\" __global__ void __launch_bounds__(128)\nmoe_ids_mmvq_kernel("
+ },
+ {
+  "label": "",
+  "anchor": "pub mmvq: CuFunction,\n        pub mmvq_mixed: CuFunction,",
+  "replacement": "pub mmvq: CuFunction,\n        pub mmvq_q8_0_c1: CuFunction,\n        pub mmvq_mixed: CuFunction,\n        pub mmvq_mixed_c1: CuFunction,"
+ },
+ {
+  "label": "",
+  "anchor": "mmvq: get_fn(\"mmvq_kernel\")?,\n                mmvq_mixed: get_fn(\"mmvq_mixed_kernel\")?,",
+  "replacement": "mmvq: get_fn(\"mmvq_kernel\")?,\n                mmvq_q8_0_c1: get_fn(\"mmvq_q8_0_c1_kernel\")?,\n                mmvq_mixed: get_fn(\"mmvq_mixed_kernel\")?,\n                mmvq_mixed_c1: get_fn(\"mmvq_mixed_c1_kernel\")?,"
+ },
+ {
+  "label": "",
+  "anchor": "fn launch_mmvq(&self, w: &DenseMat, x_act: CuDevPtr, y: CuDevPtr, rows: usize) -> Result<(), String> {\n            let (mut ty_i, mut wp, mut xp, mut yp, mut ni, mut no, mut nc) =\n                (w.ty as i32, w.gpu.ptr, x_act, y, w.n_in as i32, w.n_out as i32, rows as i32);\n            self.kernels.launch(\n                &self.cu,\n                self.kernels.mmvq,\n                (((w.n_out + 3) / 4) as u32, 1, 1),\n                (128, 1, 1),\n                0,\n                self.cu.st_main,\n                &mut [cptr(&mut ty_i), cptr(&mut wp), cptr(&mut xp), cptr(&mut yp), cptr(&mut ni), cptr(&mut no), cptr(&mut nc)],\n            )\n        }\n\n        fn launch_mmvq_mixed(&self, mats: &[(&DenseMat, CuDevPtr)], x_q8: CuDevPtr, n_in: usize, rows: usize) -> Result<(), String> {\n            let mut d = MixedMatDesc { w: [0; 8], y: [0; 8], first: [0; 9], ty: [0; 8], count: mats.len() as i32, pad: 0 };\n            let mut tot = 0i32;\n            for (i, (m, y_ptr)) in mats.iter().enumerate().take(8) {\n                d.w[i] = m.gpu.ptr;\n                d.y[i] = *y_ptr;\n                d.first[i] = tot;\n                d.ty[i] = m.ty as i32;\n                tot += m.n_out as i32;\n            }\n            d.first[mats.len()] = tot;\n            let (mut xp, mut ni, mut nc) = (x_q8, n_in as i32, rows as i32);\n            self.kernels.launch(\n                &self.cu,\n                self.kernels.mmvq_mixed,\n                (((tot + 3) / 4) as u32, 1, 1),\n                (128, 1, 1),\n                0,\n                self.cu.st_main,\n                &mut [cptr(&mut d), cptr(&mut xp), cptr(&mut ni), cptr(&mut nc)],\n            )\n        }",
+  "replacement": "fn launch_mmvq(&self, w: &DenseMat, x_act: CuDevPtr, y: CuDevPtr, rows: usize) -> Result<(), String> {\n            if rows == 1 && w.ty == GgmlType::Q8_0 {\n                let (mut wp, mut xp, mut yp, mut ni, mut no) = (w.gpu.ptr, x_act, y, w.n_in as i32, w.n_out as i32);\n                return self.kernels.launch(\n                    &self.cu, self.kernels.mmvq_q8_0_c1, (((w.n_out + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, self.cu.st_main,\n                    &mut [cptr(&mut wp), cptr(&mut xp), cptr(&mut yp), cptr(&mut ni), cptr(&mut no)],\n                );\n            }\n            let (mut ty_i, mut wp, mut xp, mut yp, mut ni, mut no, mut nc) =\n                (w.ty as i32, w.gpu.ptr, x_act, y, w.n_in as i32, w.n_out as i32, rows as i32);\n            self.kernels.launch(\n                &self.cu,\n                self.kernels.mmvq,\n                (((w.n_out + 3) / 4) as u32, 1, 1),\n                (128, 1, 1),\n                0,\n                self.cu.st_main,\n                &mut [cptr(&mut ty_i), cptr(&mut wp), cptr(&mut xp), cptr(&mut yp), cptr(&mut ni), cptr(&mut no), cptr(&mut nc)],\n            )\n        }\n\n        fn launch_mmvq_mixed(&self, mats: &[(&DenseMat, CuDevPtr)], x_q8: CuDevPtr, n_in: usize, rows: usize) -> Result<(), String> {\n            let mut d = MixedMatDesc { w: [0; 8], y: [0; 8], first: [0; 9], ty: [0; 8], count: mats.len() as i32, pad: 0 };\n            let mut tot = 0i32;\n            for (i, (m, y_ptr)) in mats.iter().enumerate().take(8) {\n                d.w[i] = m.gpu.ptr;\n                d.y[i] = *y_ptr;\n                d.first[i] = tot;\n                d.ty[i] = m.ty as i32;\n                tot += m.n_out as i32;\n            }\n            d.first[mats.len()] = tot;\n            let (mut xp, mut ni, mut nc) = (x_q8, n_in as i32, rows as i32);\n            if rows == 1 {\n                return self.kernels.launch(\n                    &self.cu, self.kernels.mmvq_mixed_c1, (((tot + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, self.cu.st_main,\n                    &mut [cptr(&mut d), cptr(&mut xp), cptr(&mut ni)],\n                );\n            }\n            self.kernels.launch(\n                &self.cu,\n                self.kernels.mmvq_mixed,\n                (((tot + 3) / 4) as u32, 1, 1),\n                (128, 1, 1),\n                0,\n                self.cu.st_main,\n                &mut [cptr(&mut d), cptr(&mut xp), cptr(&mut ni), cptr(&mut nc)],\n            )\n        }"
+ }
+]

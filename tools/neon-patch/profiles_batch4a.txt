@@ -1,0 +1,25 @@
+Batch 3-finish + 4A measured — 2 Dec 2026, fixed Fibonacci prompt, 32 new tokens
+Flags: --use-df2 --use-zha --zha-pool 320 --vram-reserve-mib 96 --tail-skip 5
+
+Progress: 19.52 (original) -> 25.16 (batch2 warm) -> 42.55 (4A cold) -> 46.92 tok/s (4A warm)
+C++ reference on same box: 45.4 tok/s. RUST NOW MATCHES/BEATS IT on this benchmark.
+
+=== warm run: 46.92 tok/s, prefill 1166 ms, dflash2=27/35 (77.1%), swaps=120 ===
+  Total decode wall :   21.31 ms/tok
+  eval_rows wall    :   19.63 ms/tok
+    bell_wait (GPU) :   11.30 ms/tok  <-- next target (async bell, patch8)
+  CPU Bell MoE wall :   13.69 ms/tok (gu=9.48, quant=0.70, dn=3.50) | jobs=2633 uniq=1361 (batch 1.93x)
+  Host sample/swap  :    0.48 ms/tok
+  cold-run detail: moe_gpu 3.94 ms/tok
+
+Planner: 1308 slots = 216 big @3.92 MiB (L0-5 Q5_0) + 1092 tight @3.60 MiB (L6-23).
+Tail-skip cut CPU jobs 5508 -> 2633. CPU MoE 33.7 -> 13.7 ms/tok. bell_wait 31.3 -> 11.3.
+
+Integration fixes made on my side (reported to Neon):
+- #[derive(Clone)] for ExpertSlotMeta (vec![...; n] init)
+- borrow conflict: seed_slot closure captures resident mutably; leftover-seed check
+  now uses a separate seeded_outer bool grid instead of reading resident
+
+Still owed (Batch 4B, generating): full multi-row cached ZHA (patch6, P=320),
+64-row cuBLAS prefill, async multi-row bell (patch8) to kill the 11.3 ms bell_wait,
+2K/32K/128K/500K ladder.

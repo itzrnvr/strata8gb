@@ -1,0 +1,22 @@
+Batch 2 measured profiles — 2 Dec 2026, same fixed prompt, 32 new tokens
+Progress: 19.52 (original) -> 18.86 (batch1 cold) -> 22.81 (batch2 cold) -> 25.16 tok/s (batch2 warm, df2)
+
+=== WITH --use-df2, warm run: 25.16 tok/s, prefill 1580 ms, dflash2=27/35 (77.1%) ===
+  Total decode wall :   39.75 ms/tok
+  eval_rows wall    :   38.46 ms/tok
+    bell_wait (GPU) :   31.33 ms/tok  <-- still serial CPU stall
+  CPU Bell MoE wall :   33.69 ms/tok (gu=25.48, quant=0.75, dn=7.44) | rings=240 jobs=6507 uniq=2701 (batch 2.41x)
+  Drafter (DF2)     :    1.23 ms/tok
+  (cold run: moe_gpu 3.24 ms/tok, attn_proj+mix 3.16, attn_kernel 0.18, logits 0.41)
+
+=== WITHOUT df2: 16.93 tok/s, prefill 1374 ms, swaps=4 ===
+  Total decode wall :   59.07 ms/tok
+    attn_proj+mix   :   13.94 ms/tok
+    attn_kernel     :    1.21 ms/tok
+    bell_wait (GPU) :   37.47 ms/tok
+  CPU Bell MoE wall :   39.79 ms/tok (gu=31.01, quant=0.45, dn=8.26) | batch 1.00x
+
+df2 prefill regression FIXED: 3957 -> 1580 ms (original was 1981).
+moe_gpu: 11.06 -> 3.24 ms/tok (device grids + grouping worked).
+Remaining gap to 45.4 tok/s (22 ms/tok): bell_wait 31.3 ms serial + CPU gu 25.5 ms.
+Reference C++: CPU experts 20.3 ms/tok OVERLAPPED, router wait 0.4 ms/tok.
