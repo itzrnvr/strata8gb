@@ -13672,6 +13672,12 @@ mod engine {
                 }
                 self.sessions.active_tokens.extend_from_slice(&all_tokens[idx..idx + step]);
                 idx += step;
+                // Mid-prefill hot-expert warming: promote pack-counted hot misses between chunks
+                // so later chunks hit resident slots instead of re-staging cold experts over PCIe.
+                if self.opts.expert_swaps && !self.opts.freeze_experts && !is_last {
+                    let warm_burst = if step >= 128 { 160 } else { 64 };
+                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, warm_burst);
+                }
                 if !is_last && self.pos >= next_ckpt {
                     let ck = self.capture_checkpoint(self.pos)?;
                     self.sessions.push_ckpt(ck);
