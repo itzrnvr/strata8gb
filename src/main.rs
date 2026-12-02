@@ -9280,6 +9280,7 @@ mod engine {
         pub tail_skip: usize,
         pub freeze_experts: bool,
         pub prefill_batch: usize,
+        pub pinned_experts_mib: usize,
         pub parity_dump: bool,
         pub use_basin: bool,
         pub basin_resident: usize,
@@ -9313,6 +9314,7 @@ mod engine {
                 tail_skip: 5,
                 freeze_experts: false,
                 prefill_batch: 512,
+                pinned_experts_mib: 0,
                 parity_dump: false,
                 use_basin: false,
                 basin_resident: 2048,
@@ -11872,6 +11874,29 @@ mod engine {
                 d_out: GpuAlloc::zero(cu, max_rows * k * 8)?,
                 h_out: PinnedAlloc::new(cu, max_rows * k * 8)?,
             })
+    // Stream-ahead stager record: one per visit parity. Fills for visit k are kicked at visit k-1
+    // (C++ STRATA_PREFILL_STREAM_AHEAD), so everything the fill closure reads must outlive that frame.
+    pub struct StagerRec {
+        pub win_base: usize,
+        pub n_windows: usize,
+        pub exp_stride: usize,
+        pub gu_len: usize,
+        pub dn_len: usize,
+        pub gu_host: usize,
+        pub dn_host: usize,
+        pub flat: Vec<i32>,
+        pub woff: Vec<usize>,
+        pub pins: [usize; 8],
+        pub bar: [AtomicUsize; 2],
+        pub bg_seq: u64,
+        pub direct: bool,
+        pub il: usize,
+        pub pool_off: usize,
+    }
+    impl StagerRec {
+        pub fn new() -> Self {
+            StagerRec { win_base: 0, n_windows: 0, exp_stride: 0, gu_len: 0, dn_len: 0, gu_host: 0, dn_host: 0,
+                flat: Vec::new(), woff: Vec::new(), pins: [0usize; 8], bar: [AtomicUsize::new(0), AtomicUsize::new(0)], bg_seq: 0, direct: false, il: 0, pool_off: 0 }
         }
     }
 
@@ -11932,7 +11957,11 @@ mod engine {
         pub d_stream_exp: [GpuAlloc; 4],
         pub h_stream_pin: [PinnedAlloc; 8],
         pub h_fill_flags: PinnedAlloc,
-        pub pf_ev_dma: [usize; 4],
+        pub stager_rec: [StagerRec; 2],
+        pub stager_last_seq: u64,
+        pub pinned_pool: Option<PinnedAlloc>,
+        pub pinned_stride: Vec<usize>,
+        pub pf_ev_dma: [usize; 8],
         pub pf_ev_cmp: [usize; 4],
         pub pf_win_seq: usize,
         pub stream_bank_exps: usize,
@@ -11981,6 +12010,15 @@ mod engine {
         pub prof: ProfileStats,
     }
 
+    // manager probe (scratch branch): host waits in the stager, in ns
+    pub static STG_FENCE_NS: AtomicU64 = AtomicU64::new(0);
+    pub static STG_FILLWAIT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static STG_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static STG_DDMA_NS: AtomicU64 = AtomicU64::new(0);
+    // the fill closure must be non-capturing (run_bg keeps a raw pointer to it past this frame): the
+    // record and flag addresses travel through these statics instead of closure captures
+    pub static STAGER_REC_ADDR: AtomicUsize = AtomicUsize::new(0);
+    pub static STAGER_FLAGS_ADDR: AtomicUsize = AtomicUsize::new(0);
     impl InklingEngine {
         pub fn new(
             model_path: &Path,
@@ -12226,9 +12264,60 @@ mod engine {
             }
 
             // Allocate runtime scratch BEFORE expert cache so cu.free_vram() reflects exact budget for experts
+            // Pinned expert pool (C++ "pinned expert mirror", engine.cpp:7731): every expert's bytes in
+            // pinned RAM in the exact layout a device ring slot uses, so staging becomes a direct PCIe DMA
+            // with no CPU copy. Skipped when it does not fit the cap (then the copy path stays in use).
+            let mut pinned_pool: Option<PinnedAlloc> = None;
+            let mut pinned_stride: Vec<usize> = Vec::new();
+            if opts.pinned_experts_mib > 0 && !layers.is_empty() {
+                let n_exp_p = spec.n_expert;
+                let strides_p: Vec<usize> = layers.iter().map(|l| (l.gu_exp_bytes + l.dn_exp_bytes + 255) & !255).collect();
+                let total_p: usize = strides_p.iter().map(|st| st * n_exp_p).sum();
+                let cap_p = opts.pinned_experts_mib.saturating_mul(1 << 20);
+                if total_p <= cap_p {
+                    match PinnedAlloc::new(&cu, total_p) {
+                        Ok(pool) => {
+                            let base_p = pool.host as usize;
+                            let mut jobs_p: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(layers.len() * n_exp_p);
+                            let mut off_p = 0usize;
+                            for l in layers.iter() {
+                                let stp = (l.gu_exp_bytes + l.dn_exp_bytes + 255) & !255;
+                                for e in 0..n_exp_p {
+                                    jobs_p.push((base_p + off_p, l.gu_host_ptr + e * l.gu_exp_bytes, l.gu_exp_bytes, l.dn_host_ptr + e * l.dn_exp_bytes, l.dn_exp_bytes));
+                                    off_p += stp;
+                                }
+                            }
+                            let nt_p = 12usize;
+                            std::thread::scope(|sc| {
+                                for t in 0..nt_p {
+                                    let jobs = &jobs_p;
+                                    sc.spawn(move || {
+                                        let mut j = t;
+                                        while j < jobs.len() {
+                                            let (dst, gs, gl, ds, dl) = jobs[j];
+                                            unsafe {
+                                                std::ptr::copy_nonoverlapping(gs as *const u8, dst as *mut u8, gl);
+                                                std::ptr::copy_nonoverlapping(ds as *const u8, (dst + gl) as *mut u8, dl);
+                                            }
+                                            j += nt_p;
+                                        }
+                                    });
+                                }
+                            });
+                            eprintln!("[strata8gb] Pinned expert pool: {:.2} GiB in pinned RAM (staging = direct DMA)", total_p as f64 / (1u64 << 30) as f64);
+                            pinned_stride = strides_p;
+                            pinned_pool = Some(pool);
+                        }
+                        Err(e) => eprintln!("[strata8gb] Pinned expert pool skipped: {}", e),
+                    }
+                } else {
+                    eprintln!("[strata8gb] Pinned expert pool skipped: needs {:.2} GiB, cap {} MiB", total_p as f64 / (1u64 << 30) as f64, opts.pinned_experts_mib);
+                }
+            }
+
             let max_rows = opts.prefill_batch.clamp(8, 2048);
             let stream_bank_exps = 32usize;
-            let mut _pf_ev_dma: [*mut c_void; 4] = [ptr::null_mut(); 4];
+            let mut _pf_ev_dma: [*mut c_void; 8] = [ptr::null_mut(); 8];
             let mut _pf_ev_cmp: [*mut c_void; 4] = [ptr::null_mut(); 4];
             unsafe {
                 for eev in _pf_ev_dma.iter_mut() { cu.api.ck((cu.api.cu_event_create)(eev, crate::cu::CU_EVENT_DISABLE_TIMING), "pf_pd")?; }
@@ -12382,7 +12471,12 @@ mod engine {
                     PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,
                 ],
                 h_fill_flags: PinnedAlloc::new(&cu, 64)?,
-                pf_ev_dma: [_pf_ev_dma[0] as usize, _pf_ev_dma[1] as usize, _pf_ev_dma[2] as usize, _pf_ev_dma[3] as usize],
+                stager_rec: [StagerRec::new(), StagerRec::new()],
+                stager_last_seq: 0,
+                pinned_pool,
+                pinned_stride,
+                pf_ev_dma: [_pf_ev_dma[0] as usize, _pf_ev_dma[1] as usize, _pf_ev_dma[2] as usize, _pf_ev_dma[3] as usize,
+                    _pf_ev_dma[4] as usize, _pf_ev_dma[5] as usize, _pf_ev_dma[6] as usize, _pf_ev_dma[7] as usize],
                 pf_ev_cmp: [_pf_ev_cmp[0] as usize, _pf_ev_cmp[1] as usize, _pf_ev_cmp[2] as usize, _pf_ev_cmp[3] as usize],
                 pf_win_seq: 0,
                 stream_bank_exps,
@@ -12514,6 +12608,24 @@ mod engine {
                     p.pf_tokens, p.pf_chunks, self.scratch.max_rows, !self.cu.cublas.is_null());
                 eprintln!("  Prefill total     : {:7.1} ms ({:.1} tok/s)", p.pf_wall_ms, 1000.0 * p.pf_tokens as f64 / p.pf_wall_ms.max(1e-6));
                 eprintln!("    dense+attn+conv : {:7.1} ms | route+pack: {:6.1} ms", pf_other, p.pf_route_pack_ms);
+                if let Some(pe) = &self.prof_events {
+                    let mut span = 0.0f64;
+                    for v in 0..self.visits.len() {
+                        let a = pe.evs[v * 6 + 4];
+                        let b = pe.evs[v * 6 + 5];
+                        span += self.cu.elapsed_ms(a, b) as f64;
+                    }
+                    eprintln!("    moe_span (GPU)  : {:7.1} ms over {} visits | route+pack minus moe_span = {:.1} ms (barrier drain + host)", span, self.visits.len(), (p.pf_route_pack_ms - span).max(0.0));
+                    let mut dspan = 0.0f64;
+                    for v in 0..self.visits.len() {
+                        let a = pe.evs[v * 6 + 3];
+                        let b = pe.evs[v * 6 + 4];
+                        dspan += self.cu.elapsed_ms(a, b) as f64;
+                    }
+                    eprintln!("    dense_span(GPU) : {:7.1} ms over {} visits (visit start -> pack sync return)", dspan, self.visits.len());
+                    eprintln!("    stager: fenced-wait {:.1} ms | fill-batch-wait {:.1} ms | staged {:.2} GB", STG_FENCE_NS.load(AtomicOrd::Relaxed) as f64 / 1e6, STG_FILLWAIT_NS.load(AtomicOrd::Relaxed) as f64 / 1e6, STG_BYTES.load(AtomicOrd::Relaxed) as f64 / 1e9);
+                    eprintln!("    stager: direct-DMA wait {:.1} ms", STG_DDMA_NS.load(AtomicOrd::Relaxed) as f64 / 1e6);
+                }
                 eprintln!("    res_moe (GPU)   : {:7.1} ms | miss_copy (11T): {:6.1} ms | miss_dma+TC: {:6.1} ms",
                     p.pf_res_moe_ms, p.pf_miss_copy_ms, p.pf_miss_dma_cmp_ms);
                 eprintln!("    df2_feed        : {:7.1} ms | post_swaps: {:6.1} ms", p.pf_df2_feed_ms, p.pf_swap_ms);
@@ -13193,7 +13305,9 @@ mod engine {
             let mut cur_states: Vec<CuDevPtr> = Vec::with_capacity(6);
             let mut loop_pass_prev = usize::MAX;
 
-            for v_idx in 0..self.visits.len() {
+            let nv_visits = self.visits.len();
+            for v_idx in 0..nv_visits {
+                if self.opts.profile { if let Some(pe) = &self.prof_events { let ev = pe.evs[v_idx * 6 + 3]; self.cu.record_event(ev)?; } }
                 if do_prof {
                     let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6];
                     self.cu.record_event(ev)?;
@@ -13846,114 +13960,198 @@ mod engine {
                     )?;
                     self.cu.kick();
 
-                    // ---- STAGER (port of C++ stream-ahead): this layer's streaming windows come from the
-                    // resident mask alone - NO pack dependency. The pool fills the whole layer's windows in
-                    // one background batch; each window's DMA chains behind its own fill flag through a GPU
-                    // wait kernel, so the copy engine never idles at the pack barrier and the host never
-                    // blocks on a fill or a DMA inside the loop.
-                    let (gu_len_p, dn_len_p) = (lw.gu_exp_bytes, lw.dn_exp_bytes);
-                    let exp_stride_p = (gu_len_p + dn_len_p + 255) & !255;
-                    let bank_exps_p = self.scratch.stream_bank_exps;
-                    let (gu_ty_p, dn_ty_p) = (lw.gu_ty as i32, lw.dn_ty as i32);
-                    let (beta_sp, lb_sp) = (self.spec.situ_beta, self.spec.situ_lb);
-                    let mut win_exps: Vec<Vec<i32>> = Vec::new();
-                    {
-                        let mut cur: Vec<i32> = Vec::new();
-                        for e in 0..self.spec.n_expert {
-                            if self.moe.resident[il][e] >= 0 { continue; }
-                            cur.push(e as i32);
-                            if cur.len() == bank_exps_p { win_exps.push(std::mem::take(&mut cur)); }
+                    // ---- STAGER, stream-ahead (C++ STRATA_PREFILL_STREAM_AHEAD, prefill.cpp:348-358): the fills
+                    // for visit k are kicked at visit k-1, so the host->pinned copy of the next visit
+                    // overlaps this visit's DMA and compute instead of alternating with them. Windows come
+                    // from the resident mask alone (no pack dependency); each window's DMA chains behind its
+                    // fill flag through a GPU wait kernel; the schedule and the worker barrier live in scratch,
+                    // so the fill closure borrows nothing from this frame and the host never waits on a fill.
+                    let stage_visit = |layers: &[LayerWeights], visits: &[(usize, usize)], spec: &ModelSpec, moe: &HybridMoECache,
+                                       scratch: &mut EngineScratch, cu: &CuContextState, kernels: &CudaKernels, k: usize|
+                     -> Result<(), String> {
+                        let (il_k, _) = visits[k];
+                        let lk = &layers[il_k];
+                        let gu_len_k = lk.gu_exp_bytes;
+                        let dn_len_k = lk.dn_exp_bytes;
+                        let exp_stride_k = (gu_len_k + dn_len_k + 255) & !255;
+                        let bank_exps_k = scratch.stream_bank_exps;
+                        let mut win_exps_k: Vec<Vec<i32>> = Vec::new();
+                        {
+                            let mut cur: Vec<i32> = Vec::new();
+                            for e in 0..spec.n_expert {
+                                if moe.resident[il_k][e] >= 0 { continue; }
+                                cur.push(e as i32);
+                                if cur.len() == bank_exps_k { win_exps_k.push(std::mem::take(&mut cur)); }
+                            }
+                            if !cur.is_empty() { win_exps_k.push(cur); }
                         }
-                        if !cur.is_empty() { win_exps.push(cur); }
-                    }
-                    let n_windows = win_exps.len();
-                    let win_base = self.scratch.pf_win_seq;
-                    let mut flat: Vec<i32> = Vec::new();
-                    let mut woff: Vec<usize> = Vec::with_capacity(n_windows + 1);
-                    woff.push(0);
-                    for w in &win_exps { flat.extend_from_slice(w); woff.push(flat.len()); }
-                    let mut bg_pins: Vec<usize> = Vec::with_capacity(8);
-                    for pi in 0..8 { bg_pins.push(self.scratch.h_stream_pin[pi].host as usize); }
-                    let flags_host = self.scratch.h_fill_flags.host as usize;
-                    let gu_host_p = lw.gu_host_ptr;
-                    let dn_host_p = lw.dn_host_ptr;
-                    // All pool workers fill ONE window cooperatively (segments striped by tid), meet at a
-                    // two-counter barrier, and the last arriver raises that window's fill flag. A worker
-                    // must never claim a window alone: it would copy only its 1/nt stripe of segments.
-                    let bg_bar = [AtomicUsize::new(0), AtomicUsize::new(0)];
-                    let bg_fill = |tid: usize, nt: usize| {
-                        let nt = nt.max(1);
-                        for wl in 0..n_windows {
-                            let w = win_base + wl;
-                            let st = woff[wl];
-                            let en = woff[wl + 1];
-                            let pin = bg_pins[w & 7] as *mut u8;
-                            let total_segs = (en - st) * 2;
-                            let mut seg = tid;
-                            while seg < total_segs {
-                                let ei = seg >> 1;
-                                let is_dn = (seg & 1) != 0;
-                                let e = flat[st + ei] as usize;
-                                unsafe {
-                                    let dst_base = pin.add(ei * exp_stride_p);
-                                    if !is_dn {
-                                        quant::fast_stream_copy((gu_host_p as *const u8).add(e * gu_len_p), dst_base, gu_len_p);
+                        let n_windows_k = win_exps_k.len();
+                        let slot = k & 1;
+                        let win_base_k = scratch.pf_win_seq;
+                        {
+                            // the pool runs ONE background job at a time: the previous batch (any slot) must be
+                            // complete before its workers are handed the next one, or completion accounting tears
+                            let prev_seq = scratch.stager_last_seq;
+                            if prev_seq != 0 {
+                                while !moe.pool.bg_done(prev_seq) { std::hint::spin_loop(); }
+                            }
+                            let r = &mut scratch.stager_rec[slot];
+                            r.win_base = win_base_k;
+                            r.n_windows = n_windows_k;
+                            r.direct = scratch.pinned_pool.is_some();
+                            r.il = il_k;
+                            r.pool_off = scratch.pinned_stride.iter().take(il_k).map(|sp| sp * spec.n_expert).sum();
+                            if n_windows_k > 0 {
+                                r.exp_stride = exp_stride_k;
+                                r.gu_len = gu_len_k;
+                                r.dn_len = dn_len_k;
+                                r.gu_host = lk.gu_host_ptr as usize;
+                                r.dn_host = lk.dn_host_ptr as usize;
+                                for pi in 0..8 { r.pins[pi] = scratch.h_stream_pin[pi].host as usize; }
+                                r.flat.clear();
+                                r.woff.clear();
+                                r.woff.push(0);
+                                for w in &win_exps_k { r.flat.extend_from_slice(w); r.woff.push(r.flat.len()); }
+                                for b in r.bar.iter() { b.store(0, AtomicOrd::Release); }
+                            }
+                        }
+                        if n_windows_k > 0 && !scratch.pinned_pool.is_some() {
+                            // pin safety: the pins this batch writes were last read by the DMAs of the
+                            // previous ring lap (8 windows back) - wait their events before the pool overwrites.
+                            let t_fence = Instant::now();
+                            for k2 in 0..n_windows_k {
+                                let w = win_base_k + k2;
+                                if w >= 8 {
+                                    unsafe { let _e = (cu.api.cu_event_sync)(scratch.pf_ev_dma[w & 7] as *mut c_void); }
+                                }
+                            }
+                            STG_FENCE_NS.fetch_add(t_fence.elapsed().as_nanos() as u64, AtomicOrd::Relaxed);
+                            STAGER_REC_ADDR.store(&scratch.stager_rec[slot] as *const StagerRec as usize, AtomicOrd::Release);
+                            STAGER_FLAGS_ADDR.store(scratch.h_fill_flags.host as usize, AtomicOrd::Release);
+                            // all pool workers fill ONE window cooperatively (segments striped by tid), meet at a
+                            // two-counter barrier, and the last arriver raises that window's fill flag.
+                            let bg_fill = |tid: usize, nt: usize| {
+                                let r = unsafe { &*(STAGER_REC_ADDR.load(AtomicOrd::Acquire) as *const StagerRec) };
+                                let nt = nt.max(1);
+                                for wl in 0..r.n_windows {
+                                    let w = r.win_base + wl;
+                                    let st = r.woff[wl];
+                                    let en = r.woff[wl + 1];
+                                    let pin = r.pins[w & 7] as *mut u8;
+                                    let total_segs = (en - st) * 2;
+                                    let mut seg = tid;
+                                    while seg < total_segs {
+                                        let ei = seg >> 1;
+                                        let is_dn = (seg & 1) != 0;
+                                        let e = r.flat[st + ei] as usize;
+                                        unsafe {
+                                            let dst_base = pin.add(ei * r.exp_stride);
+                                            if !is_dn {
+                                                quant::fast_stream_copy((r.gu_host as *const u8).add(e * r.gu_len), dst_base, r.gu_len);
+                                            } else {
+                                                quant::fast_stream_copy((r.dn_host as *const u8).add(e * r.dn_len), dst_base.add(r.gu_len), r.dn_len);
+                                            }
+                                        }
+                                        seg += nt;
+                                    }
+                                    let bar = &r.bar[wl & 1];
+                                    let target = nt * ((wl >> 1) + 1);
+                                    let c = bar.fetch_add(1, AtomicOrd::AcqRel);
+                                    if c + 1 == target {
+                                        let fl = unsafe { &*(STAGER_FLAGS_ADDR.load(AtomicOrd::Acquire) as *const AtomicU64).add(w & 7) };
+                                        fl.store(w as u64, AtomicOrd::Release);
                                     } else {
-                                        quant::fast_stream_copy((dn_host_p as *const u8).add(e * dn_len_p), dst_base.add(gu_len_p), dn_len_p);
+                                        while bar.load(AtomicOrd::Acquire) < target {
+                                            std::hint::spin_loop();
+                                        }
                                     }
                                 }
-                                seg += nt;
-                            }
-                            // barrier for window wl: counter of parity wl&1 is reused every 2 windows,
-                            // so its target is nt * (number of times it has been used)
-                            let bar = &bg_bar[wl & 1];
-                            let target = nt * ((wl >> 1) + 1);
-                            let c = bar.fetch_add(1, AtomicOrd::AcqRel);
-                            if c + 1 == target {
-                                let fl = unsafe { &*(flags_host as *const AtomicU64).add(w & 7) };
-                                fl.store(w as u64, AtomicOrd::Release);
-                            } else {
-                                while bar.load(AtomicOrd::Acquire) < target {
-                                    std::hint::spin_loop();
+                            };
+                            let bg_seq = moe.pool.run_bg(&bg_fill);
+                            scratch.stager_last_seq = bg_seq;
+                        }
+                        scratch.pf_win_seq = win_base_k + n_windows_k;
+                        Ok(())
+                    };
+                    // DMA chain for a visit whose fills were kicked earlier. Called AFTER the previous visit's
+                    // compute is queued, so ev_cmp[slot] already names that compute and the copy stream cannot
+                    // overwrite a device slot the current visit still has to read.
+                    let stage_dma = |scratch: &mut EngineScratch, cu: &CuContextState, kernels: &CudaKernels, k: usize| -> Result<(), String> {
+                        let slot = k & 1;
+                        let (win_base_k, n_windows_k, exp_stride_k, woff_k, direct_k, pool_off_k, flat_k) = {
+                            let r = &scratch.stager_rec[slot];
+                            (r.win_base, r.n_windows, r.exp_stride, r.woff.clone(), r.direct, r.pool_off, r.flat.clone())
+                        };
+                        if direct_k {
+                            // pool mode: every expert is already in pinned RAM in ring-slot layout; one
+                            // DMA per expert straight into the slot (device-slot fence via ev_cmp as below)
+                            let pool_base = scratch.pinned_pool.as_ref().map(|p| p.host as usize).unwrap_or(0);
+                            for k2 in 0..n_windows_k {
+                                let w = win_base_k + k2;
+                                let dslot = w & 3;
+                                let pin_slot = w & 7;
+                                unsafe {
+                                    if w >= 4 { let _e = (cu.api.cu_stream_wait_event)(cu.st_swap, scratch.pf_ev_cmp[dslot] as *mut c_void, 0); }
+                                    let dst_base = scratch.d_stream_exp[dslot].ptr;
+                                    for (i, &e) in flat_k[woff_k[k2]..woff_k[k2 + 1]].iter().enumerate() {
+                                        let src = pool_base + pool_off_k + (e as usize) * exp_stride_k;
+                                        cu.htod_async(dst_base + (i * exp_stride_k) as u64, std::slice::from_raw_parts(src as *const u8, exp_stride_k), cu.st_swap)?;
+                                    }
+                                    cu.api.ck((cu.api.cu_event_record)(scratch.pf_ev_dma[pin_slot] as *mut c_void, cu.st_swap), "ev_pd_n")?;
+                                    let _ = (cu.api.cu_stream_query)(cu.st_swap);
                                 }
                             }
+                            { let t_d = Instant::now(); let _ = (cu.api.cu_stream_query)(cu.st_swap); STG_DDMA_NS.fetch_add(t_d.elapsed().as_nanos() as u64, AtomicOrd::Relaxed); }
+                            return Ok(());
                         }
-                    };
-                    let mut bg_seq = 0u64;
-                    if n_windows > 0 {
-                        // pin safety: the pins this batch writes were last read by the DMAs of the
-                        // previous ring lap - wait their events before the pool overwrites.
-                        for k in 0..n_windows.min(8) {
-                            let w = win_base + k;
-                            if w >= 8 {
-                                unsafe { let _e = (self.cu.api.cu_event_sync)(self.scratch.pf_ev_dma[(w - 8) & 3] as *mut c_void, ); }
-                            }
-                        }
-                        let tc0 = if pf_prof { Some(Instant::now()) } else { None };
-                        bg_seq = self.moe.pool.run_bg(&bg_fill);
-                        if let Some(t) = tc0 { self.prof.pf_miss_copy_ms += t.elapsed().as_secs_f64() * 1000.0; }
-                        // enqueue the whole layer's DMA chain on the copy stream: per window, chain
-                        // behind the previous compute of that device slot, then behind this window's
-                        // fill flag, then the transfer, then the event for the compute side.
-                        for k in 0..n_windows {
-                            let w = win_base + k;
-                            let slot = w & 3;
+                        // per window: chain behind the previous compute of that device slot, then behind this
+                        // window's fill flag, then the transfer, then the event (one per pin) for the compute side.
+                        for k2 in 0..n_windows_k {
+                            let w = win_base_k + k2;
+                            let dslot = w & 3;
                             let pin_slot = w & 7;
-                            let nb = (woff[k + 1] - woff[k]) * exp_stride_p;
+                            let nb = (woff_k[k2 + 1] - woff_k[k2]) * exp_stride_k;
                             unsafe {
-                                if w >= 4 { let _e = (self.cu.api.cu_stream_wait_event)(self.cu.st_swap, self.scratch.pf_ev_cmp[slot] as *mut c_void, 0); }
-                                let f_ptr = self.scratch.h_fill_flags.dev + ((pin_slot * 8) as u64);
+                                if w >= 4 { let _e = (cu.api.cu_stream_wait_event)(cu.st_swap, scratch.pf_ev_cmp[dslot] as *mut c_void, 0); }
+                                let f_ptr = scratch.h_fill_flags.dev + ((pin_slot * 8) as u64);
                                 let (mut p_f, mut until) = (f_ptr, w as u64);
-                                self.kernels.launch(&self.cu, self.kernels.stager_wait, (1, 1, 1), (32, 1, 1), 0, self.cu.st_swap, &mut [cptr(&mut p_f), cptr(&mut until)])?;
-                                self.cu.htod_async(self.scratch.d_stream_exp[slot].ptr, &self.scratch.h_stream_pin[pin_slot].as_slice()[..nb], self.cu.st_swap)?;
-                                self.cu.api.ck((self.cu.api.cu_event_record)(self.scratch.pf_ev_dma[slot] as *mut c_void, self.cu.st_swap), "ev_pd_n")?;
-                                let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
+                                kernels.launch(cu, kernels.stager_wait, (1, 1, 1), (32, 1, 1), 0, cu.st_swap, &mut [cptr(&mut p_f), cptr(&mut until)])?;
+                                cu.htod_async(scratch.d_stream_exp[dslot].ptr, &scratch.h_stream_pin[pin_slot].as_slice()[..nb], cu.st_swap)?;
+                                cu.api.ck((cu.api.cu_event_record)(scratch.pf_ev_dma[pin_slot] as *mut c_void, cu.st_swap), "ev_pd_n")?;
+                                let _ = (cu.api.cu_stream_query)(cu.st_swap);
                             }
                         }
-                        self.scratch.pf_win_seq = win_base + n_windows;
-                    }
+                        Ok(())
+                    };
 
-                    unsafe { self.cu.api.ck((self.cu.api.cu_event_sync)(self.cu.ev_swap), "ev_pk_s")?; }
+                    // kick order: visit 0 stages itself and visit 1; every later visit stages its successor
+                    let direct_all = self.scratch.pinned_pool.is_some();
+                    if direct_all {
+                        // pool mode: no fills to hide, so each visit stages itself (same structure as the
+                        // copy path before stream-ahead: DMA enqueue strictly after the previous compute)
+                        stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, v_idx)?;
+                        stage_dma(&mut self.scratch, &self.cu, &self.kernels, v_idx)?;
+                    } else if v_idx == 0 {
+                        stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 0)?;
+                        stage_dma(&mut self.scratch, &self.cu, &self.kernels, 0)?;
+                        if 1 < nv_visits { stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 1)?; }
+                    } else if v_idx + 1 < nv_visits {
+                        stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, v_idx + 1)?;
+                    }
+                    // this visit's own windows were staged one visit ago (or just now for visit 0)
+                    let (win_base, n_windows, win_exps): (usize, usize, Vec<Vec<i32>>) = {
+                        let r = &self.scratch.stager_rec[v_idx & 1];
+                        let mut we: Vec<Vec<i32>> = Vec::with_capacity(r.n_windows);
+                        for wl in 0..r.n_windows {
+                            we.push(r.flat[r.woff[wl]..r.woff[wl + 1]].to_vec());
+                        }
+                        (r.win_base, r.n_windows, we)
+                    };
+                    let (gu_len_p, dn_len_p, exp_stride_p) = (lw.gu_exp_bytes, lw.dn_exp_bytes, (lw.gu_exp_bytes + lw.dn_exp_bytes + 255) & !255);
+                    let (gu_ty_p, dn_ty_p) = (lw.gu_ty as i32, lw.dn_ty as i32);
+                    let (beta_sp, lb_sp) = (self.spec.situ_beta, self.spec.situ_lb);
+
+                    if self.opts.profile { if let Some(pe) = &self.prof_events { let ev = pe.evs[v_idx * 6 + 4]; self.cu.record_event(ev)?; } }
 
                     let cnts = unsafe { std::slice::from_raw_parts(self.scratch.h_pf_ids.host as *const i32, self.spec.n_expert) };
                     if let Some(t) = t_rp { self.prof.pf_route_pack_ms += t.elapsed().as_secs_f64() * 1000.0; }
@@ -14116,7 +14314,7 @@ mod engine {
                         let off0 = res_u + w_start;
                         let nb = win_exps[bi].len();
                         // This window's DMA is already queued on the copy stream; compute waits its event.
-                        unsafe { let _e = (self.cu.api.cu_stream_wait_event)(self.cu.st_main, self.scratch.pf_ev_dma[bank] as *mut c_void, 0); }
+                        unsafe { let _e = (self.cu.api.cu_stream_wait_event)(self.cu.st_main, self.scratch.pf_ev_dma[(win_base + bi) & 7] as *mut c_void, 0); }
                         let base_ptr = self.scratch.d_stream_exp[bank].ptr;
                         let mut hg: Vec<u64> = Vec::with_capacity(nb);
                         let mut hd: Vec<u64> = Vec::with_capacity(nb);
@@ -14188,18 +14386,14 @@ mod engine {
                             self.cu.kick();
                         }
                     }
-                    if n_windows > 0 {
-                        // The fill batch borrowed win_exps/flat/woff for its whole run: it must be
-                        // complete before this visit's locals drop. In steady state the pool finished
-                        // long before the pack barrier did.
-                        while !self.moe.pool.bg_done(bg_seq) {
-                            std::hint::spin_loop();
-                        }
+                    if v_idx + 1 < nv_visits && !direct_all {
+                        stage_dma(&mut self.scratch, &self.cu, &self.kernels, v_idx + 1)?;
                     }
                     if let Some(t) = t_miss {
                         self.prof.pf_miss_copy_ms += copy_ms_local;
                         self.prof.pf_miss_dma_cmp_ms += (t.elapsed().as_secs_f64() * 1000.0 - copy_ms_local).max(0.0);
                     }
+                    if self.opts.profile { if let Some(pe) = &self.prof_events { let ev = pe.evs[v_idx * 6 + 5]; self.cu.record_event(ev)?; } }
                 } else {
 
                     {
@@ -15057,6 +15251,32 @@ fn cptr<T>(v: &mut T) -> *mut c_void {
 fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result<(), String> {
     println!("=== strata8gb CUDA Self-Test (RTX 3070 Ti sm_86) ===");
     let cu = cu::CuContextState::new(0)?;
+    if std::env::var("STRATA8GB_DMA_BENCH").is_ok() {
+        let big = 256usize << 20;
+        let h = engine::PinnedAlloc::new(&cu, big)?;
+        let d = engine::GpuAlloc::zero(&cu, big)?;
+        cu.sync()?;
+        let t0 = Instant::now();
+        for _ in 0..8 { cu.htod_async(d.ptr, &h.as_slice()[..big], cu.st_main)?; }
+        cu.sync()?;
+        let s = t0.elapsed().as_secs_f64();
+        println!("DMA bench: 8 x 256 MiB H2D = {:.2} GB/s", (8.0 * big as f64 / (1u64 << 30) as f64) / s);
+        let chunk = 4usize << 20;
+        let n = 512usize;
+        let t0 = Instant::now();
+        for i in 0..n { let o = (i % 64) * chunk; cu.htod_async(d.ptr, &h.as_slice()[o..o + chunk], cu.st_main)?; }
+        cu.sync()?;
+        let s = t0.elapsed().as_secs_f64();
+        println!("DMA bench: {} x 4 MiB H2D = {:.2} GB/s", n, (n as f64 * chunk as f64 / (1u64 << 30) as f64) / s);
+        let chunk = 1usize << 20;
+        let n = 2048usize;
+        let t0 = Instant::now();
+        for i in 0..n { let o = (i % 256) * chunk; cu.htod_async(d.ptr, &h.as_slice()[o..o + chunk], cu.st_main)?; }
+        cu.sync()?;
+        let s = t0.elapsed().as_secs_f64();
+        println!("DMA bench: {} x 1 MiB H2D = {:.2} GB/s", n, (n as f64 * chunk as f64 / (1u64 << 30) as f64) / s);
+        return Ok(());
+    }
     let t_ptx = Instant::now();
     let k = cuda_src::CudaKernels::compile(&cu)?;
     println!("NVRTC compile/PTX load finished in {:.1} ms", t_ptx.elapsed().as_secs_f64() * 1000.0);
@@ -16652,6 +16872,7 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                 "--no-expert-swaps" | "--freeze-experts" => { cfg.run_opts.expert_swaps = false; cfg.run_opts.freeze_experts = true; }
                 "--tail-skip" => cfg.run_opts.tail_skip = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --tail-skip")?,
                 "--prefill-batch" => cfg.run_opts.prefill_batch = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --prefill-batch")?,
+                "--pinned-experts" => cfg.run_opts.pinned_experts_mib = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --pinned-experts")?,
                 "--threads" => cfg.run_opts.threads = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --threads")?,
                 "--session-reuse" => cfg.run_opts.session_reuse = true,
                 "--no-session-reuse" => cfg.run_opts.session_reuse = false,
