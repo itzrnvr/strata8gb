@@ -11874,6 +11874,9 @@ mod engine {
                 d_out: GpuAlloc::zero(cu, max_rows * k * 8)?,
                 h_out: PinnedAlloc::new(cu, max_rows * k * 8)?,
             })
+        }
+    }
+
     // Stream-ahead stager record: one per visit parity. Fills for visit k are kicked at visit k-1
     // (C++ STRATA_PREFILL_STREAM_AHEAD), so everything the fill closure reads must outlive that frame.
     pub struct StagerRec {
