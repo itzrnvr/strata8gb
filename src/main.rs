@@ -6866,6 +6866,138 @@ ink_flash_gqa3_kernel(const float* __restrict__ q, const float* __restrict__ r, 
     }
 }
 
+// Tiled prefill attention (issue #22), the port of the reference's tile: one block owns a tile of query rows AND
+// one key head, walks the ring in 32-key tiles, and dequantises each key once into shared memory
+// (poly/inkling2.cu:2213-2226 ink_flash_kernel does the same with 64 keys of __half and 64 rows).  What today's
+// ink_flash_gqa3_kernel does per (row, key head) - one block, whole key range from global - this block does for
+// 16 rows at once, so the ring is read once a tile instead of once a row.
+// The arithmetic is the SAME, not merely close: each row keeps four partial online-softmax states, partial P takes
+// the keys j = P, P+4, ... of that row's [lo_row, p_row] range in increasing j, and the four are merged with the
+// same correction factors - which is exactly the four warps of ink_flash_gqa3_kernel.  A 32-key tile only decides
+// WHICH j a partial visits next; every key of a row's range is still visited once, in the same order, and no key
+// outside the range is ever touched (no -inf padding is added to the sums).  So the output is bit-identical.
+// Grid: (row tiles, n_kv), 512 threads = 16 warps = 16 rows a block.
+#define INK_FLASH_TILE 32
+
+// One key step of one row for partial P (a literal, so every state stays a register): the body of ink_flash_gqa3_kernel.
+#define INK_GQA3T_KEYS(P) \
+    for (int jj = jlo + ((P + 4 - ph) & 3); jj < jhi; jj += 4) { \
+        const long long kp = lo_row + jj; \
+        const int s = (int)(kp - kts); \
+        const float4 kf = sK[s][lane]; \
+        const float4 vf = sV[s][lane]; \
+        const long long dist = p_row - kp; \
+        const float rb = (lane < n_rel && dist < extent) ? rel_bias[(size_t)dist * n_rel + lane] : 0.0f; \
+        _Pragma("unroll") \
+        for (int hp = 0; hp < 3; ++hp) { \
+            const float dot = ql[hp][0] * kf.x + ql[hp][1] * kf.y + ql[hp][2] * kf.z + ql[hp][3] * kf.w + rb * rl[hp]; \
+            const float sc = warp_sum(dot) - skv[hp]; \
+            const float mn = fmaxf(pm[P][hp], sc), corr = expf(pm[P][hp] - mn), pw = expf(sc - mn); \
+            pl[P][hp] = pl[P][hp] * corr + pw; \
+            po[P][hp][0] = po[P][hp][0] * corr + pw * vf.x; \
+            po[P][hp][1] = po[P][hp][1] * corr + pw * vf.y; \
+            po[P][hp][2] = po[P][hp][2] * corr + pw * vf.z; \
+            po[P][hp][3] = po[P][hp][3] * corr + pw * vf.w; \
+            pm[P][hp] = mn; \
+        } \
+    }
+
+extern "C" __global__ void __launch_bounds__(512, 1)
+ink_flash_gqa3_tile_kernel(const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+                           const float* __restrict__ rel_bias,
+                           const void* __restrict__ keys, const void* __restrict__ vals,
+                           float* __restrict__ out,
+                           int n_head, int n_kv, int dim, int n_rel, int extent, int window,
+                           int ring, int kv_fmt, float q_scale, long long pos0, int rows) {
+    __shared__ __align__(16) float4 sK[INK_FLASH_TILE][32];
+    __shared__ __align__(16) float4 sV[INK_FLASH_TILE][32];
+    const int g = (int)blockIdx.y;                            // key head: the block covers its 3 query heads
+    const int tile_i = (int)gridDim.x - 1 - (int)blockIdx.x;   // the tiles that read the most keys start first
+    const int nwarps = (int)(blockDim.x >> 5);
+    const int warp = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31);
+    const int t0 = tile_i * nwarps;
+    const int t = t0 + warp;
+    const long long hi = pos0 + (long long)((t0 + nwarps < rows) ? (t0 + nwarps) : rows);
+    const long long kend = pos0 + (long long)rows;            // the ring is written up to here, never past it
+    const long long lo_min = (window > 0) ? ((long long)pos0 + t0 - window + 1) : 0LL;
+    long long kts = (lo_min / INK_FLASH_TILE) * INK_FLASH_TILE;
+    if (kts < 0) kts = 0;
+
+    float ql[3][4], rl[3], skv[3];
+    float pm[4][3], pl[4][3], po[4][3][4];   // one softmax per (partial, head), as wm/wl/wo are per (warp, head)
+#pragma unroll
+    for (int pp = 0; pp < 4; ++pp) {
+#pragma unroll
+        for (int hh = 0; hh < 3; ++hh) {
+            pm[pp][hh] = 0.0f;
+            pl[pp][hh] = (pp == 0) ? 1.0f : 0.0f;   // partial 0 carries the virtual sink exp(0 - m) = 1, as warp 0 does today
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc) po[pp][hh][cc] = 0.0f;
+        }
+    }
+    if (t < rows) {
+#pragma unroll
+        for (int hp = 0; hp < 3; ++hp) {
+            const int h = g * 3 + hp;
+            const float* qp = q + ((size_t)t * n_head + h) * dim;
+            const float* rp = r + ((size_t)t * n_head + h) * n_rel;
+            skv[hp] = sink[(size_t)t * n_head + h];
+#pragma unroll
+            for (int cc = 0; cc < 4; ++cc) ql[hp][cc] = qp[lane * 4 + cc] * q_scale;
+            rl[hp] = (lane < n_rel) ? rp[lane] : 0.0f;
+        }
+    }
+    const long long p_row = pos0 + t;
+    const long long lo_row = (window > 0 && p_row - window + 1 > 0) ? (p_row - window + 1) : 0LL;
+    const int nk_row = (int)(p_row - lo_row + 1);
+
+    for (; kts < hi; kts += INK_FLASH_TILE) {
+        __syncthreads();   // every warp is done with the previous tile
+        for (int s = warp; s < INK_FLASH_TILE; s += nwarps) {
+            const long long kp = kts + s;
+            float kk[4], vv[4];
+            if (kp < kend) {
+                const long long cell = (ring > 0) ? (kp % ring) : kp;
+                load_kv_elem(keys, kv_fmt, cell, n_kv, dim, g, lane, 0, kk);
+                load_kv_elem(vals, kv_fmt, cell, n_kv, dim, g, lane, 1, vv);
+            } else {
+                kk[0] = kk[1] = kk[2] = kk[3] = 0.0f;
+                vv[0] = vv[1] = vv[2] = vv[3] = 0.0f;
+            }
+            sK[s][lane] = make_float4(kk[0], kk[1], kk[2], kk[3]);
+            sV[s][lane] = make_float4(vv[0], vv[1], vv[2], vv[3]);
+        }
+        __syncthreads();   // the tile is ready
+        if (t < rows) {
+            const int jlo = (kts > lo_row) ? (int)(kts - lo_row) : 0;
+            long long jhi_l = kts + INK_FLASH_TILE - lo_row;
+            if (jhi_l > (long long)nk_row) jhi_l = (long long)nk_row;
+            const int jhi = (jhi_l > 0) ? (int)jhi_l : 0;
+            if (jhi > jlo) {
+                const int ph = jlo & 3;
+                INK_GQA3T_KEYS(0)
+                INK_GQA3T_KEYS(1)
+                INK_GQA3T_KEYS(2)
+                INK_GQA3T_KEYS(3)
+            }
+        }
+    }
+    if (t < rows) {
+#pragma unroll
+        for (int hp = 0; hp < 3; ++hp) {
+            const float m_all = fmaxf(fmaxf(pm[0][hp], pm[1][hp]), fmaxf(pm[2][hp], pm[3][hp]));
+            const float c0 = expf(pm[0][hp] - m_all), c1 = expf(pm[1][hp] - m_all), c2 = expf(pm[2][hp] - m_all), c3 = expf(pm[3][hp] - m_all);
+            const float inv_l = 1.0f / (pl[0][hp] * c0 + pl[1][hp] * c1 + pl[2][hp] * c2 + pl[3][hp] * c3);
+            float* op = out + ((size_t)t * n_head + (g * 3 + hp)) * dim + lane * 4;
+            op[0] = (po[0][hp][0] * c0 + po[1][hp][0] * c1 + po[2][hp][0] * c2 + po[3][hp][0] * c3) * inv_l;
+            op[1] = (po[0][hp][1] * c0 + po[1][hp][1] * c1 + po[2][hp][1] * c2 + po[3][hp][1] * c3) * inv_l;
+            op[2] = (po[0][hp][2] * c0 + po[1][hp][2] * c1 + po[2][hp][2] * c2 + po[3][hp][2] * c3) * inv_l;
+            op[3] = (po[0][hp][3] * c0 + po[1][hp][3] * c1 + po[2][hp][3] * c2 + po[3][hp][3] * c3) * inv_l;
+        }
+    }
+}
+#undef INK_GQA3T_KEYS
+
 extern "C" __global__ void route_rows_ring_kernel(
     const float* __restrict__ logits, int n_expert, int n_used, int rows,
     const float* __restrict__ bias, float w_scale,
@@ -8867,6 +8999,7 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub ink_conv_update: CuFunction,
         pub ink_flash_exact: CuFunction,
         pub ink_flash_gqa3: CuFunction,
+        pub ink_flash_gqa3_tile: CuFunction,
         pub route_rows_ring: CuFunction,
         pub bell_sum_add: CuFunction,
         pub route_rows_only: CuFunction,
@@ -8982,6 +9115,7 @@ extern "C" __global__ void df2_select_q4_kernel(
                 ink_conv_update: get_fn("ink_conv_update_kernel")?,
                 ink_flash_exact: get_fn("ink_flash_exact_kernel")?,
                 ink_flash_gqa3: get_fn("ink_flash_gqa3_kernel")?,
+                ink_flash_gqa3_tile: get_fn("ink_flash_gqa3_tile_kernel")?,
                 route_rows_ring: get_fn("route_rows_ring_kernel")?,
                 bell_sum_add: get_fn("bell_sum_add_kernel")?,
                 route_rows_only: get_fn("route_rows_only_kernel")?,
@@ -13856,16 +13990,25 @@ mod engine {
                         (self.scratch.d_q.ptr, self.scratch.d_rel.ptr, self.scratch.d_sink.ptr, lw.attn_rel_bias.gpu.ptr, keys_cache, vals_cache, self.scratch.d_attn_o.ptr);
                     let (mut nh_i, mut nkv_i, mut dim_i, mut nr_i, mut ext_i, mut win_i, mut r_i, mut fmt_i, mut qs_f, mut p0_i, mut nrw_i) =
                         (n_head as i32, n_kv as i32, dim as i32, n_rel as i32, extent as i32, window_i, ring_i as i32, kv_fmt_i, qscale, pos0 as i64, rows as i32);
-                    let (attn_fn, attn_gx) = if rows > 8 && n_head == n_kv * 3 {
-                        (self.kernels.ink_flash_gqa3, n_kv as u32)
+                    // Prefill (rows > 8) with 24 heads on 8 key heads and head_dim 128 runs the tiled kernel: 16 rows
+                    // and one key head a block, the K/V of a 32-key tile staged in shared memory once for all 16 rows
+                    // (issue #22).  Everything else keeps the one-row-per-block kernels: same KV layouts, same
+                    // window/ring/rel-bias semantics, bit-identical attention output.  Grid is (row tiles, n_kv) so
+                    // the blocks resident together are neighbouring row tiles of ONE key head: their key ranges
+                    // overlap by window-16, which is what keeps the staged tiles in L2 instead of DRAM.
+                    let (attn_fn, attn_grid, attn_blk) = if rows > 8 && n_head == n_kv * 3 && dim == 128 {
+                        let wrows = 16u32;
+                        (self.kernels.ink_flash_gqa3_tile, ((rows as u32 + wrows - 1) / wrows, n_kv as u32, 1), (wrows * 32, 1, 1))
+                    } else if rows > 8 && n_head == n_kv * 3 {
+                        (self.kernels.ink_flash_gqa3, (n_kv as u32, rows as u32, 1), (128, 1, 1))
                     } else {
-                        (self.kernels.ink_flash_exact, n_head as u32)
+                        (self.kernels.ink_flash_exact, (n_head as u32, rows as u32, 1), (128, 1, 1))
                     };
                     self.kernels.launch(
                         &self.cu,
                         attn_fn,
-                        (attn_gx, rows as u32, 1),
-                        (128, 1, 1),
+                        attn_grid,
+                        attn_blk,
                         0,
                         self.cu.st_main,
                         &mut [
@@ -15769,6 +15912,39 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             println!("CUDA ink_flash_exact ({}): max_err={:.5}", fname, aerr);
             if aerr > tol {
                 return Err(format!("ink_flash_exact ({}) err {} > {}", fname, aerr, tol));
+            }
+
+            // Same vector, same tolerance, the tiled prefill kernel (issue #22): it keeps ink_flash_gqa3_kernel's
+            // four partial softmaxes per row, so its output must equal ink_flash_exact's bit for bit; the printed
+            // max|new-old| is the check that the tiling changed nothing but the memory traffic.
+            let dout_t = DevBuf::alloc(&cu, q_init.len() * 4)?;
+            let (mut p_qt, mut p_rt, mut p_skt, mut p_rbt, mut p_kct, mut p_vct, mut p_ot) =
+                (dq.ptr, dr.ptr, dsink.ptr, drb.ptr, dkc.ptr, dvc.ptr, dout_t.ptr);
+            let (mut nh_t, mut nkv_t, mut dim_t, mut nr_t, mut ext_t, mut win_t, mut r_t, mut fmt_t, mut qs_t, mut p0_t, mut rw_t) =
+                (n_head as i32, n_kv as i32, dim as i32, n_rel as i32, extent as i32, 1024i32, ring as i32, kv_fmt, qscale, 0i64, qrows as i32);
+            k.launch(
+                &cu,
+                k.ink_flash_gqa3_tile,
+                (((qrows + 15) / 16) as u32, n_kv as u32, 1),
+                (512, 1, 1),
+                0,
+                cu.st_main,
+                &mut [
+                    cptr(&mut p_qt), cptr(&mut p_rt), cptr(&mut p_skt), cptr(&mut p_rbt),
+                    cptr(&mut p_kct), cptr(&mut p_vct), cptr(&mut p_ot),
+                    cptr(&mut nh_t), cptr(&mut nkv_t), cptr(&mut dim_t), cptr(&mut nr_t), cptr(&mut ext_t),
+                    cptr(&mut win_t), cptr(&mut r_t), cptr(&mut fmt_t), cptr(&mut qs_t), cptr(&mut p0_t), cptr(&mut rw_t),
+                ],
+            )?;
+            cu.sync()?;
+            let o_t = dout_t.download_f32(q_init.len())?;
+            let mut tdiff = 0.0f32;
+            for i in 0..o_g.len() {
+                tdiff = tdiff.max((o_g[i] - o_t[i]).abs());
+            }
+            println!("CUDA ink_flash_gqa3_tile ({}): max|tiled-one-row|={:.7}", fname, tdiff);
+            if tdiff > tol {
+                return Err(format!("ink_flash_gqa3_tile ({}) differs from ink_flash_exact by {} > {}", fname, tdiff, tol));
             }
         }
     }
