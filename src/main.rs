@@ -14417,7 +14417,15 @@ mod engine {
                             if c.is_empty() {
                                 break;
                             }
-                            let q = make_sampler_dist(c, temp, top_k, top_p);
+                            // A/B (handoff next step): the target's p is soft-capped (cap 30) while the
+                            // drafter's raw logits are not, so q is sharper than p at the same temperature.
+                            let q = if std::env::var("STRATA8GB_DCAP").is_ok() {
+                                let cap = self.spec.softcap;
+                                let cc: Vec<(f32, i32)> = c.iter().map(|&(l, id)| (cap * (l / cap).tanh(), id)).collect();
+                                make_sampler_dist(&cc, temp, top_k, top_p)
+                            } else {
+                                make_sampler_dist(c, temp, top_k, top_p)
+                            };
                             let u = next_spec_u01(&mut rng);
                             let d = q.draw(u);
                             draft_toks[i] = d;
