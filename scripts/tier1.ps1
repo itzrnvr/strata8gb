@@ -18,7 +18,7 @@ Write-Output '--- 2K prefill profile ---'
 Write-Output '--- prose text gate (greedy, 48 tokens) ---'
 $p = [System.IO.File]::ReadAllText($Prose)
 $raw = (& $Exe @common --max-new 48 --temp 0 --prompt $p 2>&1) -join "`n"
-$gen = ($raw -split "`n" | Where-Object { $_ -notmatch '^\[strata8gb\]|WARNING|store now|openssh|^\s*$' }) -join ' '
+$gen = ($raw -split "`n" | Where-Object { $_ -notmatch '^\[strata8gb\]|WARNING|store now|openssh|System.Management.Automation|^\s*$' }) -join ' '
 $alpha = ([regex]::Matches($gen, '[A-Za-z]')).Count / [Math]::Max(1, $gen.Length)
 $run = ([regex]::Match($gen, '(.)\1{5,}')).Success
 $words = ($gen -split '\s+' | Where-Object { $_.Length -gt 2 } | Sort-Object -Unique).Count
