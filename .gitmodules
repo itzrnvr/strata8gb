@@ -1,3 +1,7 @@
 [submodule "reference/polystrata"]
 	path = reference/polystrata
 	url = https://github.com/simplexai-labs/PolyStrata
+[submodule "reference/polystrata-v3speed"]
+	path = reference/polystrata-v3speed
+	url = https://github.com/itzrnvr/PolyStrata
+	branch = perf/v3-speed
