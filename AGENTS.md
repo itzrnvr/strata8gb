@@ -1,0 +1,46 @@
+# Agent Operating Contract (this repo)
+
+Manager = the orchestrating agent (owns merges, hardware, PRs). Worker = any agent
+(subagent or external) assigned an issue.
+
+## Roles
+- **Manager**: writes issues with explicit Allowed Regions, assigns one worker + one worktree per issue,
+  opens PRs, runs ALL builds and benchmarks on the target hardware (one round per merge wave),
+  merges or bounces, cleans up.
+- **Worker**: owns its issue's Allowed Regions inside its own worktree/branch. Never builds the engine
+  (no hardware), never runs benchmarks, never touches master or other branches.
+
+## Worktree lifecycle
+```
+git fetch origin
+git worktree add ../<name> -b wt/issue<N>-<slug> origin/<base>
+cd ../<name> && sh scripts/init-worktree.sh      # guardrail 1: bootstrap
+# ... edit inside Allowed Regions ...
+git add -A && git commit -m "<one line> (issue #N)"
+git push origin wt/issue<N>-<slug>
+```
+
+## The four guardrails
+1. **Bootstrap**: run `sh scripts/init-worktree.sh` after `git worktree add` — it restores ignored
+   files (.env etc.) and installs deps. Do not debug missing-dependency errors by hand.
+2. **Rebase before PR** (any worker opening a PR via `gh pr create`):
+   `git fetch origin && git rebase origin/<base>`; re-run the test suite that your worktree can run
+   (UI: `npm run build` + tests; engine: annotate "not re-run after rebase" — hardware tests run on the
+   PC). If the rebase hits a non-trivial conflict, post a comment on your issue naming the conflicting
+   region and exit — do not guess the resolution.
+3. **Cleanup on merge** (manager step, every PR):
+   `gh pr merge <N> --squash --delete-branch`
+   `git worktree remove ../<name> && git worktree prune` (Mac clone)
+   `git worktree prune && git remote prune origin` (PC build checkout)
+4. **Mutually exclusive issue scopes**: the manager groups issues by module boundary and lists exact
+   **Allowed Regions** in each issue body. In this single-file engine the boundary is source regions
+   (named functions/kernels/blocks), not files. Two open issues never list the same region. If a task
+   needs two regions, it becomes two issues or one issue with one worker.
+
+## Standing worker rules
+- One issue = one worktree = one branch = one PR. Branch naming: `wt/issue<N>-<slug>`.
+- Commit message ends with `(issue #N)`. All anchors/claims must be verified against the actual tree
+  (python `count()==1` for any patch you apply).
+- Hardware (engine binary execution, benchmarks, GPU lock) is manager-only, on the PC, via SSH.
+- Never edit: `master`, `.github/`, other workers' branches, or regions outside your Allowed Regions.
+- Report back: commit hash, what changed, risks for the manager's test round.
