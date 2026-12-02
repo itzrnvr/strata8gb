@@ -5061,6 +5061,12 @@ extern "C" __global__ void moe_gather_f16_kernel(
     out_f16[idx] = f32_to_f16(x[(size_t)ridx[r] * n_in + c]);
 }
 
+extern "C" __global__ void stager_wait_kernel(volatile const unsigned long long* flag, unsigned long long until) {
+    if (threadIdx.x == 0) {
+        while (*flag < until) { __nanosleep(256); }
+    }
+}
+
 extern "C" __global__ void moe_gather_q8_kernel(
     const uint8_t* __restrict__ x, const int32_t* __restrict__ ridx,
     uint8_t* __restrict__ out, int rb, int k_rows) {
@@ -6678,33 +6684,54 @@ extern "C" __global__ void route_rows_only_kernel(
     }
 }
 
+// Issue #10: route+pack in three launches, all on st_main, replacing one 256-thread block that did the
+// count, the 128-expert prefix and the emit over every pick, and ended with __threadfence_system()
+// after storing the counts and the header straight into host-mapped pinned memory.  The C++ reference
+// never fences the routing path to the host: no __threadfence_system appears in any file of
+// reference/polystrata-v3speed/engine/src/poly/prefill/ (perf/v3-speed, read here as the local
+// snapshot perf500k/engine-src/prefill/) - the routing tables are built once, kernels write them
+// where they are, and the host copy is read after a single stream sync (prefill.cpp:1647-1653,
+// 5867-5871).  Same here: the counters and the header stay in device memory, the stream orders the
+// pack behind the router, and two small cuMemcpyDtoHAsync calls fill the pinned host copies before the
+// event the caller already syncs on.
+// Each expert is owned by exactly one warp (grid: ceil(n_expert / 8) blocks of 256), so a pick's slot
+// is a plain running count in ascending pick order - the same `slot[i] = fill[e]++` the reference
+// builds serially (prefill.cpp:6121-6127), and therefore the same array, run to run.  Nothing here is
+// an atomic and nothing is order-dependent on block scheduling.
+// Layout is unchanged: resident picks (gu_slots[e] != 0) ascending from 0, then miss picks ascending
+// from res_total; each expert's picks contiguous; pf_rows/pf_wts/pf_eid in the same positions.
+// 1) count: one warp per expert ballots its picks, lane 0 stores the total
 extern "C" __global__ void __launch_bounds__(256)
-moe_pack_prefill_kernel(
-    const int32_t* __restrict__ ids, const float* __restrict__ wts,
-    int rows, int n_used, int n_expert,
-    int32_t* __restrict__ pf_rows, float* __restrict__ pf_wts,
-    int32_t* __restrict__ h_cnt_out,
-    const uint64_t* __restrict__ gu_slots, int32_t* __restrict__ pf_eid,
-    int32_t* __restrict__ h_hdr_out) {
-    __shared__ int32_t s_cnt[256];
+moe_pack_count_kernel(
+    const int32_t* __restrict__ ids, int total, int n_expert, int32_t* __restrict__ d_cnt) {
+    int warp = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31);
+    int e = (int)blockIdx.x * (int)(blockDim.x >> 5) + warp;
+    if (e >= n_expert) return;
+    int c = 0;
+    // Converged loop: lanes that fall past `total` vote with -1, so every ballot sees all 32 lanes.
+    for (int i0 = 0; i0 < total; i0 += 32) {
+        int i = i0 + lane;
+        int ie = (i < total) ? ids[i] : -1;
+        c += __popc(__ballot_sync(0xffffffffu, ie == e));
+    }
+    if (lane == 0) d_cnt[e] = c;
+}
+
+// 2) one block: the 128-expert two-segment exclusive scan.  Warp-wide inclusive scan of resident and
+// miss counts separately, warp totals combined by one short pass in thread 0 (PR #8's shape, now
+// reading the device counters instead of a shared histogram).  d_off[e] is expert e's first slot and
+// d_hdr holds the two totals; the counts stay in d_cnt for the host copy.
+extern "C" __global__ void __launch_bounds__(256)
+moe_pack_prefix_kernel(
+    const int32_t* __restrict__ d_cnt, int n_expert,
+    const uint64_t* __restrict__ gu_slots,
+    int32_t* __restrict__ d_off, int32_t* __restrict__ d_hdr) {
     __shared__ int32_t s_scan[64];
     __shared__ int32_t s_rt;
     int tid = (int)threadIdx.x;
     int warp = tid >> 5, lane = tid & 31;
     int nwarp = (int)(blockDim.x >> 5);
-    int total = rows * n_used;
-    if (tid < 256) s_cnt[tid] = 0;
-    __syncthreads();
-    for (int idx = tid; idx < total; idx += (int)blockDim.x) {
-        int e = ids[idx];
-        if (e >= 0 && e < n_expert) atomicAdd(&s_cnt[e], 1);
-    }
-    __syncthreads();
-    // Offsets, parallel: one thread per expert instead of one serial 128-expert pass in thread 0.
-    // Warp-wide inclusive scan of the per-expert counts, warp totals combined by one short pass in
-    // thread 0. Same two-start layout as the serial version: resident experts (gu_slots[e] != 0)
-    // ascending from 0, then miss experts ascending from res_total.
-    int ec = (tid < 256) ? s_cnt[tid] : 0;
+    int ec = (tid < n_expert) ? d_cnt[tid] : 0;
     int res = (ec > 0 && tid < n_expert && gu_slots[tid] != 0ull) ? ec : 0;
     int mis = (ec > 0 && res == 0) ? ec : 0;
     int rs = res, ms = mis;
@@ -6726,28 +6753,43 @@ moe_pack_prefill_kernel(
             am += t1;
         }
         s_rt = ar;
-        h_hdr_out[0] = ar;
-        h_hdr_out[1] = am;
+        d_hdr[0] = ar;
+        d_hdr[1] = am;
     }
     __syncthreads();
-    // s_cnt[e] becomes the write cursor of expert e (-1 when this visit has no pick of e).
-    if (tid < 256) {
-        s_cnt[tid] = (res > 0) ? (s_scan[warp * 2] + rs - res)
+    // -1 for an expert this visit has no pick of: the emit never writes it (its ballot is empty).
+    if (tid < n_expert) {
+        d_off[tid] = (res > 0) ? (s_scan[warp * 2] + rs - res)
                    : (mis > 0) ? (s_rt + s_scan[warp * 2 + 1] + ms - mis) : -1;
-        if (tid < n_expert) h_cnt_out[tid] = ec;
     }
-    __syncthreads();
-    for (int idx = tid; idx < total; idx += (int)blockDim.x) {
-        int e = ids[idx];
-        if (e >= 0 && e < n_expert) {
-            int pos = atomicAdd(&s_cnt[e], 1);
-            pf_rows[pos] = idx / n_used;
-            pf_wts[pos] = wts[idx];
-            pf_eid[pos] = e;
+}
+
+// 3) emit: the same per-expert ballot, each matching pick writing at d_off[e] + its rank among that
+// expert's earlier picks, so within an expert the picks stay in ascending pick order.
+extern "C" __global__ void __launch_bounds__(256)
+moe_pack_emit_kernel(
+    const int32_t* __restrict__ ids, const float* __restrict__ wts,
+    int total, int n_used, int n_expert,
+    int32_t* __restrict__ pf_rows, float* __restrict__ pf_wts, int32_t* __restrict__ pf_eid,
+    const int32_t* __restrict__ d_off) {
+    int warp = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31);
+    int e = (int)blockIdx.x * (int)(blockDim.x >> 5) + warp;
+    if (e >= n_expert) return;
+    int pos = d_off[e];
+    // Converged loop: lanes past `total` vote with -1 and write nothing, so the ballot always has all 32
+    // lanes and `pos` stays the warp's uniform running count.
+    for (int i0 = 0; i0 < total; i0 += 32) {
+        int i = i0 + lane;
+        int ie = (i < total) ? ids[i] : -1;
+        unsigned m = __ballot_sync(0xffffffffu, ie == e);
+        if (i < total && ((m >> lane) & 1u)) {
+            int p = pos + __popc(m & ((1u << lane) - 1u));
+            pf_rows[p] = i / n_used;
+            pf_wts[p] = wts[i];
+            pf_eid[p] = e;
         }
+        pos += __popc(m);
     }
-    __syncthreads();
-    __threadfence_system();
 }
 
 extern "C" __global__ void moe_sum_add_prefill_kernel(
@@ -8466,6 +8508,7 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub mmvq_mixed: CuFunction,
         pub mmvq_mixed_c1: CuFunction,
         pub moe_ids_mmvq: CuFunction,
+        pub stager_wait: CuFunction,
         pub moe_gather_q8: CuFunction,
         pub moe_group_gpu: CuFunction,
         pub moe_grouped_mmvq: CuFunction,
@@ -8483,7 +8526,9 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub route_rows_ring: CuFunction,
         pub bell_sum_add: CuFunction,
         pub route_rows_only: CuFunction,
-        pub moe_pack_prefill: CuFunction,
+        pub moe_pack_count: CuFunction,
+        pub moe_pack_prefix: CuFunction,
+        pub moe_pack_emit: CuFunction,
         pub moe_sum_add_prefill: CuFunction,
         pub decay_uses: CuFunction,
         pub ink_softcap: CuFunction,
@@ -8576,6 +8621,7 @@ extern "C" __global__ void df2_select_q4_kernel(
                 mmvq_mixed: get_fn("mmvq_mixed_kernel")?,
                 mmvq_mixed_c1: get_fn("mmvq_mixed_c1_kernel")?,
                 moe_ids_mmvq: get_fn("moe_ids_mmvq_kernel")?,
+                stager_wait: get_fn("stager_wait_kernel")?,
                 moe_gather_q8: get_fn("moe_gather_q8_kernel")?,
                 moe_group_gpu: get_fn("moe_group_gpu_kernel")?,
                 moe_grouped_mmvq: get_fn("moe_grouped_mmvq_kernel")?,
@@ -8593,7 +8639,9 @@ extern "C" __global__ void df2_select_q4_kernel(
                 route_rows_ring: get_fn("route_rows_ring_kernel")?,
                 bell_sum_add: get_fn("bell_sum_add_kernel")?,
                 route_rows_only: get_fn("route_rows_only_kernel")?,
-                moe_pack_prefill: get_fn("moe_pack_prefill_kernel")?,
+                moe_pack_count: get_fn("moe_pack_count_kernel")?,
+                moe_pack_prefix: get_fn("moe_pack_prefix_kernel")?,
+                moe_pack_emit: get_fn("moe_pack_emit_kernel")?,
                 moe_sum_add_prefill: get_fn("moe_sum_add_prefill_kernel")?,
                 decay_uses: get_fn("decay_uses_kernel")?,
                 ink_softcap: get_fn("ink_softcap_kernel")?,
@@ -11395,13 +11443,18 @@ mod engine {
         pub d_w_f16: GpuAlloc,
         pub d_x_f16: GpuAlloc,
         pub d_hy_prefill: GpuAlloc,
-        pub d_stream_exp: [GpuAlloc; 2],
-        pub h_stream_pin: [PinnedAlloc; 2],
+        pub d_stream_exp: [GpuAlloc; 4],
+        pub h_stream_pin: [PinnedAlloc; 8],
+        pub h_fill_flags: PinnedAlloc,
+        pub pf_ev_dma: [usize; 4],
+        pub pf_ev_cmp: [usize; 4],
+        pub pf_win_seq: usize,
         pub stream_bank_exps: usize,
         pub d_bank_slots: GpuAlloc,
         pub d_eid_ids: GpuAlloc,
         pub d_pf_x_q8: GpuAlloc,
         pub d_pf_eid: GpuAlloc,
+        pub d_pf_sort: GpuAlloc,
         pub h_pf_hdr: PinnedAlloc,
         pub d_bank_gu: GpuAlloc,
         pub d_bank_dn: GpuAlloc,
@@ -11687,8 +11740,14 @@ mod engine {
             }
 
             // Allocate runtime scratch BEFORE expert cache so cu.free_vram() reflects exact budget for experts
-            let max_rows = opts.prefill_batch.clamp(8, 512);
-            let stream_bank_exps = 8usize;
+            let max_rows = opts.prefill_batch.clamp(8, 2048);
+            let stream_bank_exps = 32usize;
+            let mut _pf_ev_dma: [*mut c_void; 4] = [ptr::null_mut(); 4];
+            let mut _pf_ev_cmp: [*mut c_void; 4] = [ptr::null_mut(); 4];
+            unsafe {
+                for eev in _pf_ev_dma.iter_mut() { cu.api.ck((cu.api.cu_event_create)(eev, crate::cu::CU_EVENT_DISABLE_TIMING), "pf_pd")?; }
+                for eev in _pf_ev_cmp.iter_mut() { cu.api.ck((cu.api.cu_event_create)(eev, crate::cu::CU_EVENT_DISABLE_TIMING), "pf_pc")?; }
+            }
             let max_exp_bytes = layers
                 .iter()
                 .map(|l| (l.gu_exp_bytes + l.dn_exp_bytes + 255) & !255)
@@ -11818,16 +11877,30 @@ mod engine {
                 d_stream_exp: [
                     GpuAlloc::zero(&cu, stream_bank_exps * max_exp_bytes)?,
                     GpuAlloc::zero(&cu, stream_bank_exps * max_exp_bytes)?,
+                    GpuAlloc::zero(&cu, stream_bank_exps * max_exp_bytes)?,
+                    GpuAlloc::zero(&cu, stream_bank_exps * max_exp_bytes)?,
                 ],
                 h_stream_pin: [
                     PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,
                     PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,
+                    PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,
+                    PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,
+                    PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,
+                    PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,
+                    PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,
+                    PinnedAlloc::new(&cu, stream_bank_exps * max_exp_bytes)?,
                 ],
+                h_fill_flags: PinnedAlloc::new(&cu, 64)?,
+                pf_ev_dma: [_pf_ev_dma[0] as usize, _pf_ev_dma[1] as usize, _pf_ev_dma[2] as usize, _pf_ev_dma[3] as usize],
+                pf_ev_cmp: [_pf_ev_cmp[0] as usize, _pf_ev_cmp[1] as usize, _pf_ev_cmp[2] as usize, _pf_ev_cmp[3] as usize],
+                pf_win_seq: 0,
                 stream_bank_exps,
                 d_bank_slots: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
                 d_eid_ids: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_pf_x_q8: GpuAlloc::zero(&cu, max_rows * spec.n_used * ((n_embd / 32) * 36))?,
                 d_pf_eid: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
+                // issue #10 pack scratch: [cnt[n_expert] | off[n_expert] | hdr(2) | pad(2)] int32s
+                d_pf_sort: GpuAlloc::zero(&cu, (2 * spec.n_expert + 4) * 4)?,
                 h_pf_hdr: PinnedAlloc::new(&cu, 8)?,
                 d_bank_gu: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
                 d_bank_dn: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
@@ -13229,16 +13302,46 @@ mod engine {
                         &self.cu, self.kernels.route_rows_only, (rows as u32, 1, 1), (32, 1, 1), 0, self.cu.st_main,
                         &mut [cptr(&mut p_rl), cptr(&mut ne_e), cptr(&mut nu_e), cptr(&mut nr_e), cptr(&mut p_bi), cptr(&mut ws_e), cptr(&mut p_ids), cptr(&mut p_rw), cptr(&mut p_us)],
                     )?;
-                    // Fused GPU bucketing into d_pf_rows/d_pf_wts + 512B mapped-host counts (zero 16KB DtoH/HtoD, zero Vec allocs)
-                    let (mut p_ids2, mut p_rw2, mut nr2, mut nu2, mut ne2, mut p_pfr, mut p_pfw, mut p_hcnt) = (
-                        self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, rows as i32, n_used as i32,
-                        self.spec.n_expert as i32, self.scratch.d_pf_rows.ptr, self.scratch.d_pf_wts.ptr, self.scratch.h_pf_ids.dev,
-                    );
-                    let (mut p_gus, mut p_peid, mut p_hhdr) =
-                        (self.moe.d_gu_slots[il].ptr, self.scratch.d_pf_eid.ptr, self.scratch.h_pf_hdr.dev);
+                    // Route+pack (issue #10): one warp per expert counts its picks, one small block scans the 128
+                    // counts into the two segments, then one warp per expert emits its picks in ascending pick
+                    // order - three launches on st_main, no atomics, no memset, and no kernel store to host
+                    // memory (so no __threadfence_system). One DtoH of the counters and one of the header fill the
+                    // existing pinned host buffers; the event below orders them for the single host sync that
+                    // follows. Layout and host reads are unchanged.
+                    let sort_cnt = self.scratch.d_pf_sort.ptr;
+                    let sort_off = sort_cnt + (self.spec.n_expert * 4) as u64;
+                    let sort_hdr = sort_cnt + (2 * self.spec.n_expert * 4) as u64;
+                    let total_picks = count_u as i32;
+                    let pack_blocks = (((self.spec.n_expert + 7) / 8).max(1)) as u32;
+                    let (mut p_cids, mut p_ctot, mut p_cne, mut p_ccnt) =
+                        (self.scratch.d_moe_ids.ptr, total_picks, self.spec.n_expert as i32, sort_cnt);
                     self.kernels.launch(
-                        &self.cu, self.kernels.moe_pack_prefill, (1, 1, 1), (256, 1, 1), 0, self.cu.st_main,
-                        &mut [cptr(&mut p_ids2), cptr(&mut p_rw2), cptr(&mut nr2), cptr(&mut nu2), cptr(&mut ne2), cptr(&mut p_pfr), cptr(&mut p_pfw), cptr(&mut p_hcnt), cptr(&mut p_gus), cptr(&mut p_peid), cptr(&mut p_hhdr)],
+                        &self.cu, self.kernels.moe_pack_count, (pack_blocks, 1, 1), (256, 1, 1), 0, self.cu.st_main,
+                        &mut [cptr(&mut p_cids), cptr(&mut p_ctot), cptr(&mut p_cne), cptr(&mut p_ccnt)],
+                    )?;
+                    let (mut p_pcnt, mut p_pne, mut p_pgus, mut p_poff, mut p_phdr) =
+                        (sort_cnt, self.spec.n_expert as i32, self.moe.d_gu_slots[il].ptr, sort_off, sort_hdr);
+                    self.kernels.launch(
+                        &self.cu, self.kernels.moe_pack_prefix, (1, 1, 1), (256, 1, 1), 0, self.cu.st_main,
+                        &mut [cptr(&mut p_pcnt), cptr(&mut p_pne), cptr(&mut p_pgus), cptr(&mut p_poff), cptr(&mut p_phdr)],
+                    )?;
+                    let (mut p_eids, mut p_ewts, mut p_etot, mut p_enu, mut p_ene, mut p_er, mut p_ew, mut p_ee, mut p_eoff) = (
+                        self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, total_picks, n_used as i32,
+                        self.spec.n_expert as i32, self.scratch.d_pf_rows.ptr, self.scratch.d_pf_wts.ptr,
+                        self.scratch.d_pf_eid.ptr, sort_off,
+                    );
+                    self.kernels.launch(
+                        &self.cu, self.kernels.moe_pack_emit, (pack_blocks, 1, 1), (256, 1, 1), 0, self.cu.st_main,
+                        &mut [cptr(&mut p_eids), cptr(&mut p_ewts), cptr(&mut p_etot), cptr(&mut p_enu), cptr(&mut p_ene), cptr(&mut p_er), cptr(&mut p_ew), cptr(&mut p_ee), cptr(&mut p_eoff)],
+                    )?;
+                    // d_cnt and d_hdr are untouched by the emit, so the copies carry exactly the prefix's numbers.
+                    self.cu.dtoh_async(
+                        unsafe { std::slice::from_raw_parts_mut(self.scratch.h_pf_ids.host as *mut u8, self.spec.n_expert * 4) },
+                        sort_cnt, self.cu.st_main,
+                    )?;
+                    self.cu.dtoh_async(
+                        unsafe { std::slice::from_raw_parts_mut(self.scratch.h_pf_hdr.host as *mut u8, 8) },
+                        sort_hdr, self.cu.st_main,
                     )?;
                     unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(self.cu.ev_swap, self.cu.st_main), "ev_pk")?; }
                     // Queue delta zero + single layer-wide FP16 gather BEFORE syncing ev_swap!
@@ -13251,17 +13354,122 @@ mod engine {
                         (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pr), cptr(&mut po), cptr(&mut rb_g), cptr(&mut kr_g)],
                     )?;
                     self.cu.kick();
+
+                    // ---- STAGER (port of C++ stream-ahead): this layer's streaming windows come from the
+                    // resident mask alone - NO pack dependency. The pool fills the whole layer's windows in
+                    // one background batch; each window's DMA chains behind its own fill flag through a GPU
+                    // wait kernel, so the copy engine never idles at the pack barrier and the host never
+                    // blocks on a fill or a DMA inside the loop.
+                    let (gu_len_p, dn_len_p) = (lw.gu_exp_bytes, lw.dn_exp_bytes);
+                    let exp_stride_p = (gu_len_p + dn_len_p + 255) & !255;
+                    let bank_exps_p = self.scratch.stream_bank_exps;
+                    let (gu_ty_p, dn_ty_p) = (lw.gu_ty as i32, lw.dn_ty as i32);
+                    let (beta_sp, lb_sp) = (self.spec.situ_beta, self.spec.situ_lb);
+                    let mut win_exps: Vec<Vec<i32>> = Vec::new();
+                    {
+                        let mut cur: Vec<i32> = Vec::new();
+                        for e in 0..self.spec.n_expert {
+                            if self.moe.resident[il][e] >= 0 { continue; }
+                            cur.push(e as i32);
+                            if cur.len() == bank_exps_p { win_exps.push(std::mem::take(&mut cur)); }
+                        }
+                        if !cur.is_empty() { win_exps.push(cur); }
+                    }
+                    let n_windows = win_exps.len();
+                    let win_base = self.scratch.pf_win_seq;
+                    let mut flat: Vec<i32> = Vec::new();
+                    let mut woff: Vec<usize> = Vec::with_capacity(n_windows + 1);
+                    woff.push(0);
+                    for w in &win_exps { flat.extend_from_slice(w); woff.push(flat.len()); }
+                    let mut bg_pins: Vec<usize> = Vec::with_capacity(8);
+                    for pi in 0..8 { bg_pins.push(self.scratch.h_stream_pin[pi].host as usize); }
+                    let flags_host = self.scratch.h_fill_flags.host as usize;
+                    let gu_host_p = lw.gu_host_ptr;
+                    let dn_host_p = lw.dn_host_ptr;
+                    // All pool workers fill ONE window cooperatively (segments striped by tid), meet at a
+                    // two-counter barrier, and the last arriver raises that window's fill flag. A worker
+                    // must never claim a window alone: it would copy only its 1/nt stripe of segments.
+                    let bg_bar = [AtomicUsize::new(0), AtomicUsize::new(0)];
+                    let bg_fill = |tid: usize, nt: usize| {
+                        let nt = nt.max(1);
+                        for wl in 0..n_windows {
+                            let w = win_base + wl;
+                            let st = woff[wl];
+                            let en = woff[wl + 1];
+                            let pin = bg_pins[w & 7] as *mut u8;
+                            let total_segs = (en - st) * 2;
+                            let mut seg = tid;
+                            while seg < total_segs {
+                                let ei = seg >> 1;
+                                let is_dn = (seg & 1) != 0;
+                                let e = flat[st + ei] as usize;
+                                unsafe {
+                                    let dst_base = pin.add(ei * exp_stride_p);
+                                    if !is_dn {
+                                        quant::fast_stream_copy((gu_host_p as *const u8).add(e * gu_len_p), dst_base, gu_len_p);
+                                    } else {
+                                        quant::fast_stream_copy((dn_host_p as *const u8).add(e * dn_len_p), dst_base.add(gu_len_p), dn_len_p);
+                                    }
+                                }
+                                seg += nt;
+                            }
+                            // barrier for window wl: counter of parity wl&1 is reused every 2 windows,
+                            // so its target is nt * (number of times it has been used)
+                            let bar = &bg_bar[wl & 1];
+                            let target = nt * ((wl >> 1) + 1);
+                            let c = bar.fetch_add(1, AtomicOrd::AcqRel);
+                            if c + 1 == target {
+                                let fl = unsafe { &*(flags_host as *const AtomicU64).add(w & 7) };
+                                fl.store(w as u64, AtomicOrd::Release);
+                            } else {
+                                while bar.load(AtomicOrd::Acquire) < target {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                        }
+                    };
+                    let mut bg_seq = 0u64;
+                    if n_windows > 0 {
+                        // pin safety: the pins this batch writes were last read by the DMAs of the
+                        // previous ring lap - wait their events before the pool overwrites.
+                        for k in 0..n_windows.min(8) {
+                            let w = win_base + k;
+                            if w >= 8 {
+                                unsafe { let _e = (self.cu.api.cu_event_sync)(self.scratch.pf_ev_dma[(w - 8) & 3] as *mut c_void, ); }
+                            }
+                        }
+                        let tc0 = if pf_prof { Some(Instant::now()) } else { None };
+                        bg_seq = self.moe.pool.run_bg(&bg_fill);
+                        if let Some(t) = tc0 { self.prof.pf_miss_copy_ms += t.elapsed().as_secs_f64() * 1000.0; }
+                        // enqueue the whole layer's DMA chain on the copy stream: per window, chain
+                        // behind the previous compute of that device slot, then behind this window's
+                        // fill flag, then the transfer, then the event for the compute side.
+                        for k in 0..n_windows {
+                            let w = win_base + k;
+                            let slot = w & 3;
+                            let pin_slot = w & 7;
+                            let nb = (woff[k + 1] - woff[k]) * exp_stride_p;
+                            unsafe {
+                                if w >= 4 { let _e = (self.cu.api.cu_stream_wait_event)(self.cu.st_swap, self.scratch.pf_ev_cmp[slot] as *mut c_void, 0); }
+                                let f_ptr = self.scratch.h_fill_flags.dev + ((pin_slot * 8) as u64);
+                                let (mut p_f, mut until) = (f_ptr, w as u64);
+                                self.kernels.launch(&self.cu, self.kernels.stager_wait, (1, 1, 1), (32, 1, 1), 0, self.cu.st_swap, &mut [cptr(&mut p_f), cptr(&mut until)])?;
+                                self.cu.htod_async(self.scratch.d_stream_exp[slot].ptr, &self.scratch.h_stream_pin[pin_slot].as_slice()[..nb], self.cu.st_swap)?;
+                                self.cu.api.ck((self.cu.api.cu_event_record)(self.scratch.pf_ev_dma[slot] as *mut c_void, self.cu.st_swap), "ev_pd_n")?;
+                                let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
+                            }
+                        }
+                        self.scratch.pf_win_seq = win_base + n_windows;
+                    }
+
                     unsafe { self.cu.api.ck((self.cu.api.cu_event_sync)(self.cu.ev_swap), "ev_pk_s")?; }
 
                     let cnts = unsafe { std::slice::from_raw_parts(self.scratch.h_pf_ids.host as *const i32, self.spec.n_expert) };
                     if let Some(t) = t_rp { self.prof.pf_route_pack_ms += t.elapsed().as_secs_f64() * 1000.0; }
 
-                    let (gu_len, dn_len) = (lw.gu_exp_bytes, lw.dn_exp_bytes);
-                    let exp_stride = (gu_len + dn_len + 255) & !255;
-                    let (gu_ty_i, dn_ty_i) = (lw.gu_ty as i32, lw.dn_ty as i32);
-                    let (gu_host, dn_host) = (lw.gu_host_ptr, lw.dn_host_ptr);
-                    let (beta_s, lb_s) = (self.spec.situ_beta, self.spec.situ_lb);
-                    let bank_exps = self.scratch.stream_bank_exps;
+                    let (gu_len, dn_len, exp_stride) = (gu_len_p, dn_len_p, exp_stride_p);
+                    let (gu_ty_i, dn_ty_i) = (gu_ty_p, dn_ty_p);
+                    let (beta_s, lb_s) = (beta_sp, lb_sp);
                     let rb_s = (n_ff / 32) * 36;
                     // Grouped-quantized prefill: the pack kernel lays the picks out as [all resident picks | all miss
                     // picks], so every pass below reads one contiguous range of d_pf_rows / d_pf_wts / d_pf_x_q8.
@@ -13272,98 +13480,62 @@ mod engine {
                         let hdr = unsafe { std::slice::from_raw_parts(self.scratch.h_pf_hdr.host as *const i32, 2) };
                         (hdr[0].max(0) as usize, hdr[1].max(0) as usize)
                     };
+                    // Issue #10: the two header words are the prefix's own totals, so this holds by construction;
+                    // a mismatch means the DtoH copy or the counter scratch was misordered (the pack's one contract).
+                    if res_u + miss_u != count_u {
+                        eprintln!(
+                            "[strata8gb] pack invariant broken at layer {}: res={} miss={} picks={}",
+                            il, res_u, miss_u, count_u
+                        );
+                    }
+                    // Test hook (issue #10): STRATA8GB_PACK_DUMP=<base> writes this layer-chunk's packing arrays
+                    // {picks, res, miss, n_expert, pf_rows, pf_wts, pf_eid} to <base>.L<layer>.p<pos>.pack, so two
+                    // binaries can be diffed on the same prompt. One env lookup per layer-chunk, nothing else unless set.
+                    if let Some(dump) = std::env::var_os("STRATA8GB_PACK_DUMP") {
+                        let mut rows_b = vec![0u8; count_u * 4];
+                        let mut wts_b = vec![0u8; count_u * 4];
+                        let mut eid_b = vec![0u8; count_u * 4];
+                        self.cu.dtoh(&mut rows_b, self.scratch.d_pf_rows.ptr)?;
+                        self.cu.dtoh(&mut wts_b, self.scratch.d_pf_wts.ptr)?;
+                        self.cu.dtoh(&mut eid_b, self.scratch.d_pf_eid.ptr)?;
+                        let mut all = Vec::with_capacity(16 + rows_b.len() + wts_b.len() + eid_b.len());
+                        all.extend_from_slice(&(count_u as u32).to_le_bytes());
+                        all.extend_from_slice(&(res_u as u32).to_le_bytes());
+                        all.extend_from_slice(&(miss_u as u32).to_le_bytes());
+                        all.extend_from_slice(&(self.spec.n_expert as u32).to_le_bytes());
+                        all.extend_from_slice(&rows_b);
+                        all.extend_from_slice(&wts_b);
+                        all.extend_from_slice(&eid_b);
+                        let path = format!("{}.L{}.p{}.pack", std::path::Path::new(&dump).display(), il, pos0);
+                        fs::write(&path, &all).map_err(|e| format!("pack dump {}: {}", path, e))?;
+                    }
 
-                    // Miss picks split into contiguous banks of <= bank_exps experts and <= pf_grp_chunk picks.
-                    let mut miss_segs: Vec<(i32, usize, usize)> = Vec::new(); // (expert, start_in_miss_block, picks)
+                    // Pick lists per STAGED window (the windows themselves were built pre-sync from
+                    // the resident mask; here we only map this layer's picks onto them).
+                    let mut win_picks: Vec<(usize, usize, Vec<i32>)> = Vec::with_capacity(n_windows); // (start_in_miss, np, ids_local)
                     {
+                        let mut e_off = vec![0usize; self.spec.n_expert];
                         let mut acc = 0usize;
                         for e in 0..self.spec.n_expert {
-                            let k = cnts[e] as usize;
-                            if k == 0 || self.moe.resident[il][e] >= 0 { continue; }
-                            let mut done = 0usize;
-                            while done < k {
-                                let take = pf_grp_chunk.min(k - done);
-                                miss_segs.push((e as i32, acc, take));
-                                acc += take;
-                                done += take;
-                            }
+                            if self.moe.resident[il][e] < 0 { e_off[e] = acc; acc += cnts[e] as usize; }
                         }
-                    }
-                    let mut banks: Vec<(usize, usize, Vec<i32>, Vec<i32>)> = Vec::new(); // (start_in_miss, np, ids_local, experts)
-                    {
-                        let mut si = 0usize;
-                        while si < miss_segs.len() {
-                            let mut sj = si;
+                        for w in 0..n_windows {
+                            let mut ids_local: Vec<i32> = Vec::new();
+                            let mut first = usize::MAX;
                             let mut np = 0usize;
-                            while sj < miss_segs.len() && (sj - si) < bank_exps && (sj == si || np + miss_segs[sj].2 <= pf_grp_chunk) {
-                                np += miss_segs[sj].2;
-                                sj += 1;
-                            }
-                            let start = miss_segs[si].1;
-                            let mut ids_local: Vec<i32> = Vec::with_capacity(np);
-                            let mut experts: Vec<i32> = Vec::with_capacity(sj - si);
-                            for (lei, &(e, _, k)) in miss_segs[si..sj].iter().enumerate() {
-                                experts.push(e);
-                                for _ in 0..k { ids_local.push(lei as i32); }
-                            }
-                            banks.push((start, np, ids_local, experts));
-                            si = sj;
-                        }
-                    }
-                    let n_batches = banks.len();
-                    debug_assert_eq!(banks.iter().map(|b| b.1).sum::<usize>(), miss_u);
-
-                    let mut ev_dma = [ptr::null_mut(); 2];
-                    let mut ev_cmp = [ptr::null_mut(); 2];
-                    // Miss banks: the copy runs on the workers only. ONE long-lived job record and ONE
-                    // long-lived closure: run_bg keeps a raw pointer to `bg_fill` for the whole block, so
-                    // nothing may be rebuilt per bank (a per-bank closure would dangle once run_bg returns).
-                    // Per-bank parameters travel through bg_job = (pin_addr, bank_index, np); the expert ids
-                    // are read from banks[bank].3 at call time, never from a captured slice.
-                    let bg_job = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
-                    // Contiguous non-temporal AVX2 streaming copy: 1 shard per whole gu/dn segment (eliminates RFO!)
-                    let fill_exps = |pin_addr: usize, exps: &[i32], tid: usize, nt: usize| {
-                        let total_segs = exps.len() * 2;
-                        let mut seg = tid;
-                        while seg < total_segs {
-                            let ei = seg >> 1;
-                            let is_dn = (seg & 1) != 0;
-                            let e = exps[ei] as usize;
-                            unsafe {
-                                let dst_base = (pin_addr as *mut u8).add(ei * exp_stride);
-                                if !is_dn {
-                                    quant::fast_stream_copy((gu_host as *const u8).add(e * gu_len), dst_base, gu_len);
-                                } else {
-                                    quant::fast_stream_copy((dn_host as *const u8).add(e * dn_len), dst_base.add(gu_len), dn_len);
+                            for (ei, &e) in win_exps[w].iter().enumerate() {
+                                let k = cnts[e as usize] as usize;
+                                if k > 0 {
+                                    if first == usize::MAX { first = e_off[e as usize]; }
+                                    for _ in 0..k { ids_local.push(ei as i32); }
+                                    np += k;
                                 }
                             }
-                            seg += nt;
+                            let start = if first == usize::MAX { e_off[win_exps[w][0] as usize] } else { first };
+                            win_picks.push((start, np, ids_local));
                         }
-                    };
-                    let bg_fill = |tid: usize, nt: usize| {
-                        let pin_a = bg_job[0].load(AtomicOrd::Acquire);
-                        let bi_bg = bg_job[1].load(AtomicOrd::Acquire);
-                        debug_assert_eq!(bg_job[2].load(AtomicOrd::Acquire), banks[bi_bg].1);
-                        fill_exps(pin_a, &banks[bi_bg].3, tid, nt);
-                    };
-                    let mut bg_seq = 0u64;
-
-                    // Miss banks: create the two ping-pong event pairs, then hand bank 0's pinned copy to
-                    // the workers BEFORE the resident pass is queued, so both fill the same window.
-                    if n_batches > 0 {
-                        unsafe {
-                            for b in 0..2 {
-                                self.cu.api.ck((self.cu.api.cu_event_create)(&mut ev_dma[b], crate::cu::CU_EVENT_DISABLE_TIMING), "ev_pd")?;
-                                self.cu.api.ck((self.cu.api.cu_event_create)(&mut ev_cmp[b], crate::cu::CU_EVENT_DISABLE_TIMING), "ev_pc")?;
-                            }
-                        }
-                        bg_job[0].store(self.scratch.h_stream_pin[0].host as usize, AtomicOrd::Release);
-                        bg_job[1].store(0, AtomicOrd::Release);
-                        bg_job[2].store(banks[0].1, AtomicOrd::Release);
-                        let tc0 = if pf_prof { Some(Instant::now()) } else { None };
-                        bg_seq = self.moe.pool.run_bg(&bg_fill);
-                        if let Some(t) = tc0 { self.prof.pf_miss_copy_ms += t.elapsed().as_secs_f64() * 1000.0; }
                     }
+                    debug_assert_eq!(win_picks.iter().map(|p| p.1).sum::<usize>(), miss_u);
 
                     // ---- Resident experts: grouped-quantized passes straight off d_gu_slots (no f16 dequant, no gemm) ----
                     let t_res = if pf_prof { Some(Instant::now()) } else { None };
@@ -13395,82 +13567,63 @@ mod engine {
                     if res_u > 0 { self.cu.kick(); }
                     if let Some(t) = t_res { self.prof.pf_res_moe_ms += t.elapsed().as_secs_f64() * 1000.0; }
 
-                    // ---- Miss experts: the same grouped path over DMA'd host experts, 2-bank ping-pong pipeline ----
+                    // ---- Miss experts: compute only. Staging was queued pre-sync behind GPU-gated
+                    // fill flags, so this loop enqueues work and never touches a host wait.
                     let t_miss = if pf_prof { Some(Instant::now()) } else { None };
                     let mut copy_ms_local = 0.0f64;
-                    for bi in 0..n_batches {
-                        let bank = bi & 1;
-                        let nbank = bank ^ 1;
-                        let off0 = res_u + banks[bi].0;
-                        let np = banks[bi].1;
-                        let nb = banks[bi].3.len();
-                        // 1) Wait for THIS bank's copy on the workers, never on the main thread, then DMA it
-                        //    into its device bank, fenced against the compute that last read that same bank.
-                        let tw = if pf_prof { Some(Instant::now()) } else { None };
-                        while !self.moe.pool.bg_done(bg_seq) {
-                            std::hint::spin_loop();
-                        }
-                        if let Some(t) = tw { copy_ms_local += t.elapsed().as_secs_f64() * 1000.0; }
-                        if bi >= 2 {
-                            unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_swap, ev_cmp[bank], 0), "wait_pc")?; }
-                        }
-                        self.cu.htod_async(self.scratch.d_stream_exp[bank].ptr, &self.scratch.h_stream_pin[bank].as_slice()[..nb * exp_stride], self.cu.st_swap)?;
-                        unsafe {
-                            self.cu.api.ck((self.cu.api.cu_event_record)(ev_dma[bank], self.cu.st_swap), "ev_pd_n")?;
-                            let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
-                        }
-                        // Queue the grouped passes behind this bank's own DMA, then kick so WDDM starts now.
-                        unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_main, ev_dma[bank], 0), "wait_pd")?; }
+                    for bi in 0..n_windows {
+                        let bank = (win_base + bi) & 3;
+                        let (w_start, np, ids_all) = win_picks[bi].clone();
+                        if np == 0 { continue; }
+                        let off0 = res_u + w_start;
+                        let nb = win_exps[bi].len();
+                        // This window's DMA is already queued on the copy stream; compute waits its event.
+                        unsafe { let _e = (self.cu.api.cu_stream_wait_event)(self.cu.st_main, self.scratch.pf_ev_dma[bank] as *mut c_void, 0); }
                         let base_ptr = self.scratch.d_stream_exp[bank].ptr;
-                        self.cu.htod_async(self.scratch.d_eid_ids.ptr, unsafe { std::slice::from_raw_parts(banks[bi].2.as_ptr() as *const u8, np * 4) }, self.cu.st_main)?;
                         let mut hg: Vec<u64> = Vec::with_capacity(nb);
                         let mut hd: Vec<u64> = Vec::with_capacity(nb);
                         for ei in 0..nb { let p = base_ptr + (ei * exp_stride) as u64; hg.push(p); hd.push(p + gu_len as u64); }
                         self.cu.htod_async(self.scratch.d_bank_gu.ptr, unsafe { std::slice::from_raw_parts(hg.as_ptr() as *const u8, nb * 8) }, self.cu.st_main)?;
                         self.cu.htod_async(self.scratch.d_bank_dn.ptr, unsafe { std::slice::from_raw_parts(hd.as_ptr() as *const u8, nb * 8) }, self.cu.st_main)?;
-                        let (mut p_gs0, mut p_id0, mut xe0, mut cnt0, mut nex0, mut p_grp) =
-                            (self.scratch.d_bank_gu.ptr, self.scratch.d_eid_ids.ptr, 1i32, np as i32, nb as i32, self.scratch.d_moe_groups.ptr);
-                        self.kernels.launch(&self.cu, self.kernels.moe_group_gpu, (1, 1, 1), (32, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gs0), cptr(&mut p_id0), cptr(&mut xe0), cptr(&mut cnt0), cptr(&mut nex0), cptr(&mut p_grp)])?;
-                        let xq = self.scratch.d_pf_x_q8.ptr + (off0 * rb_x) as u64;
-                        let gy = self.scratch.d_moe_gu_y.ptr + (off0 * (2 * n_ff) * 4) as u64;
-                        let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nin_gu, mut nout_gu, mut is_dn0) =
-                            (gu_ty_i, self.scratch.d_bank_gu.ptr, self.scratch.d_moe_groups.ptr, xq, gy, n_embd as i32, (2 * n_ff) as i32, 0i32);
-                        self.kernels.launch(&self.cu, self.kernels.moe_grouped_mmvq, (((2 * n_ff + 3) / 4) as u32, np as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nin_gu), cptr(&mut nout_gu), cptr(&mut is_dn0)])?;
-                        let sq = self.scratch.d_moe_situ_q8.ptr + (off0 * rb_s) as u64;
-                        let (mut p_gy2, mut p_no2, mut p_sq8, mut nff_i, mut cnt2, mut b_s2, mut lb_s2) =
-                            (gy, 0u64, sq, n_ff as i32, np as i32, beta_s, lb_s);
-                        self.kernels.launch(&self.cu, self.kernels.situ_rows, (1, np as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gy2), cptr(&mut p_no2), cptr(&mut p_sq8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s2), cptr(&mut lb_s2)])?;
-                        let dy = self.scratch.d_moe_dn_y.ptr + (off0 * n_embd * 4) as u64;
-                        let (mut t_dn, mut p_ds, mut p_g2, mut p_sq2, mut p_dy, mut nin_dn, mut nout_dn, mut is_dn1) =
-                            (dn_ty_i, self.scratch.d_bank_dn.ptr, self.scratch.d_moe_groups.ptr, sq, dy, n_ff as i32, n_embd as i32, 1i32);
-                        self.kernels.launch(&self.cu, self.kernels.moe_grouped_mmvq, (((n_embd + 3) / 4) as u32, np as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq2), cptr(&mut p_dy), cptr(&mut nin_dn), cptr(&mut nout_dn), cptr(&mut is_dn1)])?;
-                        let (mut pdn, mut pr2, mut pw2, mut pdel, mut ne_s, mut kr_d) =
-                            (dy, self.scratch.d_pf_rows.ptr + (off0 * 4) as u64, self.scratch.d_pf_wts.ptr + (off0 * 4) as u64, self.scratch.d_delta.ptr, n_embd as i32, np as i32);
-                        self.kernels.launch(&self.cu, self.kernels.moe_scatter_add, ((((np * n_embd) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pdn), cptr(&mut pr2), cptr(&mut pw2), cptr(&mut pdel), cptr(&mut ne_s), cptr(&mut kr_d)])?;
+                        // Compute in <= pf_grp_chunk pick slices: a window carries whole experts'
+                        // picks (up to rows*n_used), but a grouped launch fits the 256-group table.
+                        let mut p0 = 0usize;
+                        while p0 < np {
+                            let cc = pf_grp_chunk.min(np - p0);
+                            let off = off0 + p0;
+                            self.cu.htod_async(self.scratch.d_eid_ids.ptr, unsafe { std::slice::from_raw_parts(ids_all.as_ptr().add(p0) as *const u8, cc * 4) }, self.cu.st_main)?;
+                            let (mut p_gs0, mut p_id0, mut xe0, mut cnt0, mut nex0, mut p_grp) =
+                                (self.scratch.d_bank_gu.ptr, self.scratch.d_eid_ids.ptr, 1i32, cc as i32, nb as i32, self.scratch.d_moe_groups.ptr);
+                            self.kernels.launch(&self.cu, self.kernels.moe_group_gpu, (1, 1, 1), (32, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gs0), cptr(&mut p_id0), cptr(&mut xe0), cptr(&mut cnt0), cptr(&mut nex0), cptr(&mut p_grp)])?;
+                            let xq = self.scratch.d_pf_x_q8.ptr + (off * rb_x) as u64;
+                            let gy = self.scratch.d_moe_gu_y.ptr + (off * (2 * n_ff) * 4) as u64;
+                            let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nin_gu, mut nout_gu, mut is_dn0) =
+                                (gu_ty_i, self.scratch.d_bank_gu.ptr, self.scratch.d_moe_groups.ptr, xq, gy, n_embd as i32, (2 * n_ff) as i32, 0i32);
+                            self.kernels.launch(&self.cu, self.kernels.moe_grouped_mmvq, (((2 * n_ff + 3) / 4) as u32, cc as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nin_gu), cptr(&mut nout_gu), cptr(&mut is_dn0)])?;
+                            let sq = self.scratch.d_moe_situ_q8.ptr + (off * rb_s) as u64;
+                            let (mut p_gy2, mut p_no2, mut p_sq8, mut nff_i, mut cnt2, mut b_s2, mut lb_s2) =
+                                (gy, 0u64, sq, n_ff as i32, cc as i32, beta_s, lb_s);
+                            self.kernels.launch(&self.cu, self.kernels.situ_rows, (1, cc as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gy2), cptr(&mut p_no2), cptr(&mut p_sq8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s2), cptr(&mut lb_s2)])?;
+                            let dy = self.scratch.d_moe_dn_y.ptr + (off * n_embd * 4) as u64;
+                            let (mut t_dn, mut p_ds, mut p_g2, mut p_sq2, mut p_dy, mut nin_dn, mut nout_dn, mut is_dn1) =
+                                (dn_ty_i, self.scratch.d_bank_dn.ptr, self.scratch.d_moe_groups.ptr, sq, dy, n_ff as i32, n_embd as i32, 1i32);
+                            self.kernels.launch(&self.cu, self.kernels.moe_grouped_mmvq, (((n_embd + 3) / 4) as u32, cc as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq2), cptr(&mut p_dy), cptr(&mut nin_dn), cptr(&mut nout_dn), cptr(&mut is_dn1)])?;
+                            let (mut pdn, mut pr2, mut pw2, mut pdel, mut ne_s, mut kr_d) =
+                                (dy, self.scratch.d_pf_rows.ptr + (off * 4) as u64, self.scratch.d_pf_wts.ptr + (off * 4) as u64, self.scratch.d_delta.ptr, n_embd as i32, cc as i32);
+                            self.kernels.launch(&self.cu, self.kernels.moe_scatter_add, ((((cc * n_embd) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pdn), cptr(&mut pr2), cptr(&mut pw2), cptr(&mut pdel), cptr(&mut ne_s), cptr(&mut kr_d)])?;
+                            p0 += cc;
+                        }
                         unsafe {
-                            self.cu.api.ck((self.cu.api.cu_event_record)(ev_cmp[bank], self.cu.st_main), "ev_pc_r")?;
+                            self.cu.api.ck((self.cu.api.cu_event_record)(self.scratch.pf_ev_cmp[bank] as *mut c_void, self.cu.st_main), "ev_pc_r")?;
                             self.cu.kick();
                         }
-                        // 3) Start the NEXT bank's copy on the workers while this bank computes: the pinned
-                        //    buffer's previous reader (its own DMA, two banks back) must have finished first.
-                        if bi + 1 < n_batches {
-                            if bi >= 1 {
-                                unsafe { self.cu.api.ck((self.cu.api.cu_event_sync)(ev_dma[nbank]), "ev_pd_s")?; }
-                            }
-                            bg_job[0].store(self.scratch.h_stream_pin[nbank].host as usize, AtomicOrd::Release);
-                            bg_job[1].store(bi + 1, AtomicOrd::Release);
-                            bg_job[2].store(banks[bi + 1].1, AtomicOrd::Release);
-                            bg_seq = self.moe.pool.run_bg(&bg_fill);
-                        }
                     }
-                    if n_batches > 0 {
-                        let last_b = (n_batches - 1) & 1;
-                        unsafe {
-                            let _ = (self.cu.api.cu_event_sync)(ev_cmp[last_b]);
-                            for b in 0..2 {
-                                let _ = (self.cu.api.cu_event_destroy)(ev_dma[b]);
-                                let _ = (self.cu.api.cu_event_destroy)(ev_cmp[b]);
-                            }
+                    if n_windows > 0 {
+                        // The fill batch borrowed win_exps/flat/woff for its whole run: it must be
+                        // complete before this visit's locals drop. In steady state the pool finished
+                        // long before the pack barrier did.
+                        while !self.moe.pool.bg_done(bg_seq) {
+                            std::hint::spin_loop();
                         }
                     }
                     if let Some(t) = t_miss {
