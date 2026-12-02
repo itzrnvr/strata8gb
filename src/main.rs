@@ -11164,7 +11164,8 @@ mod engine {
             d_logits_shared: CuDevPtr,
             anchor_pos: usize,
             anchor_tok: i32,
-        ) -> Result<(Vec<i32>, Vec<f32>), String> {
+            want_cands: bool,
+        ) -> Result<(Vec<i32>, Vec<f32>, Vec<Vec<(f32, i32)>>), String> {
             let t0 = Instant::now();
             let lo_ctx = self.ensure_ring_window(cu, kernels, anchor_pos)?;
             let b = self.block;
@@ -11334,14 +11335,113 @@ mod engine {
 
             let mut out_tok = vec![0i32; ndraft];
             let mut out_prob = vec![0.0f32; ndraft];
+            // the head's per-position candidates (d_topv/d_toptok: logit descending, token ascending on ties) for the
+            // caller to draw the draft from at temp > 0 - 7 x 16 values, on the copy the selector's outputs already
+            // take, so no extra sync. Greedy asks for none of it and copies nothing extra.
+            let mut out_cv = vec![0.0f32; if want_cands { ndraft * self.top_k } else { 0 }];
+            let mut out_ci = vec![0i32; out_cv.len()];
+            if want_cands {
+                cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(out_cv.as_mut_ptr() as *mut u8, out_cv.len() * 4) }, self.d_topv.ptr, cu.st_main)?;
+                cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(out_ci.as_mut_ptr() as *mut u8, out_ci.len() * 4) }, self.d_toptok.ptr, cu.st_main)?;
+            }
             cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(out_tok.as_mut_ptr() as *mut u8, ndraft * 4) }, self.d_out_tok.ptr, cu.st_main)?;
             cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(out_prob.as_mut_ptr() as *mut u8, ndraft * 4) }, self.d_out_prob.ptr, cu.st_main)?;
             cu.sync()?;
 
+            let mut out_cands: Vec<Vec<(f32, i32)>> = Vec::with_capacity(ndraft);
+            for r in 0..ndraft {
+                let mut row: Vec<(f32, i32)> = Vec::with_capacity(if want_cands { self.top_k } else { 0 });
+                if want_cands {
+                    for j in 0..self.top_k {
+                        let v = out_cv[r * self.top_k + j];
+                        let id = out_ci[r * self.top_k + j];
+                        if id >= 0 && v.is_finite() {
+                            row.push((v, id));
+                        }
+                    }
+                }
+                out_cands.push(row);
+            }
+
             self.total_rounds += 1;
             self.total_draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
-            Ok((out_tok, out_prob))
+            Ok((out_tok, out_prob, out_cands))
         }
+    }
+
+    // A row's sampling distribution, as our sampler builds it (this is make_dist from the C++ reference,
+    // split/src/session.cpp:40-74, restricted to what we carry): candidates ordered logit descending / token
+    // ascending, cut to top_k when top_k > 0, temperature's softmax, then top_p over those probabilities, then
+    // renormalized. `ids` and `p` are parallel; a token outside `ids` has probability 0 (Dist::prob, session.cpp:33-38).
+    // Speculative sampling needs p (the target row) and q (the drafter row) built by the SAME rule, so both come
+    // through here and min(1, p(dr)/q(dr)) is a ratio of like quantities.
+    #[derive(Clone, Default)]
+    pub struct SamplerDist {
+        pub ids: Vec<i32>,
+        pub p: Vec<f64>,
+    }
+
+    impl SamplerDist {
+        pub fn prob(&self, id: i32) -> f64 {
+            for i in 0..self.ids.len() {
+                if self.ids[i] == id {
+                    return self.p[i];
+                }
+            }
+            0.0
+        }
+        // the token at u in [0, 1), cumulative in candidate order (draw, session.cpp:76-83)
+        pub fn draw(&self, u: f64) -> i32 {
+            let mut cum = 0.0f64;
+            for i in 0..self.p.len() {
+                cum += self.p[i];
+                if u <= cum {
+                    return self.ids[i];
+                }
+            }
+            self.ids.last().copied().unwrap_or(0)
+        }
+    }
+
+    pub fn make_sampler_dist(cand: &[(f32, i32)], temp: f32, top_k: usize, top_p: f32) -> SamplerDist {
+        let k = if top_k > 0 && top_k < cand.len() { top_k } else { cand.len() };
+        let t = if temp > 0.0 { temp } else { 1.0 };
+        let mx = cand[0].0 / t;
+        let mut ids: Vec<i32> = Vec::with_capacity(k);
+        let mut exps: Vec<f32> = Vec::with_capacity(k);
+        let mut sum = 0.0f32;
+        for i in 0..k {
+            let e = (cand[i].0 / t - mx).exp();
+            ids.push(cand[i].1);
+            exps.push(e);
+            sum += e;
+        }
+        if top_p > 0.0 && top_p < 1.0 {
+            let mut cum = 0.0f32;
+            let mut keep = 0usize;
+            for &e in exps.iter() {
+                cum += e / sum;
+                keep += 1;
+                if cum >= top_p {
+                    break;
+                }
+            }
+            ids.truncate(keep);
+            exps.truncate(keep);
+        }
+        let tot: f32 = exps.iter().sum();
+        let mut out = SamplerDist { ids, p: Vec::with_capacity(exps.len()) };
+        for &e in exps.iter() {
+            out.p.push((e / tot) as f64);
+        }
+        out
+    }
+
+    // the LCG verify_sample_row already uses, so the greedy path (which draws nothing) and every other rng consumer
+    // keep the stream they had
+    fn next_spec_u01(rng: &mut u64) -> f64 {
+        *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*rng >> 11) as f64) / ((1u64 << 53) as f64)
     }
 
     pub struct SpecController {
@@ -11390,6 +11490,45 @@ mod engine {
         }
     }
 
+    // The verify rows' target top-k (this issue): one df2_topk_part block per 2048-wide chunk of a row, df2_topk_merge
+    // reducing them to k candidates, then the whole batch leaving the GPU in ONE copy. It replaces the per-position
+    // download of a full 200058-wide row (~800 KB) plus a 200k-element sort on the host, per verify row.
+    // `k` = 32: the reference's own target candidates are its TOPK_N (split/src/kernels.hpp:405 = 64) reduced by its
+    // sampler; 32 is the width the brief asks for and the merge kernel's 4096 shared entries bound it
+    // (n_blocks * k <= 4096, 98 * 32 = 3136 here).
+    pub struct TargetTopK {
+        pub k: usize,
+        pub n_blocks: usize,
+        pub max_rows: usize,
+        pub d_part: GpuAlloc,   // [per-block candidates | their ids], max_rows * n_blocks * k each
+        pub d_out: GpuAlloc,    // [values | ids], max_rows * k each
+        pub h_out: PinnedAlloc, // the same layout, host side
+    }
+
+    impl TargetTopK {
+        pub fn new(cu: &CuContextState, max_rows: usize, n_unpadded: usize, k: usize) -> Result<Self, String> {
+            let n_blocks = (n_unpadded + 2047) / 2048;
+            if n_blocks * k > 4096 {
+                return Err(format!("target top-k: {} blocks x {} exceeds the merge kernel's 4096 entries", n_blocks, k));
+            }
+            if (n_unpadded + n_blocks - 1) / n_blocks > 2048 {
+                return Err(format!("target top-k: chunk wider than the part kernel's 2048 ({})", n_unpadded));
+            }
+            // a verify window is 1 + max_draft rows <= 8, and eval_rows writes logits for every row only up to 8: hold
+            // exactly those, not the prefill batch's 512 (which would be 12.8 MB of scratch for 200 KB of use)
+            let max_rows = max_rows.min(8);
+            let part = max_rows * n_blocks * k * 4;
+            Ok(Self {
+                k,
+                n_blocks,
+                max_rows,
+                d_part: GpuAlloc::zero(cu, 2 * part)?,
+                d_out: GpuAlloc::zero(cu, max_rows * k * 8)?,
+                h_out: PinnedAlloc::new(cu, max_rows * k * 8)?,
+            })
+        }
+    }
+
     pub struct EngineScratch {
         pub max_rows: usize,
         pub d_ids: GpuAlloc,
@@ -11426,6 +11565,7 @@ mod engine {
         pub d_moe_dn_y: GpuAlloc,
         pub d_logits: GpuAlloc,
         pub d_argmax: GpuAlloc,
+        pub target_topk: Option<TargetTopK>, // the verify rows' target candidates (this issue); with a draft model only
         pub d_conv_states: GpuAlloc, // contiguous 48 * (2*3*1024 + 2*3*2304) floats!
         pub d_conv_snap: Option<GpuAlloc>, // [max_rows] snapshots of d_conv_states for O(1) spec rollback!
         pub conv_visit_stride_bytes: usize,
@@ -11831,6 +11971,11 @@ mod engine {
                 d_moe_dn_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * n_embd * 4)?,
                 d_logits: GpuAlloc::zero(&cu, 8 * spec.n_vocab * 4)?,
                 d_argmax: GpuAlloc::zero(&cu, 8 * 4)?,
+                target_topk: if opts.draft_model.is_some() {
+                    Some(TargetTopK::new(&cu, max_rows, spec.n_unpadded, 32)?)
+                } else {
+                    None
+                },
                 d_conv_states,
                 d_conv_snap,
                 conv_visit_stride_bytes,
@@ -13837,6 +13982,78 @@ mod engine {
             Ok(out)
         }
 
+        // The verify batch's target candidates: for rows 0..rows (rows <= max_rows, the rows eval_rows put logits on),
+        // each row's top `k` logits over the unpadded vocabulary, logit descending / token ascending on ties, out of ONE
+        // copy of the whole batch. The padded tail is -inf (ink_softcap), so a -inf or negative-id slot is dropped.
+        pub fn target_topk_rows(&self, rows: usize) -> Result<Vec<Vec<(f32, i32)>>, String> {
+            let tk = match self.scratch.target_topk.as_ref() {
+                Some(t) => t,
+                None => return Err("target top-k: no scratch (no draft model loaded)".to_string()),
+            };
+            if rows < 1 || rows > tk.max_rows {
+                return Err(format!("target top-k: {} rows, scratch holds {}", rows, tk.max_rows));
+            }
+            let part_off = (tk.max_rows * tk.n_blocks * tk.k * 4) as u64;
+            let out_off = (tk.max_rows * tk.k * 4) as u64;
+            {
+                let (mut plg, mut pcv, mut pci, mut nk_i, mut st_i, mut tk_i, mut nb_i) = (
+                    self.scratch.d_logits.ptr,
+                    tk.d_part.ptr,
+                    tk.d_part.ptr + part_off,
+                    self.spec.n_unpadded as i32,
+                    self.spec.n_vocab as i32,
+                    tk.k as i32,
+                    tk.n_blocks as i32,
+                );
+                self.kernels.launch(
+                    &self.cu,
+                    self.kernels.df2_topk_part,
+                    (tk.n_blocks as u32, rows as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    self.cu.st_main,
+                    &mut [cptr(&mut plg), cptr(&mut pcv), cptr(&mut pci), cptr(&mut nk_i), cptr(&mut st_i), cptr(&mut tk_i), cptr(&mut nb_i)],
+                )?;
+                let (mut pcv2, mut pci2, mut pv, mut pi, mut nb2, mut tk2) = (
+                    tk.d_part.ptr,
+                    tk.d_part.ptr + part_off,
+                    tk.d_out.ptr,
+                    tk.d_out.ptr + out_off,
+                    tk.n_blocks as i32,
+                    tk.k as i32,
+                );
+                self.kernels.launch(
+                    &self.cu,
+                    self.kernels.df2_topk_merge,
+                    (rows as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    self.cu.st_main,
+                    &mut [cptr(&mut pcv2), cptr(&mut pci2), cptr(&mut pv), cptr(&mut pi), cptr(&mut nb2), cptr(&mut tk2)],
+                )?;
+            }
+            {
+                let host = unsafe { std::slice::from_raw_parts_mut(tk.h_out.host as *mut u8, tk.h_out.bytes) };
+                self.cu.dtoh_async(host, tk.d_out.ptr, self.cu.st_main)?;
+            }
+            self.cu.sync()?;
+            let hv = unsafe { std::slice::from_raw_parts(tk.h_out.host as *const f32, tk.max_rows * tk.k) };
+            let hi = unsafe { std::slice::from_raw_parts((tk.h_out.host as *const u8).add(out_off as usize) as *const i32, tk.max_rows * tk.k) };
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let mut row: Vec<(f32, i32)> = Vec::with_capacity(tk.k);
+                for j in 0..tk.k {
+                    let v = hv[r * tk.k + j];
+                    let id = hi[r * tk.k + j];
+                    if id >= 0 && v.is_finite() {
+                        row.push((v, id));
+                    }
+                }
+                out.push(row);
+            }
+            Ok(out)
+        }
+
         pub fn prefill_prompt(&mut self, all_tokens: &[i32]) -> Result<usize, String> {
             if all_tokens.is_empty() {
                 return Err("Empty token prompt".to_string());
@@ -13976,6 +14193,8 @@ mod engine {
             row_idx: usize,
             argmax_cache: Option<&[i32]>,
             draft_tok: Option<i32>,
+            q: Option<&SamplerDist>,
+            cand: Option<&[(f32, i32)]>,
             temp: f32,
             top_k: usize,
             top_p: f32,
@@ -13988,6 +14207,61 @@ mod engine {
                     self.argmax_rows(row_idx + 1)?[row_idx]
                 };
                 return Ok((draft_tok == Some(t), t));
+            }
+            if let Some(cd) = cand {
+                if cd.is_empty() {
+                    return Err(format!("verify row {}: no target candidates", row_idx));
+                }
+                // Speculative sampling over the row's GPU top-k candidates, as the reference does it over its
+                // top_tokens (split/src/session.cpp:502-521, batch.cpp:186-217): draft row's token stands with
+                // probability min(1, p(dr)/q(dr)); else this row's token is drawn from max(0, p - q) normalized and the
+                // window ends here. All rows standing: the caller asks again with draft_tok = None for the bonus token,
+                // which is a plain draw from p (one rng step, as before).
+                let p = make_sampler_dist(cd, temp, top_k, top_p);
+                if let Some(dt) = draft_tok {
+                    // a draft without q (the selector's argmax, or a position whose candidates were all -inf) is a
+                    // point mass on itself: q(dr) = 1, the reference's `fixed`, and the accept test is u < p(dr)
+                    let qp = match q {
+                        Some(qd) => qd.prob(dt),
+                        None => 1.0,
+                    };
+                    let pp = p.prob(dt);
+                    let u = next_spec_u01(rng);
+                    if u * qp < pp {
+                        return Ok((true, dt));
+                    }
+                    // the reference's residual: max(0, p - q) over p's candidate ids, renormalized; q on an id p does
+                    // not carry is mass where max(0, p - q) = 0. p <= q everywhere means p == q, where a draft is
+                    // rejected by rounding alone, so the draw is from p itself
+                    let mut rest = 0.0f64;
+                    let mut resid = SamplerDist { ids: p.ids.clone(), p: Vec::with_capacity(p.p.len()) };
+                    for i in 0..p.ids.len() {
+                        let qi = match q {
+                            Some(qd) => qd.prob(p.ids[i]),
+                            None => {
+                                if p.ids[i] == dt {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            }
+                        };
+                        let r = (p.p[i] - qi).max(0.0);
+                        rest += r;
+                        resid.p.push(r);
+                    }
+                    if rest > 1e-12 {
+                        for v in resid.p.iter_mut() {
+                            *v /= rest;
+                        }
+                    } else {
+                        resid = p;
+                    }
+                    let u = next_spec_u01(rng);
+                    return Ok((false, resid.draw(u)));
+                }
+                let u = next_spec_u01(rng);
+                return Ok((false, p.draw(u)));
             }
             let logits = self.download_last_logits(row_idx)?;
             let mut pairs: Vec<(f32, i32)> = if top_k > 0 && top_k < logits.len() {
@@ -14051,7 +14325,7 @@ mod engine {
         }
 
         pub fn sample_row(&self, row_idx: usize, temp: f32, top_k: usize, top_p: f32, rng: &mut u64) -> Result<i32, String> {
-            Ok(self.verify_sample_row(row_idx, None, None, temp, top_k, top_p, rng)?.1)
+            Ok(self.verify_sample_row(row_idx, None, None, None, None, temp, top_k, top_p, rng)?.1)
         }
 
         pub fn generate_tokens<F: FnMut(i32) -> bool>(
@@ -14117,7 +14391,13 @@ mod engine {
             while out.len() < max_new && self.pos + 1 < self.opts.max_context {
                 if self.df2.is_some() && spec_ctrl.width > 0 && self.pos + 8 < self.opts.max_context {
                     let td0 = Instant::now();
-                    let (draft_toks, draft_probs) = {
+                    // temp > 0 (and not the top_k == 1 greedy equivalence): the drafts are DRAWN from the drafter's own
+                    // distribution q instead of taken as its argmax, as the reference's samp_drafts does
+                    // (split/src/batch.cpp:105-119: q = make_dist(last_draft_cands), d = draw(q)), and q is kept per
+                    // position for the verify's min(1, p/q) test. Greedy keeps the selector's token, its probability and
+                    // its exact byte-for-byte path.
+                    let sub_greedy = temp <= 0.0 || top_k == 1;
+                    let (mut draft_toks, mut draft_probs, draft_cands) = {
                         let df2 = self.df2.as_mut().unwrap();
                         df2.draft_block(
                             &self.cu,
@@ -14128,8 +14408,34 @@ mod engine {
                             self.scratch.d_logits.ptr,
                             self.pos,
                             cur,
+                            !sub_greedy,
                         )?
                     };
+                    let mut qs: Vec<SamplerDist> = Vec::new();
+                    if !sub_greedy {
+                        for (i, c) in draft_cands.iter().enumerate() {
+                            if c.is_empty() {
+                                break;
+                            }
+                            // A/B (handoff next step): the target's p is soft-capped (cap 30) while the
+                            // drafter's raw logits are not, so q is sharper than p at the same temperature.
+                            let q = if std::env::var("STRATA8GB_DCAP").is_ok() {
+                                let cap = self.spec.softcap;
+                                let cc: Vec<(f32, i32)> = c.iter().map(|&(l, id)| (cap * (l / cap).tanh(), id)).collect();
+                                make_sampler_dist(&cc, temp, top_k, top_p)
+                            } else {
+                                make_sampler_dist(c, temp, top_k, top_p)
+                            };
+                            let u = next_spec_u01(&mut rng);
+                            let d = q.draw(u);
+                            draft_toks[i] = d;
+                            // the confidence filter now reads the drawn token's own q mass (the pre-verify guess at
+                            // min(1, p/q)); a position past this break keeps the selector's token and probability, which
+                            // is the reference's `fixed` draft: a point mass on the argmax
+                            draft_probs[i] = q.prob(d) as f32;
+                            qs.push(q);
+                        }
+                    }
                     if self.prof_active { self.prof.draft_ms += td0.elapsed().as_secs_f64() * 1000.0; }
                     let w = spec_ctrl.filter_drafts(&draft_toks, &draft_probs, self.spec.n_unpadded).min(max_new - out.len());
                     if w > 0 {
@@ -14139,11 +14445,13 @@ mod engine {
                         let start_pos = self.pos;
                         self.eval_rows(&verify_ids, true, true)?;
                         let ts1 = Instant::now();
-                        let argmax_c = if temp <= 0.0 || top_k == 1 {
+                        let argmax_c = if sub_greedy {
                             Some(self.argmax_rows(1 + w)?)
                         } else {
                             None
                         };
+                        // the window's target candidates, one copy for every row of the verify and the bonus row
+                        let cands = if sub_greedy { Vec::new() } else { self.target_topk_rows(1 + w)? };
                         let mut m = 0usize;
                         let mut next_anchor = None;
                         let mut hit_stop = false;
@@ -14152,6 +14460,8 @@ mod engine {
                                 i,
                                 argmax_c.as_deref(),
                                 Some(draft_toks[i]),
+                                qs.get(i),
+                                if cands.is_empty() { None } else { Some(cands[i].as_slice()) },
                                 temp,
                                 top_k,
                                 top_p,
@@ -14175,6 +14485,8 @@ mod engine {
                                 w,
                                 argmax_c.as_deref(),
                                 None,
+                                None,
+                                if cands.is_empty() { None } else { Some(cands[w].as_slice()) },
                                 temp,
                                 top_k,
                                 top_p,
