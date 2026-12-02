@@ -6236,9 +6236,11 @@ __device__ __forceinline__ void load_kv_elem(const void* cache, int kv_fmt, long
         const uint8_t* r = (const uint8_t*)cache + (size_t)row * rb;
         size_t at = (size_t)g * dim + lane * 4;
         float d = f16_to_f32(((const uint16_t*)(r + (size_t)n_kv * dim))[at >> 5]);
-        const int8_t* p = (const int8_t*)r + at;
-#pragma unroll
-        for (int c = 0; c < 4; ++c) out[c] = (float)p[c] * d;
+        uint32_t u = *(const uint32_t*)(r + at);
+        out[0] = (float)(int8_t)(u & 0xffu) * d;
+        out[1] = (float)(int8_t)((u >> 8) & 0xffu) * d;
+        out[2] = (float)(int8_t)((u >> 16) & 0xffu) * d;
+        out[3] = (float)(int8_t)(u >> 24) * d;
     }
 }
 
@@ -6304,6 +6306,78 @@ ink_flash_exact_kernel(const float* __restrict__ q, const float* __restrict__ r,
         for (int c = 0; c < 4; ++c) {
             int d = lane * 4 + c;
             op[d] = (wo[0][d] * c0 + wo[1][d] * c1 + wo[2][d] * c2 + wo[3][d] * c3) * inv_l;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+ink_flash_gqa3_kernel(const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+                      const float* __restrict__ rel_bias,
+                      const void* __restrict__ keys, const void* __restrict__ vals,
+                      float* __restrict__ out,
+                      int n_head, int n_kv, int dim, int n_rel, int extent, int window,
+                      int ring, int kv_fmt, float q_scale, long long pos0, int rows) {
+    int g = (int)blockIdx.x, t = (int)blockIdx.y;
+    if (g >= n_kv || t >= rows) return;
+    int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    long long p = pos0 + t;
+    long long lo = (window > 0 && p - window + 1 > 0) ? (p - window + 1) : 0;
+    int nk = (int)(p - lo + 1);
+
+    float ql[3][4], rl[3], sk[3], m_w[3], l_w[3], o_w[3][4];
+#pragma unroll
+    for (int hp = 0; hp < 3; ++hp) {
+        int h = g * 3 + hp;
+        const float* qp = q + ((size_t)t * n_head + h) * dim;
+        const float* rp = r + ((size_t)t * n_head + h) * n_rel;
+        sk[hp] = sink[(size_t)t * n_head + h];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) { ql[hp][c] = qp[lane * 4 + c] * q_scale; o_w[hp][c] = 0.0f; }
+        rl[hp] = (lane < n_rel) ? rp[lane] : 0.0f;
+        m_w[hp] = 0.0f;
+        l_w[hp] = (warp == 0) ? 1.0f : 0.0f;
+    }
+
+    for (int j = warp; j < nk; j += 4) {
+        long long kp = lo + j;
+        long long row = (ring > 0) ? (kp % ring) : kp;
+        float kv[4], vv[4];
+        load_kv_elem(keys, kv_fmt, row, n_kv, dim, g, lane, 0, kv);
+        load_kv_elem(vals, kv_fmt, row, n_kv, dim, g, lane, 1, vv);
+        long long dist = p - kp;
+        float rb = (lane < n_rel && dist < extent) ? rel_bias[(size_t)dist * n_rel + lane] : 0.0f;
+#pragma unroll
+        for (int hp = 0; hp < 3; ++hp) {
+            float dot = ql[hp][0] * kv[0] + ql[hp][1] * kv[1] + ql[hp][2] * kv[2] + ql[hp][3] * kv[3] + rb * rl[hp];
+            float sc = warp_sum(dot) - sk[hp];
+            float mn = fmaxf(m_w[hp], sc), corr = expf(m_w[hp] - mn), pw = expf(sc - mn);
+            l_w[hp] = l_w[hp] * corr + pw;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) o_w[hp][c] = o_w[hp][c] * corr + pw * vv[c];
+            m_w[hp] = mn;
+        }
+    }
+
+    __shared__ float wm[4][3], wl[4][3], wo[4][3][128];
+    if (lane == 0) {
+#pragma unroll
+        for (int hp = 0; hp < 3; ++hp) { wm[warp][hp] = m_w[hp]; wl[warp][hp] = l_w[hp]; }
+    }
+#pragma unroll
+    for (int hp = 0; hp < 3; ++hp)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) wo[warp][hp][lane * 4 + c] = o_w[hp][c];
+    __syncthreads();
+    if (warp < 3) {
+        int hp = warp;
+        float m_all = fmaxf(fmaxf(wm[0][hp], wm[1][hp]), fmaxf(wm[2][hp], wm[3][hp]));
+        float c0 = expf(wm[0][hp] - m_all), c1 = expf(wm[1][hp] - m_all), c2 = expf(wm[2][hp] - m_all), c3 = expf(wm[3][hp] - m_all);
+        float inv_l = 1.0f / (wl[0][hp] * c0 + wl[1][hp] * c1 + wl[2][hp] * c2 + wl[3][hp] * c3);
+        float* op = out + ((size_t)t * n_head + (g * 3 + hp)) * dim;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int d = lane * 4 + c;
+            op[d] = (wo[0][hp][d] * c0 + wo[1][hp][d] * c1 + wo[2][hp][d] * c2 + wo[3][hp][d] * c3) * inv_l;
         }
     }
 }
@@ -7688,6 +7762,7 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub ink_mul_sigmoid_q8_1: CuFunction,
         pub ink_conv_update: CuFunction,
         pub ink_flash_exact: CuFunction,
+        pub ink_flash_gqa3: CuFunction,
         pub route_rows_ring: CuFunction,
         pub bell_sum_add: CuFunction,
         pub route_rows_only: CuFunction,
@@ -7789,6 +7864,7 @@ extern "C" __global__ void df2_select_q4_kernel(
                 ink_mul_sigmoid_q8_1: get_fn("ink_mul_sigmoid_q8_1_kernel")?,
                 ink_conv_update: get_fn("ink_conv_update_kernel")?,
                 ink_flash_exact: get_fn("ink_flash_exact_kernel")?,
+                ink_flash_gqa3: get_fn("ink_flash_gqa3_kernel")?,
                 route_rows_ring: get_fn("route_rows_ring_kernel")?,
                 bell_sum_add: get_fn("bell_sum_add_kernel")?,
                 route_rows_only: get_fn("route_rows_only_kernel")?,
@@ -8093,7 +8169,7 @@ mod engine {
                 session_reuse: true,
                 park_mib: 1024,
                 checkpoints: 16,
-                ckpt_every: 256,
+                ckpt_every: 2048,
                 msg_state_mode: 0,
                 draft_model: None,
                 draft_conf: 0.0,
@@ -8101,7 +8177,7 @@ mod engine {
                 profile: false,
                 tail_skip: 5,
                 freeze_experts: false,
-                prefill_batch: 256,
+                prefill_batch: 512,
                 parity_dump: false,
             }
         }
@@ -10992,10 +11068,16 @@ mod engine {
                         let cnt = pos - lo;
                         let mut ks = vec![0u8; cnt * k_rb];
                         let mut vs = vec![0u8; cnt * v_rb];
-                        for off in 0..cnt {
-                            let cell = (lo + off) % *ring;
-                            self.cu.dtoh_async(&mut ks[off * k_rb..(off + 1) * k_rb], k.ptr + (cell * k_rb) as u64, self.cu.st_main)?;
-                            self.cu.dtoh_async(&mut vs[off * v_rb..(off + 1) * v_rb], v.ptr + (cell * v_rb) as u64, self.cu.st_main)?;
+                        if cnt > 0 {
+                            let s0 = lo % *ring;
+                            let n1 = cnt.min(*ring - s0);
+                            let n2 = cnt - n1;
+                            self.cu.dtoh_async(&mut ks[..n1 * k_rb], k.ptr + (s0 * k_rb) as u64, self.cu.st_main)?;
+                            self.cu.dtoh_async(&mut vs[..n1 * v_rb], v.ptr + (s0 * v_rb) as u64, self.cu.st_main)?;
+                            if n2 > 0 {
+                                self.cu.dtoh_async(&mut ks[n1 * k_rb..], k.ptr, self.cu.st_main)?;
+                                self.cu.dtoh_async(&mut vs[n1 * v_rb..], v.ptr, self.cu.st_main)?;
+                            }
                         }
                         swa_k.push(ks);
                         swa_v.push(vs);
@@ -11005,10 +11087,16 @@ mod engine {
                         let cnt = pos - lo;
                         let mut ks = vec![0u8; cnt * zk_rb];
                         let mut vs = vec![0u8; cnt * zv_rb];
-                        for off in 0..cnt {
-                            let cell = (lo + off) % z.recent_ring;
-                            self.cu.dtoh_async(&mut ks[off * zk_rb..(off + 1) * zk_rb], z.d_recent_k.ptr + (cell * zk_rb) as u64, self.cu.st_main)?;
-                            self.cu.dtoh_async(&mut vs[off * zv_rb..(off + 1) * zv_rb], z.d_recent_v.ptr + (cell * zv_rb) as u64, self.cu.st_main)?;
+                        if cnt > 0 {
+                            let s0 = lo % z.recent_ring;
+                            let n1 = cnt.min(z.recent_ring - s0);
+                            let n2 = cnt - n1;
+                            self.cu.dtoh_async(&mut ks[..n1 * zk_rb], z.d_recent_k.ptr + (s0 * zk_rb) as u64, self.cu.st_main)?;
+                            self.cu.dtoh_async(&mut vs[..n1 * zv_rb], z.d_recent_v.ptr + (s0 * zv_rb) as u64, self.cu.st_main)?;
+                            if n2 > 0 {
+                                self.cu.dtoh_async(&mut ks[n1 * zk_rb..], z.d_recent_k.ptr, self.cu.st_main)?;
+                                self.cu.dtoh_async(&mut vs[n1 * zv_rb..], z.d_recent_v.ptr, self.cu.st_main)?;
+                            }
                         }
                         zha_rec_k.push(ks);
                         zha_rec_v.push(vs);
@@ -11045,10 +11133,16 @@ mod engine {
                         let cnt = pos - lo;
                         let ks = &ckpt.swa_k[si];
                         let vs = &ckpt.swa_v[si];
-                        for off in 0..cnt {
-                            let cell = (lo + off) % *ring;
-                            self.cu.htod_async(k.ptr + (cell * *k_rb) as u64, &ks[off * *k_rb..(off + 1) * *k_rb], self.cu.st_main)?;
-                            self.cu.htod_async(v.ptr + (cell * *v_rb) as u64, &vs[off * *v_rb..(off + 1) * *v_rb], self.cu.st_main)?;
+                        if cnt > 0 {
+                            let s0 = lo % *ring;
+                            let n1 = cnt.min(*ring - s0);
+                            let n2 = cnt - n1;
+                            self.cu.htod_async(k.ptr + (s0 * *k_rb) as u64, &ks[..n1 * *k_rb], self.cu.st_main)?;
+                            self.cu.htod_async(v.ptr + (s0 * *v_rb) as u64, &vs[..n1 * *v_rb], self.cu.st_main)?;
+                            if n2 > 0 {
+                                self.cu.htod_async(k.ptr, &ks[n1 * *k_rb..], self.cu.st_main)?;
+                                self.cu.htod_async(v.ptr, &vs[n1 * *v_rb..], self.cu.st_main)?;
+                            }
                         }
                         si += 1;
                     }
@@ -11059,10 +11153,16 @@ mod engine {
                             let cnt = pos - lo;
                             let ks = &ckpt.zha_rec_k[zi];
                             let vs = &ckpt.zha_rec_v[zi];
-                            for off in 0..cnt {
-                                let cell = (lo + off) % z.recent_ring;
-                                self.cu.htod_async(z.d_recent_k.ptr + (cell * zk_rb) as u64, &ks[off * zk_rb..(off + 1) * zk_rb], self.cu.st_main)?;
-                                self.cu.htod_async(z.d_recent_v.ptr + (cell * zv_rb) as u64, &vs[off * zv_rb..(off + 1) * zv_rb], self.cu.st_main)?;
+                            if cnt > 0 {
+                                let s0 = lo % z.recent_ring;
+                                let n1 = cnt.min(z.recent_ring - s0);
+                                let n2 = cnt - n1;
+                                self.cu.htod_async(z.d_recent_k.ptr + (s0 * zk_rb) as u64, &ks[..n1 * zk_rb], self.cu.st_main)?;
+                                self.cu.htod_async(z.d_recent_v.ptr + (s0 * zv_rb) as u64, &vs[..n1 * zv_rb], self.cu.st_main)?;
+                                if n2 > 0 {
+                                    self.cu.htod_async(z.d_recent_k.ptr, &ks[n1 * zk_rb..], self.cu.st_main)?;
+                                    self.cu.htod_async(z.d_recent_v.ptr, &vs[n1 * zv_rb..], self.cu.st_main)?;
+                                }
                             }
                         }
                         zi += 1;
@@ -12188,21 +12288,7 @@ mod engine {
                     for bi in 0..n_batches {
                         let bank = bi & 1;
                         let nbank = bank ^ 1;
-                        if bi + 1 < n_batches {
-                            if bi >= 1 {
-                                unsafe { self.cu.api.ck((self.cu.api.cu_event_sync)(ev_cmp[nbank]), "ev_pc_s")?; }
-                            }
-                            let nb0 = (bi + 1) * bank_exps;
-                            let nb1 = (nb0 + bank_exps).min(miss_list.len());
-                            let tc = if pf_prof { Some(Instant::now()) } else { None };
-                            fill_bank(&self.moe.pool, self.scratch.h_stream_pin[nbank].host as usize, &miss_list[nb0..nb1]);
-                            if let Some(t) = tc { copy_ms_local += t.elapsed().as_secs_f64() * 1000.0; }
-                            self.cu.htod_async(self.scratch.d_stream_exp[nbank].ptr, &self.scratch.h_stream_pin[nbank].as_slice()[..(nb1 - nb0) * exp_stride], self.cu.st_swap)?;
-                            unsafe {
-                                self.cu.api.ck((self.cu.api.cu_event_record)(ev_dma[nbank], self.cu.st_swap), "ev_pd_n")?;
-                                let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
-                            }
-                        }
+                        // 1) Queue TC compute for current bank FIRST so st_main runs while CPU fills nbank
                         unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_main, ev_dma[bank], 0), "wait_pd")?; }
                         let b0 = bi * bank_exps;
                         let b1 = (b0 + bank_exps).min(miss_list.len());
@@ -12215,11 +12301,31 @@ mod engine {
                             self.cu.api.ck((self.cu.api.cu_event_record)(ev_cmp[bank], self.cu.st_main), "ev_pc_r")?;
                             self.cu.kick();
                         }
+                        // 2) While GPU runs TC(bank), fill h_stream_pin[nbank] on 11 threads & queue async GPU-fenced DMA
+                        if bi + 1 < n_batches {
+                            if bi >= 1 {
+                                unsafe { self.cu.api.ck((self.cu.api.cu_event_sync)(ev_dma[nbank]), "ev_pd_s")?; }
+                            }
+                            let nb0 = (bi + 1) * bank_exps;
+                            let nb1 = (nb0 + bank_exps).min(miss_list.len());
+                            let tc = if pf_prof { Some(Instant::now()) } else { None };
+                            fill_bank(&self.moe.pool, self.scratch.h_stream_pin[nbank].host as usize, &miss_list[nb0..nb1]);
+                            if let Some(t) = tc { copy_ms_local += t.elapsed().as_secs_f64() * 1000.0; }
+                            if bi >= 1 {
+                                unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_swap, ev_cmp[nbank], 0), "wait_pc")?; }
+                            }
+                            self.cu.htod_async(self.scratch.d_stream_exp[nbank].ptr, &self.scratch.h_stream_pin[nbank].as_slice()[..(nb1 - nb0) * exp_stride], self.cu.st_swap)?;
+                            unsafe {
+                                self.cu.api.ck((self.cu.api.cu_event_record)(ev_dma[nbank], self.cu.st_swap), "ev_pd_n")?;
+                                let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
+                            }
+                        }
                     }
                     if n_batches > 0 {
+                        let last_b = (n_batches - 1) & 1;
                         unsafe {
+                            let _ = (self.cu.api.cu_event_sync)(ev_cmp[last_b]);
                             for b in 0..2 {
-                                let _ = (self.cu.api.cu_event_sync)(ev_cmp[b]);
                                 let _ = (self.cu.api.cu_event_destroy)(ev_dma[b]);
                                 let _ = (self.cu.api.cu_event_destroy)(ev_cmp[b]);
                             }
