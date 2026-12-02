@@ -9608,6 +9608,9 @@ mod engine {
         pub stop_flag: Arc<AtomicBool>,
         pub bell_handle: Option<std::thread::JoinHandle<()>>,
         pub total_swaps: usize,
+        // >0 only while prefill_prompt warms between chunks: the count lead a candidate must show
+        // over the coldest slot. 0 keeps the decode rule (1 for a burst >= 64, else 2).
+        pub warm_margin: i64,
     }
 
     impl HybridMoECache {
@@ -10081,6 +10084,7 @@ mod engine {
                 stop_flag,
                 bell_handle,
                 total_swaps: 0,
+                warm_margin: 0,
             })
         }
 
@@ -10324,7 +10328,15 @@ mod engine {
                     }
                 };
                 let Some((cold_u, cold_slot, from_big)) = pick else { continue; };
-                let margin = if max_swaps >= 64 { 1 } else { 2 };
+                // Prefill tightens the lead a candidate needs as its chunks left shrink
+                // (chunks_done / chunks_remaining); decode leaves warm_margin at 0 and is unchanged.
+                let margin = if self.warm_margin > 0 {
+                    self.warm_margin
+                } else if max_swaps >= 64 {
+                    1
+                } else {
+                    2
+                };
                 if best_u < cold_u + margin {
                     if need <= self.slot_stride { break; }
                     continue;
@@ -13707,11 +13719,33 @@ mod engine {
                 }
                 self.sessions.active_tokens.extend_from_slice(&all_tokens[idx..idx + step]);
                 idx += step;
-                // Mid-prefill hot-expert warming: promote pack-counted hot misses between chunks
-                // so later chunks hit resident slots instead of re-staging cold experts over PCIe.
+                // Mid-prefill hot-expert warming: promote pack-counted hot misses between chunks so the
+                // later chunks hit resident slots instead of re-staging the same expert over PCIe.
+                // A promotion costs one expert copy and removes one copy in every later chunk that picks
+                // the expert, so the budget is front-loaded (payoff ~ chunks left, not chunks done) and
+                // the acceptance margin follows chunks_done/chunks_remaining, which stops the shrinking
+                // tail of the prompt from paying for re-ranks it cannot amortise. Prefill-only:
+                // warm_margin is set for this one call and put back to 0, so decode keeps its own rule.
                 if self.opts.expert_swaps && !self.opts.freeze_experts && !is_last {
-                    let warm_burst = if step >= 128 { 160 } else { 64 };
+                    let tw = Instant::now();
+                    let chunk_rows = self.scratch.max_rows.max(1);
+                    let done_ck = (idx - reused + chunk_rows - 1) / chunk_rows;
+                    let rem_ck = ((total - idx + chunk_rows - 1) / chunk_rows).max(1);
+                    let slots = self.moe.assigned_slots.max(1);
+                    let warm_burst = if step >= 128 {
+                        match done_ck {
+                            0 | 1 => slots * 3 / 8,
+                            2 => slots / 3,
+                            3 => slots / 4,
+                            _ => (slots / 8).clamp(96, 160),
+                        }
+                    } else {
+                        64
+                    };
+                    self.moe.warm_margin = ((done_ck + rem_ck - 1) / rem_ck).max(1) as i64;
                     let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, warm_burst);
+                    self.moe.warm_margin = 0;
+                    if self.opts.profile { self.prof.pf_swap_ms += tw.elapsed().as_secs_f64() * 1000.0; }
                 }
                 if !is_last && self.pos >= next_ckpt {
                     let ck = self.capture_checkpoint(self.pos)?;
