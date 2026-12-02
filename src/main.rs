@@ -1301,6 +1301,31 @@ mod quant {
         ptr::addr_of!(F16_LUT) as *const f32
     }
 
+    static IQ3_LUT_INIT: std::sync::Once = std::sync::Once::new();
+    static mut SIGN8_LUT: [u64; 256] = [0; 256];
+    static mut SCALES_I16_YMM: [[i16; 16]; 16] = [[0; 16]; 16];
+
+    #[inline(always)]
+    pub fn iq3_luts() -> (*const u64, *const [i16; 16]) {
+        IQ3_LUT_INIT.call_once(|| unsafe {
+            let sp = ptr::addr_of_mut!(SIGN8_LUT) as *mut u64;
+            for b in 0..256usize {
+                let mut v = 0u64;
+                for k in 0..8usize {
+                    let byte: u8 = if ((b >> k) & 1) != 0 { 0xFF } else { 0x01 };
+                    v |= (byte as u64) << (k * 8);
+                }
+                *sp.add(b) = v;
+            }
+            let scp = ptr::addr_of_mut!(SCALES_I16_YMM) as *mut [i16; 16];
+            for ls in 0..16usize {
+                let s = (2 * ls + 1) as i16;
+                *scp.add(ls) = [s; 16];
+            }
+        });
+        (ptr::addr_of!(SIGN8_LUT) as *const u64, ptr::addr_of!(SCALES_I16_YMM) as *const [i16; 16])
+    }
+
     #[inline(always)]
     pub fn bf16_to_f32(h: u16) -> f32 {
         f32::from_bits((h as u32) << 16)
@@ -2440,52 +2465,65 @@ mod quant {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn iq3s_load_q2_sign(
+        wp: *const u8,
+        ib32: usize,
+        grid: *const u32,
+        sign8: *const u64,
+        scales_ymm: *const [i16; 16],
+    ) -> (__m256i, __m256i, __m256i) {
+        let qs = wp.add(2 + ib32 * 8);
+        let qh = *wp.add(66 + ib32) as usize;
+        let p0 = _mm_castps_si128(_mm_load_ss(grid.add(*qs.add(0) as usize | ((qh << 8) & 256)) as *const f32));
+        let p1 = _mm_castps_si128(_mm_load_ss(grid.add(*qs.add(1) as usize | ((qh << 7) & 256)) as *const f32));
+        let p2 = _mm_castps_si128(_mm_load_ss(grid.add(*qs.add(2) as usize | ((qh << 6) & 256)) as *const f32));
+        let p3 = _mm_castps_si128(_mm_load_ss(grid.add(*qs.add(3) as usize | ((qh << 5) & 256)) as *const f32));
+        let lo = _mm_unpacklo_epi64(_mm_unpacklo_epi32(p0, p1), _mm_unpacklo_epi32(p2, p3));
+        let p4 = _mm_castps_si128(_mm_load_ss(grid.add(*qs.add(4) as usize | ((qh << 4) & 256)) as *const f32));
+        let p5 = _mm_castps_si128(_mm_load_ss(grid.add(*qs.add(5) as usize | ((qh << 3) & 256)) as *const f32));
+        let p6 = _mm_castps_si128(_mm_load_ss(grid.add(*qs.add(6) as usize | ((qh << 2) & 256)) as *const f32));
+        let p7 = _mm_castps_si128(_mm_load_ss(grid.add(*qs.add(7) as usize | ((qh << 1) & 256)) as *const f32));
+        let hi = _mm_unpacklo_epi64(_mm_unpacklo_epi32(p4, p5), _mm_unpacklo_epi32(p6, p7));
+        let q2 = _mm256_set_m128i(hi, lo);
+
+        let sg = wp.add(74 + ib32 * 4);
+        let s0 = _mm_loadl_epi64(sign8.add(*sg.add(0) as usize) as *const __m128i);
+        let s1 = _mm_loadl_epi64(sign8.add(*sg.add(1) as usize) as *const __m128i);
+        let s2 = _mm_loadl_epi64(sign8.add(*sg.add(2) as usize) as *const __m128i);
+        let s3 = _mm_loadl_epi64(sign8.add(*sg.add(3) as usize) as *const __m128i);
+        let s_sign = _mm256_set_m128i(_mm_unpacklo_epi64(s2, s3), _mm_unpacklo_epi64(s0, s1));
+
+        let sc_b = *wp.add(106 + (ib32 >> 1));
+        let ls = if (ib32 & 1) == 0 { sc_b & 0xF } else { sc_b >> 4 } as usize;
+        let sc_v = _mm256_loadu_si256((*scales_ymm.add(ls)).as_ptr() as *const __m256i);
+        (q2, s_sign, sc_v)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
     unsafe fn dot_iq3_s_q8_K_1row_c<const COLS: usize>(
         n: usize,
         w_row: *const u8,
-        ys: &[*const u8; 4],
-        out: &mut [f32; 4],
+        ys: &[*const u8; 5],
+        out: &mut [f32; 5],
     ) {
         let nb = n / 256;
         let lut = f16_lut_ptr();
+        let (sign8, scales_ymm) = iq3_luts();
         let grid = IQ3S_GRID.as_ptr();
-        let mask1 = _mm256_setr_epi8(
-            0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
-            2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3,
-        );
-        let mask2 = _mm256_setr_epi8(
-            1,2,4,8,16,32,64,-128i8, 1,2,4,8,16,32,64,-128i8,
-            1,2,4,8,16,32,64,-128i8, 1,2,4,8,16,32,64,-128i8,
-        );
-        let one8 = _mm256_set1_epi8(1);
-        let mut acc = [_mm256_setzero_ps(); 4];
-
+        let mut acc = [_mm256_setzero_ps(); 5];
         for i in 0..nb {
             let wp = w_row.add(i * 110);
+            if i + 1 < nb {
+                _mm_prefetch(wp.add(110) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(wp.add(174) as *const i8, _MM_HINT_T0);
+            }
             let dw = *lut.add(ptr::read_unaligned(wp as *const u16).to_le() as usize);
             let yoff = i * 292;
-            let mut si = [_mm256_setzero_si256(); 4];
+            let mut si = [_mm256_setzero_si256(); 5];
             for ib32 in 0..8 {
-                let qs = wp.add(2 + ib32 * 8);
-                let qh = *wp.add(66 + ib32) as usize;
-                let g0 = (*grid.add(*qs.add(0) as usize | ((qh << 8) & 256)) as u64)
-                    | ((*grid.add(*qs.add(1) as usize | ((qh << 7) & 256)) as u64) << 32);
-                let g1 = (*grid.add(*qs.add(2) as usize | ((qh << 6) & 256)) as u64)
-                    | ((*grid.add(*qs.add(3) as usize | ((qh << 5) & 256)) as u64) << 32);
-                let g2 = (*grid.add(*qs.add(4) as usize | ((qh << 4) & 256)) as u64)
-                    | ((*grid.add(*qs.add(5) as usize | ((qh << 3) & 256)) as u64) << 32);
-                let g3 = (*grid.add(*qs.add(6) as usize | ((qh << 2) & 256)) as u64)
-                    | ((*grid.add(*qs.add(7) as usize | ((qh << 1) & 256)) as u64) << 32);
-                let q2 = _mm256_set_epi64x(g3 as i64, g2 as i64, g1 as i64, g0 as i64);
-                let signs32 = ptr::read_unaligned(wp.add(74 + ib32 * 4) as *const i32);
-                let s_neg = _mm256_cmpeq_epi8(
-                    _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(signs32), mask1), mask2),
-                    mask2,
-                );
-                let s_sign = _mm256_or_si256(s_neg, one8);
-                let sc_b = *wp.add(106 + (ib32 >> 1));
-                let ls = if (ib32 & 1) == 0 { sc_b & 0xF } else { sc_b >> 4 } as i16;
-                let sc_v = _mm256_set1_epi16(2 * ls + 1);
+                let (q2, s_sign, sc_v) = iq3s_load_q2_sign(wp, ib32, grid, sign8, scales_ymm);
                 let q8_off = yoff + 4 + ib32 * 32;
                 for m in 0..COLS {
                     let q8 = _mm256_loadu_si256(ys[m].add(q8_off) as *const __m256i);
@@ -2498,9 +2536,7 @@ mod quant {
                 acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(dw * dy), _mm256_cvtepi32_ps(si[m]), acc[m]);
             }
         }
-        for m in 0..COLS {
-            out[m] = hsum256_ps(acc[m]);
-        }
+        for m in 0..COLS { out[m] = hsum256_ps(acc[m]); }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2508,59 +2544,27 @@ mod quant {
     unsafe fn dot_iq3_s_q8_K_2row_c1(n: usize, w_base: *const u8, row_bytes: usize, y_q: *const u8, out: &mut [f32; 2]) {
         let nb = n / 256;
         let lut = f16_lut_ptr();
+        let (sign8, scales_ymm) = iq3_luts();
         let grid = IQ3S_GRID.as_ptr();
-        let mask1 = _mm256_setr_epi8(
-            0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
-            2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3,
-        );
-        let mask2 = _mm256_setr_epi8(
-            1,2,4,8,16,32,64,-128i8, 1,2,4,8,16,32,64,-128i8,
-            1,2,4,8,16,32,64,-128i8, 1,2,4,8,16,32,64,-128i8,
-        );
-        let one8 = _mm256_set1_epi8(1);
         let mut acc0 = _mm256_setzero_ps();
         let mut acc1 = _mm256_setzero_ps();
-        let w0 = w_base;
-        let w1 = w_base.add(row_bytes);
-
+        let (w0, w1) = (w_base, w_base.add(row_bytes));
         for i in 0..nb {
-            let boff = i * 110;
-            let yoff = i * 292;
+            let (boff, yoff) = (i * 110, i * 292);
             let dy = ptr::read_unaligned(y_q.add(yoff) as *const f32);
             let q8_base = y_q.add(yoff + 4);
-            let wp0 = w0.add(boff);
-            let wp1 = w1.add(boff);
-            let mut si0 = _mm256_setzero_si256();
-            let mut si1 = _mm256_setzero_si256();
+            let (wp0, wp1) = (w0.add(boff), w1.add(boff));
+            if i + 1 < nb {
+                _mm_prefetch(wp0.add(110) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(wp1.add(110) as *const i8, _MM_HINT_T0);
+            }
+            let (mut si0, mut si1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
             for ib32 in 0..8 {
                 let q8 = _mm256_loadu_si256(q8_base.add(ib32 * 32) as *const __m256i);
-                macro_rules! step_r {
-                    ($wp:expr, $si:expr) => {{
-                        let qs = $wp.add(2 + ib32 * 8);
-                        let qh = *$wp.add(66 + ib32) as usize;
-                        let g0 = (*grid.add(*qs.add(0) as usize | ((qh << 8) & 256)) as u64)
-                            | ((*grid.add(*qs.add(1) as usize | ((qh << 7) & 256)) as u64) << 32);
-                        let g1 = (*grid.add(*qs.add(2) as usize | ((qh << 6) & 256)) as u64)
-                            | ((*grid.add(*qs.add(3) as usize | ((qh << 5) & 256)) as u64) << 32);
-                        let g2 = (*grid.add(*qs.add(4) as usize | ((qh << 4) & 256)) as u64)
-                            | ((*grid.add(*qs.add(5) as usize | ((qh << 3) & 256)) as u64) << 32);
-                        let g3 = (*grid.add(*qs.add(6) as usize | ((qh << 2) & 256)) as u64)
-                            | ((*grid.add(*qs.add(7) as usize | ((qh << 1) & 256)) as u64) << 32);
-                        let q2 = _mm256_set_epi64x(g3 as i64, g2 as i64, g1 as i64, g0 as i64);
-                        let signs32 = ptr::read_unaligned($wp.add(74 + ib32 * 4) as *const i32);
-                        let s_neg = _mm256_cmpeq_epi8(
-                            _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(signs32), mask1), mask2),
-                            mask2,
-                        );
-                        let s_sign = _mm256_or_si256(s_neg, one8);
-                        let sc_b = *$wp.add(106 + (ib32 >> 1));
-                        let ls = if (ib32 & 1) == 0 { sc_b & 0xF } else { sc_b >> 4 } as i16;
-                        let prod = _mm256_maddubs_epi16(q2, _mm256_sign_epi8(q8, s_sign));
-                        $si = _mm256_add_epi32($si, _mm256_madd_epi16(prod, _mm256_set1_epi16(2 * ls + 1)));
-                    }};
-                }
-                step_r!(wp0, si0);
-                step_r!(wp1, si1);
+                let (q2_0, s0, sc0) = iq3s_load_q2_sign(wp0, ib32, grid, sign8, scales_ymm);
+                si0 = _mm256_add_epi32(si0, _mm256_madd_epi16(_mm256_maddubs_epi16(q2_0, _mm256_sign_epi8(q8, s0)), sc0));
+                let (q2_1, s1, sc1) = iq3s_load_q2_sign(wp1, ib32, grid, sign8, scales_ymm);
+                si1 = _mm256_add_epi32(si1, _mm256_madd_epi16(_mm256_maddubs_epi16(q2_1, _mm256_sign_epi8(q8, s1)), sc1));
             }
             let d0 = *lut.add(ptr::read_unaligned(wp0 as *const u16).to_le() as usize) * dy;
             let d1 = *lut.add(ptr::read_unaligned(wp1 as *const u16).to_le() as usize) * dy;
@@ -2576,15 +2580,15 @@ mod quant {
     unsafe fn dot_iq4_nl_q8_0_1row_c<const COLS: usize>(
         n: usize,
         w_row: *const u8,
-        ys: &[*const u8; 4],
-        out: &mut [f32; 4],
+        ys: &[*const u8; 5],
+        out: &mut [f32; 5],
     ) {
         let nb = n / 32;
         let lut = f16_lut_ptr();
         let kvals = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
         let m4 = _mm_set1_epi8(0x0F);
         let ones16 = _mm256_set1_epi16(1);
-        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut acc = [_mm256_setzero_ps(); 5];
         for ib in 0..nb {
             let p = w_row.add(ib * 18);
             let dw = *lut.add(ptr::read_unaligned(p as *const u16).to_le() as usize);
@@ -2598,14 +2602,11 @@ mod quant {
                 let yp = ys[m].add(yoff);
                 let dy = *lut.add(ptr::read_unaligned(yp as *const u16).to_le() as usize);
                 let qy = _mm256_loadu_si256(yp.add(2) as *const __m256i);
-                let dot = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(qy, qx));
-                let pr = _mm256_madd_epi16(dot, ones16);
+                let pr = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(qy, qx)), ones16);
                 acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(dw * dy), _mm256_cvtepi32_ps(pr), acc[m]);
             }
         }
-        for m in 0..COLS {
-            out[m] = hsum256_ps(acc[m]);
-        }
+        for m in 0..COLS { out[m] = hsum256_ps(acc[m]); }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2613,8 +2614,8 @@ mod quant {
     unsafe fn dot_q5_0_q8_0_1row_c<const COLS: usize>(
         n: usize,
         w_row: *const u8,
-        ys: &[*const u8; 4],
-        out: &mut [f32; 4],
+        ys: &[*const u8; 5],
+        out: &mut [f32; 5],
     ) {
         let nb = n / 32;
         let lut = f16_lut_ptr();
@@ -2630,15 +2631,13 @@ mod quant {
             0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
             2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3,
         );
-        let mut acc = [_mm256_setzero_ps(); 4];
+        let mut acc = [_mm256_setzero_ps(); 5];
         for ib in 0..nb {
             let p = w_row.add(ib * 22);
             let dw = *lut.add(ptr::read_unaligned(p as *const u16).to_le() as usize);
             let qh_u32 = ptr::read_unaligned(p.add(2) as *const i32);
             let q4 = _mm_loadu_si128(p.add(6) as *const __m128i);
-            let lo = _mm_and_si128(q4, m4);
-            let hi = _mm_and_si128(_mm_srli_epi16(q4, 4), m4);
-            let bx = _mm256_set_m128i(hi, lo);
+            let bx = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q4, 4), m4), _mm_and_si128(q4, m4));
             let qh_v = _mm256_shuffle_epi8(_mm256_set1_epi32(qh_u32), shuf0);
             let hb = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh_v, bm), bm), bias16);
             let qx = _mm256_sub_epi8(_mm256_or_si256(bx, hb), bias16);
@@ -2648,14 +2647,11 @@ mod quant {
                 let yp = ys[m].add(yoff);
                 let dy = *lut.add(ptr::read_unaligned(yp as *const u16).to_le() as usize);
                 let qy = _mm256_loadu_si256(yp.add(2) as *const __m256i);
-                let dot = _mm256_maddubs_epi16(ax, _mm256_sign_epi8(qy, qx));
-                let pr = _mm256_madd_epi16(dot, ones16);
+                let pr = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(qy, qx)), ones16);
                 acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(dw * dy), _mm256_cvtepi32_ps(pr), acc[m]);
             }
         }
-        for m in 0..COLS {
-            out[m] = hsum256_ps(acc[m]);
-        }
+        for m in 0..COLS { out[m] = hsum256_ps(acc[m]); }
     }
 
     #[inline(always)]
@@ -2670,30 +2666,33 @@ mod quant {
     ) {
         let mut off = 0usize;
         while off < ys.len() {
-            let take = (ys.len() - off).min(4);
+            let take = (ys.len() - off).min(5);
             #[cfg(target_arch = "x86_64")]
             if use_avx2 && matches!(ty, GgmlType::IQ3_S | GgmlType::IQ4_NL | GgmlType::Q5_0) {
-                let mut yp = [ptr::null::<u8>(); 4];
+                let mut yp = [ptr::null::<u8>(); 5];
                 for m in 0..take { yp[m] = ys[off + m]; }
-                let mut o4 = [0.0f32; 4];
+                let mut o5 = [0.0f32; 5];
                 unsafe {
                     match (ty, take) {
-                        (GgmlType::IQ3_S, 1) => dot_iq3_s_q8_K_1row_c::<1>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::IQ3_S, 2) => dot_iq3_s_q8_K_1row_c::<2>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::IQ3_S, 3) => dot_iq3_s_q8_K_1row_c::<3>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::IQ3_S, _) => dot_iq3_s_q8_K_1row_c::<4>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::IQ4_NL, 1) => dot_iq4_nl_q8_0_1row_c::<1>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::IQ4_NL, 2) => dot_iq4_nl_q8_0_1row_c::<2>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::IQ4_NL, 3) => dot_iq4_nl_q8_0_1row_c::<3>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::IQ4_NL, _) => dot_iq4_nl_q8_0_1row_c::<4>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::Q5_0, 1) => dot_q5_0_q8_0_1row_c::<1>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::Q5_0, 2) => dot_q5_0_q8_0_1row_c::<2>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::Q5_0, 3) => dot_q5_0_q8_0_1row_c::<3>(n_in, w_row.as_ptr(), &yp, &mut o4),
-                        (GgmlType::Q5_0, _) => dot_q5_0_q8_0_1row_c::<4>(n_in, w_row.as_ptr(), &yp, &mut o4),
+                        (GgmlType::IQ3_S, 1) => dot_iq3_s_q8_K_1row_c::<1>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::IQ3_S, 2) => dot_iq3_s_q8_K_1row_c::<2>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::IQ3_S, 3) => dot_iq3_s_q8_K_1row_c::<3>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::IQ3_S, 4) => dot_iq3_s_q8_K_1row_c::<4>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::IQ3_S, _) => dot_iq3_s_q8_K_1row_c::<5>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::IQ4_NL, 1) => dot_iq4_nl_q8_0_1row_c::<1>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::IQ4_NL, 2) => dot_iq4_nl_q8_0_1row_c::<2>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::IQ4_NL, 3) => dot_iq4_nl_q8_0_1row_c::<3>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::IQ4_NL, 4) => dot_iq4_nl_q8_0_1row_c::<4>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::IQ4_NL, _) => dot_iq4_nl_q8_0_1row_c::<5>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::Q5_0, 1) => dot_q5_0_q8_0_1row_c::<1>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::Q5_0, 2) => dot_q5_0_q8_0_1row_c::<2>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::Q5_0, 3) => dot_q5_0_q8_0_1row_c::<3>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::Q5_0, 4) => dot_q5_0_q8_0_1row_c::<4>(n_in, w_row.as_ptr(), &yp, &mut o5),
+                        (GgmlType::Q5_0, _) => dot_q5_0_q8_0_1row_c::<5>(n_in, w_row.as_ptr(), &yp, &mut o5),
                         _ => unreachable!(),
                     }
                 }
-                for m in 0..take { out[off + m] = o4[m]; }
+                for m in 0..take { out[off + m] = o5[m]; }
                 off += take;
                 continue;
             }
@@ -4445,6 +4444,11 @@ mod cuda_src {
         pub n_embd: i32,
         pub rank: i32,
         pub bf16: i32,
+        pub norm_w: [u64; 3],
+        pub norm_out: [u64; 3],
+        pub q8_out: [u64; 3],
+        pub eps: f32,
+        pub pad: i32,
     }
 
     #[repr(C)]
@@ -5570,6 +5574,11 @@ struct CtrlKernelArgs {
     int n_embd;
     int rank;
     int bf16;
+    uint64_t norm_w[3];
+    uint64_t norm_out[3];
+    uint64_t q8_out[3];
+    float eps;
+    int pad;
 };
 
 struct ExpertBell {
@@ -5766,6 +5775,67 @@ extern "C" __global__ void ink_control3_gate_kernel(CtrlKernelArgs c) {
             fsum += ctrl_wval(fw, idx, c.bf16) * ck;
         }
         ((float*)(uintptr_t)c.out[j])[row + i] = cv[j] - tanhf(fsum) * cv[j] + tanhf(gsum) * mv[j];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+ink_control3_gate_rms_q8_kernel(CtrlKernelArgs c) {
+    __shared__ float s_ch[64], part[8];
+    int j = (int)blockIdx.x, r = (int)blockIdx.y, tid = (int)threadIdx.x;
+    if (j >= c.count) return;
+    if (tid < c.rank) s_ch[tid] = ((const float*)(uintptr_t)c.ch[j])[(size_t)r * c.rank + tid];
+    __syncthreads();
+    size_t row = (size_t)r * c.n_embd;
+    const float* cur_p = (const float*)(uintptr_t)c.cur[j] + row;
+    const float* msg_p = (const float*)(uintptr_t)c.msg[j] + row;
+    const uint8_t* gw = (const uint8_t*)(uintptr_t)c.w_gain[j];
+    const uint8_t* fw = (const uint8_t*)(uintptr_t)c.w_forget[j];
+    const float* nw = (const float*)(uintptr_t)c.norm_w[j];
+    float* nout = (float*)(uintptr_t)c.norm_out[j];
+    Q81Block* q8 = c.q8_out[j] ? ((Q81Block*)(uintptr_t)c.q8_out[j] + (size_t)r * (c.n_embd >> 5)) : nullptr;
+    if (c.n_embd == 2304) {
+        float val[9], ss = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 9; ++e) {
+            int i = e * 256 + tid;
+            float cv = cur_p[i], mv = msg_p[i], gsum = 0.0f, fsum = 0.0f;
+            for (int k = 0; k < c.rank; ++k) {
+                float ck = s_ch[k];
+                size_t idx = (size_t)k * 2304 + i;
+                gsum += ctrl_wval(gw, idx, c.bf16) * ck;
+                fsum += ctrl_wval(fw, idx, c.bf16) * ck;
+            }
+            float v = cv - tanhf(fsum) * cv + tanhf(gsum) * mv;
+            val[e] = v; ss += v * v;
+        }
+        float sc = rsqrtf(block_sum(ss, part) / 2304.0f + c.eps);
+#pragma unroll
+        for (int e = 0; e < 9; ++e) {
+            int i = e * 256 + tid;
+            float y = val[e] * sc * (nw ? nw[i] : 1.0f);
+            if (nout) nout[row + i] = y;
+            if (q8) q8_1_put_warp(q8, i, y);
+        }
+    } else {
+        float* tmp_out = (float*)(uintptr_t)c.out[j] + row;
+        float ss = 0.0f;
+        for (int i = tid; i < c.n_embd; i += 256) {
+            float cv = cur_p[i], mv = msg_p[i], gsum = 0.0f, fsum = 0.0f;
+            for (int k = 0; k < c.rank; ++k) {
+                float ck = s_ch[k];
+                size_t idx = (size_t)k * c.n_embd + i;
+                gsum += ctrl_wval(gw, idx, c.bf16) * ck;
+                fsum += ctrl_wval(fw, idx, c.bf16) * ck;
+            }
+            float v = cv - tanhf(fsum) * cv + tanhf(gsum) * mv;
+            tmp_out[i] = v; ss += v * v;
+        }
+        float sc = rsqrtf(block_sum(ss, part) / (float)c.n_embd + c.eps);
+        for (int i = tid; i < c.n_embd; i += 256) {
+            float y = tmp_out[i] * sc * (nw ? nw[i] : 1.0f);
+            if (nout) nout[row + i] = y;
+            if (q8) q8_1_put_warp(q8, i, y);
+        }
     }
 }
 
@@ -6128,15 +6198,16 @@ extern "C" __global__ void route_rows_ring_kernel(
     __syncthreads();
     if (!bell || !seq) return;
     __shared__ int jobs;
+    __shared__ int32_t se[64];
+    __shared__ float sw[64];
+    __shared__ int16_t sr[64];
     if (tid == 0) {
         int j = 0;
         for (int r = 0; r < rows; ++r) {
             for (int k = 0; k < n_used && j < 64; ++k) {
                 int id = ids[r * n_used + k];
                 if (id >= 0 && id < n_expert && slots[id] == 0 && k < skip_from) {
-                    bell->e[j] = id;
-                    bell->w[j] = w[r * n_used + k];
-                    bell->row[j] = (int16_t)r;
+                    se[j] = id; sw[j] = w[r * n_used + k]; sr[j] = (int16_t)r;
                     ++j;
                 }
             }
@@ -6147,6 +6218,11 @@ extern "C" __global__ void route_rows_ring_kernel(
     if (jobs == 0) {
         if (tid == 0) seq[1] = 0;
         return;
+    }
+    if (tid < jobs) {
+        bell->e[tid] = se[tid];
+        bell->w[tid] = sw[tid];
+        bell->row[tid] = sr[tid];
     }
     int total = rows * n_embd;
     for (int i = tid; i < total; i += (int)blockDim.x) hx[i] = x[i];
@@ -6558,6 +6634,20 @@ zha_attend_exact_dec_kernel(
             int d = lane * 4 + c;
             op[d] = (wo[0][d] * c0 + wo[1][d] * c1 + wo[2][d] * c2 + wo[3][d] * c3) * inv_l;
         }
+    }
+}
+
+extern "C" __global__ void zha_cache_evict_from_kernel(
+    int32_t* __restrict__ owner, int32_t* __restrict__ cmap,
+    int n_kv, int P, int max_chunks, int from_chunk) {
+    int g = (int)blockIdx.y;
+    int s = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= n_kv || s >= P) return;
+    int32_t* own = owner + (size_t)g * P;
+    int32_t c = own[s];
+    if (c >= from_chunk) {
+        own[s] = -1;
+        if (c < max_chunks) cmap[(size_t)g * max_chunks + c] = -1;
     }
 }
 
@@ -7010,6 +7100,7 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub ink_mix: CuFunction,
         pub ink_ctrl_down: CuFunction,
         pub ink_control3_gate: CuFunction,
+        pub ink_control3_gate_rms_q8: CuFunction,
         pub ink_qkv_win: CuFunction,
         pub ink_mul_sigmoid: CuFunction,
         pub ink_mul_sigmoid_q8_1: CuFunction,
@@ -7024,6 +7115,7 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub zha_score_select_dec: CuFunction,
         pub zha_pool_fill: CuFunction,
         pub zha_attend_exact_dec: CuFunction,
+        pub zha_cache_evict_from: CuFunction,
         pub df2_q4_tile: CuFunction,
         pub df2_quant_rows: CuFunction,
         pub df2_rms_quant: CuFunction,
@@ -7097,6 +7189,7 @@ extern "C" __global__ void df2_select_q4_kernel(
                 ink_mix: get_fn("ink_mix_kernel")?,
                 ink_ctrl_down: get_fn("ink_ctrl_down_kernel")?,
                 ink_control3_gate: get_fn("ink_control3_gate_kernel")?,
+                ink_control3_gate_rms_q8: get_fn("ink_control3_gate_rms_q8_kernel")?,
                 ink_qkv_win: get_fn("ink_qkv_win_kernel")?,
                 ink_mul_sigmoid: get_fn("ink_mul_sigmoid_kernel")?,
                 ink_mul_sigmoid_q8_1: get_fn("ink_mul_sigmoid_q8_1_kernel")?,
@@ -7111,6 +7204,7 @@ extern "C" __global__ void df2_select_q4_kernel(
                 zha_score_select_dec: get_fn("zha_score_select_dec_kernel")?,
                 zha_pool_fill: get_fn("zha_pool_fill_kernel")?,
                 zha_attend_exact_dec: get_fn("zha_attend_exact_dec_kernel")?,
+                zha_cache_evict_from: get_fn("zha_cache_evict_from_kernel")?,
                 df2_q4_tile: get_fn("df2_q4_tile_kernel")?,
                 df2_quant_rows: get_fn("df2_quant_rows_kernel")?,
                 df2_rms_quant: get_fn("df2_rms_quant_kernel")?,
@@ -7211,6 +7305,17 @@ fn self_test_cpu(model_path: &Path, df2_path: Option<&Path>, zha_path: Option<&P
                 }
             }
             assert!(max_diff < 1e-4, "{} SIMD vs scalar mismatch {}", tname, max_diff);
+            if matches!(ti.ty, quant::GgmlType::IQ3_S | quant::GgmlType::IQ4_NL | quant::GgmlType::Q5_0) {
+                let ys = [act.as_ptr(); 5];
+                let mut o5 = [0.0f32; 5];
+                let mut o2 = [0.0f32; 2];
+                quant::gemv_1row_cols_cpu(ti.ty, n_in, &raw[..rb], &ys, act.len(), &mut o5, true);
+                quant::gemv_2rows_col1_cpu(ti.ty, n_in, &raw[..2 * rb], rb, &act, &mut o2, true);
+                for m in 0..5 {
+                    assert!((o5[m] - simd_out[0]).abs() < 1e-4, "{} 1row_cols[{}] mismatch", tname, m);
+                }
+                assert!((o2[0] - simd_out[0]).abs() < 1e-4 && (o2[1] - simd_out[1]).abs() < 1e-4, "{} 2row_c1 mismatch", tname);
+            }
         }
     }
 
@@ -7355,6 +7460,9 @@ mod engine {
         pub draft_conf: f32,
         pub max_draft: usize,
         pub profile: bool,
+        pub tail_skip: usize,
+        pub freeze_experts: bool,
+        pub prefill_batch: usize,
     }
 
     impl Default for RunOptions {
@@ -7364,21 +7472,24 @@ mod engine {
                 max_context: 4096,
                 attn_requant: None,
                 loop_bf16: false,
-                vram_reserve_mib: 384,
+                vram_reserve_mib: 96,
                 threads: 11,
-                zha_pool: 48,
-                zha_max_sel: 16,
+                zha_pool: 320,
+                zha_max_sel: 64,
                 gpu_experts_limit: None,
                 expert_swaps: true,
                 session_reuse: true,
                 park_mib: 1024,
-                checkpoints: 6,
+                checkpoints: 8,
                 ckpt_every: 2048,
                 msg_state_mode: 0,
                 draft_model: None,
                 draft_conf: 0.0,
                 max_draft: 7,
                 profile: false,
+                tail_skip: 5,
+                freeze_experts: false,
+                prefill_batch: 64,
             }
         }
     }
@@ -7861,28 +7972,27 @@ mod engine {
             self.built_chunks = 0;
             Ok(())
         }
-        pub fn evict_from(&mut self, cu: &CuContextState, new_pos: usize, n_kv: usize) -> Result<(), String> {
+        pub fn evict_from(&mut self, cu: &CuContextState, kernels: &CudaKernels, new_pos: usize, n_kv: usize) -> Result<(), String> {
             let new_chunks = new_pos / self.csz;
             if new_chunks >= self.built_chunks {
                 return Ok(());
             }
-            let mut cmap = vec![0i32; n_kv * self.max_chunks];
-            let mut owner = vec![0i32; n_kv * self.pool_chunks];
-            cu.dtoh(unsafe { std::slice::from_raw_parts_mut(cmap.as_mut_ptr() as *mut u8, cmap.len() * 4) }, self.d_cmap.ptr)?;
-            cu.dtoh(unsafe { std::slice::from_raw_parts_mut(owner.as_mut_ptr() as *mut u8, owner.len() * 4) }, self.d_owner.ptr)?;
-            for g in 0..n_kv {
-                for c in new_chunks..self.built_chunks {
-                    cmap[g * self.max_chunks + c] = -1;
-                }
-                for s in 0..self.pool_chunks {
-                    let c = owner[g * self.pool_chunks + s];
-                    if c >= new_chunks as i32 {
-                        owner[g * self.pool_chunks + s] = -1;
-                    }
-                }
+            if new_chunks == 0 {
+                return self.reset(cu);
             }
-            cu.htod(self.d_cmap.ptr, unsafe { std::slice::from_raw_parts(cmap.as_ptr() as *const u8, cmap.len() * 4) })?;
-            cu.htod(self.d_owner.ptr, unsafe { std::slice::from_raw_parts(owner.as_ptr() as *const u8, owner.len() * 4) })?;
+            let (mut pow, mut pcm, mut nkv_i, mut p_i, mut mc_i, mut fc_i) = (
+                self.d_owner.ptr, self.d_cmap.ptr,
+                n_kv as i32, self.pool_chunks as i32, self.max_chunks as i32, new_chunks as i32,
+            );
+            kernels.launch(
+                cu,
+                kernels.zha_cache_evict_from,
+                (((self.pool_chunks + 255) / 256) as u32, n_kv as u32, 1),
+                (256, 1, 1),
+                0,
+                cu.st_main,
+                &mut [cptr(&mut pow), cptr(&mut pcm), cptr(&mut nkv_i), cptr(&mut p_i), cptr(&mut mc_i), cptr(&mut fc_i)],
+            )?;
             self.built_chunks = new_chunks;
             Ok(())
         }
@@ -7930,6 +8040,7 @@ mod engine {
         }
     }
 
+    #[derive(Clone)]
     pub struct ExpertSlotMeta {
         pub layer: i32,
         pub expert: i32,
@@ -7940,6 +8051,7 @@ mod engine {
     pub struct HybridMoECache {
         pub slot_pools: Vec<GpuAlloc>,
         pub slot_addrs: Vec<u64>,
+        pub slot_cap: Vec<usize>,
         pub slot_stride: usize,
         pub max_slots: usize,
         pub assigned_slots: usize,
@@ -7969,9 +8081,16 @@ mod engine {
             layers: &[LayerWeights],
             opts: &RunOptions,
         ) -> Result<Self, String> {
-            let max_gu = layers.iter().map(|l| l.gu_exp_bytes).max().unwrap_or(2_280_960);
-            let max_dn = layers.iter().map(|l| l.dn_exp_bytes).max().unwrap_or(1_824_768);
-            let slot_stride = (max_gu + max_dn + 255) & !255;
+            let core_stride = (spec.loop_start..spec.loop_end)
+                .map(|il| (layers[il].gu_exp_bytes + layers[il].dn_exp_bytes + 255) & !255)
+                .max()
+                .unwrap_or(3_774_208);
+            let max_stride = layers
+                .iter()
+                .map(|l| (l.gu_exp_bytes + l.dn_exp_bytes + 255) & !255)
+                .max()
+                .unwrap_or(core_stride);
+            let slot_stride = core_stride;
 
             let bell_pin = PinnedAlloc::new(cu, std::mem::size_of::<ExpertBell>())?;
             let hx_pin = PinnedAlloc::new(cu, 8 * spec.n_embd * 4)?;
@@ -7988,142 +8107,155 @@ mod engine {
             }
 
             let free = cu.free_vram();
-            let reserve = opts.vram_reserve_mib << 20;
+            let reserve = opts.vram_reserve_mib.max(64) << 20;
             let avail_for_exps = free.saturating_sub(reserve);
-            let total_possible = avail_for_exps / slot_stride;
             let total_model_exps = spec.n_layer * spec.n_expert;
-            let mut n_slots0 = opts
-                .gpu_experts_limit
-                .unwrap_or(total_possible)
-                .min(total_possible)
-                .min(total_model_exps);
-            let slot_pool0 = loop {
-                match GpuAlloc::new(cu, n_slots0.max(1) * slot_stride) {
-                    Ok(p) => break p,
-                    Err(_) if n_slots0 > 64 => {
-                        n_slots0 = n_slots0.saturating_sub(64);
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
-            let mut slot_pools = vec![slot_pool0];
-            let mut n_slots = n_slots0;
-            // On Windows WDDM, the first large cuMemAlloc often evicts idle desktop pages and reveals more free VRAM.
-            if opts.gpu_experts_limit.is_none() && n_slots < total_model_exps {
-                let free2 = cu.free_vram();
-                if free2 > reserve + (256 << 20) {
-                    let mut n_extra = ((free2 - reserve) / slot_stride).min(total_model_exps - n_slots);
-                    while n_extra >= 16 {
-                        match GpuAlloc::new(cu, n_extra * slot_stride) {
-                            Ok(p2) => {
-                                n_slots += n_extra;
-                                slot_pools.push(p2);
-                                break;
-                            }
-                            Err(_) if n_extra > 64 => {
-                                n_extra = n_extra.saturating_sub(64);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }
-            let mut slot_addrs = Vec::with_capacity(n_slots);
-            let mut rem_slots = n_slots;
-            for pool in &slot_pools {
-                let cap = (pool.bytes / slot_stride).min(rem_slots);
-                for s in 0..cap {
-                    slot_addrs.push(pool.ptr + (s * slot_stride) as u64);
-                }
-                rem_slots -= cap;
-            }
+            let big_layers: Vec<usize> = (0..spec.n_layer)
+                .filter(|&il| layers[il].gu_exp_bytes + layers[il].dn_exp_bytes > slot_stride)
+                .collect();
+            let small_outer: Vec<usize> = (0..spec.n_layer)
+                .filter(|&il| (il < spec.loop_start || il >= spec.loop_end) && layers[il].gu_exp_bytes + layers[il].dn_exp_bytes <= slot_stride)
+                .collect();
+            let max_cap_total = opts.gpu_experts_limit.unwrap_or(total_model_exps).min(total_model_exps);
 
+            // Reserve dedicated large (Q5_0) slots for hot experts in L0..5 (~36/layer), rest in tight IQ4_NL slots.
+            let mut n_big = if !big_layers.is_empty() && max_stride > slot_stride {
+                (big_layers.len() * 36).min(avail_for_exps / max_stride / 4).min(max_cap_total)
+            } else {
+                0
+            };
+            let mut slot_pools: Vec<GpuAlloc> = Vec::new();
+            let mut slot_addrs: Vec<u64> = Vec::new();
+            let mut slot_cap: Vec<usize> = Vec::new();
+            if n_big > 0 {
+                while n_big >= 16 {
+                    if let Ok(p) = GpuAlloc::new(cu, n_big * max_stride) {
+                        for s in 0..n_big {
+                            slot_addrs.push(p.ptr + (s * max_stride) as u64);
+                            slot_cap.push(max_stride);
+                        }
+                        slot_pools.push(p);
+                        break;
+                    }
+                    n_big = n_big.saturating_sub(16);
+                }
+            }
+            let n_big_alloc = slot_addrs.len();
+            let free_after_big = cu.free_vram();
+            let rem_cap = max_cap_total.saturating_sub(n_big_alloc);
+            let mut n_small = (free_after_big.saturating_sub(reserve) / slot_stride).min(rem_cap);
+            while n_small >= 16 {
+                match GpuAlloc::new(cu, n_small * slot_stride) {
+                    Ok(p) => {
+                        for s in 0..n_small {
+                            slot_addrs.push(p.ptr + (s * slot_stride) as u64);
+                            slot_cap.push(slot_stride);
+                        }
+                        slot_pools.push(p);
+                        break;
+                    }
+                    Err(_) if n_small > 64 => n_small = n_small.saturating_sub(64),
+                    Err(e) => if slot_addrs.is_empty() { return Err(e); } else { break; },
+                }
+            }
+            // WDDM second-pass reclaim after first big alloc evicts idle desktop pages
+            if opts.gpu_experts_limit.is_none() && slot_addrs.len() < total_model_exps {
+                let free2 = cu.free_vram();
+                if free2 > reserve + (128 << 20) {
+                    let mut n_extra = ((free2 - reserve) / slot_stride).min(total_model_exps - slot_addrs.len());
+                    while n_extra >= 16 {
+                        if let Ok(p2) = GpuAlloc::new(cu, n_extra * slot_stride) {
+                            for s in 0..n_extra {
+                                slot_addrs.push(p2.ptr + (s * slot_stride) as u64);
+                                slot_cap.push(slot_stride);
+                            }
+                            slot_pools.push(p2);
+                            break;
+                        }
+                        n_extra = n_extra.saturating_sub(32);
+                    }
+                }
+            }
+            let n_slots = slot_addrs.len();
             eprintln!(
-                "[strata8gb] MoE planner: avail={:.1} MiB (after={:.1} MiB), reserve={} MiB, slot_stride={:.2} MiB -> allocated {} slots across {} pool(s)",
+                "[strata8gb] MoE planner: avail={:.1} MiB (after={:.1} MiB), reserve={} MiB -> {} slots ({} big @{:.2} MiB + {} tight @{:.2} MiB)",
                 free as f64 / (1u64 << 20) as f64,
                 cu.free_vram() as f64 / (1u64 << 20) as f64,
                 opts.vram_reserve_mib,
-                slot_stride as f64 / (1u64 << 20) as f64,
                 n_slots,
-                slot_pools.len()
+                n_big_alloc,
+                max_stride as f64 / (1u64 << 20) as f64,
+                n_slots - n_big_alloc,
+                slot_stride as f64 / (1u64 << 20) as f64
             );
             let mut resident = vec![vec![-1i32; spec.n_expert]; spec.n_layer];
             let mut h_gu_slots = vec![vec![0u64; spec.n_expert]; spec.n_layer];
             let mut h_dn_slots = vec![vec![0u64; spec.n_expert]; spec.n_layer];
-            let mut slot_meta = Vec::with_capacity(n_slots);
+            let mut slot_meta = vec![ExpertSlotMeta { layer: -1, expert: -1, gu_off: 0, dn_off: 0 }; n_slots];
             let mut layer_gpu_count = vec![0usize; spec.n_layer];
-            let swap_pin = PinnedAlloc::new(cu, slot_stride)?;
+            let swap_pin = PinnedAlloc::new(cu, max_stride)?;
             let prof = Arc::new(BellProfile::new());
 
-            // Sequential per-layer order (core loop 6..18 first, visited 3x per token, then prologue/coda)
-            let mut layer_order = Vec::with_capacity(spec.n_layer);
-            for il in spec.loop_start..spec.loop_end {
-                layer_order.push(il);
-            }
-            for il in (0..spec.loop_start).rev() {
-                layer_order.push(il);
-            }
-            for il in spec.loop_end..spec.n_layer {
-                layer_order.push(il);
-            }
+            let mut seed_slot = |si: usize, il: usize, e: usize| -> Result<(), String> {
+                let lw = &layers[il];
+                let p_gu = slot_addrs[si];
+                let p_dn = p_gu + lw.gu_exp_bytes as u64;
+                let gu_b = unsafe { std::slice::from_raw_parts((lw.gu_host_ptr as *const u8).add(e * lw.gu_exp_bytes), lw.gu_exp_bytes) };
+                let dn_b = unsafe { std::slice::from_raw_parts((lw.dn_host_ptr as *const u8).add(e * lw.dn_exp_bytes), lw.dn_exp_bytes) };
+                cu.htod_async(p_gu, gu_b, cu.st_main)?;
+                cu.htod_async(p_dn, dn_b, cu.st_main)?;
+                resident[il][e] = si as i32;
+                h_gu_slots[il][e] = p_gu;
+                h_dn_slots[il][e] = p_dn;
+                slot_meta[si] = ExpertSlotMeta { layer: il as i32, expert: e as i32, gu_off: 0, dn_off: lw.gu_exp_bytes };
+                layer_gpu_count[il] += 1;
+                Ok(())
+            };
 
-            let mut cur_slot = 0usize;
-            'fill_core_rr: for e in 0..spec.n_expert {
-                for &il in &layer_order[..(spec.loop_end - spec.loop_start)] {
-                    if cur_slot >= n_slots {
-                        break 'fill_core_rr;
-                    }
-                    let lw = &layers[il];
-                    let p_gu = slot_addrs[cur_slot];
-                    let p_dn = p_gu + lw.gu_exp_bytes as u64;
-                    let gu_b = unsafe { std::slice::from_raw_parts((lw.gu_host_ptr as *const u8).add(e * lw.gu_exp_bytes), lw.gu_exp_bytes) };
-                    let dn_b = unsafe { std::slice::from_raw_parts((lw.dn_host_ptr as *const u8).add(e * lw.dn_exp_bytes), lw.dn_exp_bytes) };
-                    cu.htod_async(p_gu, gu_b, cu.st_main)?;
-                    cu.htod_async(p_dn, dn_b, cu.st_main)?;
-                    resident[il][e] = cur_slot as i32;
-                    h_gu_slots[il][e] = p_gu;
-                    h_dn_slots[il][e] = p_dn;
-                    slot_meta.push(ExpertSlotMeta {
-                        layer: il as i32,
-                        expert: e as i32,
-                        gu_off: cur_slot * slot_stride,
-                        dn_off: cur_slot * slot_stride + lw.gu_exp_bytes,
-                    });
-                    layer_gpu_count[il] += 1;
-                    cur_slot += 1;
+            // 1) Seed big slots round-robin across L0..5 (Q5_0 layers)
+            let mut cur_big = 0usize;
+            'seed_big: for e in 0..spec.n_expert {
+                for &il in &big_layers {
+                    if cur_big >= n_big_alloc { break 'seed_big; }
+                    seed_slot(cur_big, il, e)?;
+                    cur_big += 1;
                 }
-                if (e & 15) == 15 {
-                    cu.sync()?;
-                }
+                if (e & 15) == 15 { cu.sync()?; }
             }
-            'fill_outer_rr: for e in 0..spec.n_expert {
-                for &il in &layer_order[(spec.loop_end - spec.loop_start)..] {
-                    if cur_slot >= n_slots {
-                        break 'fill_outer_rr;
-                    }
-                    let lw = &layers[il];
-                    let p_gu = slot_addrs[cur_slot];
-                    let p_dn = p_gu + lw.gu_exp_bytes as u64;
-                    let gu_b = unsafe { std::slice::from_raw_parts((lw.gu_host_ptr as *const u8).add(e * lw.gu_exp_bytes), lw.gu_exp_bytes) };
-                    let dn_b = unsafe { std::slice::from_raw_parts((lw.dn_host_ptr as *const u8).add(e * lw.dn_exp_bytes), lw.dn_exp_bytes) };
-                    cu.htod_async(p_gu, gu_b, cu.st_main)?;
-                    cu.htod_async(p_dn, dn_b, cu.st_main)?;
-                    resident[il][e] = cur_slot as i32;
-                    h_gu_slots[il][e] = p_gu;
-                    h_dn_slots[il][e] = p_dn;
-                    slot_meta.push(ExpertSlotMeta {
-                        layer: il as i32,
-                        expert: e as i32,
-                        gu_off: cur_slot * slot_stride,
-                        dn_off: cur_slot * slot_stride + lw.gu_exp_bytes,
-                    });
-                    layer_gpu_count[il] += 1;
-                    cur_slot += 1;
+            // 2) Seed ~36 slots/layer across L18..23 (IQ4_NL outer), then ALL remaining tight slots across L6..17 (core)
+            let mut cur_small = n_big_alloc;
+            let mut seeded_outer = vec![vec![false; spec.n_expert]; spec.n_layer];
+            let outer_target = (small_outer.len() * 36).min((n_slots - n_big_alloc) / 4);
+            let outer_end = n_big_alloc + outer_target;
+            'seed_outer: for e in 0..spec.n_expert {
+                for &il in &small_outer {
+                    if cur_small >= outer_end { break 'seed_outer; }
+                    seed_slot(cur_small, il, e)?;
+                    seeded_outer[il][e] = true;
+                    cur_small += 1;
                 }
-                if (e & 15) == 15 {
-                    cu.sync()?;
-                }
+                if (e & 15) == 15 { cu.sync()?; }
             }
+            'seed_core: for e in 0..spec.n_expert {
+                for il in spec.loop_start..spec.loop_end {
+                    if cur_small >= n_slots { break 'seed_core; }
+                    seed_slot(cur_small, il, e)?;
+                    cur_small += 1;
+                }
+                if (e & 15) == 15 { cu.sync()?; }
+            }
+            // Any leftover slots (if > 1536 tight slots): top up small_outer
+            'seed_rest: for e in 0..spec.n_expert {
+                for &il in &small_outer {
+                    if cur_small >= n_slots { break 'seed_rest; }
+                    if seeded_outer[il][e] { continue; }
+                    seed_slot(cur_small, il, e)?;
+                    seeded_outer[il][e] = true;
+                    cur_small += 1;
+                }
+                if (e & 15) == 15 { cu.sync()?; }
+            }
+            let cur_slot = cur_big + (cur_small - n_big_alloc);
             cu.sync()?;
             for il in 0..spec.n_layer {
                 let gu_b = unsafe { std::slice::from_raw_parts(h_gu_slots[il].as_ptr() as *const u8, spec.n_expert * 8) };
@@ -8153,6 +8285,7 @@ mod engine {
 
             let bell_handle = Some(std::thread::spawn(move || {
                 let _ = quant::f16_lut_ptr();
+                let _ = quant::iq3_luts();
                 #[cfg(target_arch = "x86_64")]
                 let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
                 #[cfg(not(target_arch = "x86_64"))]
@@ -8248,15 +8381,12 @@ mod engine {
                     let xq_ref = &xq_buf[..nr * qrb_in];
                     let rb_gu_row = gu_ty.row_bytes(n_embd);
 
-                    // Barrier 1: Grouped 4-row L1D-strip gate_up + SiTU + in-place parallel Q8_0 quant
+                    // Barrier 1: Dynamic atomic work-stealing over 32-row tiles (eliminates 36/11 & SMT stragglers)
                     let t_gu = if do_p { Some(Instant::now()) } else { None };
-                    pool.run(|tid, nt| {
-                        let b32 = n_ff / 32;
-                        let r0 = (tid * b32 / nt) * 32;
-                        let r1 = if tid + 1 == nt { n_ff } else { ((tid + 1) * b32 / nt) * 32 };
-                        if r0 >= r1 {
-                            return;
-                        }
+                    let tiles_gu = n_ff / 32;
+                    let total_gu_tasks = n_uniq * tiles_gu;
+                    let next_gu = AtomicUsize::new(0);
+                    pool.run(|_tid, _nt| {
                         let ha = unsafe { std::slice::from_raw_parts_mut(h_all_addr as *mut f32, nj * n_ff) };
                         let aqa = unsafe { std::slice::from_raw_parts_mut(aq_all_addr as *mut u8, nj * qrb_dn) };
                         let mut g2 = [0.0f32; 2];
@@ -8264,7 +8394,13 @@ mod engine {
                         let mut g_col = [0.0f32; 8];
                         let mut u_col = [0.0f32; 8];
                         let mut ys = [ptr::null::<u8>(); 8];
-                        for u in 0..n_uniq {
+                        loop {
+                            let task = next_gu.fetch_add(1, AtomicOrd::Relaxed);
+                            if task >= total_gu_tasks { break; }
+                            let u = task / tiles_gu;
+                            let t_blk = task % tiles_gu;
+                            let r0 = t_blk * 32;
+                            let r1 = r0 + 32;
                             let eid = uniq_e[u];
                             let gl = grp_len[u];
                             let gu_sl = unsafe { std::slice::from_raw_parts((gu_base as *const u8).add(eid * gu_bytes), gu_bytes) };
@@ -8284,8 +8420,7 @@ mod engine {
                                 }
                             } else {
                                 for m in 0..gl {
-                                    let row = rows_arr[grp_jobs[u][m]] as usize;
-                                    ys[m] = xq_ref[row * qrb_in..].as_ptr();
+                                    ys[m] = xq_ref[rows_arr[grp_jobs[u][m]] as usize * qrb_in..].as_ptr();
                                 }
                                 for rr in r0..r1 {
                                     let gw = &gu_sl[rr * rb_gu_row..(rr + 1) * rb_gu_row];
@@ -8298,14 +8433,10 @@ mod engine {
                                 }
                             }
                             if dn_is_q8_0 {
-                                let q0 = (r0 / 32) * 34;
-                                let q1 = (r1 / 32) * 34;
+                                let q0 = t_blk * 34;
                                 for m in 0..gl {
                                     let j = grp_jobs[u][m];
-                                    quant::quantize_row_q8_0(
-                                        &ha[j * n_ff + r0..j * n_ff + r1],
-                                        &mut aqa[j * qrb_dn + q0..j * qrb_dn + q1],
-                                    );
+                                    quant::quantize_row_q8_0(&ha[j * n_ff + r0..j * n_ff + r1], &mut aqa[j * qrb_dn + q0..j * qrb_dn + q0 + 34]);
                                 }
                             }
                         }
@@ -8320,51 +8451,51 @@ mod engine {
                     }
                     let q_dn_us = t_q1.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
 
-                    // Barrier 2: Decode-once multi-col down projection (zero heap allocs, cache-line aligned)
+                    // Barrier 2: Dynamic atomic work-stealing over 32-row (128B cache-line-aligned) output tiles
                     let t_dn = if do_p { Some(Instant::now()) } else { None };
                     let rb_dn_row = dn_ty.row_bytes(n_ff);
-                    pool.run(|tid, nt| {
-                        let b16 = n_embd / 16;
-                        let r0 = (tid * b16 / nt) * 16;
-                        let r1 = if tid + 1 == nt { n_embd } else { ((tid + 1) * b16 / nt) * 16 };
-                        if r0 >= r1 {
-                            return;
-                        }
+                    let tiles_dn = n_embd / 32;
+                    let next_dn = AtomicUsize::new(0);
+                    pool.run(|_tid, _nt| {
                         let aqa = unsafe { std::slice::from_raw_parts(aq_all_addr as *const u8, nj * qrb_dn) };
                         let hy_m = unsafe { std::slice::from_raw_parts_mut(hy_addr_mut as *mut f32, nr * n_embd) };
                         let mut d4 = [0.0f32; 4];
                         let mut d_col = [0.0f32; 8];
                         let mut ys = [ptr::null::<u8>(); 8];
-                        for u in 0..n_uniq {
-                            let eid = uniq_e[u];
-                            let gl = grp_len[u];
-                            let dn_sl = unsafe { std::slice::from_raw_parts((dn_base as *const u8).add(eid * dn_bytes), dn_bytes) };
-                            if gl == 1 {
-                                let j = grp_jobs[u][0];
-                                let wgt = wgts[j];
-                                let row = rows_arr[j] as usize;
-                                let aq_sl = &aqa[j * qrb_dn..(j + 1) * qrb_dn];
-                                let mut rr = r0;
-                                while rr < r1 {
-                                    let dw = &dn_sl[rr * rb_dn_row..(rr + 4) * rb_dn_row];
-                                    quant::gemv_4rows_cpu(dn_ty, n_ff, dw, rb_dn_row, aq_sl, &mut d4, use_avx2);
-                                    let dst = &mut hy_m[row * n_embd + rr..row * n_embd + rr + 4];
-                                    dst[0] += wgt * d4[0];
-                                    dst[1] += wgt * d4[1];
-                                    dst[2] += wgt * d4[2];
-                                    dst[3] += wgt * d4[3];
-                                    rr += 4;
-                                }
-                            } else {
-                                for m in 0..gl {
-                                    ys[m] = aqa[grp_jobs[u][m] * qrb_dn..].as_ptr();
-                                }
-                                for rr in r0..r1 {
-                                    let dw = &dn_sl[rr * rb_dn_row..(rr + 1) * rb_dn_row];
-                                    quant::gemv_1row_cols_cpu(dn_ty, n_ff, dw, &ys[..gl], qrb_dn, &mut d_col[..gl], use_avx2);
-                                    for m in 0..gl {
-                                        let j = grp_jobs[u][m];
-                                        hy_m[rows_arr[j] as usize * n_embd + rr] += wgts[j] * d_col[m];
+                        loop {
+                            let tile = next_dn.fetch_add(1, AtomicOrd::Relaxed);
+                            if tile >= tiles_dn { break; }
+                            let r0 = tile * 32;
+                            let r1 = r0 + 32;
+                            for u in 0..n_uniq {
+                                let eid = uniq_e[u];
+                                let gl = grp_len[u];
+                                let dn_sl = unsafe { std::slice::from_raw_parts((dn_base as *const u8).add(eid * dn_bytes), dn_bytes) };
+                                if gl == 1 {
+                                    let j = grp_jobs[u][0];
+                                    let wgt = wgts[j];
+                                    let row = rows_arr[j] as usize;
+                                    let aq_sl = &aqa[j * qrb_dn..(j + 1) * qrb_dn];
+                                    let mut rr = r0;
+                                    while rr < r1 {
+                                        let dw = &dn_sl[rr * rb_dn_row..(rr + 4) * rb_dn_row];
+                                        quant::gemv_4rows_cpu(dn_ty, n_ff, dw, rb_dn_row, aq_sl, &mut d4, use_avx2);
+                                        let dst = &mut hy_m[row * n_embd + rr..row * n_embd + rr + 4];
+                                        dst[0] += wgt * d4[0];
+                                        dst[1] += wgt * d4[1];
+                                        dst[2] += wgt * d4[2];
+                                        dst[3] += wgt * d4[3];
+                                        rr += 4;
+                                    }
+                                } else {
+                                    for m in 0..gl { ys[m] = aqa[grp_jobs[u][m] * qrb_dn..].as_ptr(); }
+                                    for rr in r0..r1 {
+                                        let dw = &dn_sl[rr * rb_dn_row..(rr + 1) * rb_dn_row];
+                                        quant::gemv_1row_cols_cpu(dn_ty, n_ff, dw, &ys[..gl], qrb_dn, &mut d_col[..gl], use_avx2);
+                                        for m in 0..gl {
+                                            let j = grp_jobs[u][m];
+                                            hy_m[rows_arr[j] as usize * n_embd + rr] += wgts[j] * d_col[m];
+                                        }
                                     }
                                 }
                             }
@@ -8390,6 +8521,7 @@ mod engine {
             Ok(Self {
                 slot_pools,
                 slot_addrs,
+                slot_cap,
                 slot_stride,
                 max_slots: n_slots,
                 assigned_slots: cur_slot,
@@ -8456,12 +8588,15 @@ mod engine {
             }
             cu.sync_swap()?;
 
+            let max_slot_cap = self.slot_cap.iter().copied().max().unwrap_or(0);
             let mut swaps = 0usize;
             let mut dirty = vec![false; spec.n_layer];
             for _ in 0..max_swaps {
-                let mut best_u = -1i64;
+                let mut best_u = 0i64;
                 let mut best_loc = (0usize, 0usize);
                 for il in 0..spec.n_layer {
+                    let need = layers[il].gu_exp_bytes + layers[il].dn_exp_bytes;
+                    if need > max_slot_cap { continue; }
                     let mult = if il >= spec.loop_start && il < spec.loop_end { spec.loop_count as i64 } else { 1 };
                     for e in 0..spec.n_expert {
                         if self.resident[il][e] < 0 {
@@ -8473,13 +8608,14 @@ mod engine {
                         }
                     }
                 }
-                if best_u <= 4 {
+                if best_u < 2 {
                     break;
                 }
+                let need = layers[best_loc.0].gu_exp_bytes + layers[best_loc.0].dn_exp_bytes;
                 let mut cold_u = i64::MAX;
                 let mut cold_slot = usize::MAX;
                 for (si, m) in self.slot_meta.iter().enumerate() {
-                    if m.layer >= 0 {
+                    if m.layer >= 0 && self.slot_cap[si] >= need {
                         let il = m.layer as usize;
                         let e = m.expert as usize;
                         let mult = if il >= spec.loop_start && il < spec.loop_end { spec.loop_count as i64 } else { 1 };
@@ -8490,7 +8626,7 @@ mod engine {
                         }
                     }
                 }
-                if cold_slot == usize::MAX || best_u < cold_u.saturating_mul(2).max(6) {
+                if cold_slot == usize::MAX || best_u < (cold_u.saturating_mul(2)).max(cold_u + 2) {
                     break;
                 }
 
@@ -8579,8 +8715,8 @@ mod engine {
     #[derive(Clone)]
     pub struct ParkedSession {
         pub tokens: Vec<i32>,
-        pub ckpt: Checkpoint,
-        pub full_k: Vec<Vec<u8>>, // 8 full visits, [0..ckpt.pos]
+        pub ckpts: Vec<Checkpoint>,
+        pub full_k: Vec<Vec<u8>>, // 8 full visits, [0..tokens.len()]
         pub full_v: Vec<Vec<u8>>,
         pub last_used: u64,
         pub bytes: usize,
@@ -9742,7 +9878,11 @@ mod engine {
             let conv_visit_stride_bytes = conv_f_off + conv_a_floats * 4;
 
             let d_conv_states = GpuAlloc::zero(&cu, visits.len() * conv_visit_stride_bytes)?;
-            let d_conv_snap = Some(GpuAlloc::zero(&cu, max_rows * visits.len() * conv_visit_stride_bytes)?);
+            let d_conv_snap = if opts.draft_model.is_some() {
+                Some(GpuAlloc::zero(&cu, max_rows * visits.len() * conv_visit_stride_bytes)?)
+            } else {
+                None
+            };
 
             let mut d_bl = Vec::with_capacity(4);
             for _ in 0..4 {
@@ -10016,7 +10156,7 @@ mod engine {
                         si += 1;
                     }
                     VisitKv::Zha(z) => {
-                        z.evict_from(&self.cu, pos, self.spec.n_kv)?;
+                        z.evict_from(&self.cu, &self.kernels, pos, self.spec.n_kv)?;
                         if zi < ckpt.zha_rec_k.len() {
                             let lo = (pos / z.csz) * z.csz;
                             let cnt = pos - lo;
@@ -10100,9 +10240,13 @@ mod engine {
                 }
             }
             if bytes <= self.sessions.max_park_bytes {
+                let mut ckpts = self.sessions.active_ckpts.clone();
+                if ckpts.last().map(|c| c.pos) != Some(ckpt.pos) {
+                    ckpts.push(ckpt.clone());
+                }
                 self.sessions.parked.push(ParkedSession {
                     tokens: tokens[..ckpt.pos].to_vec(),
-                    ckpt,
+                    ckpts,
                     full_k,
                     full_v,
                     last_used: stamp,
@@ -10112,28 +10256,37 @@ mod engine {
             Ok(())
         }
 
-        pub fn unpark_session(&mut self, idx: usize) -> Result<(), String> {
+        pub fn unpark_session(&mut self, idx: usize, target_pos: usize) -> Result<usize, String> {
             let mut sess = self.sessions.parked.remove(idx);
             self.sessions.clock += 1;
             sess.last_used = self.sessions.clock;
-            let pos = sess.ckpt.pos;
+            let chosen_ck = sess
+                .ckpts
+                .iter()
+                .rfind(|c| c.pos <= target_pos)
+                .or_else(|| sess.ckpts.last())
+                .ok_or("Parked session missing checkpoint")?
+                .clone();
+            let pos = chosen_ck.pos;
+            let full_pos = sess.tokens.len();
             let n_kv = self.spec.n_kv;
             let hd = self.spec.head_dim;
             let mut fi = 0usize;
             for kv in &mut self.kvs {
                 match kv {
-                    VisitKv::FullDense { k, v, .. } => {
-                        self.cu.htod(k.ptr, &sess.full_k[fi])?;
-                        self.cu.htod(v.ptr, &sess.full_v[fi])?;
+                    VisitKv::FullDense { k, v, k_rb, v_rb, .. } => {
+                        self.cu.htod(k.ptr, &sess.full_k[fi][..pos * *k_rb])?;
+                        self.cu.htod(v.ptr, &sess.full_v[fi][..pos * *v_rb])?;
                         fi += 1;
                     }
                     VisitKv::Zha(z) => {
+                        let cb_full = full_pos * n_kv * (hd / 2);
                         let cb = pos * n_kv * (hd / 2);
                         let sb = pos * n_kv * 4 * 2;
                         z.h_lkc.as_mut_slice()[..cb].copy_from_slice(&sess.full_k[fi][..cb]);
-                        z.h_lks.as_mut_slice()[..sb].copy_from_slice(&sess.full_k[fi][cb..cb + sb]);
+                        z.h_lks.as_mut_slice()[..sb].copy_from_slice(&sess.full_k[fi][cb_full..cb_full + sb]);
                         z.h_lvc.as_mut_slice()[..cb].copy_from_slice(&sess.full_v[fi][..cb]);
-                        z.h_lvs.as_mut_slice()[..sb].copy_from_slice(&sess.full_v[fi][cb..cb + sb]);
+                        z.h_lvs.as_mut_slice()[..sb].copy_from_slice(&sess.full_v[fi][cb_full..cb_full + sb]);
                         z.reset(&self.cu)?;
                         let n_chunks = pos / z.csz;
                         if n_chunks > 0 {
@@ -10161,10 +10314,10 @@ mod engine {
                     _ => {}
                 }
             }
-            self.restore_checkpoint(&sess.ckpt)?;
-            self.sessions.active_tokens = sess.tokens;
-            self.sessions.active_ckpts = vec![sess.ckpt];
-            Ok(())
+            self.restore_checkpoint(&chosen_ck)?;
+            self.sessions.active_tokens = sess.tokens[..pos].to_vec();
+            self.sessions.active_ckpts = sess.ckpts.into_iter().filter(|c| c.pos <= pos).collect();
+            Ok(pos)
         }
 
         pub fn resume_prefix(&mut self, prompt: &[i32]) -> Result<usize, String> {
@@ -10194,23 +10347,25 @@ mod engine {
                     }
                 }
             }
-            // Check parked sessions for a longer match
+            // Check parked sessions for longest reusable checkpoint <= common prefix
             let mut best_park = None;
             let mut best_len = 0usize;
             for (i, ps) in self.sessions.parked.iter().enumerate() {
                 let c = KvSessionStore::common_prefix(&ps.tokens, prompt).min(max_match);
-                if c == ps.ckpt.pos && c > best_len {
-                    best_len = c;
-                    best_park = Some(i);
+                if let Some(ck) = ps.ckpts.iter().rfind(|ck| ck.pos <= c) {
+                    if ck.pos > best_len {
+                        best_len = ck.pos;
+                        best_park = Some(i);
+                    }
                 }
             }
             if let Some(pi) = best_park {
                 let old_toks = self.sessions.active_tokens.clone();
                 self.park_current(&old_toks)?;
-                self.unpark_session(pi)?;
+                let restored = self.unpark_session(pi, best_len)?;
                 self.sessions.prefix_hits += 1;
-                self.sessions.prefix_tokens_saved += best_len;
-                return Ok(best_len);
+                self.sessions.prefix_tokens_saved += restored;
+                return Ok(restored);
             }
             // Otherwise park current if long enough and start fresh
             let old_toks = self.sessions.active_tokens.clone();
@@ -10267,7 +10422,7 @@ mod engine {
             self.cu.sync()?;
             for kv in &mut self.kvs {
                 if let VisitKv::Zha(z) = kv {
-                    z.evict_from(&self.cu, new_pos, self.spec.n_kv)?;
+                    z.evict_from(&self.cu, &self.kernels, new_pos, self.spec.n_kv)?;
                 }
             }
             if let Some(ref mut d) = self.df2 {
@@ -10453,6 +10608,9 @@ mod engine {
                         let lq = lw.loop_q.as_ref().unwrap();
                         let lk = lw.loop_k.as_ref().unwrap();
                         let lv = lw.loop_v.as_ref().unwrap();
+                        let qn = lw.attn_q_inp_norm.as_ref().unwrap().gpu.ptr;
+                        let kn = lw.attn_k_inp_norm.as_ref().unwrap().gpu.ptr;
+                        let vn = lw.attn_v_inp_norm.as_ref().unwrap().gpu.ptr;
                         let mut cargs = CtrlKernelArgs {
                             cur: [outs[0], outs[1], outs[2]],
                             msg: [self.scratch.d_loop_msg[ci][0].ptr, self.scratch.d_loop_msg[ci][1].ptr, self.scratch.d_loop_msg[ci][2].ptr],
@@ -10461,22 +10619,17 @@ mod engine {
                             w_forget: [lq.forget.gpu.ptr, lk.forget.gpu.ptr, lv.forget.gpu.ptr],
                             ch: [self.scratch.d_ch[0].ptr, self.scratch.d_ch[1].ptr, self.scratch.d_ch[2].ptr],
                             out: [self.scratch.d_cur_buf[0].ptr, self.scratch.d_cur_buf[1].ptr, self.scratch.d_cur_buf[2].ptr],
-                            count: 3,
-                            n_embd: n_embd as i32,
-                            rank: self.spec.gate_rank as i32,
+                            count: 3, n_embd: n_embd as i32, rank: self.spec.gate_rank as i32,
                             bf16: if self.opts.loop_bf16 { 1 } else { 0 },
+                            norm_w: [qn, kn, vn],
+                            norm_out: [self.scratch.d_x_norm[0].ptr, self.scratch.d_x_norm[1].ptr, self.scratch.d_x_norm[2].ptr],
+                            q8_out: [self.scratch.d_x_q8[0].ptr, self.scratch.d_x_q8[1].ptr, self.scratch.d_x_q8[2].ptr],
+                            eps: self.spec.eps, pad: 0,
                         };
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
-                        self.kernels.launch(&self.cu, self.kernels.ink_control3_gate, (((n_embd + 255) / 256) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
-                        let qn = lw.attn_q_inp_norm.as_ref().unwrap().gpu.ptr;
-                        let kn = lw.attn_k_inp_norm.as_ref().unwrap().gpu.ptr;
-                        let vn = lw.attn_v_inp_norm.as_ref().unwrap().gpu.ptr;
-                        self.launch_rms_norm(cargs.out[0], qn, self.scratch.d_x_norm[0].ptr, self.scratch.d_x_q8[0].ptr, n_embd, rows)?;
-                        self.launch_rms_norm(cargs.out[1], kn, self.scratch.d_x_norm[1].ptr, self.scratch.d_x_q8[1].ptr, n_embd, rows)?;
-                        self.launch_rms_norm(cargs.out[2], vn, self.scratch.d_x_norm[2].ptr, self.scratch.d_x_q8[2].ptr, n_embd, rows)?;
+                        self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8, (3, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                     }
                 } else {
-                    // SWA layer with attn_res_query [2304] (1 state mix)
                     let arq = lw.attn_res_query.as_ref().unwrap();
                     let aw = lw.attn_norm.as_ref().unwrap().gpu.ptr;
                     if pass == 0 {
@@ -10496,16 +10649,15 @@ mod engine {
                             w_forget: [lq.forget.gpu.ptr, lk.forget.gpu.ptr, lv.forget.gpu.ptr],
                             ch: [self.scratch.d_ch[0].ptr, self.scratch.d_ch[1].ptr, self.scratch.d_ch[2].ptr],
                             out: [self.scratch.d_cur_buf[0].ptr, self.scratch.d_cur_buf[1].ptr, self.scratch.d_cur_buf[2].ptr],
-                            count: 3,
-                            n_embd: n_embd as i32,
-                            rank: self.spec.gate_rank as i32,
+                            count: 3, n_embd: n_embd as i32, rank: self.spec.gate_rank as i32,
                             bf16: if self.opts.loop_bf16 { 1 } else { 0 },
+                            norm_w: [aw, aw, aw],
+                            norm_out: [self.scratch.d_x_norm[0].ptr, self.scratch.d_x_norm[1].ptr, self.scratch.d_x_norm[2].ptr],
+                            q8_out: [self.scratch.d_x_q8[0].ptr, self.scratch.d_x_q8[1].ptr, self.scratch.d_x_q8[2].ptr],
+                            eps: self.spec.eps, pad: 0,
                         };
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
-                        self.kernels.launch(&self.cu, self.kernels.ink_control3_gate, (((n_embd + 255) / 256) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
-                        for j in 0..3 {
-                            self.launch_rms_norm(cargs.out[j], aw, self.scratch.d_x_norm[j].ptr, self.scratch.d_x_q8[j].ptr, n_embd, rows)?;
-                        }
+                        self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8, (3, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                     }
                 }
 
@@ -10810,14 +10962,15 @@ mod engine {
                         w_forget: [lf.forget.gpu.ptr, 0, 0],
                         ch: [self.scratch.d_ch[0].ptr, 0, 0],
                         out: [self.scratch.d_cur_buf[0].ptr, 0, 0],
-                        count: 1,
-                        n_embd: n_embd as i32,
-                        rank: self.spec.gate_rank as i32,
+                        count: 1, n_embd: n_embd as i32, rank: self.spec.gate_rank as i32,
                         bf16: if self.opts.loop_bf16 { 1 } else { 0 },
+                        norm_w: [lw.ffn_norm.gpu.ptr, 0, 0],
+                        norm_out: [self.scratch.d_x_norm[0].ptr, 0, 0],
+                        q8_out: [self.scratch.d_x_q8[0].ptr, 0, 0],
+                        eps: self.spec.eps, pad: 0,
                     };
                     self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, (self.spec.gate_rank as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
-                    self.kernels.launch(&self.cu, self.kernels.ink_control3_gate, (((n_embd + 255) / 256) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
-                    self.launch_rms_norm(cargs.out[0], lw.ffn_norm.gpu.ptr, self.scratch.d_x_norm[0].ptr, self.scratch.d_x_q8[0].ptr, n_embd, rows)?;
+                    self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8, (1, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                 }
 
                 // 7) MoE router + Doorbell + GPU/CPU hybrid SiTU MoE
@@ -10825,8 +10978,13 @@ mod engine {
                 {
                     let (mut p_rl, mut ne_e, mut nu_e, mut nr_e, mut p_bi, mut ws_e) =
                         (self.scratch.d_r_logits.ptr, self.spec.n_expert as i32, self.spec.n_used as i32, rows as i32, lw.exp_probs_b.gpu.ptr, self.spec.w_scale);
+                    let skip_from = if self.opts.tail_skip == 0 || self.opts.tail_skip > self.spec.n_used {
+                        self.spec.n_used as i32
+                    } else {
+                        self.opts.tail_skip as i32
+                    };
                     let (mut p_ids, mut p_rw, mut p_sl, mut sf_i, mut ly_i, mut p_xm2, mut p_hxp, mut ne_m) =
-                        (self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, self.moe.d_gu_slots[il].ptr, self.spec.n_used as i32, il as i32, self.scratch.d_x_norm[0].ptr, self.moe.hx_pin.dev, n_embd as i32);
+                        (self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, self.moe.d_gu_slots[il].ptr, skip_from, il as i32, self.scratch.d_x_norm[0].ptr, self.moe.hx_pin.dev, n_embd as i32);
                     let (mut p_bl, mut p_sq, mut p_us) = (self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.d_uses[il].ptr);
                     self.kernels.launch(
                         &self.cu,
@@ -11132,6 +11290,9 @@ mod engine {
             while self.sessions.active_ckpts.len() > self.sessions.max_ckpts {
                 self.sessions.active_ckpts.remove(0);
             }
+            if self.opts.expert_swaps && !self.opts.freeze_experts {
+                let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 96);
+            }
             Ok(reused)
         }
 
@@ -11402,9 +11563,9 @@ mod engine {
                         spec_drafted += w;
                         spec_accepted += m;
 
-                        if self.opts.expert_swaps && (step_idx & 15) == 15 {
+                        if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1200 && (step_idx & 1) == 1) || (step_idx & 15) == 15) {
                             let tsw = Instant::now();
-                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 4);
+                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 12);
                             if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                         }
                         step_idx += 1;
@@ -11437,9 +11598,9 @@ mod engine {
                 cur = self.sample_row(0, temp, top_k, top_p, &mut rng)?;
                 if self.prof_active { self.prof.sample_ms += ts2.elapsed().as_secs_f64() * 1000.0; }
                 out.push(cur);
-                if self.opts.expert_swaps && (step_idx & 15) == 15 {
+                if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1200 && (step_idx & 3) == 3) || (step_idx & 15) == 15) {
                     let tsw = Instant::now();
-                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 4);
+                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 8);
                     if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                 }
                 step_idx += 1;
@@ -12836,6 +12997,7 @@ mod server {
              \x20 --system <TEXT>             Optional system message\n\
              \x20 --raw-prompt                Encode --prompt without chat template\n\
              \x20 --tokens <CSV>              Raw comma-separated token IDs\n\
+             \x20 --tokens-file <PATH>        Read token IDs from a file (CSV/whitespace; for long prompts)\n\
              \x20 --no-think                  Disable thinking mode\n\
              \x20 --effort <LEVEL>            Reasoning effort: none|minimal|low|medium|high|xhigh\n\
              \x20 --max-new, -n <N>           Maximum generated tokens (default 512)\n\
@@ -12930,7 +13092,9 @@ mod server {
                 "--max-context" => cfg.run_opts.max_context = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --max-context")?,
                 "--vram-reserve-mib" => cfg.run_opts.vram_reserve_mib = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --vram-reserve-mib")?,
                 "--gpu-experts" => cfg.run_opts.gpu_experts_limit = Some(next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --gpu-experts")?),
-                "--no-expert-swaps" => cfg.run_opts.expert_swaps = false,
+                "--no-expert-swaps" | "--freeze-experts" => { cfg.run_opts.expert_swaps = false; cfg.run_opts.freeze_experts = true; }
+                "--tail-skip" => cfg.run_opts.tail_skip = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --tail-skip")?,
+                "--prefill-batch" => cfg.run_opts.prefill_batch = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --prefill-batch")?,
                 "--threads" => cfg.run_opts.threads = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --threads")?,
                 "--session-reuse" => cfg.run_opts.session_reuse = true,
                 "--no-session-reuse" => cfg.run_opts.session_reuse = false,
@@ -12951,6 +13115,18 @@ mod server {
                     let s = next_val(args, &mut i, a)?;
                     let mut ids = Vec::new();
                     for part in s.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            ids.push(p.parse::<i32>().map_err(|_| format!("Bad token id '{}'", p))?);
+                        }
+                    }
+                    cfg.tokens = Some(ids);
+                }
+                "--tokens-file" => {
+                    let path = next_val(args, &mut i, a)?;
+                    let s = std::fs::read_to_string(&path).map_err(|e| format!("Cannot read tokens file '{}': {}", path, e))?;
+                    let mut ids = Vec::new();
+                    for part in s.split(|c: char| c == ',' || c == '\n' || c == '\r' || c == ' ' || c == '\t') {
                         let p = part.trim();
                         if !p.is_empty() {
                             ids.push(p.parse::<i32>().map_err(|_| format!("Bad token id '{}'", p))?);
@@ -13119,7 +13295,7 @@ mod server {
             .iter()
             .map(|p| {
                 json::Val::Obj(vec![
-                    ("pos".to_string(), json::Val::Num(p.ckpt.pos as f64)),
+                    ("pos".to_string(), json::Val::Num(p.ckpts.last().map(|c| c.pos).unwrap_or(0) as f64)),
                     ("tokens".to_string(), json::Val::Num(p.tokens.len() as f64)),
                     ("bytes".to_string(), json::Val::Num(p.bytes as f64)),
                     ("last_used".to_string(), json::Val::Num(p.last_used as f64)),
