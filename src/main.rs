@@ -6631,7 +6631,9 @@ moe_pack_prefill_kernel(
     const int32_t* __restrict__ ids, const float* __restrict__ wts,
     int rows, int n_used, int n_expert,
     int32_t* __restrict__ pf_rows, float* __restrict__ pf_wts,
-    int32_t* __restrict__ h_cnt_out) {
+    int32_t* __restrict__ h_cnt_out,
+    const uint64_t* __restrict__ gu_slots, int32_t* __restrict__ pf_eid,
+    int32_t* __restrict__ h_hdr_out) {
     __shared__ int32_t s_cnt[256];
     __shared__ int32_t s_off[256];
     int tid = (int)threadIdx.x;
@@ -6644,14 +6646,30 @@ moe_pack_prefill_kernel(
     }
     __syncthreads();
     if (tid == 0) {
-        int acc = 0;
+        // Offset block 1: resident experts first (gu_slots[e] != 0 means the expert already sits on the GPU).
+        int acc_r = 0;
         for (int e = 0; e < n_expert; ++e) {
             int c = s_cnt[e];
-            s_off[e] = acc;
             h_cnt_out[e] = c;
-            s_cnt[e] = acc;
-            acc += c;
+            if (gu_slots[e] != 0ull && c > 0) {
+                s_off[e] = acc_r;
+                acc_r += c;
+            } else {
+                s_off[e] = -1;
+            }
         }
+        // Offset block 2: miss experts packed right after the last resident pick.
+        int acc_m = acc_r;
+        for (int e = 0; e < n_expert; ++e) {
+            int c = s_cnt[e];
+            if (gu_slots[e] == 0ull && c > 0) {
+                s_off[e] = acc_m;
+                acc_m += c;
+            }
+        }
+        h_hdr_out[0] = acc_r;
+        h_hdr_out[1] = acc_m - acc_r;
+        for (int e = 0; e < n_expert; ++e) s_cnt[e] = s_off[e];
     }
     __syncthreads();
     for (int idx = tid; idx < total; idx += 256) {
@@ -6660,6 +6678,7 @@ moe_pack_prefill_kernel(
             int pos = atomicAdd(&s_cnt[e], 1);
             pf_rows[pos] = idx / n_used;
             pf_wts[pos] = wts[idx];
+            pf_eid[pos] = e;
         }
     }
     __syncthreads();
@@ -11290,8 +11309,9 @@ mod engine {
         pub d_bank_slots: GpuAlloc,
         pub d_eid_ids: GpuAlloc,
         pub d_pf_x_q8: GpuAlloc,
+        pub d_pf_eid: GpuAlloc,
+        pub h_pf_hdr: PinnedAlloc,
         pub d_bank_gu: GpuAlloc,
-        pub d_bank_dn: GpuAlloc,
         pub d_pf_x_f16: GpuAlloc,
         pub d_pf_gu_f32: GpuAlloc,
         pub d_pf_situ_f16: GpuAlloc,
@@ -11714,8 +11734,9 @@ mod engine {
                 d_bank_slots: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
                 d_eid_ids: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_pf_x_q8: GpuAlloc::zero(&cu, max_rows * spec.n_used * ((n_embd / 32) * 36))?,
+                d_pf_eid: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
+                h_pf_hdr: PinnedAlloc::new(&cu, 8)?,
                 d_bank_gu: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
-                d_bank_dn: GpuAlloc::zero(&cu, stream_bank_exps * 8)?,
                 d_pf_x_f16: GpuAlloc::zero(&cu, max_rows * spec.n_used * n_embd * 2)?,
                 d_pf_gu_f32: GpuAlloc::zero(&cu, max_rows * (2 * n_ff) * 4)?,
                 d_pf_situ_f16: GpuAlloc::zero(&cu, max_rows * n_ff * 2)?,
@@ -13119,9 +13140,11 @@ mod engine {
                         self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, rows as i32, n_used as i32,
                         self.spec.n_expert as i32, self.scratch.d_pf_rows.ptr, self.scratch.d_pf_wts.ptr, self.scratch.h_pf_ids.dev,
                     );
+                    let (mut p_gus, mut p_peid, mut p_hhdr) =
+                        (self.moe.d_gu_slots[il].ptr, self.scratch.d_pf_eid.ptr, self.scratch.h_pf_hdr.dev);
                     self.kernels.launch(
                         &self.cu, self.kernels.moe_pack_prefill, (1, 1, 1), (256, 1, 1), 0, self.cu.st_main,
-                        &mut [cptr(&mut p_ids2), cptr(&mut p_rw2), cptr(&mut nr2), cptr(&mut nu2), cptr(&mut ne2), cptr(&mut p_pfr), cptr(&mut p_pfw), cptr(&mut p_hcnt)],
+                        &mut [cptr(&mut p_ids2), cptr(&mut p_rw2), cptr(&mut nr2), cptr(&mut nu2), cptr(&mut ne2), cptr(&mut p_pfr), cptr(&mut p_pfw), cptr(&mut p_hcnt), cptr(&mut p_gus), cptr(&mut p_peid), cptr(&mut p_hhdr)],
                     )?;
                     unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(self.cu.ev_swap, self.cu.st_main), "ev_pk")?; }
                     // Queue delta zero + single layer-wide FP16 gather BEFORE syncing ev_swap!
@@ -13136,16 +13159,7 @@ mod engine {
                     self.cu.kick();
                     unsafe { self.cu.api.ck((self.cu.api.cu_event_sync)(self.cu.ev_swap), "ev_pk_s")?; }
 
-                    let mut res_list: Vec<(usize, usize, usize)> = Vec::with_capacity(self.spec.n_expert);
-                    let mut miss_list: Vec<(usize, usize, usize)> = Vec::with_capacity(self.spec.n_expert);
-                    let mut off_all = 0usize;
                     let cnts = unsafe { std::slice::from_raw_parts(self.scratch.h_pf_ids.host as *const i32, self.spec.n_expert) };
-                    for e in 0..self.spec.n_expert {
-                        let k = cnts[e] as usize;
-                        if k == 0 { continue; }
-                        if self.moe.resident[il][e] >= 0 { res_list.push((e, off_all, k)); } else { miss_list.push((e, off_all, k)); }
-                        off_all += k;
-                    }
                     if let Some(t) = t_rp { self.prof.pf_route_pack_ms += t.elapsed().as_secs_f64() * 1000.0; }
 
                     let (gu_len, dn_len) = (lw.gu_exp_bytes, lw.dn_exp_bytes);
@@ -13154,19 +13168,69 @@ mod engine {
                     let (gu_host, dn_host) = (lw.gu_host_ptr, lw.dn_host_ptr);
                     let (beta_s, lb_s) = (self.spec.situ_beta, self.spec.situ_lb);
                     let bank_exps = self.scratch.stream_bank_exps;
+                    let rb_s = (n_ff / 32) * 36;
+                    // Grouped-quantized prefill: the pack kernel lays the picks out as [all resident picks | all miss
+                    // picks], so every pass below reads one contiguous range of d_pf_rows / d_pf_wts / d_pf_x_q8.
+                    // Picks per grouped launch: moe_group_gpu holds at most 256 groups of <= 8 picks, so a slice stays
+                    // small enough that the group table can never overflow (worst case ~208 groups at 768 picks).
+                    let pf_grp_chunk = 768usize;
+                    let (res_u, miss_u) = {
+                        let hdr = unsafe { std::slice::from_raw_parts(self.scratch.h_pf_hdr.host as *const i32, 2) };
+                        (hdr[0].max(0) as usize, hdr[1].max(0) as usize)
+                    };
+
+                    // Miss picks split into contiguous banks of <= bank_exps experts and <= pf_grp_chunk picks.
+                    let mut miss_segs: Vec<(i32, usize, usize)> = Vec::new(); // (expert, start_in_miss_block, picks)
+                    {
+                        let mut acc = 0usize;
+                        for e in 0..self.spec.n_expert {
+                            let k = cnts[e] as usize;
+                            if k == 0 || self.moe.resident[il][e] >= 0 { continue; }
+                            let mut done = 0usize;
+                            while done < k {
+                                let take = pf_grp_chunk.min(k - done);
+                                miss_segs.push((e as i32, acc, take));
+                                acc += take;
+                                done += take;
+                            }
+                        }
+                    }
+                    let mut banks: Vec<(usize, usize, Vec<i32>, Vec<i32>)> = Vec::new(); // (start_in_miss, np, ids_local, experts)
+                    {
+                        let mut si = 0usize;
+                        while si < miss_segs.len() {
+                            let mut sj = si;
+                            let mut np = 0usize;
+                            while sj < miss_segs.len() && (sj - si) < bank_exps && (sj == si || np + miss_segs[sj].2 <= pf_grp_chunk) {
+                                np += miss_segs[sj].2;
+                                sj += 1;
+                            }
+                            let start = miss_segs[si].1;
+                            let mut ids_local: Vec<i32> = Vec::with_capacity(np);
+                            let mut experts: Vec<i32> = Vec::with_capacity(sj - si);
+                            for (lei, &(e, _, k)) in miss_segs[si..sj].iter().enumerate() {
+                                experts.push(e);
+                                for _ in 0..k { ids_local.push(lei as i32); }
+                            }
+                            banks.push((start, np, ids_local, experts));
+                            si = sj;
+                        }
+                    }
+                    let n_batches = banks.len();
+                    debug_assert_eq!(banks.iter().map(|b| b.1).sum::<usize>(), miss_u);
 
                     let mut ev_dma = [ptr::null_mut(); 2];
                     let mut ev_cmp = [ptr::null_mut(); 2];
                     // Contiguous non-temporal AVX2 streaming copy: 1 thread per whole gu/dn segment (eliminates RFO!)
-                    let fill_bank = |pool: &quant::WorkerPool, pin_addr: usize, batch: &[(usize, usize, usize)]| {
-                        let b_cnt = batch.len();
+                    let fill_bank = |pool: &quant::WorkerPool, pin_addr: usize, exps: &[i32]| {
+                        let b_cnt = exps.len();
                         let total_segs = b_cnt * 2;
                         pool.run(|tid, nt| {
                             let mut seg = tid;
                             while seg < total_segs {
                                 let ei = seg >> 1;
                                 let is_dn = (seg & 1) != 0;
-                                let e = batch[ei].0;
+                                let e = exps[ei] as usize;
                                 unsafe {
                                     let dst_base = (pin_addr as *mut u8).add(ei * exp_stride);
                                     if !is_dn {
@@ -13180,7 +13244,39 @@ mod engine {
                         });
                     };
 
-                    let n_batches = (miss_list.len() + bank_exps - 1) / bank_exps;
+                    // ---- Resident experts: grouped-quantized passes straight off d_gu_slots (no f16 dequant, no gemm) ----
+                    let t_res = if pf_prof { Some(Instant::now()) } else { None };
+                    let mut rc = 0usize;
+                    while rc < res_u {
+                        let cc = pf_grp_chunk.min(res_u - rc);
+                        let eid_p = self.scratch.d_pf_eid.ptr + (rc * 4) as u64;
+                        let (mut p_gs0, mut p_id0, mut xe0, mut cnt0, mut nex0, mut p_grp) =
+                            (self.moe.d_gu_slots[il].ptr, eid_p, 1i32, cc as i32, self.spec.n_expert as i32, self.scratch.d_moe_groups.ptr);
+                        self.kernels.launch(&self.cu, self.kernels.moe_group_gpu, (1, 1, 1), (32, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gs0), cptr(&mut p_id0), cptr(&mut xe0), cptr(&mut cnt0), cptr(&mut nex0), cptr(&mut p_grp)])?;
+                        let xq = self.scratch.d_pf_x_q8.ptr + (rc * rb_x) as u64;
+                        let gy = self.scratch.d_moe_gu_y.ptr + (rc * (2 * n_ff) * 4) as u64;
+                        let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nin_gu, mut nout_gu, mut is_dn0) =
+                            (gu_ty_i, self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_groups.ptr, xq, gy, n_embd as i32, (2 * n_ff) as i32, 0i32);
+                        self.kernels.launch(&self.cu, self.kernels.moe_grouped_mmvq, (((2 * n_ff + 3) / 4) as u32, cc as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nin_gu), cptr(&mut nout_gu), cptr(&mut is_dn0)])?;
+                        let sq = self.scratch.d_moe_situ_q8.ptr + (rc * rb_s) as u64;
+                        let (mut p_gy2, mut p_no2, mut p_sq8, mut nff_i, mut cnt2, mut b_s2, mut lb_s2) =
+                            (gy, 0u64, sq, n_ff as i32, cc as i32, beta_s, lb_s);
+                        self.kernels.launch(&self.cu, self.kernels.situ_rows, (1, cc as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gy2), cptr(&mut p_no2), cptr(&mut p_sq8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s2), cptr(&mut lb_s2)])?;
+                        let dy = self.scratch.d_moe_dn_y.ptr + (rc * n_embd * 4) as u64;
+                        let (mut t_dn, mut p_ds, mut p_g2, mut p_sq2, mut p_dy, mut nin_dn, mut nout_dn, mut is_dn1) =
+                            (dn_ty_i, self.moe.d_dn_slots[il].ptr, self.scratch.d_moe_groups.ptr, sq, dy, n_ff as i32, n_embd as i32, 1i32);
+                        self.kernels.launch(&self.cu, self.kernels.moe_grouped_mmvq, (((n_embd + 3) / 4) as u32, cc as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq2), cptr(&mut p_dy), cptr(&mut nin_dn), cptr(&mut nout_dn), cptr(&mut is_dn1)])?;
+                        let (mut pdn, mut pr2, mut pw2, mut pdel, mut ne_s, mut kr_d) =
+                            (dy, self.scratch.d_pf_rows.ptr + (rc * 4) as u64, self.scratch.d_pf_wts.ptr + (rc * 4) as u64, self.scratch.d_delta.ptr, n_embd as i32, cc as i32);
+                        self.kernels.launch(&self.cu, self.kernels.moe_scatter_add, ((((cc * n_embd) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pdn), cptr(&mut pr2), cptr(&mut pw2), cptr(&mut pdel), cptr(&mut ne_s), cptr(&mut kr_d)])?;
+                        rc += cc;
+                    }
+                    if res_u > 0 { self.cu.kick(); }
+                    if let Some(t) = t_res { self.prof.pf_res_moe_ms += t.elapsed().as_secs_f64() * 1000.0; }
+
+                    // ---- Miss experts: the same grouped path over DMA'd host experts, 2-bank ping-pong pipeline ----
+                    let t_miss = if pf_prof { Some(Instant::now()) } else { None };
+                    let mut copy_ms_local = 0.0f64;
                     if n_batches > 0 {
                         unsafe {
                             for b in 0..2 {
@@ -13188,86 +13284,67 @@ mod engine {
                                 self.cu.api.ck((self.cu.api.cu_event_create)(&mut ev_cmp[b], crate::cu::CU_EVENT_DISABLE_TIMING), "ev_pc")?;
                             }
                         }
-                        let b0_end = bank_exps.min(miss_list.len());
+                        let np0 = banks[0].1;
                         let tc0 = if pf_prof { Some(Instant::now()) } else { None };
-                        fill_bank(&self.moe.pool, self.scratch.h_stream_pin[0].host as usize, &miss_list[..b0_end]);
+                        fill_bank(&self.moe.pool, self.scratch.h_stream_pin[0].host as usize, &banks[0].3);
                         if let Some(t) = tc0 { self.prof.pf_miss_copy_ms += t.elapsed().as_secs_f64() * 1000.0; }
-                        self.cu.htod_async(self.scratch.d_stream_exp[0].ptr, &self.scratch.h_stream_pin[0].as_slice()[..b0_end * exp_stride], self.cu.st_swap)?;
+                        self.cu.htod_async(self.scratch.d_stream_exp[0].ptr, &self.scratch.h_stream_pin[0].as_slice()[..np0 * exp_stride], self.cu.st_swap)?;
                         unsafe {
                             self.cu.api.ck((self.cu.api.cu_event_record)(ev_dma[0], self.cu.st_swap), "ev_pd0")?;
                             let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
                         }
                     }
-
-                    macro_rules! run_exp_tc {
-                        ($sg:expr, $sd:expr, $eid:expr, $off:expr, $k:expr) => {{
-                            let k_i = $k as i32;
-                            let eidv = vec![$eid as i32; $k];
-                            self.cu.htod_async(self.scratch.d_eid_ids.ptr, unsafe { std::slice::from_raw_parts(eidv.as_ptr() as *const u8, $k * 4) }, self.cu.st_main)?;
-                            let rb_x = (n_embd / 32) * 36;
-                            let rb_s = (n_ff / 32) * 36;
-                            let xq = self.scratch.d_pf_x_q8.ptr + ($off * rb_x) as u64;
-                            let gy = self.scratch.d_moe_gu_y.ptr + ($off * (2 * n_ff) * 4) as u64;
-                            let (mut t_gu, mut p_gs, mut p_id, mut p_x2, mut p_gy, mut xe1, mut cnt1, mut nin, mut nout, mut nex, mut zm0) =
-                                (gu_ty_i, $sg, self.scratch.d_eid_ids.ptr, xq, gy, 1i32, k_i, n_embd as i32, (2 * n_ff) as i32, self.spec.n_expert as i32, 0i32);
-                            self.kernels.launch(&self.cu, self.kernels.moe_ids_mmvq, (((2 * n_ff + 3) / 4) as u32, k_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut xe1), cptr(&mut cnt1), cptr(&mut nin), cptr(&mut nout), cptr(&mut nex), cptr(&mut zm0)])?;
-                            let sq = self.scratch.d_moe_situ_q8.ptr + ($off * rb_s) as u64;
-                            let (mut p_gy2, mut p_no, mut p_sq8, mut nff_i, mut cnt2, mut b_s, mut lb_s) = (gy, 0u64, sq, n_ff as i32, k_i, beta_s, lb_s);
-                            self.kernels.launch(&self.cu, self.kernels.situ_rows, (1, k_i as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gy2), cptr(&mut p_no), cptr(&mut p_sq8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s), cptr(&mut lb_s)])?;
-                            let dy = self.scratch.d_moe_dn_y.ptr + ($off * n_embd * 4) as u64;
-                            let (mut t_dn, mut p_ds, mut p_id3, mut p_sq2, mut p_dy, mut xe2, mut cnt3, mut nin_d, mut nout_d, mut nex2, mut zm1) =
-                                (dn_ty_i, $sd, self.scratch.d_eid_ids.ptr, sq, dy, 1i32, k_i, n_ff as i32, n_embd as i32, self.spec.n_expert as i32, 1i32);
-                            self.kernels.launch(&self.cu, self.kernels.moe_ids_mmvq, (((n_embd + 3) / 4) as u32, k_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq2), cptr(&mut p_dy), cptr(&mut xe2), cptr(&mut cnt3), cptr(&mut nin_d), cptr(&mut nout_d), cptr(&mut nex2), cptr(&mut zm1)])?;
-                            let r_ptr = self.scratch.d_pf_rows.ptr + ($off * 4) as u64;
-                            let w_ptr = self.scratch.d_pf_wts.ptr + ($off * 4) as u64;
-                            let (mut pdn, mut pr2, mut pw2, mut pdel, mut ne_s, mut kr_d) = (dy, r_ptr, w_ptr, self.scratch.d_delta.ptr, n_embd as i32, k_i);
-                            self.kernels.launch(&self.cu, self.kernels.moe_scatter_add, (((($k * n_embd) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pdn), cptr(&mut pr2), cptr(&mut pw2), cptr(&mut pdel), cptr(&mut ne_s), cptr(&mut kr_d)])?;
-                        }};
-                    }
-
-                    let t_res = if pf_prof { Some(Instant::now()) } else { None };
-                    for &(e, off_e, k_e) in &res_list {
-                        run_exp_tc!(self.moe.d_gu_slots[il].ptr, self.moe.d_dn_slots[il].ptr, e, off_e, k_e);
-                    }
-                    if let Some(t) = t_res { self.prof.pf_res_moe_ms += t.elapsed().as_secs_f64() * 1000.0; }
-
-                    let t_miss = if pf_prof { Some(Instant::now()) } else { None };
-                    let mut copy_ms_local = 0.0f64;
                     for bi in 0..n_batches {
                         let bank = bi & 1;
                         let nbank = bank ^ 1;
-                        // 1) Queue TC compute for current bank FIRST so st_main runs while CPU fills nbank
+                        // 1) Queue the grouped passes for this bank FIRST so st_main runs while the CPU fills nbank
                         unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_main, ev_dma[bank], 0), "wait_pd")?; }
-                        let b0 = bi * bank_exps;
-                        let b1 = (b0 + bank_exps).min(miss_list.len());
+                        let off0 = res_u + banks[bi].0;
+                        let np = banks[bi].1;
+                        let nb = banks[bi].3.len();
                         let base_ptr = self.scratch.d_stream_exp[bank].ptr;
-                        let nb = b1 - b0;
+                        self.cu.htod_async(self.scratch.d_eid_ids.ptr, unsafe { std::slice::from_raw_parts(banks[bi].2.as_ptr() as *const u8, np * 4) }, self.cu.st_main)?;
                         let mut hg: Vec<u64> = Vec::with_capacity(nb);
                         let mut hd: Vec<u64> = Vec::with_capacity(nb);
                         for ei in 0..nb { let p = base_ptr + (ei * exp_stride) as u64; hg.push(p); hd.push(p + gu_len as u64); }
                         self.cu.htod_async(self.scratch.d_bank_gu.ptr, unsafe { std::slice::from_raw_parts(hg.as_ptr() as *const u8, nb * 8) }, self.cu.st_main)?;
                         self.cu.htod_async(self.scratch.d_bank_dn.ptr, unsafe { std::slice::from_raw_parts(hd.as_ptr() as *const u8, nb * 8) }, self.cu.st_main)?;
-                        for (ei, &(_, off_e, k_e)) in miss_list[b0..b1].iter().enumerate() {
-                            run_exp_tc!(self.scratch.d_bank_gu.ptr, self.scratch.d_bank_dn.ptr, ei, off_e, k_e);
-                        }
+                        let (mut p_gs0, mut p_id0, mut xe0, mut cnt0, mut nex0, mut p_grp) =
+                            (self.scratch.d_bank_gu.ptr, self.scratch.d_eid_ids.ptr, 1i32, np as i32, nb as i32, self.scratch.d_moe_groups.ptr);
+                        self.kernels.launch(&self.cu, self.kernels.moe_group_gpu, (1, 1, 1), (32, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gs0), cptr(&mut p_id0), cptr(&mut xe0), cptr(&mut cnt0), cptr(&mut nex0), cptr(&mut p_grp)])?;
+                        let xq = self.scratch.d_pf_x_q8.ptr + (off0 * rb_x) as u64;
+                        let gy = self.scratch.d_moe_gu_y.ptr + (off0 * (2 * n_ff) * 4) as u64;
+                        let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nin_gu, mut nout_gu, mut is_dn0) =
+                            (gu_ty_i, self.scratch.d_bank_gu.ptr, self.scratch.d_moe_groups.ptr, xq, gy, n_embd as i32, (2 * n_ff) as i32, 0i32);
+                        self.kernels.launch(&self.cu, self.kernels.moe_grouped_mmvq, (((2 * n_ff + 3) / 4) as u32, np as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nin_gu), cptr(&mut nout_gu), cptr(&mut is_dn0)])?;
+                        let sq = self.scratch.d_moe_situ_q8.ptr + (off0 * rb_s) as u64;
+                        let (mut p_gy2, mut p_no2, mut p_sq8, mut nff_i, mut cnt2, mut b_s2, mut lb_s2) =
+                            (gy, 0u64, sq, n_ff as i32, np as i32, beta_s, lb_s);
+                        self.kernels.launch(&self.cu, self.kernels.situ_rows, (1, np as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gy2), cptr(&mut p_no2), cptr(&mut p_sq8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s2), cptr(&mut lb_s2)])?;
+                        let dy = self.scratch.d_moe_dn_y.ptr + (off0 * n_embd * 4) as u64;
+                        let (mut t_dn, mut p_ds, mut p_g2, mut p_sq2, mut p_dy, mut nin_dn, mut nout_dn, mut is_dn1) =
+                            (dn_ty_i, self.scratch.d_bank_dn.ptr, self.scratch.d_moe_groups.ptr, sq, dy, n_ff as i32, n_embd as i32, 1i32);
+                        self.kernels.launch(&self.cu, self.kernels.moe_grouped_mmvq, (((n_embd + 3) / 4) as u32, np as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq2), cptr(&mut p_dy), cptr(&mut nin_dn), cptr(&mut nout_dn), cptr(&mut is_dn1)])?;
+                        let (mut pdn, mut pr2, mut pw2, mut pdel, mut ne_s, mut kr_d) =
+                            (dy, self.scratch.d_pf_rows.ptr + (off0 * 4) as u64, self.scratch.d_pf_wts.ptr + (off0 * 4) as u64, self.scratch.d_delta.ptr, n_embd as i32, np as i32);
+                        self.kernels.launch(&self.cu, self.kernels.moe_scatter_add, ((((np * n_embd) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pdn), cptr(&mut pr2), cptr(&mut pw2), cptr(&mut pdel), cptr(&mut ne_s), cptr(&mut kr_d)])?;
                         unsafe {
                             self.cu.api.ck((self.cu.api.cu_event_record)(ev_cmp[bank], self.cu.st_main), "ev_pc_r")?;
                             self.cu.kick();
                         }
-                        // 2) While GPU runs TC(bank), fill h_stream_pin[nbank] on 11 threads & queue async GPU-fenced DMA
+                        // 2) While the GPU runs the grouped passes, fill h_stream_pin[nbank] and queue the async DMA
                         if bi + 1 < n_batches {
                             if bi >= 1 {
                                 unsafe { self.cu.api.ck((self.cu.api.cu_event_sync)(ev_dma[nbank]), "ev_pd_s")?; }
                             }
-                            let nb0 = (bi + 1) * bank_exps;
-                            let nb1 = (nb0 + bank_exps).min(miss_list.len());
+                            let np_next = banks[bi + 1].1;
                             let tc = if pf_prof { Some(Instant::now()) } else { None };
-                            fill_bank(&self.moe.pool, self.scratch.h_stream_pin[nbank].host as usize, &miss_list[nb0..nb1]);
+                            fill_bank(&self.moe.pool, self.scratch.h_stream_pin[nbank].host as usize, &banks[bi + 1].3);
                             if let Some(t) = tc { copy_ms_local += t.elapsed().as_secs_f64() * 1000.0; }
                             if bi >= 1 {
                                 unsafe { self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_swap, ev_cmp[nbank], 0), "wait_pc")?; }
                             }
-                            self.cu.htod_async(self.scratch.d_stream_exp[nbank].ptr, &self.scratch.h_stream_pin[nbank].as_slice()[..(nb1 - nb0) * exp_stride], self.cu.st_swap)?;
+                            self.cu.htod_async(self.scratch.d_stream_exp[nbank].ptr, &self.scratch.h_stream_pin[nbank].as_slice()[..np_next * exp_stride], self.cu.st_swap)?;
                             unsafe {
                                 self.cu.api.ck((self.cu.api.cu_event_record)(ev_dma[nbank], self.cu.st_swap), "ev_pd_n")?;
                                 let _ = (self.cu.api.cu_stream_query)(self.cu.st_swap);
