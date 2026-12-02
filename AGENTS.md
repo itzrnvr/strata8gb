@@ -37,6 +37,14 @@ git push origin wt/issue<N>-<slug>
    (named functions/kernels/blocks), not files. Two open issues never list the same region. If a task
    needs two regions, it becomes two issues or one issue with one worker.
 
+## Identity & attribution (who is speaking on GitHub)
+All API activity uses the owner account. NEVER imply the account holder personally wrote code or made a call.
+- Every issue/PR comment starts with a speaker tag: `[manager]`, `[worker:<slug>]`, `[external:neon]`, `[owner]`.
+- Labels carry the origin: `agent/manager` (issues+merges+test reports), `agent/worker` (PRs), `source/external` (patches relayed from external models).
+- Commit author = the entity that authored it, not the account: workers commit as `<slug>-worker <agents@local>`, manager as `manager <agents@local>`. The owner's name never appears as commit author.
+- Handoff files + PR bodies name the origin explicitly ("Worker-measured...", "Manager test round...", "Neon proposed...").
+If a bot/machine account is later provided, switch `git push` + `gh` to it wholesale; until then this convention section is the attribution system.
+
 ## Standing worker rules
 - One issue = one worktree = one branch = one PR. Branch naming: `wt/issue<N>-<slug>`.
 - Commit message ends with `(issue #N)`. All anchors/claims must be verified against the actual tree
