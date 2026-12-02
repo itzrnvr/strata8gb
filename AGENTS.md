@@ -45,6 +45,14 @@ All API activity uses the owner account. NEVER imply the account holder personal
 - Handoff files + PR bodies name the origin explicitly ("Worker-measured...", "Manager test round...", "Neon proposed...").
 If a bot/machine account is later provided, switch `git push` + `gh` to it wholesale; until then this convention section is the attribution system.
 
+## Testing ladder (fast and cheap; hard rule)
+Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED by short wins.
+- **Tier 0 (~30s)**: `cargo build --release` + `--self-test-cuda`. Runs on every change; any fail = stop.
+- **Tier 1 (~15s)**: 2K smoke prefill (`ids-smoke2k.txt`, `--profile`) + short Fibonacci text check. The ONLY benchmark during iteration. One run decides keep/revert.
+- **Tier 2 (~1 min)**: 16K run. Only before a merge decision, and only if Tier 1 shows a real gain.
+- **Tier 3 (long)**: 32K, paced 128K/500K/1M. Only after Tiers 0+1+2 are all green on the same binary, and only when the change targets long-context behavior. Never as exploration.
+- Hard rules: no repeated/parallel benchmark runs on the same binary (one cold run is the number); never launch a long run to "see what happens"; if a test exceeds its tier budget, kill it and shrink the test first.
+
 ## Standing worker rules
 - One issue = one worktree = one branch = one PR. Branch naming: `wt/issue<N>-<slug>`.
 - Commit message ends with `(issue #N)`. All anchors/claims must be verified against the actual tree
