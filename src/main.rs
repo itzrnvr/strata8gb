@@ -6687,44 +6687,57 @@ moe_pack_prefill_kernel(
     const uint64_t* __restrict__ gu_slots, int32_t* __restrict__ pf_eid,
     int32_t* __restrict__ h_hdr_out) {
     __shared__ int32_t s_cnt[256];
-    __shared__ int32_t s_off[256];
+    __shared__ int32_t s_scan[64];
+    __shared__ int32_t s_rt;
     int tid = (int)threadIdx.x;
+    int warp = tid >> 5, lane = tid & 31;
+    int nwarp = (int)(blockDim.x >> 5);
     int total = rows * n_used;
     if (tid < 256) s_cnt[tid] = 0;
     __syncthreads();
-    for (int idx = tid; idx < total; idx += 256) {
+    for (int idx = tid; idx < total; idx += (int)blockDim.x) {
         int e = ids[idx];
         if (e >= 0 && e < n_expert) atomicAdd(&s_cnt[e], 1);
     }
     __syncthreads();
+    // Offsets, parallel: one thread per expert instead of one serial 128-expert pass in thread 0.
+    // Warp-wide inclusive scan of the per-expert counts, warp totals combined by one short pass in
+    // thread 0. Same two-start layout as the serial version: resident experts (gu_slots[e] != 0)
+    // ascending from 0, then miss experts ascending from res_total.
+    int ec = (tid < 256) ? s_cnt[tid] : 0;
+    int res = (ec > 0 && tid < n_expert && gu_slots[tid] != 0ull) ? ec : 0;
+    int mis = (ec > 0 && res == 0) ? ec : 0;
+    int rs = res, ms = mis;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        int r = __shfl_up_sync(0xffffffffu, rs, o);
+        int m = __shfl_up_sync(0xffffffffu, ms, o);
+        if (lane >= o) { rs += r; ms += m; }
+    }
+    if (lane == 31) { s_scan[warp * 2] = rs; s_scan[warp * 2 + 1] = ms; }
+    __syncthreads();
     if (tid == 0) {
-        // Offset block 1: resident experts first (gu_slots[e] != 0 means the expert already sits on the GPU).
-        int acc_r = 0;
-        for (int e = 0; e < n_expert; ++e) {
-            int c = s_cnt[e];
-            h_cnt_out[e] = c;
-            if (gu_slots[e] != 0ull && c > 0) {
-                s_off[e] = acc_r;
-                acc_r += c;
-            } else {
-                s_off[e] = -1;
-            }
+        int ar = 0, am = 0;
+        for (int w = 0; w < nwarp; ++w) {
+            int t0 = s_scan[w * 2], t1 = s_scan[w * 2 + 1];
+            s_scan[w * 2] = ar;
+            s_scan[w * 2 + 1] = am;
+            ar += t0;
+            am += t1;
         }
-        // Offset block 2: miss experts packed right after the last resident pick.
-        int acc_m = acc_r;
-        for (int e = 0; e < n_expert; ++e) {
-            int c = s_cnt[e];
-            if (gu_slots[e] == 0ull && c > 0) {
-                s_off[e] = acc_m;
-                acc_m += c;
-            }
-        }
-        h_hdr_out[0] = acc_r;
-        h_hdr_out[1] = acc_m - acc_r;
-        for (int e = 0; e < n_expert; ++e) s_cnt[e] = s_off[e];
+        s_rt = ar;
+        h_hdr_out[0] = ar;
+        h_hdr_out[1] = am;
     }
     __syncthreads();
-    for (int idx = tid; idx < total; idx += 256) {
+    // s_cnt[e] becomes the write cursor of expert e (-1 when this visit has no pick of e).
+    if (tid < 256) {
+        s_cnt[tid] = (res > 0) ? (s_scan[warp * 2] + rs - res)
+                   : (mis > 0) ? (s_rt + s_scan[warp * 2 + 1] + ms - mis) : -1;
+        if (tid < n_expert) h_cnt_out[tid] = ec;
+    }
+    __syncthreads();
+    for (int idx = tid; idx < total; idx += (int)blockDim.x) {
         int e = ids[idx];
         if (e >= 0 && e < n_expert) {
             int pos = atomicAdd(&s_cnt[e], 1);
@@ -6734,7 +6747,7 @@ moe_pack_prefill_kernel(
         }
     }
     __syncthreads();
-    if (tid == 0) __threadfence_system();
+    __threadfence_system();
 }
 
 extern "C" __global__ void moe_sum_add_prefill_kernel(
