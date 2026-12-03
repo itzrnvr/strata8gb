@@ -9384,7 +9384,9 @@ zha_score_dec_multi_kernel(
     }
 }
 
-// 2-level 1024-bin parallel histogram top-B joint group selection (up to 8192 chunks = 524K context, cache stickiness +1.0f).
+// 2-level 1024-bin parallel histogram top-B joint group selection (chunk-count agnostic: 2 x 1024 bins of the
+// value range, refined once, so it resolves 1M chunks = 16,384 = ZHA_MAX_CHUNKS exactly as well as 524K; the
+// shared `pk` array is the only chunk-sized part, max_chunks floats, 64 KiB at the cap). Cache stickiness +1.0f.
 extern "C" __global__ void __launch_bounds__(1024)
 zha_pick_select_dec_multi_kernel(
     const float* __restrict__ score, const int32_t* __restrict__ cmap,
@@ -9441,6 +9443,8 @@ zha_pick_select_dec_multi_kernel(
         bool top_bin = true;
         float b_end = INFINITY;
         int need = B;
+        // Issue #73: two levels of 1,024 bins over the score range - 2^20 buckets - so the search costs the same
+        // at 16,384 chunks (1M) as at 8,192, and `hist` never holds a chunk count. Only `pk` above is chunk-sized.
         for (int level = 0; level < 2; ++level) {
             for (int k = tid; k < 1024; k += nt) hist[k] = 0;
             if (tid == 0) { found = 0; above_s = 0; }
@@ -11780,7 +11784,7 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                         let _ = (cu.api.cu_func_set_attribute)(
                             f,
                             crate::cu::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                            65536,
+                            crate::engine::ZHA_SEL_SMEM_BYTES as i32,
                         );
                     }
                     f
@@ -11795,7 +11799,7 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                         let _ = (cu.api.cu_func_set_attribute)(
                             f,
                             crate::cu::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                            65536,
+                            crate::engine::ZHA_SEL_SMEM_BYTES as i32,
                         );
                     }
                     f
@@ -11820,7 +11824,7 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                         let _ = (cu.api.cu_func_set_attribute)(
                             f,
                             crate::cu::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                            65536,
+                            crate::engine::ZHA_SEL_SMEM_BYTES as i32,
                         );
                     }
                     f
@@ -13062,6 +13066,18 @@ mod engine {
     /// 8 full visits x 4096 rows x 2176 B (Q8_0 K+V, 8 KV heads, head_dim 128) = 71 MiB; a prefill chunk that
     /// reaches past the ring keeps the sparse ZHA tiles, so a long context never grows this reservation.
     pub const ZHA_DENSE_RING: usize = 4096;
+
+    /// Issue #73: the one-level index's chunk cap - 16,384 chunks of 64 tokens = 1,048,576 tokens, the 1M target.
+    /// It used to be 8,192 (524,288 tokens).  Two things move with it: every per-chunk buffer (`max_chunks x ...`,
+    /// all 64-bit-safe: the index math casts to size_t/int before multiplying) and the selection kernel's shared
+    /// array of `max_chunks` floats, which is exactly [`ZHA_SEL_SMEM_BYTES`] at the cap.  The one-level index stays
+    /// one level on purpose; the recursive tree (issue #73 checklist B) is the escalated redesign.
+    pub const ZHA_MAX_CHUNKS: usize = 16384;
+
+    /// The dynamic shared memory the chunk-indexed selections ask for at [`ZHA_MAX_CHUNKS`]: 16,384 floats.  It is
+    /// the opt-in ceiling those kernels are given in `CudaKernels::new` (64 KiB, sm_86 fits it with the ~4 KiB of
+    /// static arrays beside it), so `max_chunks x 4` can never exceed it: the clamp above is the invariant.
+    pub const ZHA_SEL_SMEM_BYTES: u32 = (ZHA_MAX_CHUNKS * 4) as u32;
 
     /// Issue #43: the rows one sparse prompt pass covers and how many tiles of 64 rows it stages.  Fixed, so the
     /// staged 4-bit slots a pass needs - n_kv * ZHA_PF_TILES * max_sel chunks - never grow with the context.
@@ -16222,7 +16238,10 @@ mod engine {
                         .ok_or_else(|| format!("ZHAR missing slot ({}, {})", il, pass))?;
                     let csz = zr.chunk_size;
                     let rcnt = zr.refs_per_head;
-                    let max_chunks = ((opts.max_context + csz - 1) / csz).clamp(1, 8192);
+                    // Issue #73 (A1): the cap is 16,384 chunks of csz tokens = 1,048,576 tokens, so `--max-context
+                    // 1048576` indexes the whole context instead of stopping at 524,288.  Everything below is sized
+                    // from this and the selection kernel's shared array is max_chunks floats (<= 64 KiB at the cap).
+                    let max_chunks = ((opts.max_context + csz - 1) / csz).clamp(1, ZHA_MAX_CHUNKS);
                     let pool_chunks = opts.zha_pool.min(max_chunks.max(16)).max(16).min(384);
                     let max_sel = opts.zha_max_sel.min(pool_chunks).max(1);
                     // Issue #40: prefill takes a full layer's attention from the dense tensor-core kernel, the
@@ -16363,7 +16382,7 @@ mod engine {
             let max_rows = opts.prefill_batch.clamp(8, 2048);
             // issue #43: the sparse prompt path's selection width and its chunk room, the two sizes its scratch reads
             let zpf_msel = opts.zha_max_sel.clamp(1, 64);
-            let zpf_chunks = ((opts.max_context + 63) / 64).clamp(1, 8192);
+            let zpf_chunks = ((opts.max_context + 63) / 64).clamp(1, ZHA_MAX_CHUNKS);
             // issue #51: the staging window's width.  A window is the unit the stager fills (host -> pinned), the
             // copy stream DMA's (pinned -> device ring) and one visit's compute walks.  issue #62 decoupled the
             // ring from it: the device ring is ring_depth windows of single-expert slots, so the window width sets
@@ -16558,15 +16577,15 @@ mod engine {
                     None
                 },
                 d_zha_score: if zha_enabled {
-                    let mc = ((opts.max_context + 63) / 64).clamp(1, 8192);
+                    let mc = ((opts.max_context + 63) / 64).clamp(1, ZHA_MAX_CHUNKS);
                     Some(GpuAlloc::zero(&cu, 8 * spec.n_head * mc * 4)?)
                 } else { None },
                 d_zha_rstar: if zha_enabled {
-                    let mc = ((opts.max_context + 63) / 64).clamp(1, 8192);
+                    let mc = ((opts.max_context + 63) / 64).clamp(1, ZHA_MAX_CHUNKS);
                     Some(GpuAlloc::zero(&cu, 8 * spec.n_head * mc)?)
                 } else { None },
                 d_zha_sel_mask: if zha_enabled {
-                    let mc = ((opts.max_context + 63) / 64).clamp(1, 8192);
+                    let mc = ((opts.max_context + 63) / 64).clamp(1, ZHA_MAX_CHUNKS);
                     Some(GpuAlloc::zero(&cu, spec.n_kv * mc)?)
                 } else { None },
                 d_zha_tail_part: if zha_enabled {
@@ -18376,7 +18395,9 @@ mod engine {
                             self.scratch.d_zha_pf_vc.as_ref().unwrap().ptr,
                             self.scratch.d_zha_pf_vs.as_ref().unwrap().ptr,
                         );
-                        let pf_smem = (z.max_chunks * 4) as u32;
+                        // issue #73: max_chunks floats - 64 KiB at the 1M cap, exactly the attribute zha_pf_score_sel
+                        // is given, so the clamp and this bound must stay the same constant.
+                        let pf_smem = (z.max_chunks * 4).min(ZHA_SEL_SMEM_BYTES as usize) as u32;
                         let pf_skip = std::env::var("STRATA8GB_PF_SKIP").unwrap_or_default();
                         // issue #43 iteration 2: R = 4 and a 16-value relative bias are the reference's own
                         // requirements (poly/inkling2_zha.cu:2419); with both the pass runs its tensor-core form
@@ -18626,7 +18647,9 @@ mod engine {
                                 (p_zsc, z.d_cmap.ptr, n_ch_far as i32, z.max_chunks as i32, n_head as i32, n_kv as i32, chunk_r as i32);
                             let (mut bdg_f, mut minc_i, mut ms_2, mut stk_f, mut psm_o, mut psi_o, mut pscnt_o) =
                                 (0.04f32, 16i32, z.max_sel as i32, 1.0f32, p_zsm, z.d_sel_ids.ptr, z.d_sel_cnt.ptr);
-                            let smem_bytes = (z.max_chunks * 4) as u32;
+                            // issue #73: max_chunks floats, never past ZHA_SEL_SMEM_BYTES because max_chunks is clamped
+                            // to ZHA_MAX_CHUNKS (16,384 x 4 B = 65,536 B, exactly the attribute raised in CudaKernels::new).
+                            let smem_bytes = (z.max_chunks * 4).min(ZHA_SEL_SMEM_BYTES as usize) as u32;
                             self.kernels.launch(
                                 &self.cu,
                                 self.kernels.zha_pick_select_dec_multi,
