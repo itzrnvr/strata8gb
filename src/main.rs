@@ -15121,6 +15121,7 @@ mod engine {
     pub static STG_FENCE_NS: AtomicU64 = AtomicU64::new(0);
     pub static STG_FILLWAIT_NS: AtomicU64 = AtomicU64::new(0);
     pub static STG_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static STG_DMA_BYTES: AtomicU64 = AtomicU64::new(0);   // issue #62: bytes the copy stream moved
     pub static STG_DDMA_NS: AtomicU64 = AtomicU64::new(0);
     // issue #62: the fill closure cannot capture, so the ring's geometry it needs travels here too
     pub static STG_PIN_BASE: AtomicUsize = AtomicUsize::new(0);
