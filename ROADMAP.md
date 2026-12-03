@@ -73,10 +73,15 @@ the slot gap (890 against the reference's 1,080).
       attention stage 362 ms a chunk (was 1,555). 8-10% behind the reference at long context remains.
 - [x] #44 decode recency residency + hand-off: **merged PR 49**. 51.0 tok/s @ 84.2% (was 41.9 @ 79.9),
       bell_wait 9.80 → 6.22 ms, CPU wall 11.66 → 8.73 ms.
-- [ ] #45 decode attention launch fusion: in wave 6 integration (draft PR 50); manager fixed a conv race, a per-row
-      weight re-read and three self-test wiring bugs; the fusions-off A/B decides it
-- [ ] #46 CPU expert dot kernels: in draft PR 50; expected CPU wall 8.73 → 5.7-6.2 ms a token
-- [ ] #47 decode residency decay/cadence/seeding + hit counters, slot-gap switch: in draft PR 50
+- [ ] #45 decode attention launch fusion: **BOUNCED, not merged.** A/B on one binary (fusions on/off, acceptance
+      82.2/82.8%): eval_rows 19.67 vs 19.74 ms a token, 46.54 vs 46.25 tok/s - a wash. The 11 us-a-launch model was
+      wrong for this path; the launches were already overlapped. Lesson in AGENTS.md: count weight bytes, and measure
+      the real cost per kernel before fusing.
+- [ ] #46 CPU expert dot kernels: **measured faster and bit-exact** (gu 12.3 → 17.4 GB/s, dn 24.7 → 33.6 at 12 threads,
+      max|old-new| = 0). Isolated round on master + #46 running; merge if decode improves.
+- [ ] #47 residency rework: **REGRESSION, iteration 2 dispatched.** Hit rate 72.0%, 88.1 misses a token against #44's
+      47.3 jobs, same 937 slots; swaps fell (557 vs 947) while misses rose. First suspect: the deferred install never
+      installs, so residents decay. Per-stage env switches being added for the A/B.
 - [ ] owner target: bell_wait ≤ 0.3 ms and CPU experts < 1.8 ms a token - needs #46 + #47 + the slot gap (890 → 1,080)
 - [ ] flash attention kernel: 25% occupancy, latency-bound (ours is already faster than the reference's, low priority)
 - [ ] fused MoE kernels: 127 registers, no spill, 32% occupancy; already 2.3x faster than the reference's `i8m_kernel`
