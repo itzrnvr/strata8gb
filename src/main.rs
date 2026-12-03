@@ -9697,7 +9697,11 @@ __device__ __forceinline__ void wht128_warp(float v[4], int lane) {
     for (int c = 0; c < 4; ++c) v[c] *= 0.0883883476f; // 1 / sqrt(128)
 }
 
-// Store K/V rows [pos0..pos0+rows) into pinned host WHT-INT4 (68 B/vec = 64B nibbles + 4B f32 scale)
+// Store K/V rows [pos0..pos0+rows) into pinned host WHT-INT4 (68 B/vec = 64B nibbles + 4B f32 scale).
+// Issue #74 C2: K and V take the SAME transform, forward = H * D (D = wht_rademacher's per-lane +-1 diagonal,
+// H = wht128_warp's orthonormal 128-point Walsh-Hadamard), so both are stored rotated.  The promote kernel undoes
+// it with D * H, the exact inverse: (D H)(H D) = D (H H) D = D^2 = I, H and D both being involutions.  The bit
+// check that pins this down against a CPU mirror is in the BasinKV section of --self-test-cuda.
 extern "C" __global__ void __launch_bounds__(128)
 basin_store_wht4_kernel(
     const float* __restrict__ k, const float* __restrict__ v,
@@ -9957,6 +9961,8 @@ basin_select_topk_kernel(
 }
 
 // Clock-evict cold slab slots & promote missed WHT-INT4 host blocks -> inverse-WHT -> static GPU Q8_0/Q4_0 slab!
+// Issue #74 C2: the inverse is H then D (wht128_warp then wht_rademacher), applied to K and V alike - see the
+// store kernel above for why that is the exact inverse of its D-then-H forward.
 extern "C" __global__ void __launch_bounds__(128)
 basin_promote_wht4_kernel(
     const uint8_t* __restrict__ h_kc, const float* __restrict__ h_ks,
@@ -22951,6 +22957,81 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let n_blks = n_tok / bsz; // 2 sealed blocks (128 tok) + 12 recent tail
         let ring = 128usize;
         let qsc = 1.0f32 / (hd as f32).sqrt();
+        // Issue #74 C2: CPU mirrors of the card's WHT-INT4 transform pair and of the two scoring criteria.
+        // wht128_cpu repeats wht128_warp's butterfly order (32 lanes x 4 registers: the 4-point lane-local pass,
+        // then the five shfl_xor stages) and wht_rademacher_cpu its per-lane +-1 diagonal, so a correct inverse
+        // reproduces the card's codes exactly, not approximately.
+        fn wht128_cpu(v: &mut [f32; 128]) {
+            for lane in 0..32usize {
+                let (x0, x1, x2, x3) = (v[lane * 4], v[lane * 4 + 1], v[lane * 4 + 2], v[lane * 4 + 3]);
+                let (a0, a1, a2, a3) = (x0 + x1, x0 - x1, x2 + x3, x2 - x3);
+                v[lane * 4] = a0 + a2;
+                v[lane * 4 + 1] = a1 + a3;
+                v[lane * 4 + 2] = a0 - a2;
+                v[lane * 4 + 3] = a1 - a3;
+            }
+            let mut step = 1usize;
+            while step < 32 {
+                let mut nv = [0.0f32; 128];
+                for lane in 0..32usize {
+                    let pr = lane ^ step;
+                    for c in 0..4 {
+                        let (x, o) = (v[lane * 4 + c], v[pr * 4 + c]);
+                        nv[lane * 4 + c] = if lane & step != 0 { o - x } else { x + o };
+                    }
+                }
+                v.copy_from_slice(&nv);
+                step <<= 1;
+            }
+            for i in 0..128 { v[i] *= 0.0883883476f32; }
+        }
+        fn wht_rademacher_cpu(v: &mut [f32; 128]) {
+            for lane in 0..32usize {
+                let m = 0x6A09E667u32 ^ ((lane as u32).wrapping_mul(0x9E3779B9u32));
+                for c in 0..4 {
+                    if (m >> c) & 1 == 1 { v[lane * 4 + c] = -v[lane * 4 + c]; }
+                }
+            }
+        }
+        // SphereIndex score for one (kv head, block): dot in WHT space + alpha * (|q|_lo*r_lo + |q|_hi*r_hi),
+        // the max over the head's per-query heads taken by the caller, exactly as basin_score_blocks_kernel does.
+        fn sphere_score_cpu(qp: &[f32], idx: &[u8], g: usize, b: usize, max_blks: usize, qsc: f32, alpha: f32) -> f32 {
+            let p = &idx[(g * max_blks + b) * 72..];
+            let cd = f32::from_le_bytes([p[64], p[65], p[66], p[67]]);
+            let r_lo = quant::f16_to_f32(u16::from_le_bytes([p[68], p[69]]));
+            let r_hi = quant::f16_to_f32(u16::from_le_bytes([p[70], p[71]]));
+            let mut qv = [0.0f32; 128];
+            let mut cv = [0.0f32; 128];
+            for lane in 0..32usize {
+                let w = u16::from_le_bytes([p[lane * 2], p[lane * 2 + 1]]);
+                for c in 0..4 {
+                    qv[lane * 4 + c] = qp[lane * 4 + c] * qsc;
+                    cv[lane * 4 + c] = (((((w >> (4 * c)) & 15) as i32) - 7) as f32) * cd;
+                }
+            }
+            wht_rademacher_cpu(&mut qv);
+            wht128_cpu(&mut qv);
+            let (mut dot, mut lo, mut hi) = (0.0f32, 0.0f32, 0.0f32);
+            for i in 0..128 {
+                dot += qv[i] * cv[i];
+                if i < 64 { lo += qv[i] * qv[i]; } else { hi += qv[i] * qv[i]; }
+            }
+            dot + alpha * (lo.sqrt() * r_lo + hi.sqrt() * r_hi)
+        }
+        // Quest Shrunk-Box INT8 score: q . centre + |q| . half, half = (hi - lo) * (1 - alpha) / 2.
+        fn quest_score_cpu(qp: &[f32], idx: &[u8], g: usize, b: usize, max_blks: usize, qsc: f32, alpha: f32) -> f32 {
+            let p = &idx[(g * max_blks + b) * 260..];
+            let sd = f32::from_le_bytes([p[256], p[257], p[258], p[259]]);
+            let shrink = 0.5f32 * (1.0f32 - alpha);
+            let mut s = 0.0f32;
+            for i in 0..128 {
+                let lo = (p[i] as i8) as f32 * sd;
+                let hi = (p[128 + i] as i8) as f32 * sd;
+                let q = qp[i] * qsc;
+                s += q * (0.5f32 * (lo + hi)) + q.abs() * ((hi - lo) * shrink);
+            }
+            s
+        }
         let (hkc_h, hkc_d) = cu.alloc_pinned(256 * n_kv * 64)?;
         let (hks_h, hks_d) = cu.alloc_pinned(256 * n_kv * 4)?;
         let (hvc_h, hvc_d) = cu.alloc_pinned(256 * n_kv * 64)?;
@@ -23058,6 +23139,39 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     (d_sc.ptr, n_kv as i32, n_blks as i32, max_blks as i32, 2i32, w_blks as i32, d_si.ptr, d_sn.ptr);
                 k.launch(&cu, k.basin_select_topk, (n_kv as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut psc_i), cptr(&mut nkv_2), cptr(&mut nb_2), cptr(&mut mb_2), cptr(&mut tk_i), cptr(&mut wb_i), cptr(&mut psi_o), cptr(&mut pscnt_o)])?;
             }
+            // Issue #74 C1/F1(b): scoring sanity against the CPU mirror at two alphas - a stale constant, or an
+            // alpha that never reaches the kernel, cannot pass this.
+            {
+                let idx_i = d_idx.download_i32(d_idx.bytes / 4)?;
+                let idx_b = unsafe { std::slice::from_raw_parts(idx_i.as_ptr() as *const u8, d_idx.bytes) };
+                let qg = d_q.download_f32(n_head * hd)?;
+                for alpha_t in [0.25f32, 0.0f32] {
+                    let (mut pq, mut pidx, mut pcm, mut nh_i, mut nkv_i, mut nr_i, mut nb_i, mut mb_i, mut im_i, mut qs_f, mut al_f, mut st_f, mut psc_o) =
+                        (d_q.ptr, d_idx.ptr, d_cm.ptr, n_head as i32, n_kv as i32, 1i32, n_blks as i32, max_blks as i32, imode, qsc, alpha_t, 0.0f32, d_sc.ptr);
+                    k.launch(&cu, k.basin_score_blocks, (1, n_kv as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut pq), cptr(&mut pidx), cptr(&mut pcm), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut nb_i), cptr(&mut mb_i), cptr(&mut im_i), cptr(&mut qs_f), cptr(&mut al_f), cptr(&mut st_f), cptr(&mut psc_o)])?;
+                    cu.sync()?;
+                    let got_sc = d_sc.download_f32(n_kv * max_blks)?;
+                    let mut err = 0.0f32;
+                    for g in 0..n_kv {
+                        for b in 0..n_blks {
+                            let mut best = f32::NEG_INFINITY;
+                            for hp in 0..(n_head / n_kv) {
+                                let h = g * (n_head / n_kv) + hp;
+                                let qp = &qg[h * hd..(h + 1) * hd];
+                                let s = if imode == 0 {
+                                    sphere_score_cpu(qp, idx_b, g, b, max_blks, qsc, alpha_t)
+                                } else {
+                                    quest_score_cpu(qp, idx_b, g, b, max_blks, qsc, alpha_t)
+                                };
+                                best = best.max(s);
+                            }
+                            err = err.max((got_sc[g * max_blks + b] - best).abs() / best.abs().max(1.0));
+                        }
+                    }
+                    println!("CUDA BasinKV score ({} index, alpha {:.2}): max_rel_err={:.6}", iname, alpha_t, err);
+                    if err > 2e-3 { return Err(format!("BasinKV score mirror ({} index, alpha {}) off by {}", iname, alpha_t, err)); }
+                }
+            }
             {
                 let (mut phkc, mut phks, mut phvc, mut phvs, mut pcm, mut pow, mut phn, mut psi, mut psc, mut psk, mut psv) =
                     (hkc_d, hks_d, hvc_d, hvs_d, d_cm.ptr, d_ow.ptr, d_hn.ptr, d_si.ptr, d_sn.ptr, d_sk_sl.ptr, d_sv_sl.ptr);
@@ -23081,6 +23195,163 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             for i in 0..got.len() { berr = berr.max((got[i] - cpu_ref[i]).abs()); }
             println!("CUDA BasinKV WHT-INT4 ({} + {} slab): max_err={:.5}", iname, sname, berr);
             if berr > tol { return Err(format!("BasinKV ({}/{}) mismatch {} > {}", iname, sname, berr, tol)); }
+        }
+
+        // Issue #74 C2: promote's inverse-WHT, bit-for-bit against the CPU mirror of the card's transform pair.
+        // The end-to-end pass above cannot attribute an error to store / index / score / promote / attend; this
+        // reads the host WHT-INT4 bytes the store kernel wrote and compares every slab code promote writes for
+        // slot 0 of block 0 - K and V, Q8_0 and Q4_0.  Only the bytes promote writes are compared.
+        {
+            let kc = unsafe { std::slice::from_raw_parts(hkc_h as *const u8, 256 * n_kv * 64) };
+            let ks = unsafe { std::slice::from_raw_parts(hks_h as *const f32, 256 * n_kv) };
+            let vc = unsafe { std::slice::from_raw_parts(hvc_h as *const u8, 256 * n_kv * 64) };
+            let vs = unsafe { std::slice::from_raw_parts(hvs_h as *const f32, 256 * n_kv) };
+            for sfmt in [2i32, 4i32] {
+                let tok_kb = if sfmt == 4 { 72usize } else { 136usize };
+                let tok_vb = if sfmt == 4 || sfmt == 3 { 72usize } else { 136usize };
+                let so: usize = if sfmt == 4 { 64 } else { 128 };
+                let d_slk = DevBuf::zero(&cu, n_kv * w_blks * bsz * tok_kb)?;
+                let d_slv = DevBuf::zero(&cu, n_kv * w_blks * bsz * tok_vb)?;
+                let negm = vec![-1i32; n_kv * max_blks];
+                let d_cm2 = DevBuf::alloc(&cu, n_kv * max_blks * 4)?;
+                d_cm2.upload_bytes(unsafe { std::slice::from_raw_parts(negm.as_ptr() as *const u8, n_kv * max_blks * 4) })?;
+                let nego = vec![-1i32; n_kv * w_blks];
+                let d_ow2 = DevBuf::alloc(&cu, n_kv * w_blks * 4)?;
+                d_ow2.upload_bytes(unsafe { std::slice::from_raw_parts(nego.as_ptr() as *const u8, n_kv * w_blks * 4) })?;
+                let d_hn2 = DevBuf::zero(&cu, n_kv * 4)?;
+                let si_rows = vec![0i32; n_kv * w_blks]; // block 0 in slot 0 for every kv head
+                let d_si2 = DevBuf::alloc(&cu, n_kv * w_blks * 4)?;
+                d_si2.upload_bytes(unsafe { std::slice::from_raw_parts(si_rows.as_ptr() as *const u8, n_kv * w_blks * 4) })?;
+                let sn_rows = vec![1i32; n_kv];
+                let d_sn2 = DevBuf::alloc(&cu, n_kv * 4)?;
+                d_sn2.upload_bytes(unsafe { std::slice::from_raw_parts(sn_rows.as_ptr() as *const u8, n_kv * 4) })?;
+                {
+                    let (mut phkc, mut phks, mut phvc, mut phvs, mut pcm, mut pow, mut phn, mut psi, mut psc, mut psk, mut psv) =
+                        (hkc_d, hks_d, hvc_d, hvs_d, d_cm2.ptr, d_ow2.ptr, d_hn2.ptr, d_si2.ptr, d_sn2.ptr, d_slk.ptr, d_slv.ptr);
+                    let (mut nkv_p, mut bsz_p, mut wb_p, mut mb_p, mut sf_p) = (n_kv as i32, bsz as i32, w_blks as i32, max_blks as i32, sfmt);
+                    k.launch(&cu, k.basin_promote_wht4, (n_kv as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut phkc), cptr(&mut phks), cptr(&mut phvc), cptr(&mut phvs), cptr(&mut pcm), cptr(&mut pow), cptr(&mut phn), cptr(&mut psi), cptr(&mut psc), cptr(&mut psk), cptr(&mut psv), cptr(&mut nkv_p), cptr(&mut bsz_p), cptr(&mut wb_p), cptr(&mut mb_p), cptr(&mut sf_p)])?;
+                }
+                cu.sync()?;
+                let slk_v = d_slk.download_i32((n_kv * w_blks * bsz * tok_kb) / 4)?;
+                let slk = unsafe { std::slice::from_raw_parts(slk_v.as_ptr() as *const u8, slk_v.len() * 4) };
+                let slv_v = d_slv.download_i32((n_kv * w_blks * bsz * tok_vb) / 4)?;
+                let slv = unsafe { std::slice::from_raw_parts(slv_v.as_ptr() as *const u8, slv_v.len() * 4) };
+                let (mut bad, mut groups) = (0usize, 0usize);
+                let mut first = String::new();
+                for (is_v, codes, scales, slab, tokb) in [(0usize, kc, ks, slk, tok_kb), (1usize, vc, vs, slv, tok_vb)] {
+                    for g in 0..n_kv {
+                        for t in 0..bsz {
+                            let tag = if is_v == 1 { "V" } else { "K" };
+                            let vid = t * n_kv + g;
+                            let d0 = scales[vid];
+                            let mut x = [0.0f32; 128];
+                            for lane in 0..32usize {
+                                let w = u16::from_le_bytes([codes[vid * 64 + lane * 2], codes[vid * 64 + lane * 2 + 1]]);
+                                for c in 0..4 { x[lane * 4 + c] = ((((w >> (4 * c)) & 15) as i32) - 7) as f32 * d0; }
+                            }
+                            wht128_cpu(&mut x);
+                            wht_rademacher_cpu(&mut x);
+                            let base = (g * w_blks) * bsz * tokb + t * tokb;
+                            for lane in 0..32usize {
+                                let grp = lane >> 3;
+                                let mut ka = 0.0f32;
+                                for l in (grp * 8)..(grp * 8 + 8) {
+                                    for c in 0..4 { ka = ka.max(x[l * 4 + c].abs()); }
+                                }
+                                let (dd, inv) = if sfmt == 4 {
+                                    let d = if ka > 0.0f32 { ka / 7.0f32 } else { 1.0f32 };
+                                    (d, 1.0f32 / d)
+                                } else {
+                                    let d = ka / 127.0f32;
+                                    (d, if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 })
+                                };
+                                let gs = u16::from_le_bytes([slab[base + so + grp * 2], slab[base + so + grp * 2 + 1]]);
+                                let ws = quant::f32_to_f16_rne(dd);
+                                groups += 1;
+                                if gs != ws {
+                                    bad += 1;
+                                    if first.is_empty() { first = format!("{} g{} t{} lane{} scale {} != {}", tag, g, t, lane, gs, ws); }
+                                }
+                                for c in 0..4 {
+                                    let want = if sfmt == 4 {
+                                        (((x[lane * 4 + c] * inv).round() as i32) + 7).clamp(0, 14) as u8
+                                    } else {
+                                        (x[lane * 4 + c] * inv).round() as i8 as u8
+                                    };
+                                    let got = if sfmt == 4 {
+                                        let w = u16::from_le_bytes([slab[base + lane * 2], slab[base + lane * 2 + 1]]);
+                                        ((w >> (4 * c)) & 15) as u8
+                                    } else {
+                                        slab[base + lane * 4 + c]
+                                    };
+                                    if got != want {
+                                        bad += 1;
+                                        if first.is_empty() { first = format!("{} g{} t{} lane{} c{} code {} != {}", tag, g, t, lane, c, got, want); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                println!("CUDA BasinKV promote inverse-WHT bit-check (slab_fmt {}): {} lane-groups, {} mismatches", sfmt, groups, bad);
+                if bad > 0 { return Err(format!("BasinKV promote bit-check (fmt {}) failed: {} mismatches, first {}", sfmt, bad, first)); }
+            }
+        }
+
+        // Issue #74 F1(c): the 1-hop successor co-fetch (b+1) - with its top-k budget and end-of-range guards.
+        {
+            let wb = w_blks as i32;
+            let nb = 8i32;
+            let mb = 8i32;
+            let cases: [(Vec<f32>, i32, Vec<i32>); 3] = [
+                (vec![-1.0, -0.5, -2.0, 9.0, 3.0, 1.0, -3.0, -4.0], 4, vec![0, 3, 4, 5]),
+                (vec![-1.0, -0.5, -2.0, 9.0, 3.0, 1.0, -3.0, -4.0], 2, vec![0, 3]),
+                (vec![-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 9.0], 2, vec![0, 7]),
+            ];
+            for (ci, (sc_in, tk, want)) in cases.iter().enumerate() {
+                let d_sc2 = DevBuf::alloc(&cu, 8 * 4)?;
+                d_sc2.upload_f32(sc_in)?;
+                let ids0 = vec![0i32; n_kv * w_blks];
+                let d_ids = DevBuf::alloc(&cu, n_kv * w_blks * 4)?;
+                d_ids.upload_bytes(unsafe { std::slice::from_raw_parts(ids0.as_ptr() as *const u8, n_kv * w_blks * 4) })?;
+                let cnt0 = vec![0i32; n_kv];
+                let d_cnt = DevBuf::alloc(&cu, n_kv * 4)?;
+                d_cnt.upload_bytes(unsafe { std::slice::from_raw_parts(cnt0.as_ptr() as *const u8, n_kv * 4) })?;
+                {
+                    let (mut psc, mut nkv_2, mut nb_2, mut mb_2, mut tk_i, mut wb_i, mut psi_o, mut pscnt_o) =
+                        (d_sc2.ptr, n_kv as i32, nb, mb, *tk, wb, d_ids.ptr, d_cnt.ptr);
+                    k.launch(&cu, k.basin_select_topk, (n_kv as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut psc), cptr(&mut nkv_2), cptr(&mut nb_2), cptr(&mut mb_2), cptr(&mut tk_i), cptr(&mut wb_i), cptr(&mut psi_o), cptr(&mut pscnt_o)])?;
+                }
+                cu.sync()?;
+                let ids = d_ids.download_i32(n_kv * w_blks)?;
+                let cnts = d_cnt.download_i32(n_kv)?;
+                for g in 0..n_kv {
+                    let n = cnts[g].max(0) as usize;
+                    if n > w_blks { return Err(format!("co-fetch case {} head {}: cnt {} > W {}", ci, g, n, w_blks)); }
+                    let got = &ids[g * w_blks..g * w_blks + n];
+                    if got != want.as_slice() { return Err(format!("co-fetch case {} head {}: {:?} != {:?}", ci, g, got, want)); }
+                }
+            }
+            println!("CUDA BasinKV successor co-fetch (b+1): 3 cases OK (budget + last-block boundary)");
+        }
+
+        // Issue #74 F1(d): the NVMe spill store's write/read round-trip.
+        {
+            let path = std::env::temp_dir().join(format!("strata8gb_basin_selftest_{}.nvme", std::process::id()));
+            let bb = 64usize;
+            let mut st = win::NvmeStore::create(&path, bb)?;
+            let b0: Vec<u8> = (0..bb).map(|i| (i as u8).wrapping_mul(7).wrapping_add(3)).collect();
+            let b1: Vec<u8> = (0..bb).map(|i| (i as u8).wrapping_mul(11).wrapping_add(5)).collect();
+            st.write_block(0, &b0)?;
+            st.write_block(1, &b1)?;
+            let mut rd = vec![0xa5u8; bb];
+            st.read_block(1, &mut rd)?;
+            if rd != b1 { return Err("BasinKV NVMe round-trip: block 1 mismatch".to_string()); }
+            st.read_block(0, &mut rd)?;
+            if rd != b0 { return Err("BasinKV NVMe round-trip: block 0 mismatch".to_string()); }
+            drop(st);
+            let _ = std::fs::remove_file(&path);
+            println!("CUDA BasinKV NVMe round-trip: 2 x {} B blocks OK", bb);
         }
         cu.free_pinned(hkc_h); cu.free_pinned(hks_h); cu.free_pinned(hvc_h); cu.free_pinned(hvs_h);
     }
