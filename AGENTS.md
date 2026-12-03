@@ -240,6 +240,8 @@ Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED 
 - **Self-test buffers**: `DevBuf::alloc` is NOT zeroed. Every buffer a test reads must be uploaded with known bytes
   first, and a comparison must cover only the elements the kernel actually writes (a 1-column launch writes one
   column, not the whole 2-column buffer). Three issue #45 tests failed on this, not on the kernels (3 Dec 2026).
+- **PowerShell: no trailing comment between a statement header and its body.** `for (...)  # note` and
+  `[int]$X = 1  # note,` both fail to parse (the comment swallows the body or the comma). Comments go on their own line.
 - **Fusions must keep the weight-read-once property.** The multi-column kernels (`mmvq_finish_row_t<NCOLS>`,
   `moe_grouped_finish_t`) read a weight row ONCE for all rows of the call. A fused kernel that computes one dot per
   (row, output) reads it once per row: up to 8x the weight traffic in a verify round. Issue #45's first fused conv did
