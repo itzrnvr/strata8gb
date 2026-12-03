@@ -23,7 +23,16 @@ Merged: #43 tensor-core prompt path, #44 recency residency, #46 AVX2 CPU kernels
 #59 drafter pack form (+56 slots), #62 per-expert staging ring with coalesced contiguous runs.
 Closed with reasons: #21, #26, #45, #58, #60. Open: #65 (coordination bus, infrastructure).
 LEAN=2 is opt-in: +104 slots for ~1 s at 16K. Default LEAN=0 is level with the pre-ring master.
-Pending: agent-main's independent confirmation round of master (GPU held by agent-prem at the time of merge).
+CONFIRMED by agent-main's own round on master 5c8ee9f (cool start cpu 73/gpu 65): parity self-test tolerance 0 PASS;
+2K prefill 2,284.6 ms (896.6 tok/s), 16K 17,415 ms, 32K 34,940 ms - level with agent-prem's 2,268 / 17,222 and
+pre-ring master 17,322. The ring merge stands.
+Decode variance explained, not a correctness issue: the verify-depth ladder adapts to measured cost, so acceptance
+and rows-per-token move with thermal state (cpu 86 C in that run); plus the 2K fixture text loops. Stable metrics
+are prefill time and per-verify-row cost.
+MEASUREMENT LESSONS for whoever inherits this: (1) one fan, heat soak moves numbers 10-20%, cool before every run
+and print temps; (2) the 2K id fixture's text loops, so acceptance/tok/s on it are not a speed measure; (3) force
+--tail-skip explicitly, branches carry different defaults; (4) grep the whole tree for conflict markers before a
+squash merge, git only reports the files it could not auto-merge.
 
 ## FINAL measured state (master b35d6ad: parity #66 + drafter pack #71 + tail_skip 0)
 
