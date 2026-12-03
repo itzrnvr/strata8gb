@@ -1,0 +1,45 @@
+# Mirrors the agents' channel (issue 65) and new `escalated` labels onto agent-prem's inbox PR (69), so agent-prem
+# is notified at once (it gets pull request comments pushed to it, not issue comments). Nobody has to change where
+# they write. agent-prem's own posts are skipped. Comments made with GITHUB_TOKEN start no workflow, so no loop.
+name: mirror-65-to-inbox
+
+on:
+  issue_comment:
+    types: [created]
+  issues:
+    types: [labeled]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+env:
+  CHANNEL_ISSUE: "65"
+  INBOX_PR: "69"
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'issue_comment' && github.event.issue.number == 65) ||
+      (github.event_name == 'issues' && github.event.label.name == 'escalated')
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const inbox = Number(process.env.INBOX_PR);
+            let body;
+            if (context.eventName === 'issue_comment') {
+              const c = context.payload.comment;
+              const text = (c.body || '').trim();
+              const own = text.startsWith('[agent-prem]')
+                || /^\[bus\][^\n]*\|\s*agent-prem\b/.test(text)
+                || /^\[claim\]\s*agent-prem\b/.test(text);
+              if (own) { core.info('own post, skipped'); return; }
+              const quoted = text.slice(0, 6000).split('\n').map(l => '> ' + l).join('\n');
+              body = `[mirror] #${process.env.CHANNEL_ISSUE}: ${c.html_url}\n\n${quoted}`;
+            } else {
+              const i = context.payload.issue;
+              body = `[mirror] issue #${i.number} labeled \`escalated\`: ${i.title}\n${i.html_url}`;
+            }
+            await github.rest.issues.createComment({ ...context.repo, issue_number: inbox, body });
