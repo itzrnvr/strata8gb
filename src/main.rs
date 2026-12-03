@@ -18742,6 +18742,17 @@ mod engine {
                             sq_o.extend_from_slice(&sq_b[sl * rb_s..(sl + 1) * rb_s]);
                             x_o.extend_from_slice(&x_b[sl * rb_x..(sl + 1) * rb_x]);
                         }
+                        if v_idx == 0 {
+                            let mut eid_b = vec![0u8; count_u * 4];
+                            self.cu.dtoh(&mut eid_b, self.scratch.d_pf_eid.ptr)?;
+                            let base = std::env::var("STRATA8GB_PF_HASH").unwrap_or_default();
+                            if base.len() > 1 {
+                                let _ = fs::write(format!("{}.inv", base), &inv_b);
+                                let _ = fs::write(format!("{}.eid", base), &eid_b);
+                                let _ = fs::write(format!("{}.dn", base), &dn_o);
+                                let _ = fs::write(format!("{}.sq", base), &sq_o);
+                            }
+                        }
                         eprintln!("PFH v{} L{} pos{} rows={} res={} miss={} x={:016x} situ={:016x} dn={:016x} delta={:016x}",
                             v_idx, il, pos0, rows, res_u, count_u - res_u, fnv(&x_o), fnv(&sq_o), fnv(&dn_o), fnv(&del_b));
                     }
