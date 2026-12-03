@@ -10800,6 +10800,11 @@ mod engine {
         }
     }
 
+    /// Issue #40: the rows a full-attention layer's Q8_0 ring keeps for the dense prefill kernel, per visit.
+    /// 8 full visits x 4096 rows x 2176 B (Q8_0 K+V, 8 KV heads, head_dim 128) = 71 MiB; a prefill chunk that
+    /// reaches past the ring keeps the sparse ZHA tiles, so a long context never grows this reservation.
+    pub const ZHA_DENSE_RING: usize = 4096;
+
     pub enum VisitKv {
         Swa {
             k: GpuAlloc,
@@ -13343,7 +13348,14 @@ mod engine {
                     let max_chunks = ((opts.max_context + csz - 1) / csz).clamp(1, 8192);
                     let pool_chunks = opts.zha_pool.min(max_chunks.max(16)).max(16).min(384);
                     let max_sel = opts.zha_max_sel.min(pool_chunks).max(1);
-                    let recent_ring = 256 + csz + opts.prefill_batch.clamp(8, 512) + 16;
+                    // Issue #40: prefill takes a full layer's attention from the dense tensor-core kernel, the
+                    // same one the sliding-window visits run, so this ring has to hold every key of a chunk and
+                    // not just decode's recent 256.  The KV store writes row pos % ring, so ring >= the context
+                    // never overwrites a row, and decode's recent 256 still sit at pos % ring.  Capped on purpose:
+                    // 8 full visits x 4096 rows x 2176 B = 71 MiB at the default max-context, and a chunk that
+                    // reaches past the ring keeps the sparse tiles, so the card's expert cache keeps the rest.
+                    let recent_ring = (256 + csz + opts.prefill_batch.clamp(8, 512) + 16)
+                        .max(opts.max_context.min(ZHA_DENSE_RING));
                     let k_q8_rb = KvFmt::Q8_0.k_row_bytes(spec.n_kv, spec.head_dim);
                     let v_q8_rb = KvFmt::Q8_0.v_row_bytes(spec.n_kv, spec.head_dim);
                     let d_refs = GpuAlloc::from_bytes(&cu, unsafe {
@@ -14877,7 +14889,13 @@ mod engine {
                         t0 += chunk_r;
                     }
                 } else if let VisitKv::Zha(ref mut z) = self.kvs[v_idx] {
-                    // Store pinned Q4 leaves
+                    // A full layer under the index.  Prefill keeps ONLY the index work decode reads later - the
+                    // 4-bit leaves of every position and the chunk summaries, the reference's zha_attention's
+                    // store_q4 and zha_build (poly/inkling2.cpp:3402,3448) - and takes its attention densely from
+                    // the tensor-core kernel (issue #40).  The tiles below are the reference's answer-token path,
+                    // which its own code guards with rows == 1 (poly/inkling2_zha.cu:2434); they run for rows <= 8
+                    // and for a prefill chunk past the ring.
+                    // 1) Store pinned Q4 leaves: the index's every-position keys and values
                     {
                         let (mut pk, mut pv, mut plkc, mut plks, mut plvc, mut plvs) =
                             (self.scratch.d_k.ptr, self.scratch.d_v.ptr, z.h_lkc.dev, z.h_lks.dev, z.h_lvc.dev, z.h_lvs.dev);
@@ -14916,12 +14934,62 @@ mod engine {
                         zha_built_needed = true;
                     }
                     let _ = zha_built_needed;
-                    // Multi-row 500K cached ZHA pipeline (1..8 rows in one pass; tiled by 8 during 64-row prefill)
+                    // 3) Attention.  Issue #40: a prompt's rows are computed DENSELY, over every key, by the same
+                    // kernel the 40 sliding-window visits run - the reference's answer-token kernels below are the
+                    // index's decode-time selection (poly/inkling2_zha.cu:2434 `cached = ... rows == 1`), and the
+                    // port used to run them for prefill too: 5 launches an 8-row tile, 864 launches of
+                    // zha_score_dec_multi_kernel and 864 of zha_exact_dec_multi_kernel for one 2K prompt.
+                    // Dense is the exact computation (the ZHA tiles pick chunks per row and approximate the rest
+                    // from the unselected chunks' summaries), and it is what a full layer does when the index is
+                    // off (VisitKv::FullDense).  Same KV ring, same rel bias, window 0 = every key up to the row.
+                    let zha_dense = rows > 8 && pos0 + rows <= z.recent_ring;
+                    if zha_dense {
+                        let zha_simt = std::env::var("STRATA8GB_ATTN_SIMT").map(|v| v == "1").unwrap_or(false);
+                        let zha_tc = n_head == n_kv * 3 && dim == 128 && n_rel == 16 && !zha_simt
+                            && self.cu.sm_major >= 8;
+                        if zha_tc {
+                            static ZHA_TC_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !ZHA_TC_ON.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                eprintln!("[strata8gb] full-attention prefill: ink_flash_tc_kernel dense over the ZHA ring (issue #40); STRATA8GB_ATTN_SIMT=1 for the SIMT tiled kernel");
+                            }
+                        }
+                        let (mut pq, mut pr, mut psk, mut prb, mut pkc, mut pvc, mut po) = (
+                            self.scratch.d_q.ptr, self.scratch.d_rel.ptr, self.scratch.d_sink.ptr,
+                            lw.attn_rel_bias.gpu.ptr, z.d_recent_k.ptr, z.d_recent_v.ptr, self.scratch.d_attn_o.ptr);
+                        let (mut nh_i, mut nkv_i, mut dim_i, mut nr_i, mut ext_i, mut win_i, mut ri, mut fmt_i, mut qs_f, mut p0_i, mut nrw_i) =
+                            (n_head as i32, n_kv as i32, dim as i32, n_rel as i32, extent as i32, 0i32,
+                             z.recent_ring as i32, KvFmt::Q8_0 as i32, qscale, pos0 as i64, rows as i32);
+                        let (zha_fn, zha_grid, zha_blk, zha_smem) = if zha_tc {
+                            (self.kernels.ink_flash_tc, (((rows as u32) + 63) / 64, n_kv as u32, 1), (384, 1, 1), crate::cuda_src::INK_TC_SMEM_BYTES)
+                        } else if n_head == n_kv * 3 && dim == 128 {
+                            let wrows = 16u32;
+                            (self.kernels.ink_flash_gqa3_tile, (((rows as u32) + wrows - 1) / wrows, n_kv as u32, 1), (wrows * 32, 1, 1), 0u32)
+                        } else if n_head == n_kv * 3 {
+                            (self.kernels.ink_flash_gqa3, (n_kv as u32, rows as u32, 1), (128, 1, 1), 0u32)
+                        } else {
+                            (self.kernels.ink_flash_exact, (n_head as u32, rows as u32, 1), (128, 1, 1), 0u32)
+                        };
+                        self.kernels.launch(
+                            &self.cu,
+                            zha_fn,
+                            zha_grid,
+                            zha_blk,
+                            zha_smem,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
+                                cptr(&mut pkc), cptr(&mut pvc), cptr(&mut po),
+                                cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i), cptr(&mut ext_i),
+                                cptr(&mut win_i), cptr(&mut ri), cptr(&mut fmt_i), cptr(&mut qs_f), cptr(&mut p0_i), cptr(&mut nrw_i),
+                            ],
+                        )?;
+                    }
+                    // The decode tiles (the reference's answer-token path) and the sparse fallback.
                     let p_zsc = self.scratch.d_zha_score.as_ref().unwrap().ptr;
                     let p_zrs = self.scratch.d_zha_rstar.as_ref().unwrap().ptr;
                     let p_zsm = self.scratch.d_zha_sel_mask.as_ref().unwrap().ptr;
                     let p_ztp = self.scratch.d_zha_tail_part.as_ref().unwrap().ptr;
-                    let mut t0 = 0usize;
+                    let mut t0 = if zha_dense { rows } else { 0usize };
                     while t0 < rows {
                         let chunk_r = (rows - t0).min(8);
                         let p_start = pos0 + t0;
