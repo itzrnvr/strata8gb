@@ -15514,6 +15514,7 @@ mod engine {
                             self.scratch.d_zha_pf_vs.as_ref().unwrap().ptr,
                         );
                         let pf_smem = (z.max_chunks * 4) as u32;
+                        let pf_skip = std::env::var("STRATA8GB_PF_SKIP").unwrap_or_default();
                         for pi in 0..pf_passes {
                             let pf_t0 = pi * ZHA_PF_ROWS;
                             let pf_rows = (rows - pf_t0).min(ZHA_PF_ROWS);
@@ -15525,11 +15526,13 @@ mod engine {
                                 );
                                 let (mut nh_i, mut hd_i, mut nr_i, mut qs_f) =
                                     (n_head as i32, dim as i32, pf_rows as i32, qscale);
+                                if pf_skip != "q8" {
                                 self.kernels.launch(
                                     &self.cu, self.kernels.zha_pf_q8,
                                     (pf_rows as u32, n_head as u32, 1), (128, 1, 1), 0, self.cu.st_main,
                                     &mut [cptr(&mut pq), cptr(&mut pqc), cptr(&mut pqs), cptr(&mut nh_i), cptr(&mut hd_i), cptr(&mut nr_i), cptr(&mut qs_f)],
                                 )?;
+                                }
                             }
                             // 2) the tile's chunk scores, its top-B selection, and the picked leaves into the stage
                             {
@@ -15542,6 +15545,7 @@ mod engine {
                                 let (mut c_i, mut nr_i, mut tl_i, mut mc_i) = (z.csz as i32, pf_rows as i32, pf_tiles as i32, z.max_chunks as i32);
                                 let (mut p0_i, mut rc_i, mut bg_f, mut mnc_i, mut ms_i) =
                                     (pos0 as i64, 256i32, 0.04f32, 16i32, pf_msel as i32);
+                                if pf_skip != "score" {
                                 self.kernels.launch(
                                     &self.cu, self.kernels.zha_pf_score_sel,
                                     (pf_tiles as u32, n_kv as u32, 1), (1024, 1, 1), pf_smem, self.cu.st_main,
@@ -15555,6 +15559,7 @@ mod engine {
                                         cptr(&mut rc_i), cptr(&mut bg_f), cptr(&mut mnc_i), cptr(&mut ms_i),
                                     ],
                                 )?;
+                                }
                             }
                             // 3) each row: the tile's picked chunks exactly, the unpicked far chunks from their
                             // summaries, the recent keys from the ring, the sink (zha_exact_kernel + zha_tail_mma
@@ -15580,6 +15585,7 @@ mod engine {
                                     (z.csz as i32, pf_tiles as i32, pf_rows as i32, z.max_chunks as i32, pf_msel as i32);
                                 let (mut p0_i, mut rc_i, mut nrel_i, mut ext_i, mut qs_f) =
                                     (pos0 as i64, 256i32, n_rel as i32, extent as i32, qscale);
+                                if pf_skip != "attend" {
                                 self.kernels.launch(
                                     &self.cu, self.kernels.zha_pf_attend,
                                     (n_head as u32, pf_rows as u32, 1), (128, 1, 1), 0, self.cu.st_main,
@@ -15595,6 +15601,7 @@ mod engine {
                                         cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut nrel_i), cptr(&mut ext_i), cptr(&mut qs_f),
                                     ],
                                 )?;
+                                }
                             }
                         }
                     }
