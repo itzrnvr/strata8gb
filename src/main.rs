@@ -12444,7 +12444,7 @@ mod engine {
         pub sw_pending: Vec<(usize, usize, usize, u64, u64)>,
         // The two pinned upload banks' completion events, kept across calls: a bank may be refilled only when the
         // copy that read it has finished, and that copy can still be in flight when the call returns.
-        pub sw_evs: Vec<crate::cu::CuEvent>,
+        pub sw_evs: Vec<u64>,   // handles as u64: a Vec of raw pointers would make the engine non-Send
     }
 
     impl HybridMoECache {
@@ -12651,7 +12651,7 @@ mod engine {
             let swap_pin2 = PinnedAlloc::new(cu, max_stride)?;
             // two events for the two pinned upload banks, created once: the copies outlive the call that starts
             // them, so a bank's completion has to be recorded on an event the cache keeps (issue #47 stage 3)
-            let mut sw_evs: Vec<crate::cu::CuEvent> = Vec::with_capacity(2);
+            let mut sw_evs: Vec<u64> = Vec::with_capacity(2);
             for k in 0..2usize {
                 let mut ev: crate::cu::CuEvent = ptr::null_mut();
                 unsafe {
@@ -12660,7 +12660,7 @@ mod engine {
                         if k == 0 { "ev_swp0" } else { "ev_swp1" },
                     )?;
                 }
-                sw_evs.push(ev);
+                sw_evs.push(ev as u64);
             }
             let prof = Arc::new(BellProfile::new());
 
@@ -13532,7 +13532,7 @@ mod engine {
                 if k >= 2 {
                     // The pinned bank is refilled only after the copy that read it has finished: the copies run
                     // on across calls now, so these two events outlive the call (sw_evs).
-                    let ev = self.sw_evs[bank];
+                    let ev = self.sw_evs[bank] as crate::cu::CuEvent;
                     unsafe { cu.api.ck((cu.api.cu_event_sync)(ev), "ev_sw_sync")?; }
                 }
                 let (oil, oe) = (self.slot_meta[cold_slot].layer as usize, self.slot_meta[cold_slot].expert as usize);
@@ -13549,7 +13549,7 @@ mod engine {
                 let st_ro = pin.as_slice();
                 cu.htod_async(p_gu, &st_ro[..gu_len], cu.st_swap)?;
                 cu.htod_async(p_dn, &st_ro[gu_len..gu_len + dn_len], cu.st_swap)?;
-                unsafe { cu.api.ck((cu.api.cu_event_record)(self.sw_evs[bank], cu.st_swap), "ev_sw_rec")?; }
+                unsafe { cu.api.ck((cu.api.cu_event_record)(self.sw_evs[bank] as crate::cu::CuEvent, cu.st_swap), "ev_sw_rec")?; }
 
                 self.resident[oil][oe] = -1; self.h_gu_slots[oil][oe] = 0; self.h_dn_slots[oil][oe] = 0;
                 self.layer_gpu_count[oil] = self.layer_gpu_count[oil].saturating_sub(1);
