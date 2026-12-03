@@ -7784,7 +7784,19 @@ extern "C" __global__ void route_rows_ring_kernel(
         bell->row[tid] = sr[tid];
     }
     int total = rows * n_embd;
-    for (int i = tid; i < total; i += (int)blockDim.x) hx[i] = x[i];
+    // The host's copy of the layer's activation rows (reference: bell_ring_kernel, kernels.cu, one float a store
+    // and 256 threads).  Sixteen bytes a store instead: n_embd is a multiple of 4 here, so a row is a whole number
+    // of float4s, and both sides are 16-byte aligned (x is the card's x_norm, hx is pinned and mapped).  This write
+    // sits between the router launch and the host's first tile of work, so its latency is spent on the critical
+    // path of the CPU experts, not behind the card's own work.
+    if ((n_embd & 3) == 0 && (((size_t) hx | (size_t) x) & 15) == 0) {
+        const int n4 = total >> 2;
+        const float4* x4 = (const float4*) x;
+        float4* h4 = (float4*) hx;
+        for (int i = tid; i < n4; i += (int)blockDim.x) h4[i] = x4[i];
+    } else {
+        for (int i = tid; i < total; i += (int)blockDim.x) hx[i] = x[i];
+    }
     __threadfence_system();
     __syncthreads();
     if (tid == 0) {
@@ -11851,6 +11863,12 @@ mod engine {
         // >0 only while prefill_prompt warms between chunks: the count lead a candidate must show
         // over the coldest slot. 0 keeps the decode rule (1 for a burst >= 64, else 2).
         pub warm_margin: i64,
+        // Decode's score per (layer, expert): the reference's `recent_` (engine.hpp:1529, engine.cpp:3194) -
+        // the picks since the last call added to a sum that is halved every kSwapHalf (128) rows written -
+        // and `seen`, the cumulative count d_uses held when it was last read, so a call's delta is exact even
+        // though the counters are never cleared (a 2K prefill leaves hundreds to thousands of counts there).
+        pub recent: Vec<f32>,
+        pub seen: Vec<i32>,
     }
 
     impl HybridMoECache {
@@ -12225,8 +12243,20 @@ mod engine {
                     let dn_is_q8_0 = dn_ty.q8_act_type() == GgmlType::Q8_0 && (n_ff % 32 == 0);
 
                     let t_q0 = if do_p { Some(Instant::now()) } else { None };
-                    for rr in 0..nr {
-                        quant::quantize_for_type(gu_ty, &hx[rr * n_embd..(rr + 1) * n_embd], &mut xq_buf[rr * qrb_in..(rr + 1) * qrb_in]);
+                    // The ring's activation rows in the gu type's block format - one quantization a row, shared by
+                    // every expert that row picked (the reference's cpu_experts takes the rows of the whole window
+                    // once, cpu_experts.cpp:25-40).  This was a serial loop over up to eight rows on this thread
+                    // with eleven workers waiting on it; the rows are independent, so the pool takes them.
+                    {
+                        let xq_addr = xq_buf.as_mut_ptr() as usize;
+                        let hx_ro = hx_addr;
+                        pool.run(|tid, nt| {
+                            let xs = unsafe { std::slice::from_raw_parts(hx_ro as *const f32, nr * n_embd) };
+                            let xq = unsafe { std::slice::from_raw_parts_mut(xq_addr as *mut u8, nr * qrb_in) };
+                            for rr in (tid..nr).step_by(nt) {
+                                quant::quantize_for_type(gu_ty, &xs[rr * n_embd..(rr + 1) * n_embd], &mut xq[rr * qrb_in..(rr + 1) * qrb_in]);
+                            }
+                        });
                     }
                     hy[..nr * n_embd].fill(0.0);
                     let q_in_us = t_q0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
@@ -12236,6 +12266,12 @@ mod engine {
                     let rows_arr = &bell.row[..nj];
 
                     // Group duplicate expert picks across rows so each 4-row weight strip streams once from DDR5 into L1D
+                    // (issue #44 stage 2).  This is the reference's multi-row bell (patch8_bell_multi.py: ExpertBell
+                    // gains `rows` + `row[]`, route_rows_ring/bell_ring_full cover 1..8 rows, and bell_job() hands
+                    // cpu_experts() one `row` a job, engine.cpp:5981-6040): one CPU job covers the picks of EVERY
+                    // token of the round for the same expert, and the gu/dn passes below then read that expert's
+                    // weight row once and dot it with as many activation rows as the group holds (<= 8 = the window).
+                    // The group arrays are sized by kBellJobs (64 = 8 rows x 8 picks), so no group is dropped.
                     let mut uniq_e = [0usize; 64];
                     let mut grp_len = [0usize; 64];
                     let mut grp_jobs = [[0usize; 8]; 64];
@@ -12335,9 +12371,18 @@ mod engine {
 
                     let t_q1 = if do_p { Some(Instant::now()) } else { None };
                     if !dn_is_q8_0 {
-                        for j in 0..nj {
-                            quant::quantize_for_type(dn_ty, &h_all[j * n_ff..(j + 1) * n_ff], &mut aq_all[j * qrb_dn..(j + 1) * qrb_dn]);
-                        }
+                        // The jobs' SiTU rows into the dn type's block format.  Independent rows again, so the pool
+                        // takes them instead of a serial loop over the window's jobs on this thread; the Q8_0 dn
+                        // path quantizes its 32-row tile inside the gu pass already and skips this.
+                        let aq_addr = aq_all.as_mut_ptr() as usize;
+                        let ha_addr = h_all.as_ptr() as usize;
+                        pool.run(|tid, nt| {
+                            let ha = unsafe { std::slice::from_raw_parts(ha_addr as *const f32, nj * n_ff) };
+                            let aq = unsafe { std::slice::from_raw_parts_mut(aq_addr as *mut u8, nj * qrb_dn) };
+                            for j in (tid..nj).step_by(nt) {
+                                quant::quantize_for_type(dn_ty, &ha[j * n_ff..(j + 1) * n_ff], &mut aq[j * qrb_dn..(j + 1) * qrb_dn]);
+                            }
+                        });
                     }
                     let q_dn_us = t_q1.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
 
@@ -12435,6 +12480,8 @@ mod engine {
                 bell_handle,
                 total_swaps: 0,
                 warm_margin: 0,
+                recent: Vec::new(),
+                seen: Vec::new(),
             })
         }
 
@@ -12637,31 +12684,78 @@ mod engine {
             cu.sync_swap()?;
 
             let max_slot_cap = self.slot_cap.iter().copied().max().unwrap_or(0);
-            let mut cands: Vec<(i64, usize, usize, usize)> = Vec::with_capacity(512);
+            // What a trade compares, per (layer, expert) - issue #44 stage 3.
+            //   decode: the reference's `recent_` (runtime.hpp:43-47, engine.cpp:3194, 3264-3278) - the picks
+            //     since the last call added to a sum that is halved every kSwapHalf (128) rows.  One undecayed
+            //     cumulative counter cannot carry this: a 2K prefill leaves hundreds to thousands of counts on
+            //     the experts it liked, and a resident expert that prefill liked and decode never picks then
+            //     keeps its slot for the whole run, which is how decode ends at 63 CPU jobs a token (83.6% of
+            //     picks resident) where the reference runs about 36 (90.6%, INKLING note in V3_SPEED_LOG.md
+            //     section 11).  Cumulative counts still break ties inside a score.
+            //   prefill (warm_margin > 0, or a burst of 64 and up): the cumulative count, as before.  The two
+            //     calls in generate_tokens pass 24 and 20; prefill_prompt's pass the warm bursts (>= 64).
+            let decode_rule = self.warm_margin <= 0 && max_swaps <= 32;
+            let ne_all = spec.n_layer * spec.n_expert;
+            let fresh = self.recent.len() != ne_all || self.seen.len() != ne_all;
+            if fresh {
+                self.recent = vec![0.0f32; ne_all];
+                self.seen = vec![0i32; ne_all];
+            }
+            // Every pick is counted in d_uses, the resident ones too (route_rows_ring_kernel), so the sum of the
+            // deltas says how many rows the counts came from: rows = picks / (n_used * layers).  The first read
+            // after the allocation only seeds `seen`: whatever the counters already hold (a prefill, an earlier
+            // request) is not recent use of the answer being decoded now.
+            let mut score = vec![0.0f32; ne_all];
+            let mut added = 0i64;
+            for il in 0..spec.n_layer {
+                for e in 0..spec.n_expert {
+                    let i = il * spec.n_expert + e;
+                    let cur = h_uses[il][e];
+                    let mut d = if fresh { 0 } else { cur - self.seen[i] };
+                    if d < 0 { d = cur; }   // the counters were cleared under us: all of it is new
+                    self.seen[i] = cur;
+                    if d > 0 { added += d as i64; }
+                    if decode_rule { self.recent[i] += d.max(0) as f32; }
+                }
+            }
+            if decode_rule {
+                let denom = (spec.n_used.max(1) * spec.n_layer).max(1) as i64;
+                let rows = (added / denom) as f32;
+                let keep = (-rows / 128.0f32).exp2();   // kSwapHalf
+                for i in 0..ne_all {
+                    self.recent[i] *= keep;
+                    score[i] = self.recent[i];
+                }
+            } else {
+                for il in 0..spec.n_layer {
+                    let mult = if il >= spec.loop_start && il < spec.loop_end { spec.loop_count as f32 } else { 1.0 };
+                    for e in 0..spec.n_expert { score[il * spec.n_expert + e] = h_uses[il][e] as f32 * mult; }
+                }
+            }
+
+            let mut cands: Vec<(f32, usize, usize, usize)> = Vec::with_capacity(512);
             for il in 0..spec.n_layer {
                 let need = layers[il].gu_exp_bytes + layers[il].dn_exp_bytes;
                 if need > max_slot_cap { continue; }
-                let mult = if il >= spec.loop_start && il < spec.loop_end { spec.loop_count as i64 } else { 1 };
                 for e in 0..spec.n_expert {
                     if self.resident[il][e] < 0 {
-                        let sc = h_uses[il][e] as i64 * mult;
-                        if sc >= 2 { cands.push((sc, il, e, need)); }
+                        let sc = score[il * spec.n_expert + e];
+                        if sc >= 2.0 { cands.push((sc, il, e, need)); }   // kSwapMin
                     }
                 }
             }
-            cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            cands.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-            let (mut cold_big, mut cold_small): (Vec<(i64, usize)>, Vec<(i64, usize)>) = (Vec::new(), Vec::new());
+            let (mut cold_big, mut cold_small): (Vec<(f32, usize)>, Vec<(f32, usize)>) = (Vec::new(), Vec::new());
             for (si, m) in self.slot_meta.iter().enumerate() {
                 if m.layer >= 0 {
                     let (il, e) = (m.layer as usize, m.expert as usize);
-                    let mult = if il >= spec.loop_start && il < spec.loop_end { spec.loop_count as i64 } else { 1 };
-                    let sc = h_uses[il][e] as i64 * mult;
+                    let sc = score[il * spec.n_expert + e];
                     if self.slot_cap[si] > self.slot_stride { cold_big.push((sc, si)); } else { cold_small.push((sc, si)); }
                 }
             }
-            cold_big.sort_unstable_by_key(|x| x.0);
-            cold_small.sort_unstable_by_key(|x| x.0);
+            cold_big.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            cold_small.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
             let (mut ib, mut is) = (0usize, 0usize);
             let mut plan: Vec<(usize, usize, usize)> = Vec::with_capacity(max_swaps);
@@ -12678,16 +12772,17 @@ mod engine {
                     }
                 };
                 let Some((cold_u, cold_slot, from_big)) = pick else { continue; };
-                // Prefill tightens the lead a candidate needs as its chunks left shrink
-                // (chunks_done / chunks_remaining); decode leaves warm_margin at 0 and is unchanged.
-                let margin = if self.warm_margin > 0 {
-                    self.warm_margin
-                } else if max_swaps >= 64 {
-                    1
+                // The lead a candidate must show over the coldest slot it would take.  Decode: twice that
+                // slot's recent uses plus kSwapMin (engine.cpp:3278), which a hot miss clears on its second
+                // pick while a resident expert that decode does not use now reads out at about zero and
+                // cannot hold the slot against it.  Prefill keeps the count lead it had, tightening as its
+                // chunks left shrink (chunks_done / chunks_remaining).
+                let lead = if decode_rule {
+                    2.0 * cold_u + 2.0
                 } else {
-                    2
+                    cold_u + if self.warm_margin > 0 { self.warm_margin as f32 } else if max_swaps >= 64 { 1.0 } else { 2.0 }
                 };
-                if best_u < cold_u + margin {
+                if best_u < lead {
                     if need <= self.slot_stride { break; }
                     continue;
                 }
@@ -17078,7 +17173,11 @@ mod engine {
                             ],
                         )?;
                     }
-                    if v_idx == 0 || (v_idx & 3) == 3 { self.cu.kick(); }
+                    // The ring is the CPU's start signal.  cuStreamQuery is what hands WDDM the launch buffer, and
+                    // this used to happen only every fourth visit: a ring could sit in a buffer the card had not
+                    // been given yet while the CPU, which this layer is waiting on, had nothing to do.  One query
+                    // is 0.23 us (V3_SPEED_LOG.md section 3), so it is made every layer of the decode arm.
+                    self.cu.kick();
                     if do_prof {
                         let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6 + 3];
                         self.cu.record_event(ev)?;
@@ -17121,7 +17220,11 @@ mod engine {
                         self.scratch.d_moe_w.ptr, self.scratch.d_delta.ptr, n_embd as i32, self.spec.n_used as i32, rows as i32,
                         self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.hy_pin.dev,
                     );
-                    self.kernels.launch(&self.cu, self.kernels.bell_sum_add, (1, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
+                    // 768 threads, as the reference's bell_sum_add_kernel is launched (kernels.cu): the block's
+                    // first thread waits for the host and the rest then sum rows*n outputs of n_used terms each,
+                    // reading the host's answers out of pinned memory - at 256 threads that tail was 72 outputs a
+                    // thread, and this kernel's whole span is the profile's bell_wait bucket.
+                    self.kernels.launch(&self.cu, self.kernels.bell_sum_add, (1, 1, 1), (768, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
                     if do_prof {
                         let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6 + 5];
                         self.cu.record_event(ev)?;
@@ -17882,13 +17985,10 @@ mod engine {
                         if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1600 && (step_idx & 1) == 1) || (step_idx & 7) == 7) {
                             let tsw = Instant::now();
                             let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 24);
-                            if (step_idx & 7) == 7 {
-                                let mut ne_i = self.spec.n_expert as i32;
-                                for il in 0..self.spec.n_layer {
-                                    let mut pu = self.moe.d_uses[il].ptr;
-                                    let _ = self.kernels.launch(&self.cu, self.kernels.decay_uses, (1, 1, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pu), cptr(&mut ne_i)]);
-                                }
-                            }
+                            // The half-every-eight-steps decay of d_uses is gone (issue #44 stage 3): the
+                            // swap rule now decays its own recent-use score over the rows the counters cover
+                            // (HybridMoECache::maybe_swap_hot), and a halved counter would read as a negative
+                            // delta there.
                             if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                         }
                         step_idx += 1;
@@ -17924,13 +18024,7 @@ mod engine {
                 if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1600 && (step_idx & 3) == 3) || (step_idx & 15) == 15) {
                     let tsw = Instant::now();
                     let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 20);
-                    if (step_idx & 31) == 31 {
-                        let mut ne_i = self.spec.n_expert as i32;
-                        for il in 0..self.spec.n_layer {
-                            let mut pu = self.moe.d_uses[il].ptr;
-                            let _ = self.kernels.launch(&self.cu, self.kernels.decay_uses, (1, 1, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pu), cptr(&mut ne_i)]);
-                        }
-                    }
+                    // As in the window's path above: the decay lives in the swap rule's own score now.
                     if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                 }
                 step_idx += 1;
