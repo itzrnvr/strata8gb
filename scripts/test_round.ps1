@@ -7,9 +7,17 @@ param(
     [Parameter(Mandatory = $true)][string]$Branch,
     [int]$DecodeTokens = 512,
     [switch]$SkipDecode,
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [switch]$Long,
+    [string]$EnvVars = ''
 )
 $ErrorActionPreference = 'Continue'
+if ($EnvVars -ne '') {
+    foreach ($kv in $EnvVars.Split(';')) {
+        $p = $kv.Split('=', 2)
+        if ($p.Count -eq 2) { Set-Item -Path ("env:" + $p[0]) -Value $p[1]; Write-Output ("env " + $p[0] + "=" + $p[1]) }
+    }
+}
 $exe = 'D:\strata8gb\target\release\strata8gb.exe'
 $env:PATH = 'C:\Users\babys\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin;' + $env:PATH
 $common = @('--use-df2', '--use-zha', '--zha-pool', '320', '--vram-reserve-mib', '96', '--tail-skip', '5',
@@ -83,6 +91,18 @@ if (-not $SkipDecode) {
     $t2 = Gpu-Temp; $c2 = Cpu-Temp
     Write-Output "after decode: cpu $c2 C, gpu $t2 C"
     if ($t2 -gt 83 -or $c2 -gt 88) { Write-Output "RESULT: STOP - over the temperature limits (cpu $c2, gpu $t2)"; exit 1 }
+}
+if ($Long) {
+    Write-Output '--- Tier 2/3: 16K and 32K prefill (same binary) ---'
+    foreach ($lc in @(@('16K', 'D:\perf500k\fixtures\ids16k.txt', '32768'), @('32K', 'D:\perf500k\fixtures\ids32k.txt', '65536'))) {
+        $t = Cool
+        $ph = $env:STRATA8GB_PHASES
+        $env:STRATA8GB_PHASES = '1'
+        Run-Engine ($common + @('--max-context', $lc[2], '--max-new', '1', '--tokens-file', $lc[1])) | ForEach-Object { $_ }
+        if ($null -eq $ph) { Remove-Item env:STRATA8GB_PHASES -ErrorAction SilentlyContinue } else { $env:STRATA8GB_PHASES = $ph }
+        Write-Output ("$($lc[0]) done: cpu $(Cpu-Temp) C, gpu $(Gpu-Temp) C")
+        if ((Gpu-Temp) -gt 83 -or (Cpu-Temp) -gt 88) { Write-Output 'RESULT: STOP - over the temperature limits'; exit 1 }
+    }
 }
 Write-Output ("=== END $Branch  cpu $(Cpu-Temp) C, gpu $(Gpu-Temp) C ===")
 exit 0
