@@ -80,8 +80,20 @@ manager's squash merges; two open issues never claim the same Allowed Region; ev
   say so on #65.
 - The premium agent may ask for CPU checks, decisions or measurements the same way; answer on the issue.
 
-### Taking work: the issue is the lock (no duplicate jobs)
-- Before ANY agent starts an issue: `gh issue view <N>` and read its labels and its latest comments.
+### Taking work: ATOMIC CLAIM first, then the issue (no duplicate jobs)
+- **Claim before you write a line.** The claim file is the authority; labels and comments are a mirror.
+  ```
+  ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\claim.ps1 -Issue <N> -Action Claim -Owner <agent-name> -Branch <wt/...>"
+  ```
+  Creation is atomic (`CreateNew`), so two agents reading "free" at the same moment cannot both win: the loser
+  gets `REFUSED ... claimed by <owner>` or `lost the race`. Tested: agent-main claimed 47, agent-blue was refused.
+- **Heartbeat**: `-Action Renew` at every round or every ~20 min. A claim older than `-TtlMin` (default 60) is
+  stale and may be taken over; a live claim may not. `-Action Release` when you hand back or finish (holder only).
+  `-Action Status` lists every claim with its age.
+- **Escalated issues are first-come-first-served among premium agents** (agent-prem, agent-blue, ...). The claim,
+  not the escalation label, decides who works on it. If refused, pick another escalated issue or ask on #65.
+- Every claim/release emits a bus event and mirrors to the issue as a `[claim]` comment plus the label.
+- Before ANY agent starts an issue: claim it, then `gh issue view <N>` and read its labels and latest comments.
   `status/in-worktree`, or a comment naming a branch or a worker, means TAKEN: do not start it and do not
   create a second worktree for it; report back instead. `status/ready` means free. `status/blocked` means
   parked; the comment says why and what would resume it.
