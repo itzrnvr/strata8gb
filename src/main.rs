@@ -7252,11 +7252,11 @@ extern "C" __global__ void ink_conv_state_kernel(const float* __restrict__ x, fl
 
 // Issue #45: the attention output projection and the ShortConv that consumes its result in ONE launch for the
 // decode and verify path (rows <= 8).  Warp w of a block owns output row 4*blockIdx.x + w, exactly as
-// mmvq_q8_0_c1_kernel and mmvq_mixed_c1_kernel do, and blockIdx.y is the token: the dot is q8_0_row_dot_c1() for a
+// mmvq_q8_0_c1_kernel and mmvq_mixed_c1_kernel do, and the warp walks the call's rows itself (grid.y is 1): the dot is q8_0_row_dot_c1() for a
 // Q8_0 weight at rows == 1 and mmvq_compute_row_t<1>() otherwise - the same branches, the same n_in values, the same
 // warp_sum - so each output float is bit-identical to the launch it replaces.  Lane 0 then owns channel c == row and
 // applies ink_conv_update_kernel's conv_val_dev() to it: one thread a channel walking the taps in the same order, the
-// ring state written once (by the t == 0 block) with the same expression, so the conv is bit-identical too.
+// ring state written once (after the warp's last row) with the same expression, so the conv is bit-identical too.
 struct AttnOutArgs {
     uint64_t x, w, y, out, state, snap, wconv, acc, keep;
     int n_in, n_out, channels, taps, rows, ty, mode, pad;
@@ -7265,49 +7265,55 @@ struct AttnOutArgs {
 
 extern "C" __global__ void __launch_bounds__(128)
 ink_attn_out_conv_kernel(AttnOutArgs a) {
+    // One warp owns one channel and walks the call's rows itself (grid.y is 1).  ink_conv_update_kernel reads the
+    // state the call began with for every row and writes the new state only after the last row, and its snapshot
+    // reads the projection values of earlier rows: with a block a token those reads raced the t == 0 block's state
+    // write and the other blocks' projection writes.  Here every read of a channel happens before that channel's
+    // own state write, in the same order as the pair it replaces, so the bits are equal.
     const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int t = (int)blockIdx.y;
-    if (t >= a.rows) return;
     const int c = (int)blockIdx.x * 4 + warp;
     if (c >= a.n_out) return;
-    const Q81Block* xr = (const Q81Block*)(uintptr_t)a.x + (size_t)t * (a.n_in >> 5);
     const uint8_t* w_row = (const uint8_t*)(uintptr_t)a.w + (size_t)c * type_row_bytes_dev(a.ty, a.n_in);
-    float s;
-    if (a.ty == 8 && a.rows == 1) {
-        s = q8_0_row_dot_c1(w_row, xr, a.n_in);
-    } else {
-        float acc1[1];
-        mmvq_compute_row_t<1>(a.ty, w_row, xr, a.n_in, acc1, d_iq3s_grid);
-        s = warp_sum(acc1[0]);
-    }
-    if (lane != 0) return;
     float* ybase = (float*)(uintptr_t)a.y;
-    ybase[(size_t)t * a.channels + c] = s;
     float* outp = (float*)(uintptr_t)a.out;
-    float yv = conv_val_dev(ybase, (const float*)(uintptr_t)a.state, (const float*)(uintptr_t)a.wconv, nullptr,
-                            a.channels, 1, a.taps, t, c, a.norm);
-    outp[(size_t)t * a.channels + c] = yv;
     float* accp = (float*)(uintptr_t)a.acc;
-    if (accp) {
-        float old = accp[(size_t)t * a.channels + c];
-        if (a.mode == 0) {
-            accp[(size_t)t * a.channels + c] = old + yv;
-        } else {
-            float* keepp = (float*)(uintptr_t)a.keep;
-            if (a.mode == 1 && keepp) keepp[(size_t)t * a.channels + c] = old;
-            accp[(size_t)t * a.channels + c] = yv;
-        }
-    }
+    float* keepp = (float*)(uintptr_t)a.keep;
+    const float* st0 = (const float*)(uintptr_t)a.state;
     const int k_keep = a.taps - 1;
-    if (a.snap) {
-        float* dst = (float*)(uintptr_t)a.snap + (size_t)t * k_keep * a.channels;
-        for (int kk = 0; kk < k_keep; ++kk) {
-            int u = t + 1 - k_keep + kk;
-            dst[(size_t)kk * a.channels + c] = (u >= 0) ? ybase[(size_t)u * a.channels + c]
-                                                        : ((const float*)(uintptr_t)a.state)[(size_t)(k_keep + u) * a.channels + c];
+    for (int t = 0; t < a.rows; ++t) {
+        const Q81Block* xr = (const Q81Block*)(uintptr_t)a.x + (size_t)t * (a.n_in >> 5);
+        float s;
+        if (a.ty == 8 && a.rows == 1) {
+            s = q8_0_row_dot_c1(w_row, xr, a.n_in);
+        } else {
+            float acc1[1];
+            mmvq_compute_row_t<1>(a.ty, w_row, xr, a.n_in, acc1, d_iq3s_grid);
+            s = warp_sum(acc1[0]);
+        }
+        if (lane != 0) continue;
+        ybase[(size_t)t * a.channels + c] = s;
+        float yv = conv_val_dev(ybase, st0, (const float*)(uintptr_t)a.wconv, nullptr,
+                                a.channels, 1, a.taps, t, c, a.norm);
+        outp[(size_t)t * a.channels + c] = yv;
+        if (accp) {
+            float old = accp[(size_t)t * a.channels + c];
+            if (a.mode == 0) {
+                accp[(size_t)t * a.channels + c] = old + yv;
+            } else {
+                if (a.mode == 1 && keepp) keepp[(size_t)t * a.channels + c] = old;
+                accp[(size_t)t * a.channels + c] = yv;
+            }
+        }
+        if (a.snap) {
+            float* dst = (float*)(uintptr_t)a.snap + (size_t)t * k_keep * a.channels;
+            for (int kk = 0; kk < k_keep; ++kk) {
+                int u = t + 1 - k_keep + kk;
+                dst[(size_t)kk * a.channels + c] = (u >= 0) ? ybase[(size_t)u * a.channels + c]
+                                                            : st0[(size_t)(k_keep + u) * a.channels + c];
+            }
         }
     }
-    if (t == 0) {
+    if (lane == 0) {
         float* st = (float*)(uintptr_t)a.state;
         for (int kk = 0; kk < k_keep; ++kk) {
             int u = a.rows - k_keep + kk;
@@ -14698,7 +14704,7 @@ mod engine {
             self.kernels.launch(
                 &self.cu,
                 self.kernels.ink_attn_out_conv,
-                (((w.n_out + 3) / 4) as u32, rows as u32, 1),
+                (((w.n_out + 3) / 4) as u32, 1, 1),
                 (128, 1, 1),
                 0,
                 self.cu.st_main,
@@ -18917,7 +18923,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     rows: rows45 as i32, ty: ti_ao.ty as i32, mode: 1, pad: 0,
                     norm: 1.0f32 / ((taps45 + 1) as f32).sqrt(),
                 };
-                k.launch(&cu, k.ink_attn_out_conv, (((ao_nout + 3) / 4) as u32, rows45 as u32, 1), (128, 1, 1), 0, cu.st_main,
+                k.launch(&cu, k.ink_attn_out_conv, (((ao_nout + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, cu.st_main,
                     &mut [cptr(&mut a)])?;
             }
             cu.sync()?;
