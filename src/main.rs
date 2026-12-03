@@ -11623,7 +11623,10 @@ mod engine {
     // The manager measured the branch 12 points of hit rate worse than issue 44 alone with the same 937 slots,
     // so each stage can be turned off on ONE binary and A/B'd by the env: STRATA8GB_S2=0 (decay denominator
     // back to n_used * n_layer), STRATA8GB_S3=0 (issue 44's follow cadence and its synchronous install),
-    // STRATA8GB_S4=0 (the planner's rank-order seeding instead of value per slot byte).  Default: all on.
+    // STRATA8GB_S4=1 (value per slot byte seeding instead of the planner's rank order).
+    // MANAGER 3 Dec: with the stages ON the hit rate was 71.45 percent and 91.3 misses a token; with them OFF,
+    // 83.10 percent and 44.7 misses, CPU wall 6.89 ms, bell_wait 4.65 ms, 58.1 tok/s. So the default is OFF and
+    // each stage is opt-in with =1 until it is proven. S1 (the counters) stays always on.
     // Read once; S1 (the ring's hit/miss counters) has no switch and is always on.
     static SW_S2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static SW_S3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -11636,7 +11639,7 @@ mod engine {
             3 => (&SW_S3, "STRATA8GB_S3"),
             _ => (&SW_S4, "STRATA8GB_S4"),
         };
-        *cell.get_or_init(|| std::env::var(name).map(|v| v != "0").unwrap_or(true))
+        *cell.get_or_init(|| std::env::var(name).map(|v| v == "1").unwrap_or(false))
     }
 
     #[inline]
@@ -12813,7 +12816,7 @@ mod engine {
             }
             // Which issue-47 stages this binary runs (iteration 2's A/B, one line at load).
             eprintln!(
-                "[strata8gb] issue-47 stages: S1 counters on | S2 decay {} | S3 cadence+async {} | S4 seeding {}  (STRATA8GB_S2/S3/S4=0 turns one off)",
+                "[strata8gb] issue-47 stages: S1 counters on | S2 decay {} | S3 cadence+async {} | S4 seeding {}  (STRATA8GB_S2/S3/S4=1 turns one on; default off, measured worse)",
                 sw_word(sw_on(2)),
                 sw_word(sw_on(3)),
                 sw_word(sw_on(4))
