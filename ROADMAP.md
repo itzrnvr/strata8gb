@@ -6,6 +6,26 @@ State lives in three places, this file is the durable truth:
 - Rule: the manager flips labels AND checkboxes in the SAME action.
 - Dependency: `Blocked by: #N` in issue bodies; workers only get `status/ready`.
 
+## Convergence plan (3 Dec 2026, agreed with the owner: no new issues)
+
+**Closed with measured reasons:** #21 (superseded by #62), #45 (fusions a wash), #60 (gu interleave slower),
+#26 (deferred, does not move the targets), #51 (audit landed in PR 54; remainder is #62 and #59).
+
+**The only work left, and its exit criterion:**
+1. **#63** — the owner's agent owns it and holds premium GPU. Exit: two runs with different slot counts give
+   identical acceptance and text. Everything below waits on it.
+2. **#62** — per-expert staging ring, delivered and buildable, **unmeasured**; the round is postponed while
+   agent63 holds the GPU. Exit: merge if 16K ≤ 17.1 s at LEAN=0 and slots rise at LEAN=2 without a prefill
+   regression; otherwise close with the numbers.
+3. **#47 lead rule** — worker on the tunable lead + SWAPT fields. Exit: merge if a lead value beats master
+   (hit > 84%, misses < 45, decode > 57); otherwise close S3 as measured-worse and keep it off.
+4. **#58 and #59** — both correct and tested, held only because slot changes move the greedy path. Exit: after
+   #63, re-measure on a stable path and merge or close. No further code work on either.
+5. **#65** — coordination bus, infrastructure, stays open.
+
+**Final state:** master carries everything proven; every issue closed or owned by the owner's agent; the ROADMAP
+holds the final measured table and the remaining gap with ONE named next experiment, not a new issue; Studio up.
+
 ## State at the 30-minute deadline (3 Dec 2026, ~14:25 PC)
 
 **Merged and measured on master:** #43 tensor-core sparse prompt path (PR 48), #44 recency residency + hand-off
