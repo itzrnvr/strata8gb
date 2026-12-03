@@ -243,9 +243,66 @@ against `dot_iq3_s_q8_K_1row_words` — **before touching any reduction tree.**
 (2,3) reduction tree and granularity → (6) SiTU. Items 5 and 4 are prerequisites; 1-3 without them will not move
 the acceptance needle.
 
-## 8. Running the engine yourself (only if the manager grants GPU time)
+## 8. GPU tests: PREMIUM access for you, and how to run them
 
-Standard flags for the 2K fixture:
+**You have premium, preemptive access.** When you request the GPU you get it immediately: any running benchmark
+engine, profiler or build is killed, the Studio engine is stopped and its VRAM unloaded, and every other agent's
+round stops and postpones. Nothing else runs until you release.
+
+**Acquire (once, before your first GPU run):**
+```
+ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\gpu_premium.ps1 -Acquire -Owner agent63"
+```
+It prints `PREMIUM GRANTED` and the VRAM now used. If it warns that VRAM is still occupied after 120 s, run
+`nvidia-smi --query-compute-apps=pid,name,used_memory --format=csv` and kill the listed pid.
+
+**Release (when you are done, or pausing for a while):**
+```
+ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\gpu_premium.ps1 -Release -Owner agent63"
+```
+Only the holder can release. Release restarts Studio. Use `-NoStudio` to leave it down.
+
+**Status at any time:** `... gpu_premium.ps1 -Status` prints the hold, the round lock, VRAM used, and any running
+engine or profiler.
+
+While your hold exists, other rounds print `POSTPONED: premium GPU hold by agent63` and exit without touching the
+card, and a round already in flight prints `PREEMPTED`, kills its engine and exits. They do **not** restart Studio
+while you hold the GPU. Your own rounds pass `-Owner agent63` so they are recognised as the holder.
+
+**When to run what**
+| after | run | cost |
+|---|---|---|
+| any edit to Rust only | a CPU check (request it, §4) | seconds |
+| any edit to the CUDA string, or a kernel's arguments | **Tier 0**: the full round, which builds and runs both self-tests | ~2 min |
+| a change that should be bit-exact | Tier 0 + Tier 1 (the round does both) and read `ACCEPTANCE PARITY` | ~3 min |
+| a change to the expert accumulation | the round with `-DecodeTokens 512`, read `VRAM hit rate`, `CPU Bell MoE wall`, `bell_wait` | ~4 min |
+| before handing back | the round `-Long` (adds 16K/32K) **and the two-slot-count identical-text test below** | ~7 min |
+
+**The round command** (from the Mac, one ssh call; background it if your harness allows):
+```
+ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\test_round.ps1 -Branch wt/issue63-expert-parity -Owner agent63"
+```
+With an env switch, set it in cmd FIRST (a quoted `-EnvVars` list splits wrong through ssh+cmd):
+```
+ssh winpc "set STRATA8GB_VRAM_LEAN=2&& powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\test_round.ps1 -Branch wt/issue63-expert-parity -Owner agent63"
+```
+**Always check the load line prints the level you asked for** (`STG=...`, `MoE GPU=N/3072 slots`, `DF2=... MiB`)
+before trusting a number. A whole round was once wasted because the env did not take.
+
+The round takes the normal lock too, so two of YOUR OWN rounds cannot overlap; a lock older than 25 min is stale.
+It stops Studio at the start and restarts it at the end unless a premium hold by another owner exists.
+
+**The decisive test for THIS issue** (two runs, different slot counts, identical text):
+```
+ssh winpc "powershell ... test_round.ps1 -Branch wt/issue63-expert-parity -Owner agent63"
+ssh winpc "set STRATA8GB_VRAM_LEAN=2&& powershell ... test_round.ps1 -Branch wt/issue63-expert-parity -Owner agent63 -NoBuild"
+```
+Compare the two `prompt=` lines: `dflash2=A/B (P%)` and `swaps=` must be **identical**. Also compare the generated
+text if you capture it. If they differ, parity is not achieved yet. `STRATA8GB_VRAM_LEAN` changes the staging
+width and therefore the slot count (898 → ~1002 at ctx 4096); it is the cheapest way to move residency without
+another branch. Issue #59's branch also offers `STRATA8GB_DF2_RSV=0|187` for the same purpose.
+
+Standard flags if you ever run the binary directly (the script uses these; stop Studio and hold premium first):
 ```
 D:\strata8gb\target\release\strata8gb.exe --use-df2 --use-zha --zha-pool 320 --vram-reserve-mib 96
   --tail-skip 5 --prefill-batch 2048 --no-think --max-new 512 --profile
