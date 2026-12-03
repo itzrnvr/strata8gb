@@ -20048,7 +20048,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             d_dslots.upload_bytes(unsafe { std::slice::from_raw_parts(dn_slots_h.as_ptr() as *const u8, n_expert * 8) })?;
             let d_dn_y = DevBuf::alloc(&cu, count * n_embd * 4)?;
             let (mut t_dn, mut p_ds, mut p_id3, mut p_sq, mut p_dy, mut xe2, mut cnt3, mut nid, mut nod, mut nex2, mut zm1) =
-                (ti_dn.ty as i32, d_dslots.ptr, d_ids.ptr, d_sy.ptr, d_dn_y.ptr, experts.len() as i32, count as i32, n_in_dn as i32, n_embd as i32, n_expert as i32, 1i32);
+                (ti_dn.ty as i32, d_dslots.ptr, d_ids.ptr, d_sy.ptr, d_dn_y.ptr, 1i32, count as i32, n_in_dn as i32, n_embd as i32, n_expert as i32, 1i32);
             k.launch(&cu, k.moe_ids_mmvq, (((n_embd + 3) / 4) as u32, count as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut xe2), cptr(&mut cnt3), cptr(&mut nid), cptr(&mut nod), cptr(&mut nex2), cptr(&mut zm1)])?;
             cu.sync()?;
             let dn_gpu = d_dn_y.download_f32(count * n_embd)?;
