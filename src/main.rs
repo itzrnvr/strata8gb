@@ -20891,517 +20891,555 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
     {
         let meta_f = |name: &str, d: f32| g.meta.get(name).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
         let (beta, lb) = (meta_f("activation.situ_beta", 4.0), meta_f("activation.situ_linear_beta", 25.0));
-        let (ti_gu, raw_gu) = g.tensor_bytes("blk.0.ffn_gate_up_exps.weight").ok_or("missing gu")?;
-        if ti_gu.dims.len() < 3 {
-            return Err(format!("issue #63: unexpected gate_up dims {:?}", ti_gu.dims));
-        }
-        let n_expert = ti_gu.dims[2];
-        let n_in_gu = ti_gu.dims[0];
-        let n_out_gu = ti_gu.dims[1];
-        let n_ff = n_out_gu / 2;
-        let n_embd = n_in_gu;
-        let rb_gu_row = ti_gu.ty.row_bytes(n_in_gu);
-        let rb_gu = rb_gu_row * n_out_gu;
-        if ti_gu.ty as i32 != 21 || n_embd % 256 != 0 || n_ff % 32 != 0 {
-            return Err(format!("issue #63: this path needs IQ3_S gate/up experts (ty {}) and sizes it divides; n_embd {} n_ff {}", ti_gu.ty as i32, n_embd, n_ff));
-        }
-        let experts: Vec<usize> = [3usize, 17, 40, 66, 77, 98, 120, 125].iter().copied().filter(|&e| e < n_expert).collect();
-        let ne = experts.len();
-        let nrows = 8usize;
-        let qkb = (n_embd / 256) * 292; // a Q8_K row
-        let q0b = (n_ff / 32) * 34; // a Q8_0 row
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_avx2 = false;
-
-        let bytes_equal = |what: &str, a: &[u8], b: &[u8]| -> Result<(), String> {
-            let bad = a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
-            match bad {
-                0 => Ok(()),
-                _ => {
-                    let i = a.iter().zip(b.iter()).position(|(x, y)| x != y).unwrap();
-                    Err(format!("{}: {} of {} bytes differ, the first at {} (card {:#04x}, host {:#04x})", what, bad, a.len(), i, a[i], b[i]))
-                }
+        // (issue #63, all layers) every layer whose experts take this path is checked in steps (a)-(e) with its own
+        // gate/up and down experts; step (f), the whole visit four ways, runs on layer 0
+        let n_blk = g
+            .meta
+            .get(&format!("{}.block_count", g.meta.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("inkling2_loop")))
+            .and_then(|v| v.as_f64())
+            .map(|v| v as usize)
+            .unwrap_or(24);
+        let mut n_layers_skip: Vec<usize> = Vec::new();
+        let mut n_layers_ok = 0usize;
+        let mut dn_types_seen: Vec<i32> = Vec::new();
+        for layer in 0..n_blk {
+            let (ti_gu, raw_gu) = match g.tensor_bytes(&format!("blk.{}.ffn_gate_up_exps.weight", layer)) { Some(t) => t, None => { n_layers_skip.push(layer); continue; } };
+            if ti_gu.dims.len() < 3 {
+                return Err(format!("issue #63: unexpected gate_up dims {:?}", ti_gu.dims));
             }
-        };
-        let bits_equal = |what: &str, a: &[f32], b: &[f32]| -> Result<(), String> {
-            let bad = a.iter().zip(b.iter()).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-            match bad {
-                0 => Ok(()),
-                _ => {
-                    let i = a.iter().zip(b.iter()).position(|(x, y)| x.to_bits() != y.to_bits()).unwrap();
-                    Err(format!("{}: {} of {} values differ, the first at {} (card {:e}, host {:e})", what, bad, a.len(), i, a[i], b[i]))
-                }
+            let n_expert = ti_gu.dims[2];
+            let n_in_gu = ti_gu.dims[0];
+            let n_out_gu = ti_gu.dims[1];
+            let n_ff = n_out_gu / 2;
+            let n_embd = n_in_gu;
+            let rb_gu_row = ti_gu.ty.row_bytes(n_in_gu);
+            let rb_gu = rb_gu_row * n_out_gu;
+            // a layer the engine does not send down this path (layer_takes_parity_path) is skipped and named; layer 0 must take it
+            let dn_ty_l = g.tensor_bytes(&format!("blk.{}.ffn_down_exps.weight", layer)).map(|t| t.0.ty as i32).unwrap_or(-1);
+            if layer > 0 && !(ti_gu.ty as i32 == 21 && matches!(dn_ty_l, 6 | 20) && n_embd % 256 == 0 && n_ff % 32 == 0) {
+                n_layers_skip.push(layer);
+                continue;
             }
-        };
-        let dl_bytes = |ptr: u64, n: usize| -> Result<Vec<u8>, String> {
-            let mut b = vec![0u8; n];
-            cu.dtoh(&mut b, ptr)?;
-            Ok(b)
-        };
-        let as_bytes = |v: &[u64]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
-        let as_i32_bytes = |v: &[i32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+            if ti_gu.ty as i32 != 21 || n_embd % 256 != 0 || n_ff % 32 != 0 {
+                return Err(format!("issue #63: this path needs IQ3_S gate/up experts (ty {}) and sizes it divides; n_embd {} n_ff {}", ti_gu.ty as i32, n_embd, n_ff));
+            }
+            let experts: Vec<usize> = [3usize, 17, 40, 66, 77, 98, 120, 125].iter().copied().filter(|&e| e < n_expert).collect();
+            let ne = experts.len();
+            let nrows = 8usize;
+            let qkb = (n_embd / 256) * 292; // a Q8_K row
+            let q0b = (n_ff / 32) * 34; // a Q8_0 row
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_avx2 = false;
 
-        // eight activation rows: four of pseudo-Gaussian values at four scales (1.0 is about a normalised hidden
-        // state; the small ones take Q8_0's f16 scale into its subnormal range), two with a tie for the largest
-        // magnitude in either order (the first of equals must win, on both sides), one of zeros, one tiny
-        let mut rng = 0x243F_6A88_85A3_08D3u64;
-        let mut gauss = || {
-            let mut u = || {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                ((rng >> 11) as f32 + 0.5) * (1.0 / (1u64 << 53) as f32)
+            let bytes_equal = |what: &str, a: &[u8], b: &[u8]| -> Result<(), String> {
+                let bad = a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
+                match bad {
+                    0 => Ok(()),
+                    _ => {
+                        let i = a.iter().zip(b.iter()).position(|(x, y)| x != y).unwrap();
+                        Err(format!("layer {}: {}: {} of {} bytes differ, the first at {} (card {:#04x}, host {:#04x})", layer, what, bad, a.len(), i, a[i], b[i]))
+                    }
+                }
             };
-            (-2.0f32 * u().ln()).sqrt() * (6.28318530718 * u()).cos()
-        };
-        let mut x_h = vec![0.0f32; nrows * n_embd];
-        for r in 0..nrows {
-            let sc = [1.0f32, 0.25, 0.02, 0.001, 0.3, 0.3, 1.0, 1e-5][r];
-            for i in 0..n_embd {
-                x_h[r * n_embd + i] = if r == 6 { 0.0 } else { gauss() * sc };
-            }
-        }
-        x_h[4 * n_embd + 10] = -0.9;
-        x_h[4 * n_embd + 500] = 0.9;
-        x_h[5 * n_embd + 10] = 0.9;
-        x_h[5 * n_embd + 500] = -0.9;
-
-        // (a) the gate/up activation: the card's Q8_K against quantize_row_q8_K, byte for byte
-        let d_x = DevBuf::alloc(&cu, x_h.len() * 4)?;
-        d_x.upload_f32(&x_h)?;
-        let d_xq8k = DevBuf::zero(&cu, nrows * qkb)?;
-        {
-            let (mut p_x, mut p_y, mut nin_i, mut nr_i) = (d_x.ptr, d_xq8k.ptr, n_in_gu as i32, nrows as i32);
-            k.launch(&cu, k.quantize_q8_K, (nrows as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_x), cptr(&mut p_y), cptr(&mut nin_i), cptr(&mut nr_i)])?;
-            cu.sync()?;
-        }
-        let mut xq_cpu = vec![0u8; nrows * qkb];
-        for r in 0..nrows {
-            quant::quantize_row_q8_K(&x_h[r * n_embd..(r + 1) * n_embd], &mut xq_cpu[r * qkb..(r + 1) * qkb]);
-        }
-        bytes_equal("Q8_K activation, quantize_q8_K_kernel against quantize_row_q8_K (8 rows)", &dl_bytes(d_xq8k.ptr, nrows * qkb)?, &xq_cpu)?;
-        println!("EXPERT PARITY issue-63 (a) Q8_K activation: 8 rows, byte for byte");
-
-        // the experts on the card, as the engine keeps them: a slot table of pointers
-        let d_gu_all = DevBuf::alloc(&cu, ne * rb_gu)?;
-        let mut gu_slots_h = vec![0u64; n_expert];
-        for (i, &e) in experts.iter().enumerate() {
-            cu.htod(d_gu_all.ptr + (i * rb_gu) as u64, &raw_gu[e * rb_gu..(e + 1) * rb_gu])?;
-            gu_slots_h[e] = d_gu_all.ptr + (i * rb_gu) as u64;
-        }
-        let d_gslots = DevBuf::alloc(&cu, n_expert * 8)?;
-        d_gslots.upload_bytes(as_bytes(&gu_slots_h))?;
-
-        // (b) gate/up, one pick a row (moe_ids_expert_kernel, as a one-token visit launches it) against
-        // gemv_2rows_col1_cpu, the kernel the Bell gives a pick that is alone in its group
-        let count = ne * nrows;
-        let ids_b: Vec<i32> = (0..nrows).flat_map(|_| experts.iter().map(|&e| e as i32)).collect();
-        let d_ids = DevBuf::alloc(&cu, count * 4)?;
-        d_ids.upload_bytes(as_i32_bytes(&ids_b))?;
-        let d_gu_y = DevBuf::alloc(&cu, count * n_out_gu * 4)?;
-        {
-            let (mut t_gu, mut p_gs, mut p_id, mut p_xq, mut p_y, mut xe, mut cnt, mut nig, mut nog, mut nex, mut zm) =
-                (ti_gu.ty as i32, d_gslots.ptr, d_ids.ptr, d_xq8k.ptr, d_gu_y.ptr, ne as i32, count as i32, n_in_gu as i32, n_out_gu as i32, n_expert as i32, 0i32);
-            k.launch(&cu, k.moe_ids_expert, (((n_out_gu + 3) / 4) as u32, count as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id), cptr(&mut p_xq), cptr(&mut p_y), cptr(&mut xe), cptr(&mut cnt), cptr(&mut nig), cptr(&mut nog), cptr(&mut nex), cptr(&mut zm)])?;
-            cu.sync()?;
-        }
-        let gu_gpu = d_gu_y.download_f32(count * n_out_gu)?;
-        let mut gu_cpu = vec![0.0f32; count * n_out_gu];
-        for (ei, &e) in experts.iter().enumerate() {
-            let gu_sl = &raw_gu[e * rb_gu..(e + 1) * rb_gu];
-            for r in 0..nrows {
-                let s = r * ne + ei;
-                let xq_r = &xq_cpu[r * qkb..(r + 1) * qkb];
-                let (mut g2, mut u2) = ([0.0f32; 2], [0.0f32; 2]);
-                let mut rr = 0usize;
-                while rr < n_ff {
-                    quant::gemv_2rows_col1_cpu(ti_gu.ty, n_in_gu, &gu_sl[rr * rb_gu_row..(rr + 2) * rb_gu_row], rb_gu_row, xq_r, &mut g2, use_avx2);
-                    quant::gemv_2rows_col1_cpu(ti_gu.ty, n_in_gu, &gu_sl[(n_ff + rr) * rb_gu_row..(n_ff + rr + 2) * rb_gu_row], rb_gu_row, xq_r, &mut u2, use_avx2);
-                    gu_cpu[s * n_out_gu + rr] = g2[0];
-                    gu_cpu[s * n_out_gu + rr + 1] = g2[1];
-                    gu_cpu[s * n_out_gu + n_ff + rr] = u2[0];
-                    gu_cpu[s * n_out_gu + n_ff + rr + 1] = u2[1];
-                    rr += 2;
+            let bits_equal = |what: &str, a: &[f32], b: &[f32]| -> Result<(), String> {
+                let bad = a.iter().zip(b.iter()).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                match bad {
+                    0 => Ok(()),
+                    _ => {
+                        let i = a.iter().zip(b.iter()).position(|(x, y)| x.to_bits() != y.to_bits()).unwrap();
+                        Err(format!("layer {}: {}: {} of {} values differ, the first at {} (card {:e}, host {:e})", layer, what, bad, a.len(), i, a[i], b[i]))
+                    }
                 }
-            }
-        }
-        bits_equal("gate/up (IQ3_S), moe_ids_expert_kernel against gemv_2rows_col1_cpu", &gu_gpu, &gu_cpu)?;
-        println!("EXPERT PARITY issue-63 (b) gate/up, one pick a row: {} experts x {} rows x {} outputs, bit for bit", ne, nrows, n_out_gu);
+            };
+            let dl_bytes = |ptr: u64, n: usize| -> Result<Vec<u8>, String> {
+                let mut b = vec![0u8; n];
+                cu.dtoh(&mut b, ptr)?;
+                Ok(b)
+            };
+            let as_bytes = |v: &[u64]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
+            let as_i32_bytes = |v: &[i32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
 
-        // groups of every size 1..8 for moe_grouped_expert_kernel: expert i takes (8 - i) of the rows
-        let groups_gu: Vec<(usize, Vec<(usize, usize)>)> = experts
-            .iter()
-            .enumerate()
-            .map(|(i, &e)| {
-                let n = ne - i;
-                (e, (0..n).map(|c| (i * 8 + c, c)).collect())
-            })
-            .collect();
-        // MoeGpuGroups as the card lays it out: n_groups; eid[256]; cnt[256]; slot[256][8]; then row[256][8]
-        let groups_bytes = |groups: &[(usize, Vec<(usize, usize)>)]| -> Vec<u8> {
-            let mut b = vec![0u8; 4 + 1024 + 1024 + 8192 + 8192];
-            let put = |b: &mut [u8], off: usize, v: i32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
-            put(&mut b, 0, groups.len() as i32);
-            for (gi, (e, picks)) in groups.iter().enumerate() {
-                put(&mut b, 4 + 4 * gi, *e as i32);
-                put(&mut b, 4 + 1024 + 4 * gi, picks.len() as i32);
-                for (c, &(slot, row)) in picks.iter().enumerate() {
-                    put(&mut b, 4 + 2048 + 32 * gi + 4 * c, slot as i32);
-                    put(&mut b, 4 + 2048 + 8192 + 32 * gi + 4 * c, row as i32);
-                }
-            }
-            b
-        };
-        let count_c = groups_gu.iter().map(|(_, p)| p.len()).sum::<usize>();
-        let d_grp_gu = DevBuf::alloc(&cu, 18436)?;
-        d_grp_gu.upload_bytes(&groups_bytes(&groups_gu))?;
-        // the slots run to 8 a expert, so the answers need a row a slot, not a row a pick
-        let cap_c = ne * 8;
-        let d_gu_yc = DevBuf::zero(&cu, cap_c * n_out_gu * 4)?;
-        {
-            let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nig, mut nog) =
-                (ti_gu.ty as i32, d_gslots.ptr, d_grp_gu.ptr, d_xq8k.ptr, d_gu_yc.ptr, n_in_gu as i32, n_out_gu as i32);
-            k.launch(&cu, k.moe_grouped_expert, (((n_out_gu + 15) / 16) as u32, groups_gu.len() as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nig), cptr(&mut nog)])?;
-            cu.sync()?;
-        }
-        let guc_gpu = d_gu_yc.download_f32(cap_c * n_out_gu)?;
-        let mut guc_cpu = vec![0.0f32; cap_c * n_out_gu];
-        for &(e, ref picks) in groups_gu.iter() {
-            let gu_sl = &raw_gu[e * rb_gu..(e + 1) * rb_gu];
-            let gl = picks.len();
-            let ys: Vec<*const u8> = picks.iter().map(|&(_, row)| xq_cpu[row * qkb..].as_ptr()).collect();
-            let mut o = [0.0f32; 8];
-            for rr in 0..n_out_gu {
-                quant::gemv_1row_cols_cpu(ti_gu.ty, n_in_gu, &gu_sl[rr * rb_gu_row..(rr + 1) * rb_gu_row], &ys[..gl], qkb, &mut o[..gl], use_avx2);
-                for (c, &(slot, _)) in picks.iter().enumerate() {
-                    guc_cpu[slot * n_out_gu + rr] = o[c];
-                }
-            }
-        }
-        bits_equal("gate/up (IQ3_S), moe_grouped_expert_kernel (groups of 1..8) against gemv_1row_cols_cpu", &guc_gpu, &guc_cpu)?;
-        println!("EXPERT PARITY issue-63 (c) gate/up, grouped, every group size 1..8: {} picks, bit for bit", count_c);
-
-        // (d) SiTU: the card's against quant::situ on the gate/up values the card just made (the real experts'
-        // outputs for the eight rows), and on a sweep built to sit on the branch points - g / beta = +-0.5,
-        // u / lb = +-0.5, 0, and both ends - plus the Q8_0 both make of it
-        let mut sw = vec![0.0f32; 16 * 2 * n_ff];
-        for row in 0..16usize {
-            for i in 0..n_ff {
-                let t = (i as f32 + 0.5) / n_ff as f32;
-                let a = (t * 43.0 + row as f32 * 0.618034).rem_euclid(1.0);
-                let b = (t * 29.0 + row as f32 * 0.754878).rem_euclid(1.0);
-                let gv = 80.0 * (a - 0.5) * (a - 0.5) * (if row % 2 == 0 { 1.0 } else { -1.0 });
-                let uv = 400.0 * (b - 0.5) * (b - 0.5) * (if row % 3 == 0 { 1.0 } else { -1.0 });
-                let (g, u) = match (row % 4, i % 16) {
-                    (0, 1) => (0.5 * beta, uv),           // the tanh branch point of g
-                    (0, 2) => (-0.5 * beta, uv),
-                    (0, 3) => (f32::from_bits((0.5f32 * beta).to_bits() + 1) * 1.0, uv),
-                    (0, 4) => (f32::from_bits((0.5f32 * beta).to_bits() - 1), uv),
-                    (1, 1) => (gv, 0.5 * lb),             // of u
-                    (1, 2) => (gv, -0.5 * lb),
-                    (1, 3) => (gv, f32::from_bits((0.5f32 * lb).to_bits() + 1)),
-                    (1, 4) => (gv, f32::from_bits((0.5f32 * lb).to_bits() - 1)),
-                    (2, 1) => (0.0, uv),
-                    (2, 2) => (-0.0, uv),
-                    (2, 3) => (gv, 0.0),
-                    (2, 4) => (gv, -0.0),
-                    (3, 1) => (1e4, uv),
-                    (3, 2) => (-1e4, uv),
-                    (3, 3) => (gv, 1e4),
-                    (3, 4) => (gv, -1e4),
-                    (3, 5) => (1e-30, -1e-30),
-                    _ => (gv, uv),
+            // eight activation rows: four of pseudo-Gaussian values at four scales (1.0 is about a normalised hidden
+            // state; the small ones take Q8_0's f16 scale into its subnormal range), two with a tie for the largest
+            // magnitude in either order (the first of equals must win, on both sides), one of zeros, one tiny
+            let mut rng = 0x243F_6A88_85A3_08D3u64;
+            let mut gauss = || {
+                let mut u = || {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((rng >> 11) as f32 + 0.5) * (1.0 / (1u64 << 53) as f32)
                 };
-                sw[row * 2 * n_ff + i] = g;
-                sw[row * 2 * n_ff + n_ff + i] = u;
-            }
-        }
-        let d_sw = DevBuf::alloc(&cu, sw.len() * 4)?;
-        d_sw.upload_f32(&sw)?;
-        let mut situ_checks = 0usize;
-        for (what, gu_dev, gu_host, rows) in [("the card's gate/up outputs", d_gu_y.ptr, &gu_gpu[..], count), ("the sweep", d_sw.ptr, &sw[..], 16)] {
-            let d_h = DevBuf::alloc(&cu, rows * n_ff * 4)?;
-            let d_sq = DevBuf::zero(&cu, rows * q0b)?;
-            let (mut p_gy, mut p_out, mut p_q8, mut nff_i, mut cnt2, mut b_s, mut lb_s) = (gu_dev, d_h.ptr, d_sq.ptr, n_ff as i32, rows as i32, beta, lb);
-            k.launch(&cu, k.situ_rows_det, (1, rows as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy), cptr(&mut p_out), cptr(&mut p_q8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s), cptr(&mut lb_s)])?;
-            cu.sync()?;
-            let h_gpu = d_h.download_f32(rows * n_ff)?;
-            let q_gpu = dl_bytes(d_sq.ptr, rows * q0b)?;
-            let mut h_cpu = vec![0.0f32; rows * n_ff];
-            let mut q_cpu = vec![0u8; rows * q0b];
-            let (mut nlibm, mut rlibm) = (0usize, 0.0f32);
-            for r in 0..rows {
-                for i in 0..n_ff {
-                    let (gv, uv) = (gu_host[r * 2 * n_ff + i], gu_host[r * 2 * n_ff + n_ff + i]);
-                    h_cpu[r * n_ff + i] = quant::situ(gv, uv, beta, lb);
-                    let old = quant::situ_libm(gv, uv, beta, lb);
-                    if old.to_bits() != h_cpu[r * n_ff + i].to_bits() {
-                        nlibm += 1;
-                        rlibm = rlibm.max((old - h_cpu[r * n_ff + i]).abs() / old.abs().max(h_cpu[r * n_ff + i].abs()).max(1e-30));
-                    }
+                (-2.0f32 * u().ln()).sqrt() * (6.28318530718 * u()).cos()
+            };
+            let mut x_h = vec![0.0f32; nrows * n_embd];
+            for r in 0..nrows {
+                let sc = [1.0f32, 0.25, 0.02, 0.001, 0.3, 0.3, 1.0, 1e-5][r];
+                for i in 0..n_embd {
+                    x_h[r * n_embd + i] = if r == 6 { 0.0 } else { gauss() * sc };
                 }
-                quant::quantize_row_q8_0(&h_cpu[r * n_ff..(r + 1) * n_ff], &mut q_cpu[r * q0b..(r + 1) * q0b]);
             }
-            bits_equal(&format!("SiTU, situ_rows_det_kernel against quant::situ on {}", what), &h_gpu, &h_cpu)?;
-            bytes_equal(&format!("the Q8_0 SiTU activation on {}", what), &q_gpu, &q_cpu)?;
-            println!(
-                "EXPERT PARITY issue-63 (d) SiTU on {}: {} values bit for bit, and their Q8_0 bytes (against the libm SiTU this build had: {} differ, largest {} relative)",
-                what,
-                rows * n_ff,
-                nlibm,
-                rlibm
-            );
-            situ_checks += rows;
-        }
+            x_h[4 * n_embd + 10] = -0.9;
+            x_h[4 * n_embd + 500] = 0.9;
+            x_h[5 * n_embd + 10] = 0.9;
+            x_h[5 * n_embd + 500] = -0.9;
 
-        // (e) the down projection, for each type the model has, over the card's own Q8_0 SiTU rows
-        let d_sq_b = DevBuf::zero(&cu, count * q0b)?;
-        {
-            let (mut p_gy, mut p_out, mut p_q8, mut nff_i, mut cnt2, mut b_s, mut lb_s) = (d_gu_y.ptr, 0u64, d_sq_b.ptr, n_ff as i32, count as i32, beta, lb);
-            k.launch(&cu, k.situ_rows_det, (1, count as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy), cptr(&mut p_out), cptr(&mut p_q8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s), cptr(&mut lb_s)])?;
-            cu.sync()?;
-        }
-        let sq_host = dl_bytes(d_sq_b.ptr, count * q0b)?;
-        let mut dn_tensors: Vec<(quant::GgmlType, usize, usize, Vec<u8>)> = Vec::new(); // (type, bytes of one expert, bytes of a row, 8 experts)
-        for dn_name in ["blk.0.ffn_down_exps.weight", "blk.6.ffn_down_exps.weight"] {
-            if let Some((ti_dn, raw_dn)) = g.tensor_bytes(dn_name) {
-                let rb_dn_row = ti_dn.ty.row_bytes(n_ff);
-                let rb_dn = rb_dn_row * n_embd;
-                let mut eight = Vec::with_capacity(ne * rb_dn);
-                for &e in experts.iter() {
-                    eight.extend_from_slice(&raw_dn[e * rb_dn..(e + 1) * rb_dn]);
-                }
-                if dn_tensors.iter().all(|(t, _, _, _)| *t != ti_dn.ty) {
-                    dn_tensors.push((ti_dn.ty, rb_dn, rb_dn_row, eight));
-                }
-            }
-        }
-        for &(dn_ty, rb_dn, rb_dn_row, ref eight) in dn_tensors.iter() {
-            if !matches!(dn_ty as i32, 6 | 20) {
-                return Err(format!("issue #63: down experts of type {} are not on this path", dn_ty as i32));
-            }
-            let d_dn_all = DevBuf::alloc(&cu, eight.len())?;
-            d_dn_all.upload_bytes(eight)?;
-            let mut dn_slots_h = vec![0u64; n_expert];
-            for (i, &e) in experts.iter().enumerate() {
-                dn_slots_h[e] = d_dn_all.ptr + (i * rb_dn) as u64;
-            }
-            let d_dslots = DevBuf::alloc(&cu, n_expert * 8)?;
-            d_dslots.upload_bytes(as_bytes(&dn_slots_h))?;
-            let ty_i = dn_ty as i32;
-            // one pick a row: the Bell's kernel for a pick alone in its group is gemv_4rows_cpu
-            let mut dn_ok = 0usize;
-            for &e in experts.iter() {
-                let ids: Vec<i32> = vec![e as i32; 8];
-                cu.htod(d_ids.ptr, as_i32_bytes(&ids))?;
-                let d_dn_y = DevBuf::alloc(&cu, 8 * n_embd * 4)?;
-                let (mut t_dn, mut p_ds, mut p_id3, mut p_sq, mut p_dy, mut xe2, mut cnt3, mut nid, mut nod, mut nex2, mut zm1) =
-                    (ty_i, d_dslots.ptr, d_ids.ptr, d_sq_b.ptr, d_dn_y.ptr, 1i32, 8i32, n_ff as i32, n_embd as i32, n_expert as i32, 1i32);
-                k.launch(&cu, k.moe_ids_expert, (((n_embd + 3) / 4) as u32, 8, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut xe2), cptr(&mut cnt3), cptr(&mut nid), cptr(&mut nod), cptr(&mut nex2), cptr(&mut zm1)])?;
-                cu.sync()?;
-                let dn_gpu = d_dn_y.download_f32(8 * n_embd)?;
-                let ei = experts.iter().position(|&x| x == e).unwrap();
-                let dn_sl = &eight[ei * rb_dn..(ei + 1) * rb_dn];
-                let mut dn_cpu = vec![0.0f32; 8 * n_embd];
-                for (r, aq) in sq_host[..8 * q0b].chunks(q0b).enumerate() {
-                    let mut d4 = [0.0f32; 4];
-                    let mut rr = 0usize;
-                    while rr < n_embd {
-                        quant::gemv_4rows_cpu(dn_ty, n_ff, &dn_sl[rr * rb_dn_row..(rr + 4) * rb_dn_row], rb_dn_row, aq, &mut d4, use_avx2);
-                        dn_cpu[r * n_embd + rr..r * n_embd + rr + 4].copy_from_slice(&d4);
-                        rr += 4;
-                    }
-                }
-                bits_equal(&format!("down ({:?}), moe_ids_expert_kernel against gemv_4rows_cpu", dn_ty), &dn_gpu, &dn_cpu)?;
-                dn_ok += 8 * n_embd;
-            }
-            // grouped, every size 1..8: a down pick reads its own SiTU row, so the slots are the rows
-            let groups_dn: Vec<(usize, Vec<(usize, usize)>)> = experts.iter().enumerate().map(|(i, &e)| (e, (0..ne - i).map(|c| (i * 8 + c, i * 8 + c)).collect())).collect();
-            let cnt_dn = groups_dn.iter().map(|(_, p)| p.len()).sum::<usize>();
-            let d_grp_dn = DevBuf::alloc(&cu, 18436)?;
-            d_grp_dn.upload_bytes(&groups_bytes(&groups_dn))?;
-            let cap_dn = ne * 8;
-            let d_dn_yc = DevBuf::zero(&cu, cap_dn * n_embd * 4)?;
+            // (a) the gate/up activation: the card's Q8_K against quantize_row_q8_K, byte for byte
+            let d_x = DevBuf::alloc(&cu, x_h.len() * 4)?;
+            d_x.upload_f32(&x_h)?;
+            let d_xq8k = DevBuf::zero(&cu, nrows * qkb)?;
             {
-                let (mut t_dn, mut p_ds, mut p_g2, mut p_sq, mut p_dy, mut nid, mut nod) =
-                    (ty_i, d_dslots.ptr, d_grp_dn.ptr, d_sq_b.ptr, d_dn_yc.ptr, n_ff as i32, n_embd as i32);
-                k.launch(&cu, k.moe_grouped_expert, (((n_embd + 15) / 16) as u32, groups_dn.len() as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut nid), cptr(&mut nod)])?;
+                let (mut p_x, mut p_y, mut nin_i, mut nr_i) = (d_x.ptr, d_xq8k.ptr, n_in_gu as i32, nrows as i32);
+                k.launch(&cu, k.quantize_q8_K, (nrows as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_x), cptr(&mut p_y), cptr(&mut nin_i), cptr(&mut nr_i)])?;
                 cu.sync()?;
             }
-            let dnc_gpu = d_dn_yc.download_f32(cap_dn * n_embd)?;
-            let mut dnc_cpu = vec![0.0f32; cap_dn * n_embd];
-            for &(e, ref picks) in groups_dn.iter() {
-                let ei = experts.iter().position(|&x| x == e).unwrap();
-                let dn_sl = &eight[ei * rb_dn..(ei + 1) * rb_dn];
-                let gl = picks.len();
-                let ys: Vec<*const u8> = picks.iter().map(|&(_, row)| sq_host[row * q0b..].as_ptr()).collect();
-                let mut o = [0.0f32; 8];
-                for rr in 0..n_embd {
-                    quant::gemv_1row_cols_cpu(dn_ty, n_ff, &dn_sl[rr * rb_dn_row..(rr + 1) * rb_dn_row], &ys[..gl], q0b, &mut o[..gl], use_avx2);
-                    for (c, &(slot, _)) in picks.iter().enumerate() {
-                        dnc_cpu[slot * n_embd + rr] = o[c];
-                    }
-                }
+            let mut xq_cpu = vec![0u8; nrows * qkb];
+            for r in 0..nrows {
+                quant::quantize_row_q8_K(&x_h[r * n_embd..(r + 1) * n_embd], &mut xq_cpu[r * qkb..(r + 1) * qkb]);
             }
-            bits_equal(&format!("down ({:?}), moe_grouped_expert_kernel (groups of 1..8) against gemv_1row_cols_cpu", dn_ty), &dnc_gpu, &dnc_cpu)?;
-            println!("EXPERT PARITY issue-63 (e) down ({:?}): {} experts x 8 rows, one pick a row and grouped in every size 1..8: {} + {} outputs, bit for bit", dn_ty, ne, dn_ok, cnt_dn * n_embd);
-        }
+            bytes_equal("Q8_K activation, quantize_q8_K_kernel against quantize_row_q8_K (8 rows)", &dl_bytes(d_xq8k.ptr, nrows * qkb)?, &xq_cpu)?;
+            if layer == 0 { println!("EXPERT PARITY issue-63 (a) Q8_K activation: 8 rows, byte for byte"); }
 
-        // (f) one whole visit, four ways.  The same three token rows and the same router through the production
-        // sequence - route_rows_ring_kernel (which rings the bell and names each pick's CPU job), the card's
-        // kernels for the resident picks, BellWorker::process on the host for the others, bell_sum_fixed_kernel -
-        // with experts 0..63 resident, with 64..127 resident, with none, with all.  Four splits of the picks
-        // between the two paths: one answer.
-        {
-            let vrows = 3usize;
-            let n_used = 8usize;
-            let count_v = vrows * n_used;
-            let (ti_dn0, raw_dn0) = g.tensor_bytes("blk.0.ffn_down_exps.weight").ok_or("missing dn")?;
-            let rb_dn_row0 = ti_dn0.ty.row_bytes(n_ff);
-            let rb_dn0 = rb_dn_row0 * n_embd;
-            let d_x_v = DevBuf::alloc(&cu, vrows * n_embd * 4)?;
-            d_x_v.upload_f32(&x_h[..vrows * n_embd])?;
-            let mut r_logits = vec![0.0f32; vrows * n_expert];
-            for r in 0..vrows {
-                for e in 0..n_expert {
-                    r_logits[r * n_expert + e] = ((e as f32 * 0.37 + r as f32 * 1.1).sin()) * 2.5 + ((e as f32 * 0.11 - r as f32 * 0.7).cos()) * 1.5;
-                }
+            // the experts on the card, as the engine keeps them: a slot table of pointers
+            let d_gu_all = DevBuf::alloc(&cu, ne * rb_gu)?;
+            let mut gu_slots_h = vec![0u64; n_expert];
+            for (i, &e) in experts.iter().enumerate() {
+                cu.htod(d_gu_all.ptr + (i * rb_gu) as u64, &raw_gu[e * rb_gu..(e + 1) * rb_gu])?;
+                gu_slots_h[e] = d_gu_all.ptr + (i * rb_gu) as u64;
             }
-            let d_rlogits = DevBuf::alloc(&cu, r_logits.len() * 4)?;
-            d_rlogits.upload_f32(&r_logits)?;
-            let (bell_h, bell_d) = cu.alloc_pinned(std::mem::size_of::<cuda_src::ExpertBell>())?;
-            let (hx_h, hx_d) = cu.alloc_pinned(8 * n_embd * 4)?;
-            let (hy_h, hy_d) = cu.alloc_pinned(64 * n_embd * 4)?;
-            unsafe { ptr::write_bytes(bell_h as *mut u8, 0, std::mem::size_of::<cuda_src::ExpertBell>()) };
-            let d_seq = DevBuf::zero(&cu, 16)?;
-            let d_v_ids = DevBuf::alloc(&cu, count_v * 4)?;
-            let d_v_w = DevBuf::alloc(&cu, count_v * 4)?;
-            let d_v_gy = DevBuf::alloc(&cu, count_v * n_out_gu * 4)?;
-            let d_v_xk = DevBuf::zero(&cu, 8 * qkb)?;
-            let d_v_sq = DevBuf::zero(&cu, 64 * q0b)?;
-            let d_v_dy = DevBuf::alloc(&cu, count_v * n_embd * 4)?;
-            let d_v_acc = DevBuf::alloc(&cu, vrows * n_embd * 4)?;
-            let d_v_pj = DevBuf::alloc(&cu, 64 * 4)?;
-            let d_v_grp = DevBuf::alloc(&cu, 24576)?;
-            let d_v_zslots = DevBuf::zero(&cu, n_expert * 8)?;
-            let d_v_gslots = DevBuf::alloc(&cu, n_expert * 8)?;
-            let d_v_dslots = DevBuf::alloc(&cu, n_expert * 8)?;
-            // every expert of layer 0 on the card for the all-resident way: 128 x (gate/up + down)
-            let d_all_gu = DevBuf::alloc(&cu, n_expert * rb_gu)?;
-            cu.htod(d_all_gu.ptr, &raw_gu[..n_expert * rb_gu])?;
-            let d_all_dn = DevBuf::alloc(&cu, n_expert * rb_dn0)?;
-            cu.htod(d_all_dn.ptr, &raw_dn0[..n_expert * rb_dn0])?;
-            let all_gu: Vec<u64> = (0..n_expert).map(|e| d_all_gu.ptr + (e * rb_gu) as u64).collect();
-            let all_dn: Vec<u64> = (0..n_expert).map(|e| d_all_dn.ptr + (e * rb_dn0) as u64).collect();
-            let zeros = vec![0u64; n_expert];
-            let pool = Arc::new(quant::WorkerPool::new(12));
-            let hx_addr = hx_h as usize;
-            let hy_addr = hy_h as usize;
-            let bell_addr = bell_h as usize;
-            let mut accs: Vec<(String, Vec<f32>)> = Vec::new();
-            for (what, lo, hi) in [("experts 0..63 resident", 0usize, 64usize), ("experts 64..127 resident", 64, 128), ("none resident: every pick on the host", 0, 0), ("all 128 experts resident: every pick on the card", 0, 128)] {
-                let mut gs = vec![0u64; n_expert];
-                let mut ds = vec![0u64; n_expert];
-                for e in lo..hi.min(n_expert) {
-                    gs[e] = all_gu[e];
-                    ds[e] = all_dn[e];
-                }
-                let gpu_side = hi > lo;
-                cu.htod(d_v_gslots.ptr, as_bytes(if gpu_side { &gs } else { &zeros }))?;
-                cu.htod(d_v_dslots.ptr, as_bytes(if gpu_side { &ds } else { &zeros }))?;
-                cu.htod(d_seq.ptr, &[0u8; 16])?;
-                {
-                    // a fresh ring number and no ack from an earlier way, written before the host thread starts
-                    let bell = unsafe { &mut *(bell_addr as *mut cuda_src::ExpertBell) };
-                    unsafe { ptr::write_volatile(&mut bell.ring, 0) };
-                    unsafe { ptr::write_volatile(&mut bell.ack, 0) };
-                    std::sync::atomic::fence(AtomicOrd::Release);
-                }
-                let mut worker = engine::BellWorker::new(
-                    vec![(raw_gu.as_ptr() as usize, rb_gu, ti_gu.ty, raw_dn0.as_ptr() as usize, ti_dn0.ty)],
-                    vec![rb_dn0],
-                    n_embd,
-                    n_ff,
-                    beta,
-                    lb,
-                    Arc::clone(&pool),
-                    None,
-                    hx_addr,
-                    hy_addr,
-                );
-                let stop = Arc::new(AtomicBool::new(false));
-                let stop2 = Arc::clone(&stop);
-                let handle = std::thread::spawn(move || {
-                    let bell = unsafe { &mut *(bell_addr as *mut cuda_src::ExpertBell) };
-                    let mut last = 0u32;
-                    while !stop2.load(AtomicOrd::Acquire) {
-                        let r = unsafe { ptr::read_volatile(&bell.ring) };
-                        if r == last {
-                            std::hint::spin_loop();
-                            continue;
-                        }
-                        last = r;
-                        std::sync::atomic::fence(AtomicOrd::Acquire);
-                        worker.process(bell, r);
-                    }
-                });
-                {
-                    let (mut p_rl, mut ne_e, mut nu_e, mut nr_e, mut p_bi, mut ws_e) = (d_rlogits.ptr, n_expert as i32, n_used as i32, vrows as i32, 0u64, 1.0f32);
-                    let (mut p_ids, mut p_rw, mut p_sl, mut sf_i, mut ly_i, mut p_xm, mut p_hxp, mut ne_m) =
-                        (d_v_ids.ptr, d_v_w.ptr, if gpu_side { d_v_gslots.ptr } else { d_v_zslots.ptr }, n_used as i32, 0i32, d_x_v.ptr, hx_d, n_embd as i32);
-                    let (mut p_bl, mut p_sq, mut p_us, mut p_pj) = (bell_d, d_seq.ptr, 0u64, d_v_pj.ptr);
-                    k.launch(&cu, k.route_rows_ring, (1, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [
-                        cptr(&mut p_rl), cptr(&mut ne_e), cptr(&mut nu_e), cptr(&mut nr_e), cptr(&mut p_bi), cptr(&mut ws_e),
-                        cptr(&mut p_ids), cptr(&mut p_rw), cptr(&mut p_sl), cptr(&mut sf_i), cptr(&mut ly_i),
-                        cptr(&mut p_xm), cptr(&mut p_hxp), cptr(&mut ne_m), cptr(&mut p_bl), cptr(&mut p_sq), cptr(&mut p_us), cptr(&mut p_pj),
-                    ])?;
-                    if gpu_side {
-                        let (mut p_xn, mut p_xk, mut ne_q, mut nr_q) = (d_x_v.ptr, d_v_xk.ptr, n_embd as i32, vrows as i32);
-                        k.launch(&cu, k.quantize_q8_K, (vrows as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_xn), cptr(&mut p_xk), cptr(&mut ne_q), cptr(&mut nr_q)])?;
-                        let (mut p_gs0, mut p_id0, mut xe0, mut cnt0, mut nex0, mut p_grp) = (d_v_gslots.ptr, d_v_ids.ptr, n_used as i32, count_v as i32, n_expert as i32, d_v_grp.ptr);
-                        k.launch(&cu, k.moe_group_gpu, (1, 1, 1), (32, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gs0), cptr(&mut p_id0), cptr(&mut xe0), cptr(&mut cnt0), cptr(&mut nex0), cptr(&mut p_grp)])?;
-                        let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nig, mut nog) = (ti_gu.ty as i32, d_v_gslots.ptr, d_v_grp.ptr, d_v_xk.ptr, d_v_gy.ptr, n_embd as i32, n_out_gu as i32);
-                        k.launch(&cu, k.moe_grouped_expert, (((n_out_gu + 15) / 16) as u32, count_v as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nig), cptr(&mut nog)])?;
-                        let (mut p_gy2, mut p_no, mut p_sq8, mut nff_i, mut cnt_2, mut b_s, mut lb_s) = (d_v_gy.ptr, 0u64, d_v_sq.ptr, n_ff as i32, count_v as i32, beta, lb);
-                        k.launch(&cu, k.situ_rows_det, (1, count_v as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy2), cptr(&mut p_no), cptr(&mut p_sq8), cptr(&mut nff_i), cptr(&mut cnt_2), cptr(&mut b_s), cptr(&mut lb_s)])?;
-                        cu.memset_zero_async(d_v_dy.ptr, count_v * n_embd * 4, cu.st_main)?;
-                        let (mut t_dn, mut p_ds, mut p_g2, mut p_sq2, mut p_dy, mut nid, mut nod) = (ti_dn0.ty as i32, d_v_dslots.ptr, d_v_grp.ptr, d_v_sq.ptr, d_v_dy.ptr, n_ff as i32, n_embd as i32);
-                        k.launch(&cu, k.moe_grouped_expert, (((n_embd + 15) / 16) as u32, count_v as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq2), cptr(&mut p_dy), cptr(&mut nid), cptr(&mut nod)])?;
-                    }
-                    let (mut p_dy2, mut p_rw2, mut p_pj2, mut p_acc, mut ne_a, mut nu_a, mut nr_a, mut p_bl2, mut p_sq2, mut p_hy2) =
-                        (if gpu_side { d_v_dy.ptr } else { 0u64 }, d_v_w.ptr, d_v_pj.ptr, d_v_acc.ptr, n_embd as i32, n_used as i32, vrows as i32, bell_d, d_seq.ptr, hy_d);
-                    k.launch(&cu, k.bell_sum_fixed, (1, 1, 1), (768, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_pj2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
-                }
+            let d_gslots = DevBuf::alloc(&cu, n_expert * 8)?;
+            d_gslots.upload_bytes(as_bytes(&gu_slots_h))?;
+
+            // (b) gate/up, one pick a row (moe_ids_expert_kernel, as a one-token visit launches it) against
+            // gemv_2rows_col1_cpu, the kernel the Bell gives a pick that is alone in its group
+            let count = ne * nrows;
+            let ids_b: Vec<i32> = (0..nrows).flat_map(|_| experts.iter().map(|&e| e as i32)).collect();
+            let d_ids = DevBuf::alloc(&cu, count * 4)?;
+            d_ids.upload_bytes(as_i32_bytes(&ids_b))?;
+            let d_gu_y = DevBuf::alloc(&cu, count * n_out_gu * 4)?;
+            {
+                let (mut t_gu, mut p_gs, mut p_id, mut p_xq, mut p_y, mut xe, mut cnt, mut nig, mut nog, mut nex, mut zm) =
+                    (ti_gu.ty as i32, d_gslots.ptr, d_ids.ptr, d_xq8k.ptr, d_gu_y.ptr, ne as i32, count as i32, n_in_gu as i32, n_out_gu as i32, n_expert as i32, 0i32);
+                k.launch(&cu, k.moe_ids_expert, (((n_out_gu + 3) / 4) as u32, count as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id), cptr(&mut p_xq), cptr(&mut p_y), cptr(&mut xe), cptr(&mut cnt), cptr(&mut nig), cptr(&mut nog), cptr(&mut nex), cptr(&mut zm)])?;
                 cu.sync()?;
-                stop.store(true, AtomicOrd::Release);
-                let _ = handle.join();
-                let acc = d_v_acc.download_f32(vrows * n_embd)?;
-                let mut seq_h = [0u8; 16];
-                cu.dtoh(&mut seq_h, d_seq.ptr)?;
-                let answered = u32::from_le_bytes([seq_h[4], seq_h[5], seq_h[6], seq_h[7]]) != 0;
-                let ncpu = if answered { unsafe { ptr::read_volatile(&(*(bell_addr as *const cuda_src::ExpertBell)).n) }.max(0) as usize } else { 0 };
-                accs.push((format!("{} ({} of {} picks on the host)", what, ncpu, count_v), acc));
             }
-            for i in 1..accs.len() {
-                bits_equal(&format!("the whole visit with {} against with {}", accs[i].0, accs[0].0), &accs[i].1, &accs[0].1)?;
+            let gu_gpu = d_gu_y.download_f32(count * n_out_gu)?;
+            let mut gu_cpu = vec![0.0f32; count * n_out_gu];
+            for (ei, &e) in experts.iter().enumerate() {
+                let gu_sl = &raw_gu[e * rb_gu..(e + 1) * rb_gu];
+                for r in 0..nrows {
+                    let s = r * ne + ei;
+                    let xq_r = &xq_cpu[r * qkb..(r + 1) * qkb];
+                    let (mut g2, mut u2) = ([0.0f32; 2], [0.0f32; 2]);
+                    let mut rr = 0usize;
+                    while rr < n_ff {
+                        quant::gemv_2rows_col1_cpu(ti_gu.ty, n_in_gu, &gu_sl[rr * rb_gu_row..(rr + 2) * rb_gu_row], rb_gu_row, xq_r, &mut g2, use_avx2);
+                        quant::gemv_2rows_col1_cpu(ti_gu.ty, n_in_gu, &gu_sl[(n_ff + rr) * rb_gu_row..(n_ff + rr + 2) * rb_gu_row], rb_gu_row, xq_r, &mut u2, use_avx2);
+                        gu_cpu[s * n_out_gu + rr] = g2[0];
+                        gu_cpu[s * n_out_gu + rr + 1] = g2[1];
+                        gu_cpu[s * n_out_gu + n_ff + rr] = u2[0];
+                        gu_cpu[s * n_out_gu + n_ff + rr + 1] = u2[1];
+                        rr += 2;
+                    }
+                }
             }
-            let mag = accs[0].1.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            bits_equal("gate/up (IQ3_S), moe_ids_expert_kernel against gemv_2rows_col1_cpu", &gu_gpu, &gu_cpu)?;
+            if layer == 0 { println!("EXPERT PARITY issue-63 (b) gate/up, one pick a row: {} experts x {} rows x {} outputs, bit for bit", ne, nrows, n_out_gu); }
+
+            // groups of every size 1..8 for moe_grouped_expert_kernel: expert i takes (8 - i) of the rows
+            let groups_gu: Vec<(usize, Vec<(usize, usize)>)> = experts
+                .iter()
+                .enumerate()
+                .map(|(i, &e)| {
+                    let n = ne - i;
+                    (e, (0..n).map(|c| (i * 8 + c, c)).collect())
+                })
+                .collect();
+            // MoeGpuGroups as the card lays it out: n_groups; eid[256]; cnt[256]; slot[256][8]; then row[256][8]
+            let groups_bytes = |groups: &[(usize, Vec<(usize, usize)>)]| -> Vec<u8> {
+                let mut b = vec![0u8; 4 + 1024 + 1024 + 8192 + 8192];
+                let put = |b: &mut [u8], off: usize, v: i32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                put(&mut b, 0, groups.len() as i32);
+                for (gi, (e, picks)) in groups.iter().enumerate() {
+                    put(&mut b, 4 + 4 * gi, *e as i32);
+                    put(&mut b, 4 + 1024 + 4 * gi, picks.len() as i32);
+                    for (c, &(slot, row)) in picks.iter().enumerate() {
+                        put(&mut b, 4 + 2048 + 32 * gi + 4 * c, slot as i32);
+                        put(&mut b, 4 + 2048 + 8192 + 32 * gi + 4 * c, row as i32);
+                    }
+                }
+                b
+            };
+            let count_c = groups_gu.iter().map(|(_, p)| p.len()).sum::<usize>();
+            let d_grp_gu = DevBuf::alloc(&cu, 18436)?;
+            d_grp_gu.upload_bytes(&groups_bytes(&groups_gu))?;
+            // the slots run to 8 a expert, so the answers need a row a slot, not a row a pick
+            let cap_c = ne * 8;
+            let d_gu_yc = DevBuf::zero(&cu, cap_c * n_out_gu * 4)?;
+            {
+                let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nig, mut nog) =
+                    (ti_gu.ty as i32, d_gslots.ptr, d_grp_gu.ptr, d_xq8k.ptr, d_gu_yc.ptr, n_in_gu as i32, n_out_gu as i32);
+                k.launch(&cu, k.moe_grouped_expert, (((n_out_gu + 15) / 16) as u32, groups_gu.len() as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nig), cptr(&mut nog)])?;
+                cu.sync()?;
+            }
+            let guc_gpu = d_gu_yc.download_f32(cap_c * n_out_gu)?;
+            let mut guc_cpu = vec![0.0f32; cap_c * n_out_gu];
+            for &(e, ref picks) in groups_gu.iter() {
+                let gu_sl = &raw_gu[e * rb_gu..(e + 1) * rb_gu];
+                let gl = picks.len();
+                let ys: Vec<*const u8> = picks.iter().map(|&(_, row)| xq_cpu[row * qkb..].as_ptr()).collect();
+                let mut o = [0.0f32; 8];
+                for rr in 0..n_out_gu {
+                    quant::gemv_1row_cols_cpu(ti_gu.ty, n_in_gu, &gu_sl[rr * rb_gu_row..(rr + 1) * rb_gu_row], &ys[..gl], qkb, &mut o[..gl], use_avx2);
+                    for (c, &(slot, _)) in picks.iter().enumerate() {
+                        guc_cpu[slot * n_out_gu + rr] = o[c];
+                    }
+                }
+            }
+            bits_equal("gate/up (IQ3_S), moe_grouped_expert_kernel (groups of 1..8) against gemv_1row_cols_cpu", &guc_gpu, &guc_cpu)?;
+            if layer == 0 { println!("EXPERT PARITY issue-63 (c) gate/up, grouped, every group size 1..8: {} picks, bit for bit", count_c); }
+
+            // (d) SiTU: the card's against quant::situ on the gate/up values the card just made (the real experts'
+            // outputs for the eight rows), and on a sweep built to sit on the branch points - g / beta = +-0.5,
+            // u / lb = +-0.5, 0, and both ends - plus the Q8_0 both make of it
+            let mut sw = vec![0.0f32; 16 * 2 * n_ff];
+            for row in 0..16usize {
+                for i in 0..n_ff {
+                    let t = (i as f32 + 0.5) / n_ff as f32;
+                    let a = (t * 43.0 + row as f32 * 0.618034).rem_euclid(1.0);
+                    let b = (t * 29.0 + row as f32 * 0.754878).rem_euclid(1.0);
+                    let gv = 80.0 * (a - 0.5) * (a - 0.5) * (if row % 2 == 0 { 1.0 } else { -1.0 });
+                    let uv = 400.0 * (b - 0.5) * (b - 0.5) * (if row % 3 == 0 { 1.0 } else { -1.0 });
+                    let (g, u) = match (row % 4, i % 16) {
+                        (0, 1) => (0.5 * beta, uv),           // the tanh branch point of g
+                        (0, 2) => (-0.5 * beta, uv),
+                        (0, 3) => (f32::from_bits((0.5f32 * beta).to_bits() + 1) * 1.0, uv),
+                        (0, 4) => (f32::from_bits((0.5f32 * beta).to_bits() - 1), uv),
+                        (1, 1) => (gv, 0.5 * lb),             // of u
+                        (1, 2) => (gv, -0.5 * lb),
+                        (1, 3) => (gv, f32::from_bits((0.5f32 * lb).to_bits() + 1)),
+                        (1, 4) => (gv, f32::from_bits((0.5f32 * lb).to_bits() - 1)),
+                        (2, 1) => (0.0, uv),
+                        (2, 2) => (-0.0, uv),
+                        (2, 3) => (gv, 0.0),
+                        (2, 4) => (gv, -0.0),
+                        (3, 1) => (1e4, uv),
+                        (3, 2) => (-1e4, uv),
+                        (3, 3) => (gv, 1e4),
+                        (3, 4) => (gv, -1e4),
+                        (3, 5) => (1e-30, -1e-30),
+                        _ => (gv, uv),
+                    };
+                    sw[row * 2 * n_ff + i] = g;
+                    sw[row * 2 * n_ff + n_ff + i] = u;
+                }
+            }
+            let d_sw = DevBuf::alloc(&cu, sw.len() * 4)?;
+            d_sw.upload_f32(&sw)?;
+            let mut situ_checks = 0usize;
+            for (what, gu_dev, gu_host, rows) in [("the card's gate/up outputs", d_gu_y.ptr, &gu_gpu[..], count), ("the sweep", d_sw.ptr, &sw[..], 16)] {
+                let d_h = DevBuf::alloc(&cu, rows * n_ff * 4)?;
+                let d_sq = DevBuf::zero(&cu, rows * q0b)?;
+                let (mut p_gy, mut p_out, mut p_q8, mut nff_i, mut cnt2, mut b_s, mut lb_s) = (gu_dev, d_h.ptr, d_sq.ptr, n_ff as i32, rows as i32, beta, lb);
+                k.launch(&cu, k.situ_rows_det, (1, rows as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy), cptr(&mut p_out), cptr(&mut p_q8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s), cptr(&mut lb_s)])?;
+                cu.sync()?;
+                let h_gpu = d_h.download_f32(rows * n_ff)?;
+                let q_gpu = dl_bytes(d_sq.ptr, rows * q0b)?;
+                let mut h_cpu = vec![0.0f32; rows * n_ff];
+                let mut q_cpu = vec![0u8; rows * q0b];
+                let (mut nlibm, mut rlibm) = (0usize, 0.0f32);
+                for r in 0..rows {
+                    for i in 0..n_ff {
+                        let (gv, uv) = (gu_host[r * 2 * n_ff + i], gu_host[r * 2 * n_ff + n_ff + i]);
+                        h_cpu[r * n_ff + i] = quant::situ(gv, uv, beta, lb);
+                        let old = quant::situ_libm(gv, uv, beta, lb);
+                        if old.to_bits() != h_cpu[r * n_ff + i].to_bits() {
+                            nlibm += 1;
+                            rlibm = rlibm.max((old - h_cpu[r * n_ff + i]).abs() / old.abs().max(h_cpu[r * n_ff + i].abs()).max(1e-30));
+                        }
+                    }
+                    quant::quantize_row_q8_0(&h_cpu[r * n_ff..(r + 1) * n_ff], &mut q_cpu[r * q0b..(r + 1) * q0b]);
+                }
+                bits_equal(&format!("SiTU, situ_rows_det_kernel against quant::situ on {}", what), &h_gpu, &h_cpu)?;
+                bytes_equal(&format!("the Q8_0 SiTU activation on {}", what), &q_gpu, &q_cpu)?;
+                if layer == 0 { println!(
+                    "EXPERT PARITY issue-63 (d) SiTU on {}: {} values bit for bit, and their Q8_0 bytes (against the libm SiTU this build had: {} differ, largest {} relative)",
+                    what,
+                    rows * n_ff,
+                    nlibm,
+                    rlibm
+                ); }
+                situ_checks += rows;
+            }
+
+            // (e) the down projection, for each type the model has, over the card's own Q8_0 SiTU rows
+            let d_sq_b = DevBuf::zero(&cu, count * q0b)?;
+            {
+                let (mut p_gy, mut p_out, mut p_q8, mut nff_i, mut cnt2, mut b_s, mut lb_s) = (d_gu_y.ptr, 0u64, d_sq_b.ptr, n_ff as i32, count as i32, beta, lb);
+                k.launch(&cu, k.situ_rows_det, (1, count as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy), cptr(&mut p_out), cptr(&mut p_q8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s), cptr(&mut lb_s)])?;
+                cu.sync()?;
+            }
+            let sq_host = dl_bytes(d_sq_b.ptr, count * q0b)?;
+            let mut dn_tensors: Vec<(quant::GgmlType, usize, usize, Vec<u8>)> = Vec::new(); // (type, bytes of one expert, bytes of a row, 8 experts)
+            for dn_name in [format!("blk.{}.ffn_down_exps.weight", layer)] {
+                if let Some((ti_dn, raw_dn)) = g.tensor_bytes(&dn_name) {
+                    let rb_dn_row = ti_dn.ty.row_bytes(n_ff);
+                    let rb_dn = rb_dn_row * n_embd;
+                    let mut eight = Vec::with_capacity(ne * rb_dn);
+                    for &e in experts.iter() {
+                        eight.extend_from_slice(&raw_dn[e * rb_dn..(e + 1) * rb_dn]);
+                    }
+                    if dn_tensors.iter().all(|(t, _, _, _)| *t != ti_dn.ty) {
+                        dn_tensors.push((ti_dn.ty, rb_dn, rb_dn_row, eight));
+                    }
+                }
+            }
+            for &(dn_ty, rb_dn, rb_dn_row, ref eight) in dn_tensors.iter() {
+                if !matches!(dn_ty as i32, 6 | 20) {
+                    return Err(format!("issue #63: down experts of type {} are not on this path", dn_ty as i32));
+                }
+                let d_dn_all = DevBuf::alloc(&cu, eight.len())?;
+                d_dn_all.upload_bytes(eight)?;
+                let mut dn_slots_h = vec![0u64; n_expert];
+                for (i, &e) in experts.iter().enumerate() {
+                    dn_slots_h[e] = d_dn_all.ptr + (i * rb_dn) as u64;
+                }
+                let d_dslots = DevBuf::alloc(&cu, n_expert * 8)?;
+                d_dslots.upload_bytes(as_bytes(&dn_slots_h))?;
+                let ty_i = dn_ty as i32;
+                // one pick a row: the Bell's kernel for a pick alone in its group is gemv_4rows_cpu
+                let mut dn_ok = 0usize;
+                for &e in experts.iter() {
+                    let ids: Vec<i32> = vec![e as i32; 8];
+                    cu.htod(d_ids.ptr, as_i32_bytes(&ids))?;
+                    let d_dn_y = DevBuf::alloc(&cu, 8 * n_embd * 4)?;
+                    let (mut t_dn, mut p_ds, mut p_id3, mut p_sq, mut p_dy, mut xe2, mut cnt3, mut nid, mut nod, mut nex2, mut zm1) =
+                        (ty_i, d_dslots.ptr, d_ids.ptr, d_sq_b.ptr, d_dn_y.ptr, 1i32, 8i32, n_ff as i32, n_embd as i32, n_expert as i32, 1i32);
+                    k.launch(&cu, k.moe_ids_expert, (((n_embd + 3) / 4) as u32, 8, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut xe2), cptr(&mut cnt3), cptr(&mut nid), cptr(&mut nod), cptr(&mut nex2), cptr(&mut zm1)])?;
+                    cu.sync()?;
+                    let dn_gpu = d_dn_y.download_f32(8 * n_embd)?;
+                    let ei = experts.iter().position(|&x| x == e).unwrap();
+                    let dn_sl = &eight[ei * rb_dn..(ei + 1) * rb_dn];
+                    let mut dn_cpu = vec![0.0f32; 8 * n_embd];
+                    for (r, aq) in sq_host[..8 * q0b].chunks(q0b).enumerate() {
+                        let mut d4 = [0.0f32; 4];
+                        let mut rr = 0usize;
+                        while rr < n_embd {
+                            quant::gemv_4rows_cpu(dn_ty, n_ff, &dn_sl[rr * rb_dn_row..(rr + 4) * rb_dn_row], rb_dn_row, aq, &mut d4, use_avx2);
+                            dn_cpu[r * n_embd + rr..r * n_embd + rr + 4].copy_from_slice(&d4);
+                            rr += 4;
+                        }
+                    }
+                    bits_equal(&format!("down ({:?}), moe_ids_expert_kernel against gemv_4rows_cpu", dn_ty), &dn_gpu, &dn_cpu)?;
+                    dn_ok += 8 * n_embd;
+                }
+                // grouped, every size 1..8: a down pick reads its own SiTU row, so the slots are the rows
+                let groups_dn: Vec<(usize, Vec<(usize, usize)>)> = experts.iter().enumerate().map(|(i, &e)| (e, (0..ne - i).map(|c| (i * 8 + c, i * 8 + c)).collect())).collect();
+                let cnt_dn = groups_dn.iter().map(|(_, p)| p.len()).sum::<usize>();
+                let d_grp_dn = DevBuf::alloc(&cu, 18436)?;
+                d_grp_dn.upload_bytes(&groups_bytes(&groups_dn))?;
+                let cap_dn = ne * 8;
+                let d_dn_yc = DevBuf::zero(&cu, cap_dn * n_embd * 4)?;
+                {
+                    let (mut t_dn, mut p_ds, mut p_g2, mut p_sq, mut p_dy, mut nid, mut nod) =
+                        (ty_i, d_dslots.ptr, d_grp_dn.ptr, d_sq_b.ptr, d_dn_yc.ptr, n_ff as i32, n_embd as i32);
+                    k.launch(&cu, k.moe_grouped_expert, (((n_embd + 15) / 16) as u32, groups_dn.len() as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut nid), cptr(&mut nod)])?;
+                    cu.sync()?;
+                }
+                let dnc_gpu = d_dn_yc.download_f32(cap_dn * n_embd)?;
+                let mut dnc_cpu = vec![0.0f32; cap_dn * n_embd];
+                for &(e, ref picks) in groups_dn.iter() {
+                    let ei = experts.iter().position(|&x| x == e).unwrap();
+                    let dn_sl = &eight[ei * rb_dn..(ei + 1) * rb_dn];
+                    let gl = picks.len();
+                    let ys: Vec<*const u8> = picks.iter().map(|&(_, row)| sq_host[row * q0b..].as_ptr()).collect();
+                    let mut o = [0.0f32; 8];
+                    for rr in 0..n_embd {
+                        quant::gemv_1row_cols_cpu(dn_ty, n_ff, &dn_sl[rr * rb_dn_row..(rr + 1) * rb_dn_row], &ys[..gl], q0b, &mut o[..gl], use_avx2);
+                        for (c, &(slot, _)) in picks.iter().enumerate() {
+                            dnc_cpu[slot * n_embd + rr] = o[c];
+                        }
+                    }
+                }
+                bits_equal(&format!("down ({:?}), moe_grouped_expert_kernel (groups of 1..8) against gemv_1row_cols_cpu", dn_ty), &dnc_gpu, &dnc_cpu)?;
+                if layer == 0 { println!("EXPERT PARITY issue-63 (e) down ({:?}): {} experts x 8 rows, one pick a row and grouped in every size 1..8: {} + {} outputs, bit for bit", dn_ty, ne, dn_ok, cnt_dn * n_embd); }
+            }
+
+            // (f) one whole visit, four ways.  The same three token rows and the same router through the production
+            // sequence - route_rows_ring_kernel (which rings the bell and names each pick's CPU job), the card's
+            // kernels for the resident picks, BellWorker::process on the host for the others, bell_sum_fixed_kernel -
+            // with experts 0..63 resident, with 64..127 resident, with none, with all.  Four splits of the picks
+            // between the two paths: one answer.
+            if layer == 0 {
+                let vrows = 3usize;
+                let n_used = 8usize;
+                let count_v = vrows * n_used;
+                let (ti_dn0, raw_dn0) = g.tensor_bytes("blk.0.ffn_down_exps.weight").ok_or("missing dn")?;
+                let rb_dn_row0 = ti_dn0.ty.row_bytes(n_ff);
+                let rb_dn0 = rb_dn_row0 * n_embd;
+                let d_x_v = DevBuf::alloc(&cu, vrows * n_embd * 4)?;
+                d_x_v.upload_f32(&x_h[..vrows * n_embd])?;
+                let mut r_logits = vec![0.0f32; vrows * n_expert];
+                for r in 0..vrows {
+                    for e in 0..n_expert {
+                        r_logits[r * n_expert + e] = ((e as f32 * 0.37 + r as f32 * 1.1).sin()) * 2.5 + ((e as f32 * 0.11 - r as f32 * 0.7).cos()) * 1.5;
+                    }
+                }
+                let d_rlogits = DevBuf::alloc(&cu, r_logits.len() * 4)?;
+                d_rlogits.upload_f32(&r_logits)?;
+                let (bell_h, bell_d) = cu.alloc_pinned(std::mem::size_of::<cuda_src::ExpertBell>())?;
+                let (hx_h, hx_d) = cu.alloc_pinned(8 * n_embd * 4)?;
+                let (hy_h, hy_d) = cu.alloc_pinned(64 * n_embd * 4)?;
+                unsafe { ptr::write_bytes(bell_h as *mut u8, 0, std::mem::size_of::<cuda_src::ExpertBell>()) };
+                let d_seq = DevBuf::zero(&cu, 16)?;
+                let d_v_ids = DevBuf::alloc(&cu, count_v * 4)?;
+                let d_v_w = DevBuf::alloc(&cu, count_v * 4)?;
+                let d_v_gy = DevBuf::alloc(&cu, count_v * n_out_gu * 4)?;
+                let d_v_xk = DevBuf::zero(&cu, 8 * qkb)?;
+                let d_v_sq = DevBuf::zero(&cu, 64 * q0b)?;
+                let d_v_dy = DevBuf::alloc(&cu, count_v * n_embd * 4)?;
+                let d_v_acc = DevBuf::alloc(&cu, vrows * n_embd * 4)?;
+                let d_v_pj = DevBuf::alloc(&cu, 64 * 4)?;
+                let d_v_grp = DevBuf::alloc(&cu, 24576)?;
+                let d_v_zslots = DevBuf::zero(&cu, n_expert * 8)?;
+                let d_v_gslots = DevBuf::alloc(&cu, n_expert * 8)?;
+                let d_v_dslots = DevBuf::alloc(&cu, n_expert * 8)?;
+                // every expert of layer 0 on the card for the all-resident way: 128 x (gate/up + down)
+                let d_all_gu = DevBuf::alloc(&cu, n_expert * rb_gu)?;
+                cu.htod(d_all_gu.ptr, &raw_gu[..n_expert * rb_gu])?;
+                let d_all_dn = DevBuf::alloc(&cu, n_expert * rb_dn0)?;
+                cu.htod(d_all_dn.ptr, &raw_dn0[..n_expert * rb_dn0])?;
+                let all_gu: Vec<u64> = (0..n_expert).map(|e| d_all_gu.ptr + (e * rb_gu) as u64).collect();
+                let all_dn: Vec<u64> = (0..n_expert).map(|e| d_all_dn.ptr + (e * rb_dn0) as u64).collect();
+                let zeros = vec![0u64; n_expert];
+                let pool = Arc::new(quant::WorkerPool::new(12));
+                let hx_addr = hx_h as usize;
+                let hy_addr = hy_h as usize;
+                let bell_addr = bell_h as usize;
+                let mut accs: Vec<(String, Vec<f32>)> = Vec::new();
+                for (what, lo, hi) in [("experts 0..63 resident", 0usize, 64usize), ("experts 64..127 resident", 64, 128), ("none resident: every pick on the host", 0, 0), ("all 128 experts resident: every pick on the card", 0, 128)] {
+                    let mut gs = vec![0u64; n_expert];
+                    let mut ds = vec![0u64; n_expert];
+                    for e in lo..hi.min(n_expert) {
+                        gs[e] = all_gu[e];
+                        ds[e] = all_dn[e];
+                    }
+                    let gpu_side = hi > lo;
+                    cu.htod(d_v_gslots.ptr, as_bytes(if gpu_side { &gs } else { &zeros }))?;
+                    cu.htod(d_v_dslots.ptr, as_bytes(if gpu_side { &ds } else { &zeros }))?;
+                    cu.htod(d_seq.ptr, &[0u8; 16])?;
+                    {
+                        // a fresh ring number and no ack from an earlier way, written before the host thread starts
+                        let bell = unsafe { &mut *(bell_addr as *mut cuda_src::ExpertBell) };
+                        unsafe { ptr::write_volatile(&mut bell.ring, 0) };
+                        unsafe { ptr::write_volatile(&mut bell.ack, 0) };
+                        std::sync::atomic::fence(AtomicOrd::Release);
+                    }
+                    let mut worker = engine::BellWorker::new(
+                        vec![(raw_gu.as_ptr() as usize, rb_gu, ti_gu.ty, raw_dn0.as_ptr() as usize, ti_dn0.ty)],
+                        vec![rb_dn0],
+                        n_embd,
+                        n_ff,
+                        beta,
+                        lb,
+                        Arc::clone(&pool),
+                        None,
+                        hx_addr,
+                        hy_addr,
+                    );
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let stop2 = Arc::clone(&stop);
+                    let handle = std::thread::spawn(move || {
+                        let bell = unsafe { &mut *(bell_addr as *mut cuda_src::ExpertBell) };
+                        let mut last = 0u32;
+                        while !stop2.load(AtomicOrd::Acquire) {
+                            let r = unsafe { ptr::read_volatile(&bell.ring) };
+                            if r == last {
+                                std::hint::spin_loop();
+                                continue;
+                            }
+                            last = r;
+                            std::sync::atomic::fence(AtomicOrd::Acquire);
+                            worker.process(bell, r);
+                        }
+                    });
+                    {
+                        let (mut p_rl, mut ne_e, mut nu_e, mut nr_e, mut p_bi, mut ws_e) = (d_rlogits.ptr, n_expert as i32, n_used as i32, vrows as i32, 0u64, 1.0f32);
+                        let (mut p_ids, mut p_rw, mut p_sl, mut sf_i, mut ly_i, mut p_xm, mut p_hxp, mut ne_m) =
+                            (d_v_ids.ptr, d_v_w.ptr, if gpu_side { d_v_gslots.ptr } else { d_v_zslots.ptr }, n_used as i32, 0i32, d_x_v.ptr, hx_d, n_embd as i32);
+                        let (mut p_bl, mut p_sq, mut p_us, mut p_pj) = (bell_d, d_seq.ptr, 0u64, d_v_pj.ptr);
+                        k.launch(&cu, k.route_rows_ring, (1, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [
+                            cptr(&mut p_rl), cptr(&mut ne_e), cptr(&mut nu_e), cptr(&mut nr_e), cptr(&mut p_bi), cptr(&mut ws_e),
+                            cptr(&mut p_ids), cptr(&mut p_rw), cptr(&mut p_sl), cptr(&mut sf_i), cptr(&mut ly_i),
+                            cptr(&mut p_xm), cptr(&mut p_hxp), cptr(&mut ne_m), cptr(&mut p_bl), cptr(&mut p_sq), cptr(&mut p_us), cptr(&mut p_pj),
+                        ])?;
+                        if gpu_side {
+                            let (mut p_xn, mut p_xk, mut ne_q, mut nr_q) = (d_x_v.ptr, d_v_xk.ptr, n_embd as i32, vrows as i32);
+                            k.launch(&cu, k.quantize_q8_K, (vrows as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_xn), cptr(&mut p_xk), cptr(&mut ne_q), cptr(&mut nr_q)])?;
+                            let (mut p_gs0, mut p_id0, mut xe0, mut cnt0, mut nex0, mut p_grp) = (d_v_gslots.ptr, d_v_ids.ptr, n_used as i32, count_v as i32, n_expert as i32, d_v_grp.ptr);
+                            k.launch(&cu, k.moe_group_gpu, (1, 1, 1), (32, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gs0), cptr(&mut p_id0), cptr(&mut xe0), cptr(&mut cnt0), cptr(&mut nex0), cptr(&mut p_grp)])?;
+                            let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nig, mut nog) = (ti_gu.ty as i32, d_v_gslots.ptr, d_v_grp.ptr, d_v_xk.ptr, d_v_gy.ptr, n_embd as i32, n_out_gu as i32);
+                            k.launch(&cu, k.moe_grouped_expert, (((n_out_gu + 15) / 16) as u32, count_v as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nig), cptr(&mut nog)])?;
+                            let (mut p_gy2, mut p_no, mut p_sq8, mut nff_i, mut cnt_2, mut b_s, mut lb_s) = (d_v_gy.ptr, 0u64, d_v_sq.ptr, n_ff as i32, count_v as i32, beta, lb);
+                            k.launch(&cu, k.situ_rows_det, (1, count_v as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy2), cptr(&mut p_no), cptr(&mut p_sq8), cptr(&mut nff_i), cptr(&mut cnt_2), cptr(&mut b_s), cptr(&mut lb_s)])?;
+                            cu.memset_zero_async(d_v_dy.ptr, count_v * n_embd * 4, cu.st_main)?;
+                            let (mut t_dn, mut p_ds, mut p_g2, mut p_sq2, mut p_dy, mut nid, mut nod) = (ti_dn0.ty as i32, d_v_dslots.ptr, d_v_grp.ptr, d_v_sq.ptr, d_v_dy.ptr, n_ff as i32, n_embd as i32);
+                            k.launch(&cu, k.moe_grouped_expert, (((n_embd + 15) / 16) as u32, count_v as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq2), cptr(&mut p_dy), cptr(&mut nid), cptr(&mut nod)])?;
+                        }
+                        let (mut p_dy2, mut p_rw2, mut p_pj2, mut p_acc, mut ne_a, mut nu_a, mut nr_a, mut p_bl2, mut p_sq2, mut p_hy2) =
+                            (if gpu_side { d_v_dy.ptr } else { 0u64 }, d_v_w.ptr, d_v_pj.ptr, d_v_acc.ptr, n_embd as i32, n_used as i32, vrows as i32, bell_d, d_seq.ptr, hy_d);
+                        k.launch(&cu, k.bell_sum_fixed, (1, 1, 1), (768, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_pj2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
+                    }
+                    cu.sync()?;
+                    stop.store(true, AtomicOrd::Release);
+                    let _ = handle.join();
+                    let acc = d_v_acc.download_f32(vrows * n_embd)?;
+                    let mut seq_h = [0u8; 16];
+                    cu.dtoh(&mut seq_h, d_seq.ptr)?;
+                    let answered = u32::from_le_bytes([seq_h[4], seq_h[5], seq_h[6], seq_h[7]]) != 0;
+                    let ncpu = if answered { unsafe { ptr::read_volatile(&(*(bell_addr as *const cuda_src::ExpertBell)).n) }.max(0) as usize } else { 0 };
+                    accs.push((format!("{} ({} of {} picks on the host)", what, ncpu, count_v), acc));
+                }
+                for i in 1..accs.len() {
+                    bits_equal(&format!("the whole visit with {} against with {}", accs[i].0, accs[0].0), &accs[i].1, &accs[0].1)?;
+                }
+                let mag = accs[0].1.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                println!(
+                    "EXPERT PARITY issue-63 (f) one visit, 3 rows x {} picks, four ways - {}; one answer, {} values bit for bit (largest {})",
+                    n_used,
+                    accs.iter().map(|a| a.0.as_str()).collect::<Vec<_>>().join("; "),
+                    vrows * n_embd,
+                    mag
+                );
+                cu.free_pinned(bell_h);
+                cu.free_pinned(hx_h);
+                cu.free_pinned(hy_h);
+                let _ = (situ_checks, ti_gu, raw_gu, d_gu_all, d_gslots, d_ids, d_gu_yc, d_grp_gu, d_sq_b, d_sw, d_x, d_xq8k);
+            }
+            for d in dn_tensors.iter() {
+                if !dn_types_seen.contains(&(d.0 as i32)) {
+                    dn_types_seen.push(d.0 as i32);
+                }
+            }
+            n_layers_ok += 1;
             println!(
-                "EXPERT PARITY issue-63 (f) one visit, 3 rows x {} picks, four ways - {}; one answer, {} values bit for bit (largest {})",
-                n_used,
-                accs.iter().map(|a| a.0.as_str()).collect::<Vec<_>>().join("; "),
-                vrows * n_embd,
-                mag
+                "EXPERT PARITY issue-63 layer {}: (a)-(e) bit for bit - {} experts, gate/up {:?}, down {:?}",
+                layer,
+                ne,
+                ti_gu.ty,
+                dn_tensors.iter().map(|d| d.0).collect::<Vec<_>>()
             );
-            cu.free_pinned(bell_h);
-            cu.free_pinned(hx_h);
-            cu.free_pinned(hy_h);
-            let _ = (situ_checks, ti_gu, raw_gu, d_gu_all, d_gslots, d_ids, d_gu_yc, d_grp_gu, d_sq_b, d_sw, d_x, d_xq8k);
+        }
+        if n_layers_ok == 0 {
+            return Err(format!("issue #63: {} of {} layers checked", n_layers_ok, n_blk));
         }
         // one line the test round's filter keeps, so a round log shows the parity result
         println!(
-            "SELF-TESTS: issue-63 expert parity at tolerance 0 PASS - Q8_K activation; IQ3_S gate/up one pick a row and in groups of 1..8; SiTU and its Q8_0; down types {:?} one pick a row and in groups of 1..8; one visit of 3 rows four ways",
-            dn_tensors.iter().map(|d| d.0 as i32).collect::<Vec<_>>()
+            "SELF-TESTS: issue-63 expert parity at tolerance 0 PASS - {} of {} layers (skipped, not on this path: {:?}): Q8_K activation; IQ3_S gate/up one pick a row and in groups of 1..8; SiTU and its Q8_0; down types {:?} one pick a row and in groups of 1..8; one visit of 3 rows four ways (layer 0)",
+            n_layers_ok,
+            n_blk,
+            n_layers_skip,
+            dn_types_seen
         );
     }
 
