@@ -152,6 +152,9 @@ Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED 
   (the `_tz.thrm` zone). Stops: CPU 88 C, GPU 83 C; cool to 72 C between runs.
 - **cmd `set` keeps trailing spaces**: `set X=attend && app` stores `"attend "`. Write `set "X=attend" && app` or
   `set X=attend&& app`, and prove the switch worked (3 Dec: an ablation silently skipped nothing four times).
+- **Env vars through ssh + cmd + PowerShell**: a quoted list like `-EnvVars 'A=1;B=2'` arrives with the quotes and
+  splits wrong, and the run silently uses the defaults. Set them in cmd before the call: `set A=1&& set B=2&&
+  powershell -File ...`, and CHECK the load line prints the level you asked for before trusting the round.
 - **Kernels that walk host-mapped memory cannot be profiled** with ncu here (the profiler hangs at the first
   launch). Attribute time by ablation instead: an env switch that skips one launch, run on the 16K prompt.
 - **A reference number is its best configuration**, with the flags written next to it; decode speed and acceptance

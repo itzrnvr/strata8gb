@@ -14,8 +14,8 @@ param(
 $ErrorActionPreference = 'Continue'
 if ($EnvVars -ne '') {
     foreach ($kv in $EnvVars.Split(';')) {
-        $p = $kv.Split('=', 2)
-        if ($p.Count -eq 2) { Set-Item -Path ("env:" + $p[0]) -Value $p[1]; Write-Output ("env " + $p[0] + "=" + $p[1]) }
+        $p = $kv.Trim().Trim("'").Trim('"').Split('=', 2)
+        if ($p.Count -eq 2) { Set-Item -Path ("env:" + $p[0].Trim()) -Value $p[1].Trim(); Write-Output ("env " + $p[0].Trim() + "=" + $p[1].Trim()) }
     }
 }
 $exe = 'D:\strata8gb\target\release\strata8gb.exe'
