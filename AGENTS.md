@@ -76,8 +76,20 @@ The loop is wave-parallel, not one-issue-at-a-time:
 - **Manager**: writes issues with explicit Allowed Regions, assigns one worker + one worktree per issue,
   opens PRs, runs ALL builds and benchmarks on the target hardware (one round per merge wave),
   merges or bounces, cleans up.
-- **Worker**: owns its issue's Allowed Regions inside its own worktree/branch. Never builds the engine
-  (no hardware), never runs benchmarks, never touches master or other branches.
+- **Worker**: owns its issue's Allowed Regions inside its own worktree/branch. Never runs the GPU.
+  **May REQUEST a CPU-only run** (see below); the manager executes it and posts the result on the issue.
+
+### CPU-only runs: workers request, manager executes (deadline rule, 3 Dec 2026)
+- A worker that needs a compile check or a CPU test posts a comment on its issue:
+  `[worker:<slug>] CPU-RUN REQUEST: branch <wt/...>, commit <hash>, command <cargo check | --self-test-cpu>`
+  and continues working. It does not wait idle and it does not run anything itself.
+- The manager runs it in the CPU checkout `D:\strata8gb-cpu` (a separate worktree with its own target dir, so a
+  CPU build never disturbs a GPU round in `D:\strata8gb`), and posts the output back on the issue.
+- CPU-only means: `cargo check`, `cargo build`. Note `--self-test-cpu` creates a CUDA context (main.rs:11021),
+  so it is NOT CPU-only: it is a GPU-side run the manager schedules between GPU rounds.
+- **Runs are quick and small.** `cargo check` before `cargo build`; a 64-token decode for iteration, 512 only for a
+  merge decision; 16K only when Tier 1 shows a real gain; 32K and beyond only before a long-context merge.
+  A round that exceeds its tier budget is killed and shrunk, not repeated.
 
 ## Worktree lifecycle
 ```
