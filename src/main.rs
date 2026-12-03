@@ -6499,8 +6499,7 @@ __device__ __forceinline__ void moe_iq3s_rows4(
         for (int ib = 0; ib < 8; ++ib) {
             const int qh = (int)((ib < 4 ? (qh_lo >> (8 * ib)) : (qh_hi >> (8 * (ib - 4)))) & 0xFFu);
             const uint32_t g = tbl[b[2 + 8 * ib + j] | ((qh << (8 - j)) & 0x100)];
-            const uint32_t sg4 = (uint32_t)ld_i32_b2(b + 74 + 4 * ib, 0);             // the sub-block's 4 sign bytes
-            const int n = (int)((sg4 >> (8 * (j >> 1) + (j & 1) * 4)) & 0xFu);         // this lane's 4 signs, bits 0..3
+            const int n = (int)((b[74 + 4 * ib + (j >> 1)] >> ((j & 1) * 4)) & 0xFu);  // this lane's 4 signs, bits 0..3 (one byte load)
             const int m = __vcmpne4(((n & 0x03u) << 7) | ((n & 0x0cu) << 21), 0u);     // 0xFF in a byte with the sign
             const int gd = __vsub4((int)g ^ m, m);
             const int ls = (int)((sc4 >> (4 * ib)) & 0xFu);
