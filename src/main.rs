@@ -8879,7 +8879,7 @@ zha_pick_select_dec_multi_kernel(
     extern __shared__ float pk[];
     __shared__ float red[32], top[8][3];
     __shared__ int hist[1024], sums[32];
-    __shared__ int found, above_s, out_cnt;
+    __shared__ int found, above_s;
     int g = (int)blockIdx.x, tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5, nt = (int)blockDim.x;
     int per = n_head / n_kv;
     const int32_t* cm = cmap + (size_t)g * max_chunks;
@@ -8971,33 +8971,34 @@ zha_pick_select_dec_multi_kernel(
     if (tid == 0) {
         sm[0] = 1;
         sids[0] = 0;
-        out_cnt = 1;
     }
     for (int c = 1 + tid; c < n_chunks; c += nt) sm[c] = 0;
     __syncthreads();
 
-    // First take strictly > thr, then ties == thr up to max_sel (guarantees exact cap <= max_sel <= P)
-    for (int i = tid; i < nf; i += nt) {
-        if (pk[i] > thr) {
-            int pos_out = atomicAdd(&out_cnt, 1);
-            if (pos_out < max_sel) {
-                sm[1 + i] = 1;
-                sids[pos_out] = 1 + i;
+    // Slots in ASCENDING chunk index, so the slot order cannot depend on thread scheduling (issue #56). Ascending
+    // index is the reference's own rule: zha_cap_sel keeps "the first B selected chunks by index -- a block-wide
+    // prefix sum of the bytes, deterministic whatever the ties" (poly/inkling2_zha.cu:303) and zha_select_tile3_kernel
+    // caps a selection the same way (:766). The two passes keep their meaning -- every chunk strictly above the
+    // threshold first, then the ties at it, up to max_sel, the sink holding slot 0 -- but the qualification is
+    // compacted 32 chunks a ballot by one warp, so a slot costs ceil(nf/32) serial steps instead of nf.
+    if (w == 0) {
+        int total = 1; // slot 0 is the attention sink
+        for (int pass = 0; pass < 2 && total < max_sel; ++pass) {
+            if (pass == 1) __syncwarp();
+            for (int c0 = 0; c0 < nf && total < max_sel; c0 += 32) {
+                int i = c0 + lane;
+                bool q = (i < nf) && (pass ? (pk[i] == thr && sm[1 + i] == 0) : (pk[i] > thr));
+                unsigned bal = __ballot_sync(0xffffffffu, q);
+                int base = total + __popc(bal & ((1u << lane) - 1));
+                if (q && base < max_sel) {
+                    sm[1 + i] = 1;
+                    sids[base] = 1 + i;
+                }
+                total += __popc(bal);
             }
         }
+        if (lane == 0) sel_cnt[g] = min(total, max_sel);
     }
-    __syncthreads();
-    for (int i = tid; i < nf; i += nt) {
-        if (pk[i] == thr && sm[1 + i] == 0) {
-            int pos_out = atomicAdd(&out_cnt, 1);
-            if (pos_out < max_sel) {
-                sm[1 + i] = 1;
-                sids[pos_out] = 1 + i;
-            }
-        }
-    }
-    __syncthreads();
-    if (tid == 0) sel_cnt[g] = min(out_cnt, max_sel);
 }
 
 // Multi-row unselected far-chunk tail approximation using (score, rstar, vhat).
@@ -20081,6 +20082,112 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         cu.free_pinned(lkc_h); cu.free_pinned(lks_h); cu.free_pinned(lvc_h); cu.free_pinned(lvs_h);
         if zerr > 0.03 {
             return Err(format!("ZHA mismatch {}", zerr));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // 4a-bis. Issue #56: the decode selection's slots must not depend on thread scheduling
+    // ---------------------------------------------------------------------------------
+    // zha_pick_select_dec_multi_kernel marks the qualifying chunks and then hands out slots; while that was one
+    // atomicAdd per qualifying chunk the slot order followed the threads, and zha_exact_dec_multi_kernel walks sel_ids
+    // in slot order ("for (int m = 0; m < cnt; ++m)" above) feeding an online softmax, so its sums rounded differently
+    // run to run -- 82.0% draft acceptance on one run and 49.9% on the next with the same binary and prompt.  The slots
+    // are now the qualifying chunks of each pass in ascending chunk index, which is the reference's own rule: zha_cap_sel
+    // keeps "the first B selected chunks by index -- a block-wide prefix sum of the bytes, deterministic whatever the
+    // ties" (poly/inkling2_zha.cu:303).  The scores here are built so the threshold is forced into the wide gaps between
+    // three levels -- one chunk at 0, forty tied at -8, the rest at -100, one at -1024 -- so the exact selection follows
+    // from the construction and not from the histogram search: B = max(min(16, 15), min(15, lrint(0.04*8000))) = 15,
+    // need 15, level 1 finds the bin holding the forty ties (1 above, 41 from it), level 2 refines to its lower edge -8,
+    // so pass 1 takes the single chunk strictly above it and pass 2 the ties, capped at 16 with the sink in slot 0.
+    {
+        let (n_head_s, n_kv_s, max_chunks_s) = (24usize, 8usize, 8192usize);
+        let (per_s, rows_s) = (n_head_s / n_kv_s, 4usize);
+        let (n_chunks_s, max_sel_s) = (8001usize, 16usize); // nf = 8000 far chunks, the 524K-context case
+        let nf_s = n_chunks_s - 1;
+        let d_score_s = DevBuf::alloc(&cu, n_kv_s * per_s * rows_s * max_chunks_s * 4)?;
+        let d_cmap_s = DevBuf::alloc(&cu, n_kv_s * max_chunks_s * 4)?;
+        let d_mask_s = DevBuf::zero(&cu, n_kv_s * max_chunks_s)?;
+        let d_ids_s = DevBuf::alloc(&cu, n_kv_s * max_sel_s * 4)?;
+        let d_cnt_s = DevBuf::alloc(&cu, n_kv_s * 4)?;
+        let cmap_s = vec![-1i32; n_kv_s * max_chunks_s]; // no cache stickiness, so pk is the score's own offset
+        d_cmap_s.upload_bytes(unsafe { std::slice::from_raw_parts(cmap_s.as_ptr() as *const u8, cmap_s.len() * 4) })?;
+        for mirrored in [false, true] {
+            // The same values with the index order reversed: chunk 1 <-> 8000, the ties and the strict chunk mirrored.
+            let m_id = |id: usize| if mirrored { nf_s + 1 - id } else { id };
+            let mut delta = vec![-100i32; nf_s];
+            let mut tie_ids: Vec<usize> = Vec::new();
+            for k in 0..40usize {
+                delta[m_id(1 + 37 * k) - 1] = -8;
+                tie_ids.push(m_id(1 + 37 * k));
+            }
+            delta[m_id(5000) - 1] = 0;    // the only chunk strictly above the threshold
+            delta[m_id(8000) - 1] = -1024; // the minimum, so hi - lo is exactly 1024 and every level-1 bin is an integer
+            tie_ids.sort();
+            let strict_s = m_id(5000);
+            let mut score_s = vec![0.0f32; n_kv_s * per_s * rows_s * max_chunks_s];
+            for g in 0..n_kv_s {
+                for p in 0..per_s {
+                    for t in 0..rows_s {
+                        let base = ((g * per_s + p) * rows_s + t) * max_chunks_s;
+                        for i in 0..nf_s {
+                            score_s[base + 1 + i] = 8.0f32 + delta[i] as f32; // 8 + delta is exact for these integers
+                        }
+                    }
+                }
+            }
+            d_score_s.upload_f32(&score_s)?;
+            let (mut psc_s, mut pcm_s, mut nch_s, mut mch_s, mut nh_s, mut nkv_s, mut rw_s) = (
+                d_score_s.ptr, d_cmap_s.ptr, n_chunks_s as i32, max_chunks_s as i32, n_head_s as i32,
+                n_kv_s as i32, rows_s as i32,
+            );
+            let (mut bdg_s, mut mnc_s, mut msl_s, mut stk_s, mut pms_s, mut pis_s, mut pcs_s) = (
+                0.04f32, 16i32, max_sel_s as i32, 1.0f32, d_mask_s.ptr, d_ids_s.ptr, d_cnt_s.ptr,
+            );
+            // The engine's own launch shape (n_kv blocks of 1024, max_chunks floats of dynamic shared memory).
+            let mut runs: Vec<(Vec<i32>, Vec<i32>, Vec<u8>)> = Vec::new();
+            for _ in 0..2 {
+                k.launch(&cu, k.zha_pick_select_dec_multi, (n_kv_s as u32, 1, 1), (1024, 1, 1),
+                    (max_chunks_s * 4) as u32, cu.st_main, &mut [
+                        cptr(&mut psc_s), cptr(&mut pcm_s), cptr(&mut nch_s), cptr(&mut mch_s), cptr(&mut nh_s),
+                        cptr(&mut nkv_s), cptr(&mut rw_s), cptr(&mut bdg_s), cptr(&mut mnc_s), cptr(&mut msl_s),
+                        cptr(&mut stk_s), cptr(&mut pms_s), cptr(&mut pis_s), cptr(&mut pcs_s),
+                    ])?;
+                cu.sync()?;
+                let mut mask_s = vec![0u8; n_kv_s * max_chunks_s];
+                cu.dtoh(&mut mask_s, d_mask_s.ptr)?;
+                runs.push((d_ids_s.download_i32(n_kv_s * max_sel_s)?, d_cnt_s.download_i32(n_kv_s)?, mask_s));
+            }
+            // The expected slots: the sink, the chunk above the threshold, then the lowest-index ties, ascending, capped.
+            let mut want: Vec<i32> = vec![0, strict_s as i32];
+            for &c in tie_ids.iter().take(max_sel_s - 2) { want.push(c as i32); }
+            let mut nb = 0usize;
+            for g in 0..n_kv_s {
+                let (ids, cnt, mask) = (&runs[1].0, &runs[1].1, &runs[1].2);
+                let cnt_g = cnt[g] as usize;
+                if cnt_g != max_sel_s { return Err(format!("ZHA pick #56: sel_cnt {} != {} (group {})", cnt_g, max_sel_s, g)); }
+                // Only the slots and the mask bytes the kernel writes are compared: DevBuf::alloc is not zeroed.
+                if runs[0].1[g] != cnt[g]
+                    || &runs[0].0[g * max_sel_s..g * max_sel_s + cnt_g] != &ids[g * max_sel_s..g * max_sel_s + cnt_g]
+                    || &runs[0].2[g * max_chunks_s..(g + 1) * max_chunks_s] != &mask[g * max_chunks_s..(g + 1) * max_chunks_s]
+                {
+                    return Err(format!("ZHA pick #56: run to run difference (mirrored {} group {})", mirrored, g));
+                }
+                if &ids[g * max_sel_s..g * max_sel_s + cnt_g] != want.as_slice() {
+                    return Err(format!("ZHA pick #56: sel_ids {:?} != {:?} (mirrored {} group {})",
+                        &ids[g * max_sel_s..g * max_sel_s + cnt_g], want, mirrored, g));
+                }
+                let mut marked = vec![0u8; n_chunks_s];
+                for m in 0..cnt_g { let c = ids[g * max_sel_s + m] as usize; if c < n_chunks_s { marked[c] = 1; } }
+                for c in 0..n_chunks_s {
+                    if mask[g * max_chunks_s + c] != marked[c] {
+                        return Err(format!("ZHA pick #56: sel_mask[{}] = {} but sel_ids say {} (mirrored {} group {})",
+                            c, mask[g * max_chunks_s + c], marked[c], mirrored, g));
+                    }
+                }
+                nb += 1;
+            }
+            println!("CUDA ZHA pick_select_dec_multi #56 (nf={}, mirrored={}): {} groups, sel_cnt={}, slots {:?}",
+                nf_s, mirrored, nb, max_sel_s, &want);
         }
     }
 
