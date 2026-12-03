@@ -20,7 +20,9 @@ State machine the manager runs; nothing else is a valid flow.
    the reference citation (which submodule + file:line the answer lives in), and `status/ready` label.
 2. **Dispatch**: for each `status/ready` issue up to the concurrency limit (~3), the manager creates a
    per-worker worktree+branch (`wt/issue<N>-<slug>`) and spawns ONE worker with a brief that contains
-   the issue body + worktree path + "port from the reference, do not invent". Label flips to `status/in-worktree`.
+   the issue body + worktree path + "port from the reference, do not invent". Label flips to `status/in-worktree`
+   AND the manager comments on the issue: who (worker slug, or `manager` when the manager does it itself),
+   branch, base commit, Allowed Regions, handoff path. Marking happens at dispatch, not at delivery.
 3. **Deliver**: worker edits ONLY its Allowed Regions, commits (author `...-worker`), pushes its branch,
    opens NOTHING (manager opens the PR), commits its REQUIRED handoff file, and reports commit hash + risks.
 4. **Test**: batch test rounds - the manager accumulates finished worker branches, then runs ONE round:
@@ -35,6 +37,20 @@ State machine the manager runs; nothing else is a valid flow.
 
 Hard rules of the loop: one issue = one worktree = one branch = one PR; master only ever receives the
 manager's squash merges; two open issues never claim the same Allowed Region; every merge cites numbers.
+
+### Taking work: the issue is the lock (no duplicate jobs)
+- Before ANY agent starts an issue: `gh issue view <N>` and read its labels and its latest comments.
+  `status/in-worktree`, or a comment naming a branch or a worker, means TAKEN: do not start it and do not
+  create a second worktree for it; report back instead. `status/ready` means free. `status/blocked` means
+  parked; the comment says why and what would resume it.
+- The manager marks an issue the moment it dispatches a worker OR takes the work itself: the label plus a
+  `[manager]` comment naming branch, base commit, who is on it, and the handoff path. A delivered branch
+  under test stays `status/in-worktree` until the merge.
+- On merge: a `[manager]` comment with the measured numbers, close the issue, `status/done`, delete the
+  branch and the worktree. On bounce: a `[manager]` comment with the falsifier; the issue stays open and
+  `status/in-worktree` while an iteration worker is on it.
+- An external agent pointed at this repo reads this file first. The issue labels and comments are the single
+  source of truth for who is doing what; a branch that exists but is not named on its issue is a process bug.
 
 ## Parallel waves (how work runs FAST)
 The loop is wave-parallel, not one-issue-at-a-time:
