@@ -11,7 +11,7 @@
 ## Measured vs inferred
 - Verified in the tree (each anchor `count()==1`): five clamps, the histogram is bin-based, attribute was a bare `65536` at three chunk-indexed kernels, `smem = z.max_chunks * 4` at two engine sites (`pf_smem`, decode select) and `max_chunks * 4` in the #43 fixture.
 - Cross-check of the leaf formula against a measured number: 32K gives 288.0 MiB a context of leaves, the issue's own 288 MiB at ctx 32768 — the 1,152 B/token derivation is right.
-- Formula projection (not measured): ZHA VRAM at 1M = 1,359 MiB (845 visits + 515 shared scratch), of which `d_zha_pf_score` 384 MiB and `d_zha_pf_rstar` 96 MiB; host leaves 1,152 MiB a visit, 9,216 MiB of the 12,288 MiB budget.
+- Formula projection (not measured): ZHA VRAM at 1M = 1,359 MiB (845 visits + 515 shared scratch), of which `d_zha_pf_score` 384 MiB and `d_zha_pf_rstar` 96 MiB; host leaves 1,152 MiB a visit, 9,216 MiB of the 12,288 MiB budget. Against the issue's ~400 MiB target that is a 960 MiB gap: summaries 592, pool 180, ring 68, shared scratch 515.
 - NOT compiled or run by me: no build on the Mac, no hardware by rule. `cargo check` on 8837fb0 is the manager's.
 
 ## Untested risks
