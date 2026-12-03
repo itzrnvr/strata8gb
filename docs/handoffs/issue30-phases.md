@@ -9,7 +9,7 @@
 - All stages are on st_main by construction (launch_mix / launch_rms_norm / launch_proj_* / gemm_f16_f32, and cuBLAS is `cublasSetStream(st_main)` at src/main.rs:593).
 - Boundaries chosen (src/main.rs lines in this branch), stage = interval from the previous line:
   base 13511 = chunk zero; b0 13518 = **visit start**, before the first visit enqueue (loop-carried dtod / loop_msg mix);
-  b1 13629 = **in0**: block restore + loop_msg mix (13522-13534), AttnRes mix, ink_ctrl_down + ink_control3_gate_rms_q8, RMSNorm+Q8 (13535-13626);
+  b1 13629 = **in0**: 13522-13627 — loop-carried dtod restore + loop_msg mix (13522-13540), AttnRes mix + ink_ctrl_down/ink_control3_gate_rms_q8 + RMSNorm/Q8 (13555-13626);
   b2 13671 = **qkvp**: q/gate/rel/sink + k/v (with k_conv/v_conv) launch_proj_batch lanes, f16 cast kernels + cuBLAS GemmEx;
   b3 13733 = **kvwr**: ink_qkv_win — K/V ShortConvs, Q/K/R clips, V rms, and the KV cache store;
   b4 14051 = **attn**: ink_flash_gqa3_tile (or gqa3/exact); under --use-zha the Basin arm is inside this stage (basin_store_wht4, pool index build, zha_exact_dec_multi);
