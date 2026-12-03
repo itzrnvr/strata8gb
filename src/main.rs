@@ -18833,9 +18833,10 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 }
             }
             cu.sync()?;
+            // the kernels write ncols columns of n_out; compare only those (the rest of the buffers is uninitialised)
             for i in 0..3 {
-                let a = q45_yf[i].download_f32(2 * q45_nout[i])?;
-                let b = q45_yr[i].download_f32(2 * q45_nout[i])?;
+                let a = q45_yf[i].download_f32((ncols45 as usize) * q45_nout[i])?;
+                let b = q45_yr[i].download_f32((ncols45 as usize) * q45_nout[i])?;
                 for z in 0..a.len() {
                     if a[z].to_bits() != b[z].to_bits() { q45_diff = q45_diff.max((a[z] - b[z]).abs()); }
                 }
