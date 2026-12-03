@@ -15134,7 +15134,20 @@ mod engine {
             // issue #43: the sparse prompt path's selection width and its chunk room, the two sizes its scratch reads
             let zpf_msel = opts.zha_max_sel.clamp(1, 64);
             let zpf_chunks = ((opts.max_context + 63) / 64).clamp(1, 8192);
-            let stream_bank_exps = 32usize;
+            // issue #51: the staging window's width.  A window is the unit the stager fills (host -> pinned), the
+            // copy stream DMA's (pinned -> device bank) and one visit's compute walks; the ring around it stays 4
+            // device banks (d_stream_exp) and 8 pin banks (h_stream_pin), so only the width moves here and every
+            // index, event and barrier keeps its meaning.  At 32 experts x 4 banks the device ring is 501.75 MiB
+            // of VRAM the expert planner never sees, while the C++ reference budgets 136 MiB for the same buffer
+            // (engine.cpp:2365 stage_slack, 4197 stage_bytes_ = 128 MiB narrow); the window a layer needs is at
+            // most ceil(non-resident / width), 3 windows a visit at 32 and 6 or 12 at 16 and 8 - the pin ring's 8
+            // windows still hold a visit-ahead fill at 16, and hold 8 windows (not a whole visit) at 8.
+            // No arithmetic changes: the same expert bytes land at the same slot offsets, one window at a time.
+            // Default 0 (off) keeps today's 32.  =1: 16 (250.88 MiB of banks, 69.7 tight slots back).
+            // =2: 8 (125.44 MiB, 104.5 slots back, the reference's own staging size +- its slack).
+            let lean = std::env::var("STRATA8GB_VRAM_LEAN").ok()
+                .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+            let stream_bank_exps = match lean { 1 => 16usize, 2 => 8usize, _ => 32usize };
             let mut _pf_ev_dma: [*mut c_void; 8] = [ptr::null_mut(); 8];
             let mut _pf_ev_cmp: [*mut c_void; 4] = [ptr::null_mut(); 4];
             unsafe {
@@ -15373,14 +15386,22 @@ mod engine {
                 .map(|d| format!(" | DF2={:.1} MiB VRAM", d.vram_bytes as f64 / (1u64 << 20) as f64))
                 .unwrap_or_default();
 
+            // issue #51: name the staging ring in the load line, so a test round can see the switch take effect
+            // (a cmd `set` keeps its trailing space; the level printed here is the one that sized the banks).
+            let stg_mib = (stream_bank_exps * max_exp_bytes) as f64 / (1u64 << 20) as f64;
             eprintln!(
-                "[strata8gb] Loaded Inkling 2 Mini in {:.1} ms | KV={} ({:.1} MiB VRAM, {:.1} MiB ZHA RAM, ctx={}){} | MoE GPU={}/{} slots ({:.1} MiB free VRAM remaining)",
+                "[strata8gb] Loaded Inkling 2 Mini in {:.1} ms | KV={} ({:.1} MiB VRAM, {:.1} MiB ZHA RAM, ctx={}){} | STG={}x{:.1} MiB VRAM+{}x{:.1} MiB pin (STRATA8GB_VRAM_LEAN={}) | MoE GPU={}/{} slots ({:.1} MiB free VRAM remaining)",
                 t0.elapsed().as_secs_f64() * 1000.0,
                 opts.kv_fmt.name(),
                 kv_vram as f64 / (1u64 << 20) as f64,
                 kv_host as f64 / (1u64 << 20) as f64,
                 opts.max_context,
                 df2_info,
+                stream_bank_exps,
+                stg_mib,
+                8usize,
+                stg_mib,
+                lean,
                 moe.assigned_slots,
                 spec.n_layer * spec.n_expert,
                 cu.free_vram() as f64 / (1u64 << 20) as f64
