@@ -11660,6 +11660,21 @@ mod engine {
         *STG_COALESCE.get_or_init(|| std::env::var("STRATA8GB_STG_COALESCE").map(|v| v.trim() != "0").unwrap_or(true))
     }
 
+    // issue #62 (agent-prem): A/B switches for the eac2251 changes, which moved prefill numerics (2K [pfhash]
+    // 5cc24560... against a04b2c5b... at 503aa84, LEAN-independent).  Both default OFF (503aa84 behaviour) until
+    // the bisect names the culprit: STRATA8GB_STG_KICK=top kicks the fill at the top of the visit,
+    // STRATA8GB_STG_FENCE=exact uses the seq-history pin fence.
+    static STG_KICK_TOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static STG_FENCE_EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[inline]
+    pub fn stg_kick_top() -> bool {
+        *STG_KICK_TOP.get_or_init(|| std::env::var("STRATA8GB_STG_KICK").map(|v| v.trim() == "top").unwrap_or(false))
+    }
+    #[inline]
+    pub fn stg_fence_exact() -> bool {
+        *STG_FENCE_EXACT.get_or_init(|| std::env::var("STRATA8GB_STG_FENCE").map(|v| v.trim() == "exact").unwrap_or(false))
+    }
+
     // issue #62 (agent-prem): the prefill hash probe, read once (see the [pfhash] print in the staged MoE visit).
     static PF_HASH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[inline]
@@ -16840,7 +16855,9 @@ mod engine {
                     let c_new: usize = win_exps_k.iter().map(|w| w.len()).sum();
                     let n_pin_k = scratch.n_pin.max(1);
                     let s_new = scratch.pf_exp_seq;
-                    if s_new + c_new > n_pin_k {
+                    if !stg_fence_exact() {
+                        if fb >= 1 { unsafe { let _e = (cu.api.cu_event_sync)(scratch.pf_ev_dma[(fb - 1) % d_k] as *mut c_void); } }
+                    } else if s_new + c_new > n_pin_k {
                         let limit = s_new + c_new - n_pin_k;
                         let tgt = scratch.pf_seq_hist.iter().filter(|h| h.0 < limit).max_by_key(|h| h.0).map(|h| h.2);
                         match tgt {
@@ -17034,7 +17051,7 @@ mod engine {
                 // even enqueued, instead of after the host has waited for visit k's pack: the copies of visit k+1
                 // were waiting on that fill (copy span ~= miss span at 2K).  Visit 0 also gets its first copies
                 // issued here, so they overlap its own attention.
-                if rows > 8 {
+                if rows > 8 && stg_kick_top() {
                     let ring_d0 = self.scratch.ring_depth.max(1);
                     if v_idx == 0 {
                         stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 0)?;
@@ -18106,6 +18123,18 @@ mod engine {
                     // agent-prem: the fill kick and visit 0's first copies moved to the top of the visit (see
                     // the visit loop), so the fill of visit k+1 overlaps visit k's attention as well as its MoE.
                     let ring_d = self.scratch.ring_depth.max(1);
+                    if !stg_kick_top() {
+                        // 503aa84's kick point (default until the bisect): after the pack, before the compute loop
+                        if v_idx == 0 {
+                            stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 0)?;
+                            let (n0, b0) = (self.scratch.stager_rec[0].n_windows, self.scratch.stager_rec[0].win_base);
+                            if self.scratch.pf_issued < b0 { self.scratch.pf_issued = b0; }
+                            if n0 > 0 { issue_until(&mut self.scratch, &self.cu, &self.kernels, b0 + ring_d.min(n0) - 1)?; }
+                            if 1 < nv_visits { stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 1)?; }
+                        } else if v_idx + 1 < nv_visits {
+                            stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, v_idx + 1)?;
+                        }
+                    }
                     // this visit's own windows were staged one visit ago (or just now for visit 0)
                     let (win_base, n_windows, win_exps): (usize, usize, Vec<Vec<i32>>) = {
                         let r = &self.scratch.stager_rec[v_idx & 1];
