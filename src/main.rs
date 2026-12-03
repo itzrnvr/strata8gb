@@ -12482,7 +12482,17 @@ mod engine {
             }
 
             let free = cu.free_vram();
-            let reserve = opts.vram_reserve_mib.max(64) << 20;
+            // The slot gap, behind a switch and OFF by default (issue #47 stage 5).  Every resident expert is a
+            // slot of ~3.6-3.9 MB taken out of the VRAM that prefill's staging reserves; +190 slots (890 -> 1080,
+            // the reference's count) is about +0.70 GiB of it.  STRATA8GB_SLOT_MIB=<MiB> gives that many MiB of the
+            // reserve to the expert pools - the manager A/Bs it, and prefill is the number that pays for it.  The
+            // pool allocations below shrink themselves if the card cannot give the whole request.
+            let slot_gap_mib: usize = std::env::var("STRATA8GB_SLOT_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(1024);
+            let reserve = (opts.vram_reserve_mib.max(64) << 20).saturating_sub(slot_gap_mib << 20);
             let avail_for_exps = free.saturating_sub(reserve);
             let total_model_exps = spec.n_layer * spec.n_expert;
             let layer_bytes: Vec<usize> = (0..spec.n_layer)
