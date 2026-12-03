@@ -11318,8 +11318,20 @@ mod engine {
                     let dn_is_q8_0 = dn_ty.q8_act_type() == GgmlType::Q8_0 && (n_ff % 32 == 0);
 
                     let t_q0 = if do_p { Some(Instant::now()) } else { None };
-                    for rr in 0..nr {
-                        quant::quantize_for_type(gu_ty, &hx[rr * n_embd..(rr + 1) * n_embd], &mut xq_buf[rr * qrb_in..(rr + 1) * qrb_in]);
+                    // The ring's activation rows in the gu type's block format - one quantization a row, shared by
+                    // every expert that row picked (the reference's cpu_experts takes the rows of the whole window
+                    // once, cpu_experts.cpp:25-40).  This was a serial loop over up to eight rows on this thread
+                    // with eleven workers waiting on it; the rows are independent, so the pool takes them.
+                    {
+                        let xq_addr = xq_buf.as_mut_ptr() as usize;
+                        let hx_ro = hx_addr;
+                        pool.run(|tid, nt| {
+                            let xs = unsafe { std::slice::from_raw_parts(hx_ro as *const f32, nr * n_embd) };
+                            let xq = unsafe { std::slice::from_raw_parts_mut(xq_addr as *mut u8, nr * qrb_in) };
+                            for rr in (tid..nr).step_by(nt) {
+                                quant::quantize_for_type(gu_ty, &xs[rr * n_embd..(rr + 1) * n_embd], &mut xq[rr * qrb_in..(rr + 1) * qrb_in]);
+                            }
+                        });
                     }
                     hy[..nr * n_embd].fill(0.0);
                     let q_in_us = t_q0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
@@ -11329,6 +11341,12 @@ mod engine {
                     let rows_arr = &bell.row[..nj];
 
                     // Group duplicate expert picks across rows so each 4-row weight strip streams once from DDR5 into L1D
+                    // (issue #44 stage 2).  This is the reference's multi-row bell (patch8_bell_multi.py: ExpertBell
+                    // gains `rows` + `row[]`, route_rows_ring/bell_ring_full cover 1..8 rows, and bell_job() hands
+                    // cpu_experts() one `row` a job, engine.cpp:5981-6040): one CPU job covers the picks of EVERY
+                    // token of the round for the same expert, and the gu/dn passes below then read that expert's
+                    // weight row once and dot it with as many activation rows as the group holds (<= 8 = the window).
+                    // The group arrays are sized by kBellJobs (64 = 8 rows x 8 picks), so no group is dropped.
                     let mut uniq_e = [0usize; 64];
                     let mut grp_len = [0usize; 64];
                     let mut grp_jobs = [[0usize; 8]; 64];
@@ -11428,9 +11446,18 @@ mod engine {
 
                     let t_q1 = if do_p { Some(Instant::now()) } else { None };
                     if !dn_is_q8_0 {
-                        for j in 0..nj {
-                            quant::quantize_for_type(dn_ty, &h_all[j * n_ff..(j + 1) * n_ff], &mut aq_all[j * qrb_dn..(j + 1) * qrb_dn]);
-                        }
+                        // The jobs' SiTU rows into the dn type's block format.  Independent rows again, so the pool
+                        // takes them instead of a serial loop over the window's jobs on this thread; the Q8_0 dn
+                        // path quantizes its 32-row tile inside the gu pass already and skips this.
+                        let aq_addr = aq_all.as_mut_ptr() as usize;
+                        let ha_addr = h_all.as_ptr() as usize;
+                        pool.run(|tid, nt| {
+                            let ha = unsafe { std::slice::from_raw_parts(ha_addr as *const f32, nj * n_ff) };
+                            let aq = unsafe { std::slice::from_raw_parts_mut(aq_addr as *mut u8, nj * qrb_dn) };
+                            for j in (tid..nj).step_by(nt) {
+                                quant::quantize_for_type(dn_ty, &ha[j * n_ff..(j + 1) * n_ff], &mut aq[j * qrb_dn..(j + 1) * qrb_dn]);
+                            }
+                        });
                     }
                     let q_dn_us = t_q1.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
 
