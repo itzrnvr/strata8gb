@@ -16,9 +16,9 @@ Copy-replay prompts inflate acceptance and are never quoted as acceptance.
 | metric | start of 2 Dec | now | C++ reference (measured 3 Dec, same prompts) |
 |---|---|---|---|
 | 2K prefill | 173 tok/s | **897–949 tok/s** (2.16–2.28 s) | 632–661 tok/s (3.24 s) |
-| 16K prefill | ~124 tok/s | 686 tok/s (23.7 s) | **1,050 tok/s** (15.6 s) |
-| 32K prefill | not measured | 642 tok/s (51.1 s) | not measured |
-| 2K decode, greedy, 512 tokens | 28–32 tok/s (64-token runs) | 41.9 tok/s @ 79.9% accepted | **50.5 tok/s @ 80.0%** |
+| 16K prefill | ~124 tok/s | **964 tok/s (17.0 s)** on `wt/issue43-zha-prompt` (master: 686) | **1,050 tok/s** (15.6 s) |
+| 32K prefill | not measured | **959 tok/s (34.2 s)** on the same branch (master: 642) | 1,069 tok/s (30.7 s) |
+| 2K decode, greedy, 512 tokens | 28–32 tok/s (64-token runs) | **51.0 tok/s @ 84.2%** on `wt/issue44-bell-overlap` (master 41.9 @ 79.9) | **50.5 tok/s @ 80.0%** |
 | 16K decode, greedy | not measured | 32 tok/s (16 tokens) | 13.9 tok/s (16 tokens) |
 | generative chat, temp 0.7, 1.1K ctx, 350 tok | 20.6 tok/s | 22–26 tok/s | not measured |
 
@@ -42,6 +42,15 @@ GPU waiting on CPU expert results 9.8 · MoE on GPU 4.8 · attention projections
 CPU expert time 11.7 ms a token (63 jobs a token), almost none of it hidden. The reference reports router wait 0.3 ms and
 CPU experts 1.8 ms a token with 90.6% of picks from VRAM.
 
+**Corrected arithmetic (3 Dec, manager).** A verify round has 48 visits, not 24 layers, and about 40 of them have CPU
+picks (rings 3,205 over 512 tokens = 6.26 working visits a token). On `wt/issue44-bell-overlap`: CPU wall 8.73 ms a token
+= about 1.4 ms per working visit, against about 0.65 ms of GPU resident-expert work in the same visit (moe_gpu 4.85 ms a
+token x 6.4 tokens a round / 48 visits). The exposed wait is the difference, about 0.7 ms per working visit. So the GPU
+wait collapses once CPU time per token reaches about 1.8 ms (0.29 ms per working visit, under the 0.65 ms shadow) -
+which is exactly the reference's number. The Bell thread's own serial overhead is only 0.03 ms a token (its span equals
+gu+quant+dn), so the hand-off is not the lever; the levers are the CPU kernels (#46), the residency hit rate (#47) and
+the slot gap (890 against the reference's 1,080).
+
 ### Tools every round uses
 - `scripts/tier1.ps1` — 2K profile + prose text gate (a sanity check: greedy text is not bit-stable between runs).
 - `bench/run_chat_ab.ps1` — generative chat at temp 0.7.
@@ -60,8 +69,14 @@ CPU experts 1.8 ms a token with 90.6% of picks from VRAM.
 - [x] wave 3: attention tiling (#22, PR 28) · residency 837→959 slots + prompt guard (#23, #24, PR 27)
 - [x] wave 4: tensor-core attention port (#34, PR 38) · prep/conv, KV write, MoE grid (#35–#37, PR 39) · planner ranking (#29, PR 31) · verify depth on the sampled path (#25, PR 32)
 - [x] wave 5: dense prefill for the full-attention layers up to 4096 positions (#40) · control down-projection on cuBLAS (#41) — PR 42
-- [ ] #43 reference batched sparse prompt path for the full-attention layers → **the long-context prefill lever** (in work)
-- [ ] #44 decode: overlap the CPU expert work with the GPU, batch it across the draft window, raise the decode VRAM hit rate → **the decode lever** (in work)
+- [ ] #43 sparse prompt path for the full-attention layers: iteration 2 measured 16K 964 tok/s, 32K 959, attention stage
+      362 ms a chunk (was 1,555) - acceptance met, merge pending; 8-10% behind the reference at long context remains
+- [ ] #44 decode residency rule + hand-off: measured 51.0 tok/s @ 84.2% (master 41.9), bell_wait 9.80 → 6.22 ms - merge pending
+- [ ] #45 decode attention launch fusion (512 → 312 launches a token): two self-test wiring bugs and one real conv race
+      fixed by the manager; round running
+- [ ] #46 CPU expert dot kernels (port of the reference AVX2): delivered, expected CPU wall 8.73 → 5.7-6.2 ms a token; round next
+- [ ] #47 decode residency: decay denominator (2x wrong), follow cadence, profile-value seeding, hit counters; slot gap last
+- [ ] owner target: bell_wait ≤ 0.3 ms and CPU experts < 1.8 ms a token - needs #46 + #47 + the slot gap (890 → 1,080)
 - [ ] flash attention kernel: 25% occupancy, latency-bound (ours is already faster than the reference's, low priority)
 - [ ] fused MoE kernels: 127 registers, no spill, 32% occupancy; already 2.3x faster than the reference's `i8m_kernel`
 - [ ] #21 staging: re-ranked; branch not merged; #26 upstream orchestration ports: queued
@@ -83,6 +98,16 @@ CPU experts 1.8 ms a token with 90.6% of picks from VRAM.
   flags give 50.5 tok/s. Rule: a reference number is its best configuration, and the flags are written next to it.
 - 3 Dec: the 64-token gate made our acceptance look 30 points below the reference; over 512 tokens it is 79.9 against 80.0.
   Rule: decode speed and acceptance are compared at 512 tokens on the same fixture.
+- 3 Dec: a profiler run that was killed left the GPU locked at its 510 MHz base clock for about an hour. Four ablation
+  runs and one control were measured at a third of the clock (16K took 43 s instead of 21 s) and were thrown away.
+  `nvidia-smi -rgc` did not release it; `ncu --clock-control reset` did. Rule: profile only through
+  `scripts/ncu_timed.ps1` (it resets after a kill), and a 2K prefill above 3 s is the clock canary.
+- 3 Dec: `D:\FanControl\status.json` was read as a live CPU temperature; it had stopped updating on 2 Dec 12:32, when
+  the fan stack moved to v2. Rule: CPU from the Windows thermal zone (`scripts/pc_temps.ps1`), GPU from nvidia-smi.
+- 3 Dec: an ablation loop wrote `set X=value && ...`; cmd keeps the trailing space, so nothing was skipped, four
+  times. Rule: `set "X=value" &&`, and prove the switch worked before reading a difference.
+- 3 Dec: issue #45's own self-test launched the fused kernel into the shared output buffer and compared against
+  uninitialized memory (difference 3.4e38). Rule: a failed self-test is read for its wiring before the kernel is blamed.
 - 3 Dec: two GPU probes (`moe_span`, `dense_span`) reported ~80 ms of GPU work per 2K prompt; the real figure is ~3.7 s. They
   reused the decode profiler's event slots, which decode re-records after prefill. Rule: a probe owns its own event pool and
   prints before any decode runs (`STRATA8GB_PHASES=1`, `STRATA8GB_HOSTT=1`).
