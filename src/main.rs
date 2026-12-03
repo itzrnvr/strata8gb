@@ -11619,6 +11619,31 @@ mod engine {
         v as *mut T as *mut c_void
     }
 
+    // ---- Issue #47 stage switches (iteration 2) ------------------------------------------------------------
+    // The manager measured the branch 12 points of hit rate worse than issue 44 alone with the same 937 slots,
+    // so each stage can be turned off on ONE binary and A/B'd by the env: STRATA8GB_S2=0 (decay denominator
+    // back to n_used * n_layer), STRATA8GB_S3=0 (issue 44's follow cadence and its synchronous install),
+    // STRATA8GB_S4=0 (the planner's rank-order seeding instead of value per slot byte).  Default: all on.
+    // Read once; S1 (the ring's hit/miss counters) has no switch and is always on.
+    static SW_S2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SW_S3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SW_S4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+    #[inline]
+    pub fn sw_on(stage: usize) -> bool {
+        let (cell, name) = match stage {
+            2 => (&SW_S2, "STRATA8GB_S2"),
+            3 => (&SW_S3, "STRATA8GB_S3"),
+            _ => (&SW_S4, "STRATA8GB_S4"),
+        };
+        *cell.get_or_init(|| std::env::var(name).map(|v| v != "0").unwrap_or(true))
+    }
+
+    #[inline]
+    pub fn sw_word(on: bool) -> &'static str {
+        if on { "on" } else { "OFF" }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum KvFmt {
         Fp16 = 0,
@@ -12445,6 +12470,19 @@ mod engine {
         // The two pinned upload banks' completion events, kept across calls: a bank may be refilled only when the
         // copy that read it has finished, and that copy can still be in flight when the call returns.
         pub sw_evs: Vec<u64>,   // handles as u64: a Vec of raw pointers would make the engine non-Send
+        // Recorded on sw_stream right after a batch's last copy and waited on by the next call that installs it -
+        // an event of our own.  Asking whether the whole swap stream was empty was the iteration-1 bug: the
+        // prefill stager parks fill-wait kernels and per-window event waits on that stream, so after a prefill the
+        // answer could stay "not empty" for ever and nothing was ever installed (issue #47 iteration 2).
+        pub sw_done: u64,
+        // A stream of the cache's own for the expert uploads (handle as u64: a raw pointer would make the engine
+        // non-Send).  It used to share st_swap with the prefill stager, which parks fill-wait kernels and
+        // per-window event waits there - so anything keyed on that stream's state could never be trusted after a
+        // prefill.  Now a batch's own event is the only thing in front of its copies (issue #47 iteration 2).
+        pub sw_stream: u64,
+        // Decode reads the usage histograms every other call: 48 blocking 512-byte reads are ~0.6 ms, and a
+        // skipped call's delta is covered by the next one (have_counts false decays by a round instead).
+        pub counts_parity: bool,
     }
 
     impl HybridMoECache {
@@ -12649,19 +12687,25 @@ mod engine {
             let mut layer_gpu_count = vec![0usize; spec.n_layer];
             let swap_pin = PinnedAlloc::new(cu, max_stride)?;
             let swap_pin2 = PinnedAlloc::new(cu, max_stride)?;
-            // two events for the two pinned upload banks, created once: the copies outlive the call that starts
-            // them, so a bank's completion has to be recorded on an event the cache keeps (issue #47 stage 3)
-            let mut sw_evs: Vec<u64> = Vec::with_capacity(2);
-            for k in 0..2usize {
+            // three events created once: one a pinned upload bank (the copies outlive the call that starts them,
+            // so a bank's completion must be on an event the cache keeps) and one for the whole batch
+            let mut sw_evs: Vec<u64> = Vec::with_capacity(3);
+            for k in 0..3usize {
                 let mut ev: crate::cu::CuEvent = ptr::null_mut();
                 unsafe {
                     cu.api.ck(
                         (cu.api.cu_event_create)(&mut ev, crate::cu::CU_EVENT_DISABLE_TIMING),
-                        if k == 0 { "ev_swp0" } else { "ev_swp1" },
+                        if k == 0 { "ev_swp0" } else if k == 1 { "ev_swp1" } else { "ev_swdone" },
                     )?;
                 }
                 sw_evs.push(ev as u64);
             }
+            let sw_done = sw_evs[2];
+            let mut sw_stream: crate::cu::CuStream = ptr::null_mut();
+            unsafe {
+                cu.api.ck((cu.api.cu_stream_create)(&mut sw_stream, crate::cu::CU_STREAM_NON_BLOCKING), "sw_stream")?;
+            }
+            let sw_stream = sw_stream as u64;
             let prof = Arc::new(BellProfile::new());
 
             let mut seed_slot = |si: usize, il: usize, e: usize| -> Result<(), String> {
@@ -12687,11 +12731,18 @@ mod engine {
             // (ffn_exp_probs.bias, added to every expert's score before the top-k), so that is the value here.
             // The per-layer SLOT TOTALS stay the traffic-aware planner's (issue #29), so prefill staging is
             // untouched - only which experts hold those slots changes (issue #47 stage 4).
+            // STRATA8GB_S4=0 seeds the planner's rank order instead (experts 0, 1, 2, ... of each layer).
+            let s4_on = sw_on(4);
             let mut seed_order: Vec<Vec<usize>> = Vec::with_capacity(spec.n_layer);
             {
                 let mut bias = vec![0.0f32; spec.n_expert];
                 for il in 0..spec.n_layer {
                     let mat = &layers[il].exp_probs_b;
+                    if !s4_on {
+                        for b in bias.iter_mut() { *b = 0.0; }
+                        seed_order.push((0..spec.n_expert).collect());
+                        continue;
+                    }
                     if mat.ty == GgmlType::F32 && mat.n_in.saturating_mul(mat.n_out) >= spec.n_expert {
                         let ok = cu.dtoh(
                             unsafe { std::slice::from_raw_parts_mut(bias.as_mut_ptr() as *mut u8, spec.n_expert * 4) },
@@ -12760,6 +12811,13 @@ mod engine {
                     big_planned
                 );
             }
+            // Which issue-47 stages this binary runs (iteration 2's A/B, one line at load).
+            eprintln!(
+                "[strata8gb] issue-47 stages: S1 counters on | S2 decay {} | S3 cadence+async {} | S4 seeding {}  (STRATA8GB_S2/S3/S4=0 turns one off)",
+                sw_word(sw_on(2)),
+                sw_word(sw_on(3)),
+                sw_word(sw_on(4))
+            );
             // Expected staging of the seeded plan: every visit streams its non-resident experts once.
             {
                 let (mut copies, mut bytes) = (0usize, 0u64);
@@ -13142,6 +13200,9 @@ mod engine {
                 skip_from: if opts.tail_skip == 0 || opts.tail_skip > spec.n_used { spec.n_used } else { opts.tail_skip },
                 sw_pending: Vec::new(),
                 sw_evs,
+                sw_done,
+                sw_stream,
+                counts_parity: false,
             })
         }
 
@@ -13333,13 +13394,17 @@ mod engine {
                 return Ok(0);
             }
             // Install the trades whose copies have landed since the last call.  The slots have had no owner
-            // since then (see sw_pending), so this is the first moment they may be used, and the slot table is
-            // uploaded on the main stream now - after every copy, because cuStreamQuery said the swap stream is
-            // empty (issue #47 stage 3).
+            // since then (see sw_pending), so this is the first moment they may be used, and the slot table goes
+            // out on the main stream now - after every copy, because the batch's own event has been waited on.
             let mut install_dirty: Vec<usize> = Vec::new();
             if !self.sw_pending.is_empty() {
-                let q = unsafe { (cu.api.cu_stream_query)(cu.st_swap) };
-                if q == 0 {
+                // Our batch's event on our own stream: iteration 1 asked cuStreamQuery(st_swap), which the
+                // prefill stager also drives (parked fill-wait kernels, per-window event waits), so that answer
+                // could stay "not empty" and no install ever ran after a prefill.
+                // cuEventSynchronize is the same wait the reference takes on its swap buffer
+                // (engine.cpp:3152-3190) and it is free once the copies are done, which they are a round later.
+                unsafe { cu.api.ck((cu.api.cu_event_sync)(self.sw_done as crate::cu::CuEvent), "ev_sw_done")?; }
+                {
                     for &(slot, nil, ne, p_gu, p_dn) in self.sw_pending.iter() {
                         self.resident[nil][ne] = slot as i32;
                         self.h_gu_slots[nil][ne] = p_gu;
@@ -13364,22 +13429,26 @@ mod engine {
                 // the round goes on with the experts that are resident (issue #47 stage 3)
                 return Ok(0);
             }
-            // The usage histograms ride the swap stream, as before, but that stream may still be copying an
-            // earlier call's trades (they are asynchronous now), so they are read only when it is empty: 24 KB of
-            // copies behind a batch of expert uploads would otherwise hold this thread up.  A call that skips
-            // the read keeps `seen` as it was - the next read's delta covers both rounds - and decays `recent`
-            // by a round's worth of rows instead (issue #47 stage 3).
+            let decode_rule = self.warm_margin <= 0 && max_swaps <= 32;
+            // The usage histograms, read on st_main with a blocking copy a layer: 512 B each and the main stream
+            // is drained at this point (the round's sampling read its argmax), so it is ~10 us a layer.  They used
+            // to ride the swap stream behind a cuStreamQuery gate - the same shutter that kept the installs from
+            // running, and it also meant the whole prefill warming read nothing after the stager had used that
+            // stream (issue #47 iteration 2).  Decode reads them every other call (counts_parity); a skipped call
+            // keeps `seen` and only decays, so the next delta covers both rounds.
+            let want_counts = !decode_rule || !self.counts_parity;
+            if decode_rule {
+                self.counts_parity = !self.counts_parity;
+            }
             let mut h_uses = vec![vec![0i32; spec.n_expert]; spec.n_layer];
-            let have_counts = unsafe { (cu.api.cu_stream_query)(cu.st_swap) } == 0;
+            let have_counts = want_counts;
             if have_counts {
                 for il in 0..spec.n_layer {
-                    cu.dtoh_async(
+                    let _ = cu.dtoh(
                         unsafe { std::slice::from_raw_parts_mut(h_uses[il].as_mut_ptr() as *mut u8, spec.n_expert * 4) },
                         self.d_uses[il].ptr,
-                        cu.st_swap,
-                    )?;
+                    );
                 }
-                cu.sync_swap()?;
             }
 
             let max_slot_cap = self.slot_cap.iter().copied().max().unwrap_or(0);
@@ -13393,7 +13462,6 @@ mod engine {
             //     section 11).  Cumulative counts still break ties inside a score.
             //   prefill (warm_margin > 0, or a burst of 64 and up): the cumulative count, as before.  The two
             //     calls in generate_tokens pass 24 and 20; prefill_prompt's pass the warm bursts (>= 64).
-            let decode_rule = self.warm_margin <= 0 && max_swaps <= 32;
             let ne_all = spec.n_layer * spec.n_expert;
             let fresh = self.recent.len() != ne_all || self.seen.len() != ne_all;
             if fresh {
@@ -13425,7 +13493,13 @@ mod engine {
                 // times.  Dividing by n_used * n_layer halved the estimate, so the effective half-life was 64
                 // tokens against the reference's kSwapHalf = 128 (runtime.hpp:43-47, engine.cpp:3194-3195;
                 // issue #47 stage 2).
-                let per_tok = (self.skip_from.max(1) * spec.visits().len().max(1)) as i64;
+                // STRATA8GB_S2=0 puts the iteration-0 denominator back (n_used * n_layer = 192, what the
+                // code divided by before issue #47 stage 2); with it on it is skip_from * visits = 240.
+                let per_tok = if sw_on(2) {
+                    (self.skip_from.max(1) * spec.visits().len().max(1)) as i64
+                } else {
+                    (spec.n_used.max(1) * spec.n_layer.max(1)) as i64
+                };
                 // a round that skipped the read still decays, by the rows one round writes
                 let rows = if have_counts { (added / per_tok) as f32 } else { 8.0 };
                 let keep = (-rows / 128.0f32).exp2();   // kSwapHalf
@@ -13504,24 +13578,27 @@ mod engine {
             // expert out of the slot table at once - slot_meta, resident[], its two pointers - and copies the
             // incoming expert into the slot while NO table entry points at it, so no kernel of the round that is
             // about to be launched can read a half-written slot.  The incoming expert is installed by the next
-            // call, when cuStreamQuery reports the swap stream empty; until then it is simply not resident and is
+            // call once this batch's own event has been waited on; until then it is simply not resident and is
             // computed on the CPU, which is correct.  Nothing here waits for the card: the cleared tables go out
-            // on st_main (ordered behind everything already queued there), the copies on st_swap, and the host
-            // returns to launching the next round.  Reference: follow() asks for a free Swap buffer and returns
-            // (engine.cpp:3238-3240), follow_loop() copies on its own stream and follow() takes the arrival by
-            // cudaEventQuery (engine.cpp:3152-3190).
+            // on st_main (behind everything already queued there), the copies on the cache's own stream, and the
+            // host returns to launching the next round.  Reference: follow() asks for a free Swap buffer and
+            // returns (engine.cpp:3238-3240), follow_loop() copies on its own stream and follow() takes the
+            // arrival by cudaEventQuery (engine.cpp:3152-3190).
+            // STRATA8GB_S3=0 restores issue 44's synchronous trade: install in the same call, after waiting for
+            // the copies, then for the main stream (sync) before returning.
+            let async_on = decode_rule && sw_on(3);
             let mut swaps = 0usize;
             let mut dirty = vec![false; spec.n_layer];
-            // How many bytes of expert one call may stage.  The plan may name up to max_swaps trades (64, the
-            // reference's free upload buffers, engine.cpp:2654/2658), but the host-side copy into the pinned bank
-            // is the one part of an upload that is on the calling thread, and 64 experts would be 220 MB of PCIe
-            // - about 19 ms of it - inside one round.  The budget keeps that at a couple of ms a call (7 experts
-            // at the default 24 MiB) and the remaining trades wait for the next call, which comes one round
-            // later; STRATA8GB_SWAP_MIB sets it for an A/B (issue #47 stage 3).
+            // How many bytes of expert one call may stage.  Only the pinned-bank copy is on the calling thread
+            // (~0.23 ms an expert); the transfers themselves are asynchronous on the cache's own stream.  The
+            // iteration-1 default of 24 MiB bound at exactly 7 trades a call, and the manager measured 557 swaps
+            // over 512 tokens - 7.0 a round - against issue 44's 947 (11.8 a round), with a worse resident set.
+            // 48 MiB (12 experts, ~2.8 ms of host copy a round, ~0.45 ms a token) restores at least issue 44's
+            // rate without approaching the 1 ms/token gate; STRATA8GB_SWAP_MIB overrides it (issue #47).
             let swap_budget: usize = std::env::var("STRATA8GB_SWAP_MIB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(24)
+                .unwrap_or(48)
                 << 20;
             let mut staged = 0usize;
             for (k, &(cold_slot, nil, ne)) in plan.iter().enumerate() {
@@ -13547,15 +13624,16 @@ mod engine {
                     st[gu_len..gu_len + dn_len].copy_from_slice(dn_b);
                 }
                 let st_ro = pin.as_slice();
-                cu.htod_async(p_gu, &st_ro[..gu_len], cu.st_swap)?;
-                cu.htod_async(p_dn, &st_ro[gu_len..gu_len + dn_len], cu.st_swap)?;
-                unsafe { cu.api.ck((cu.api.cu_event_record)(self.sw_evs[bank] as crate::cu::CuEvent, cu.st_swap), "ev_sw_rec")?; }
+                let sws = self.sw_stream as crate::cu::CuStream;
+                cu.htod_async(p_gu, &st_ro[..gu_len], sws)?;
+                cu.htod_async(p_dn, &st_ro[gu_len..gu_len + dn_len], sws)?;
+                unsafe { cu.api.ck((cu.api.cu_event_record)(self.sw_evs[bank] as crate::cu::CuEvent, sws), "ev_sw_rec")?; }
 
                 self.resident[oil][oe] = -1; self.h_gu_slots[oil][oe] = 0; self.h_dn_slots[oil][oe] = 0;
                 self.layer_gpu_count[oil] = self.layer_gpu_count[oil].saturating_sub(1);
                 dirty[oil] = true;
-                if decode_rule {
-                    // decode: the slot has no owner until the copy lands, and the install waits for the stream
+                if async_on {
+                    // decode: the slot has no owner until the copy lands, and the install waits for the event
                     self.slot_meta[cold_slot] = ExpertSlotMeta { layer: -1, expert: -1, gu_off: 0, dn_off: 0 };
                     self.sw_pending.push((cold_slot, nil, ne, p_gu, p_dn));
                 } else {
@@ -13568,7 +13646,12 @@ mod engine {
                 swaps += 1; self.total_swaps += 1; staged += trade_bytes;
             }
             if swaps > 0 {
-                if !decode_rule { cu.sync_swap()?; }   // the old blocking order for prefill, unchanged
+                let sws = self.sw_stream as crate::cu::CuStream;
+                unsafe { cu.api.ck((cu.api.cu_event_record)(self.sw_done as crate::cu::CuEvent, sws), "ev_sw_done_rec")?; }
+                // prefill, and S3=0 in decode: wait for this batch before the table says it is resident
+                if !async_on {
+                    unsafe { cu.api.ck((cu.api.cu_event_sync)(self.sw_done as crate::cu::CuEvent), "ev_sw_done_wait")?; }
+                }
                 for il in 0..spec.n_layer {
                     if dirty[il] {
                         cu.htod_async(self.d_gu_slots[il].ptr, unsafe {
@@ -13579,9 +13662,9 @@ mod engine {
                         }, cu.st_main)?;
                     }
                 }
-                // decode: no cu.sync() - the next round's launches follow these uploads on st_main and the
-                // ring kernel reads the table only after them.  Prefill keeps the sync it had.
-                if !decode_rule { cu.sync()?; }
+                // async: no cu.sync() - the next round's launches follow these uploads on st_main and the ring
+                // kernel reads the table only after them.  Otherwise (prefill, or S3=0) the sync as before.
+                if !async_on { cu.sync()?; }
             }
             Ok(swaps)
         }
@@ -18756,14 +18839,16 @@ mod engine {
                         spec_drafted += w;
                         spec_accepted += m;
 
-                        // Every round, as the reference's follow(rows) runs at every step (engine.cpp:7941),
-                        // with the reference's budget: up to 64 trades a call, one per free upload buffer
-                        // (engine.cpp:2654, 2658, 3238-3240), and no cap on the total - the decayed score and
-                        // the "twice the coldest plus two" lead are what bound it now, and the uploads no longer
-                        // hold the card up (issue #47 stage 3).
-                        if self.opts.expert_swaps && !self.opts.freeze_experts {
+                        // Every round, as the reference's follow(rows) runs at every step (engine.cpp:7941), with
+                        // the reference's budget: up to 64 trades a call (engine.cpp:2654, 2658) and no total cap.
+                        // STRATA8GB_S3=0 restores issue 44's cadence: odd steps or every 8th, 24 trades.
+                        let s3_now = sw_on(3);
+                        if self.opts.expert_swaps && !self.opts.freeze_experts
+                            && (!s3_now || (self.moe.total_swaps < 1600 && (step_idx & 1) == 1) || (step_idx & 7) == 7)
+                        {
                             let tsw = Instant::now();
-                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 64);
+                            let n = if s3_now { 64 } else { 24 };
+                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, n);
                             if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                         }
                         step_idx += 1;
@@ -18796,10 +18881,14 @@ mod engine {
                 cur = self.sample_row(0, temp, top_k, top_p, &mut rng)?;
                 if self.prof_active { self.prof.sample_ms += ts2.elapsed().as_secs_f64() * 1000.0; }
                 out.push(cur);
-                // As in the window's path above: every step, 64 trades, no total cap (issue #47 stage 3).
-                if self.opts.expert_swaps && !self.opts.freeze_experts {
+                // As in the window's path above; S3=0 restores every 4th or 15th step with 20 trades.
+                let s3_now1 = sw_on(3);
+                if self.opts.expert_swaps && !self.opts.freeze_experts
+                    && (!s3_now1 || (self.moe.total_swaps < 1600 && (step_idx & 3) == 3) || (step_idx & 15) == 15)
+                {
                     let tsw = Instant::now();
-                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 64);
+                    let n = if s3_now1 { 64 } else { 20 };
+                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, n);
                     if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                 }
                 step_idx += 1;
