@@ -11668,6 +11668,17 @@ mod engine {
         if on { "on" } else { "OFF" }
     }
 
+    // STRATA8GB_SWAPT=1: one line a swap call - candidates above the floor, trades planned, trades installed,
+    // what is still pending, and the sum of `recent` over the experts that hold slots.  It makes the swap rule
+    // visible in one run instead of inferred from the totals (issue #47 iteration 3).
+    static SWAPT_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SWAPT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[inline]
+    pub fn swapt_on() -> bool {
+        *SWAPT_ON.get_or_init(|| std::env::var("STRATA8GB_SWAPT").map(|v| v != "0").unwrap_or(false))
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum KvFmt {
         Fp16 = 0,
@@ -12504,9 +12515,6 @@ mod engine {
         // per-window event waits there - so anything keyed on that stream's state could never be trusted after a
         // prefill.  Now a batch's own event is the only thing in front of its copies (issue #47 iteration 2).
         pub sw_stream: u64,
-        // Decode reads the usage histograms every other call: 48 blocking 512-byte reads are ~0.6 ms, and a
-        // skipped call's delta is covered by the next one (have_counts false decays by a round instead).
-        pub counts_parity: bool,
     }
 
     impl HybridMoECache {
@@ -13231,7 +13239,6 @@ mod engine {
                 sw_evs,
                 sw_done,
                 sw_stream,
-                counts_parity: false,
             })
         }
 
@@ -13418,7 +13425,14 @@ mod engine {
         }
 
         /// Promotes the hottest uncached core/dense expert into the coldest GPU slot between decode steps.
-        pub fn maybe_swap_hot(&mut self, cu: &CuContextState, spec: &ModelSpec, layers: &[LayerWeights], max_swaps: usize) -> Result<usize, String> {
+        /// `decode` says which rule this call follows: the decode rule (decayed recent use, a slot taken at twice
+        /// the coldest resident's score plus kSwapMin) or prefill's (cumulative counts, a count lead).  It is a
+        /// parameter and NOT inferred from `max_swaps`, which is how issue #47's iteration 3 broke: the decode
+        /// calls passed 64 when stage 3 was on, the old `max_swaps <= 32` test read that as prefill, and decode ran
+        /// the prefill rule for a whole run - `recent` never grew, the score stayed the prefill-soaked cumulative
+        /// count, and the resident set stopped following the answer (measured: 511 swaps and 82.4 misses a token
+        /// against 1012 and 47.0 with stage 3 off; manager's bisect).
+        pub fn maybe_swap_hot(&mut self, cu: &CuContextState, spec: &ModelSpec, layers: &[LayerWeights], max_swaps: usize, decode: bool) -> Result<usize, String> {
             if self.assigned_slots == 0 || max_swaps == 0 {
                 return Ok(0);
             }
@@ -13426,6 +13440,7 @@ mod engine {
             // since then (see sw_pending), so this is the first moment they may be used, and the slot table goes
             // out on the main stream now - after every copy, because the batch's own event has been waited on.
             let mut install_dirty: Vec<usize> = Vec::new();
+            let mut installed_n = 0usize;
             if !self.sw_pending.is_empty() {
                 // Our batch's event on our own stream: iteration 1 asked cuStreamQuery(st_swap), which the
                 // prefill stager also drives (parked fill-wait kernels, per-window event waits), so that answer
@@ -13442,6 +13457,7 @@ mod engine {
                         self.layer_gpu_count[nil] += 1;
                         if !install_dirty.contains(&nil) { install_dirty.push(nil); }
                     }
+                    installed_n = self.sw_pending.len();
                     self.sw_pending.clear();
                     for &il in install_dirty.iter() {
                         cu.htod_async(self.d_gu_slots[il].ptr, unsafe {
@@ -13458,26 +13474,22 @@ mod engine {
                 // the round goes on with the experts that are resident (issue #47 stage 3)
                 return Ok(0);
             }
-            let decode_rule = self.warm_margin <= 0 && max_swaps <= 32;
+            let decode_rule = decode;
             // The usage histograms, read on st_main with a blocking copy a layer: 512 B each and the main stream
             // is drained at this point (the round's sampling read its argmax), so it is ~10 us a layer.  They used
             // to ride the swap stream behind a cuStreamQuery gate - the same shutter that kept the installs from
-            // running, and it also meant the whole prefill warming read nothing after the stager had used that
-            // stream (issue #47 iteration 2).  Decode reads them every other call (counts_parity); a skipped call
-            // keeps `seen` and only decays, so the next delta covers both rounds.
-            let want_counts = !decode_rule || !self.counts_parity;
-            if decode_rule {
-                self.counts_parity = !self.counts_parity;
-            }
+            // running (issue #47 iteration 2) - and then every other call, which was one more way for the score to
+            // starve, so now every call reads them (issue #47 iteration 3).  `d_uses` is never cleared and is not
+            // decayed here: the delta against `seen` is this call's picks and the decay is applied to `recent` on
+            // the host, which is the reference's split (count_picks accumulates, follow() decays recent_,
+            // engine.cpp:3138-3148 and :3194-3195).
             let mut h_uses = vec![vec![0i32; spec.n_expert]; spec.n_layer];
-            let have_counts = want_counts;
-            if have_counts {
-                for il in 0..spec.n_layer {
-                    let _ = cu.dtoh(
-                        unsafe { std::slice::from_raw_parts_mut(h_uses[il].as_mut_ptr() as *mut u8, spec.n_expert * 4) },
-                        self.d_uses[il].ptr,
-                    );
-                }
+            let have_counts = true;
+            for il in 0..spec.n_layer {
+                let _ = cu.dtoh(
+                    unsafe { std::slice::from_raw_parts_mut(h_uses[il].as_mut_ptr() as *mut u8, spec.n_expert * 4) },
+                    self.d_uses[il].ptr,
+                );
             }
 
             let max_slot_cap = self.slot_cap.iter().copied().max().unwrap_or(0);
@@ -13558,6 +13570,7 @@ mod engine {
                 }
             }
             cands.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let cands_n = cands.len();
 
             let (mut cold_big, mut cold_small): (Vec<(f32, usize)>, Vec<(f32, usize)>) = (Vec::new(), Vec::new());
             for (si, m) in self.slot_meta.iter().enumerate() {
@@ -13619,15 +13632,15 @@ mod engine {
             let mut swaps = 0usize;
             let mut dirty = vec![false; spec.n_layer];
             // How many bytes of expert one call may stage.  Only the pinned-bank copy is on the calling thread
-            // (~0.23 ms an expert); the transfers themselves are asynchronous on the cache's own stream.  The
-            // iteration-1 default of 24 MiB bound at exactly 7 trades a call, and the manager measured 557 swaps
-            // over 512 tokens - 7.0 a round - against issue 44's 947 (11.8 a round), with a worse resident set.
-            // 48 MiB (12 experts, ~2.8 ms of host copy a round, ~0.45 ms a token) restores at least issue 44's
-            // rate without approaching the 1 ms/token gate; STRATA8GB_SWAP_MIB overrides it (issue #47).
+            // (~0.23 ms an expert); the transfers themselves are asynchronous on the cache's own stream.  64 MiB
+            // is 17 experts a call, ~4 ms of host copy a round and ~0.6 ms a token - inside the 1 ms/token gate -
+            // and leaves room for the ~13-14 trades a round the decode rule asks for, so a 512-token run clears
+            // 1000 trades.  (24 MiB bound at 7 a call in iteration 1 and 48 at 12 in iteration 2; the plan, not
+            // the budget, was the limiter both times - see decode_rule.)  STRATA8GB_SWAP_MIB overrides it.
             let swap_budget: usize = std::env::var("STRATA8GB_SWAP_MIB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(48)
+                .unwrap_or(64)
                 << 20;
             let mut staged = 0usize;
             for (k, &(cold_slot, nil, ne)) in plan.iter().enumerate() {
@@ -13694,6 +13707,36 @@ mod engine {
                 // async: no cu.sync() - the next round's launches follow these uploads on st_main and the ring
                 // kernel reads the table only after them.  Otherwise (prefill, or S3=0) the sync as before.
                 if !async_on { cu.sync()?; }
+            }
+            if swapt_on() {
+                // The rule, made visible: what the score offered, what the plan took, what the previous batch
+                // installed, and how much recent use the resident set carries in total.
+                let mut recent_sum = 0.0f64;
+                let mut recent_n = 0usize;
+                for il in 0..spec.n_layer {
+                    for e in 0..spec.n_expert {
+                        if self.resident[il][e] >= 0 {
+                            recent_sum += self.recent.get(il * spec.n_expert + e).copied().unwrap_or(0.0) as f64;
+                            recent_n += 1;
+                        }
+                    }
+                }
+                let call = SWAPT_CALL.fetch_add(1, AtomicOrd::Relaxed) + 1;
+                eprintln!(
+                    "[swapt] {:5} decode={} async={} max={} | cands={} plan={} traded={} installed={} pending={} | residents={} recent_sum={:.0} mean={:.1}",
+                    call,
+                    if decode_rule { 1 } else { 0 },
+                    if async_on { 1 } else { 0 },
+                    max_swaps,
+                    cands_n,
+                    plan.len(),
+                    swaps,
+                    installed_n,
+                    self.sw_pending.len(),
+                    recent_n,
+                    recent_sum,
+                    if recent_n > 0 { recent_sum / recent_n as f64 } else { 0.0 }
+                );
             }
             Ok(swaps)
         }
@@ -18440,7 +18483,7 @@ mod engine {
                         64
                     };
                     self.moe.warm_margin = ((done_ck + rem_ck - 1) / rem_ck).max(1) as i64;
-                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, warm_burst);
+                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, warm_burst, false);
                     self.moe.warm_margin = 0;
                     if self.opts.profile { self.prof.pf_swap_ms += tw.elapsed().as_secs_f64() * 1000.0; }
                 }
@@ -18498,7 +18541,7 @@ mod engine {
             if self.opts.expert_swaps && !self.opts.freeze_experts {
                 let ts = Instant::now();
                 let burst = ((total - reused) / 2).clamp(64, 900);
-                let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, burst);
+                let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, burst, false);
                 if self.opts.profile { self.prof.pf_swap_ms += ts.elapsed().as_secs_f64() * 1000.0; }
             }
             if self.opts.profile {
@@ -18902,7 +18945,7 @@ mod engine {
                         {
                             let tsw = Instant::now();
                             let n = if s3_now { 64 } else { 24 };
-                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, n);
+                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, n, true);
                             if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                         }
                         step_idx += 1;
@@ -18942,7 +18985,7 @@ mod engine {
                 {
                     let tsw = Instant::now();
                     let n = if s3_now1 { 64 } else { 20 };
-                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, n);
+                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, n, true);
                     if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                 }
                 step_idx += 1;
