@@ -19995,36 +19995,40 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         }
 
         // (values that differ, largest |a-b|, largest |a-b| / max(|a|,|b|)) over two float arrays
-        let diff = |a: &[f32], b: &[f32]| -> (usize, f32, f32) {
-            let (mut nd, mut ma, mut mr) = (0usize, 0.0f32, 0.0f32);
+        // (values that differ, RMS of a, RMS of b, RMS of a-b / RMS of a, correlation of a and b) over two arrays
+        let diff = |a: &[f32], b: &[f32]| -> (usize, f32, f32, f32, f32) {
+            let (mut nd, mut aa, mut bb, mut dd, mut ab) = (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
             for i in 0..a.len() {
+                let (x, y) = (a[i] as f64, b[i] as f64);
                 if a[i].to_bits() == b[i].to_bits() {
                     continue;
                 }
                 nd += 1;
-                let d = (a[i] - b[i]).abs();
-                ma = ma.max(d);
-                let m = a[i].abs().max(b[i].abs());
-                if m > 1e-30 {
-                    mr = mr.max(d / m);
-                }
+                aa += x * x;
+                bb += y * y;
+                dd += (x - y) * (x - y);
+                ab += x * y;
             }
-            (nd, ma, mr)
+            let n = a.len().max(1) as f64;
+            let ra = (aa / n).sqrt();
+            let rb = (bb / n).sqrt();
+            let corr = if aa > 0.0 && bb > 0.0 { ab / (aa.sqrt() * bb.sqrt()) } else { 0.0 };
+            (nd, ra as f32, rb as f32, ((dd / n).sqrt() / ra.max(1e-30)) as f32, corr as f32)
         };
-        let (nd, ma, mr) = diff(&gu_gpu, &gu_cpu);
+        let (nd, ra, rb, rr2, co) = diff(&gu_gpu, &gu_cpu);
         println!(
-            "BASELINE issue-63 gate/up (IQ3_S), {} experts x {} rows: GPU(Q8_1 per 32) vs CPU(Q8_K per 256): {} of {} values differ, max abs {:.3e}, max rel {:.3e}",
-            experts.len(), nrows, nd, gu_gpu.len(), ma, mr
+            "BASELINE issue-63 gate/up (IQ3_S), {} experts x {} rows: GPU(Q8_1 per 32) vs CPU(Q8_K per 256): {} of {} values differ; rms gpu {:.3e} cpu {:.3e}, rms(a-b)/rms(a) {:.3e}, corr {:.5}",
+            experts.len(), nrows, nd, gu_gpu.len(), ra, rb, rr2, co
         );
-        let (nd, ma, mr) = diff(&h_gpu, &h_cpu_situ);
+        let (nd, ra, rb, rr2, co) = diff(&h_gpu, &h_cpu_situ);
         println!(
-            "BASELINE issue-63 SiTU on ONE gate/up input, {} rows: GPU expf/tanhf vs CPU exp/tanh: {} of {} values differ, max abs {:.3e}, max rel {:.3e}",
-            count, nd, h_gpu.len(), ma, mr
+            "BASELINE issue-63 SiTU on ONE gate/up input, {} rows: GPU expf/tanhf vs CPU exp/tanh: {} of {} values differ; rms gpu {:.3e} cpu {:.3e}, rms(a-b)/rms(a) {:.3e}, corr {:.9}",
+            count, nd, h_gpu.len(), ra, rb, rr2, co
         );
-        let (nd, ma, mr) = diff(&h_gpu, &h_cpu);
+        let (nd, ra, rb, rr2, co) = diff(&h_gpu, &h_cpu);
         println!(
-            "BASELINE issue-63 SiTU end to end (each path's own gate/up): {} of {} values differ, max abs {:.3e}, max rel {:.3e}",
-            nd, h_gpu.len(), ma, mr
+            "BASELINE issue-63 SiTU end to end (each path's own gate/up): {} of {} values differ; rms gpu {:.3e} cpu {:.3e}, rms(a-b)/rms(a) {:.3e}, corr {:.5}",
+            nd, h_gpu.len(), ra, rb, rr2, co
         );
 
         // the down projection, per type the model has
@@ -20074,10 +20078,10 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 quant::quantize_for_type(ti_dn.ty, &h_cpu_situ[s * n_ff..(s + 1) * n_ff], &mut aq1);
                 qdiff += aq1.iter().zip(aq2.iter()).filter(|(a, b)| a != b).count();
             }
-            let (nd, ma, mr) = diff(&dn_gpu, &dn_cpu);
+            let (nd, ra, rb, rr2, co) = diff(&dn_gpu, &dn_cpu);
             println!(
-                "BASELINE issue-63 down ({:?}, {}), {} experts x {} rows: GPU vs CPU: {} of {} values differ, max abs {:.3e}, max rel {:.3e}; CPU Q8_0 bytes differing on an identical SiTU input: {} of {}",
-                ti_dn.ty, dn_name, experts.len(), nrows, nd, dn_gpu.len(), ma, mr, qdiff, count * qrb_dn
+                "BASELINE issue-63 down ({:?}, {}), {} experts x {} rows: GPU vs CPU: {} of {} values differ; rms gpu {:.3e} cpu {:.3e}, rms(a-b)/rms(a) {:.3e}, corr {:.5}; CPU Q8_0 bytes that differ on an identical SiTU input: {} of {}",
+                ti_dn.ty, dn_name, experts.len(), nrows, nd, dn_gpu.len(), ra, rb, rr2, co, qdiff, count * qrb_dn
             );
         }
     }
