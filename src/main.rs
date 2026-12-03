@@ -16363,7 +16363,7 @@ mod engine {
                             std::sync::atomic::AtomicBool::new(false);
                         if !ZHA_VRAM_PRINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                             let zpf_msel = opts.zha_max_sel.clamp(1, 64);
-                            let proj = |toks: usize| -> (f64, f64) {
+                            let proj = |toks: usize| -> (usize, usize) {
                                 let ch = ((toks + csz - 1) / csz).clamp(1, ZHA_MAX_CHUNKS);
                                 let summ = ch * (2 * rcnt * nkv * (hd / 2) + 2 * rcnt * nkv * 8 + rcnt * nkv * 4);
                                 let idx = ch * nkv * 4 + ch * nkv + nkv * max_sel * 4 + nkv * 8;
