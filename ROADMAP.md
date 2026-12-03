@@ -6,6 +6,16 @@ State lives in three places, this file is the durable truth:
 - Rule: the manager flips labels AND checkboxes in the SAME action.
 - Dependency: `Blocked by: #N` in issue bodies; workers only get `status/ready`.
 
+## Measured baseline at the owner's intelligence-first default (master b6afc05, tail_skip 0)
+
+2K prefill 935 tok/s; decode 512 tokens **46.64 tok/s @ 88.4%**; CPU Bell wall **12.18 ms**; bell_wait **8.73 ms**;
+hit 79.39%, **87.9 misses/token** (426.8 eligible); 16K **16.72 s (980 tok/s)**; 32K **33.67 s (973 tok/s)**;
+slots 898 (ctx 4096) / 845 (ctx 32768). Acceptance fingerprint 48/81 at 64 tokens (was 46/86 at skip 5).
+Against skip 5 on the same tree: decode 56.10 -> 46.64 (-17%), CPU 7.50 -> 12.18, misses 47.9 -> 87.9.
+**agent-prem's parity branch (PR 66) at no-skip measures 29.3 tok/s, CPU 16.6, wait 12.7, ~120 misses** - 37% below
+master at the same default. Merge blocked on separating the path effect (54.0 vs 88.4% acceptance) from the kernel
+cost (~1.1 ms/token, recoverable by the lane split). Review comment posted on PR 66.
+
 ## Owner decision, 3 Dec 2026: intelligence first, no tail-skip by default
 
 `tail_skip` default changed 5 -> 0 (all 8 picks computed), commit 45a8d72. Issue 63 proved parity is impossible at
