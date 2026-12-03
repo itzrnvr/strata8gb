@@ -11660,19 +11660,20 @@ mod engine {
         *STG_COALESCE.get_or_init(|| std::env::var("STRATA8GB_STG_COALESCE").map(|v| v.trim() != "0").unwrap_or(true))
     }
 
-    // issue #62 (agent-prem): A/B switches for the eac2251 changes, which moved prefill numerics (2K [pfhash]
-    // 5cc24560... against a04b2c5b... at 503aa84, LEAN-independent).  Both default OFF (503aa84 behaviour) until
-    // the bisect names the culprit: STRATA8GB_STG_KICK=top kicks the fill at the top of the visit,
-    // STRATA8GB_STG_FENCE=exact uses the seq-history pin fence.
+    // issue #62 (agent-prem): switches for the eac2251 changes.  STRATA8GB_STG_KICK=top kicks the fill at the top of
+    // the visit (=moe: at the MoE section, the 503aa84 point); STRATA8GB_STG_FENCE=exact uses the seq-history pin
+    // fence (=prev: the last window before the previous visit).  Both default ON since 4c0c507: the hash moved
+    // only through the seq-0 fill-flag bug, and with it fixed the 2K [pfhash] is a04b2c5b... in all four
+    // combinations and at LEAN=0 and LEAN=2.
     static STG_KICK_TOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static STG_FENCE_EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[inline]
     pub fn stg_kick_top() -> bool {
-        *STG_KICK_TOP.get_or_init(|| std::env::var("STRATA8GB_STG_KICK").map(|v| v.trim() == "top").unwrap_or(false))
+        *STG_KICK_TOP.get_or_init(|| std::env::var("STRATA8GB_STG_KICK").map(|v| v.trim() != "moe").unwrap_or(true))
     }
     #[inline]
     pub fn stg_fence_exact() -> bool {
-        *STG_FENCE_EXACT.get_or_init(|| std::env::var("STRATA8GB_STG_FENCE").map(|v| v.trim() == "exact").unwrap_or(false))
+        *STG_FENCE_EXACT.get_or_init(|| std::env::var("STRATA8GB_STG_FENCE").map(|v| v.trim() != "prev").unwrap_or(true))
     }
 
     // issue #62 (agent-prem): the prefill hash probe, read once (see the [pfhash] print in the staged MoE visit).
@@ -15903,7 +15904,7 @@ mod engine {
             let stg_mib = (n_slots * max_exp_bytes) as f64 / (1u64 << 20) as f64;
             let pin_mib = (n_pin * max_exp_bytes) as f64 / (1u64 << 20) as f64;
             eprintln!(
-                "[strata8gb] Loaded Inkling 2 Mini in {:.1} ms | KV={} ({:.1} MiB VRAM, {:.1} MiB ZHA RAM, ctx={}){} | STG={}x{:.2} MiB VRAM ({}x{} window, depth {})+{}x{:.2} MiB pin (STRATA8GB_VRAM_LEAN={}) | MoE GPU={}/{} slots ({:.1} MiB free VRAM remaining)",
+                "[strata8gb] Loaded Inkling 2 Mini in {:.1} ms | KV={} ({:.1} MiB VRAM, {:.1} MiB ZHA RAM, ctx={}){} | STG={}x{:.2} MiB VRAM ({}x{} window, depth {})+{}x{:.2} MiB pin (STRATA8GB_VRAM_LEAN={}, kick={}, fence={}, coalesce={}) | MoE GPU={}/{} slots ({:.1} MiB free VRAM remaining)",
                 t0.elapsed().as_secs_f64() * 1000.0,
                 opts.kv_fmt.name(),
                 kv_vram as f64 / (1u64 << 20) as f64,
@@ -15918,6 +15919,9 @@ mod engine {
                 n_pin,
                 pin_mib,
                 lean,
+                if crate::engine::stg_kick_top() { "top" } else { "moe" },
+                if crate::engine::stg_fence_exact() { "exact" } else { "prev" },
+                if crate::engine::stg_coalesce_on() { 1 } else { 0 },
                 moe.assigned_slots,
                 spec.n_layer * spec.n_expert,
                 cu.free_vram() as f64 / (1u64 << 20) as f64
