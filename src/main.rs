@@ -16136,7 +16136,8 @@ mod engine {
                 let need = 8 * (n_embd / 256) * 292 + 64 * (n_ff / 32) * 34 + 64 * 4 + spec.n_expert * 8;
                 let past_decode = 64 * n_embd * 4;
                 if dn_y.bytes >= past_decode + need {
-                    (dn_y, dn_y.ptr + past_decode as u64, None)
+                    let base = dn_y.ptr + past_decode as u64;
+                    (dn_y, base, None)
                 } else {
                     let own = GpuAlloc::zero(&cu, need)?;
                     (dn_y, own.ptr, Some(own))
@@ -18718,27 +18719,26 @@ mod engine {
                     }
                     if self.opts.profile { if let Some(pe) = &self.prof_events { let ev = pe.evs[v_idx * 6 + 5]; self.cu.record_event(ev)?; } }
                 } else {
-
+                    // issue #63: this layer's experts take the decode path in the host's arithmetic (IQ3_S gate/up
+                    // over a Q8_K activation, Q5_0 / IQ4_NL down over Q8_0, moe_ids_expert_kernel and
+                    // moe_grouped_expert_kernel), so that WHICH picks the card computes cannot change the output.
+                    // Any other type keeps the kernels below that predate it and the old sum, and the host
+                    // answers it in the old form (BellWorker::process, `par`).
+                    let par = layer_takes_parity_path(lw.gu_ty, lw.dn_ty, n_embd, n_ff);
+                    let count_i = (rows * self.spec.n_used) as i32;
+                    // Diagnostic: STRATA8GB_BELL_ALL=1 hands every pick to the host.  The ring sees a zeroed slot
+                    // table, so each CPU-eligible pick becomes a host job and nothing runs on the card: a run to
+                    // compare, acceptance and text, with a normal run of the same binary.
+                    let bell_all = par && strata_bell_all();
+                    if bell_all {
+                        self.cu.memset_zero_async(self.scratch.d_dec_zero_slots, (self.spec.n_expert * 8) as usize, self.cu.st_main)?;
+                    }
                     {
-                        // issue #63: this layer's experts take the decode path in the host's arithmetic (IQ3_S gate/up
-                        // over a Q8_K activation, Q5_0 / IQ4_NL down over Q8_0, moe_ids_expert_kernel and
-                        // moe_grouped_expert_kernel), so that WHICH picks the card computes cannot change the output.
-                        // Any other type keeps the kernels below that predate it and the old sum, and the host
-                        // answers it in the old form (BellWorker::process, `par`).
-                        let par = layer_takes_parity_path(lw.gu_ty, lw.dn_ty, n_embd, n_ff);
-                        let count_i = (rows * self.spec.n_used) as i32;
-                        // Diagnostic: STRATA8GB_BELL_ALL=1 hands every pick to the host.  The ring sees a zeroed slot
-                        // table, so each CPU-eligible pick becomes a host job and nothing runs on the card: a run to
-                        // compare, acceptance and text, with a normal run of the same binary.
-                        let bell_all = par && strata_bell_all();
-                        if bell_all {
-                            self.cu.memset_zero_async(self.scratch.d_dec_zero_slots.ptr, (self.spec.n_expert * 8) as usize, self.cu.st_main)?;
-                        }
                         let (mut p_rl, mut ne_e, mut nu_e, mut nr_e, mut p_bi, mut ws_e) =
                             (self.scratch.d_r_logits.ptr, self.spec.n_expert as i32, self.spec.n_used as i32, rows as i32, lw.exp_probs_b.gpu.ptr, self.spec.w_scale);
                         let (mut p_ids, mut p_rw, mut p_sl, mut sf_i, mut ly_i, mut p_xm2, mut p_hxp, mut ne_m) =
-                            (self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, if bell_all { self.scratch.d_dec_zero_slots.ptr } else { self.moe.d_gu_slots[il].ptr }, skip_from, il as i32, self.scratch.d_x_norm[0].ptr, self.moe.hx_pin.dev, n_embd as i32);
-                        let (mut p_bl, mut p_sq, mut p_us, mut p_pj) = (self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.d_uses[il].ptr, self.scratch.d_dec_pick_job.ptr);
+                            (self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, if bell_all { self.scratch.d_dec_zero_slots } else { self.moe.d_gu_slots[il].ptr }, skip_from, il as i32, self.scratch.d_x_norm[0].ptr, self.moe.hx_pin.dev, n_embd as i32);
+                        let (mut p_bl, mut p_sq, mut p_us, mut p_pj) = (self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.d_uses[il].ptr, self.scratch.d_dec_pick_job);
                         self.kernels.launch(
                             &self.cu, self.kernels.route_rows_ring, (1, 1, 1), (256, 1, 1), 0, self.cu.st_main,
                             &mut [
@@ -18763,7 +18763,7 @@ mod engine {
                         // (1) the token rows' activation in the gu type's Q8_K form - the bytes the host's
                         // quantize_row_q8_K makes of their copy in hx, so both sides dot the same codes with the
                         // same scale.
-                        let (mut p_xn, mut p_xk, mut ne_q, mut nr_q) = (self.scratch.d_x_norm[0].ptr, self.scratch.d_dec_x_q8k.ptr, n_embd as i32, rows as i32);
+                        let (mut p_xn, mut p_xk, mut ne_q, mut nr_q) = (self.scratch.d_x_norm[0].ptr, self.scratch.d_dec_x_q8k, n_embd as i32, rows as i32);
                         self.kernels.launch(&self.cu, self.kernels.quantize_q8_K, (rows as u32, 1, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_xn), cptr(&mut p_xk), cptr(&mut ne_q), cptr(&mut nr_q)])?;
                         // (2) gate/up, 16 rows a block: one expert group a blockIdx.y (rows > 1) or one pick (rows == 1)
                         if rows > 1 {
@@ -18771,27 +18771,27 @@ mod engine {
                                 (self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.spec.n_used as i32, count_i, self.spec.n_expert as i32, self.scratch.d_moe_groups.ptr);
                             self.kernels.launch(&self.cu, self.kernels.moe_group_gpu, (1, 1, 1), (32, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gs0), cptr(&mut p_id0), cptr(&mut xe0), cptr(&mut cnt0), cptr(&mut nex0), cptr(&mut p_grp)])?;
                             let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nin_gu, mut nout_gu) =
-                                (lw.gu_ty as i32, self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_groups.ptr, self.scratch.d_dec_x_q8k.ptr, self.scratch.d_moe_gu_y.ptr, n_embd as i32, (2 * n_ff) as i32);
+                                (lw.gu_ty as i32, self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_groups.ptr, self.scratch.d_dec_x_q8k, self.scratch.d_moe_gu_y.ptr, n_embd as i32, (2 * n_ff) as i32);
                             self.kernels.launch(&self.cu, self.kernels.moe_grouped_expert, (((2 * n_ff + 15) / 16) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nin_gu), cptr(&mut nout_gu)])?;
                         } else {
                             let (mut t_gu, mut p_gs, mut p_id2, mut p_x2, mut p_gy, mut xe_1, mut cnt_1, mut nin_gu, mut nout_gu, mut nex_i, mut zm_0) =
-                                (lw.gu_ty as i32, self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.scratch.d_dec_x_q8k.ptr, self.scratch.d_moe_gu_y.ptr, self.spec.n_used as i32, count_i, n_embd as i32, (2 * n_ff) as i32, self.spec.n_expert as i32, 0i32);
+                                (lw.gu_ty as i32, self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.scratch.d_dec_x_q8k, self.scratch.d_moe_gu_y.ptr, self.spec.n_used as i32, count_i, n_embd as i32, (2 * n_ff) as i32, self.spec.n_expert as i32, 0i32);
                             self.kernels.launch(&self.cu, self.kernels.moe_ids_expert, (((2 * n_ff + 15) / 16) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id2), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut xe_1), cptr(&mut cnt_1), cptr(&mut nin_gu), cptr(&mut nout_gu), cptr(&mut nex_i), cptr(&mut zm_0)])?;
                         }
                         // (3) SiTU, the same operations the host's quant::situ performs, quantised to Q8_0 as the
                         // host's quantize_row_q8_0 does
                         let (mut p_gy2, mut p_no, mut p_sq8, mut nff_i, mut cnt_2, mut b_s, mut lb_s) =
-                            (self.scratch.d_moe_gu_y.ptr, 0u64, self.scratch.d_dec_situ_q80.ptr, n_ff as i32, count_i, self.spec.situ_beta, self.spec.situ_lb);
+                            (self.scratch.d_moe_gu_y.ptr, 0u64, self.scratch.d_dec_situ_q80, n_ff as i32, count_i, self.spec.situ_beta, self.spec.situ_lb);
                         self.kernels.launch(&self.cu, self.kernels.situ_rows_det, (1, count_i as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gy2), cptr(&mut p_no), cptr(&mut p_sq8), cptr(&mut nff_i), cptr(&mut cnt_2), cptr(&mut b_s), cptr(&mut lb_s)])?;
                         // (4) down, each pick over its own SiTU row (x_every 1), unweighted at its pick index
                         if rows > 1 {
                             self.cu.memset_zero_async(self.scratch.d_moe_dn_y.ptr, (count_i as usize) * n_embd * 4, self.cu.st_main)?;
                             let (mut t_dn, mut p_ds, mut p_g2, mut p_sq8_2, mut p_dy, mut nin_dn, mut nout_dn) =
-                                (lw.dn_ty as i32, self.moe.d_dn_slots[il].ptr, self.scratch.d_moe_groups.ptr, self.scratch.d_dec_situ_q80.ptr, self.scratch.d_moe_dn_y.ptr, n_ff as i32, n_embd as i32);
+                                (lw.dn_ty as i32, self.moe.d_dn_slots[il].ptr, self.scratch.d_moe_groups.ptr, self.scratch.d_dec_situ_q80, self.scratch.d_moe_dn_y.ptr, n_ff as i32, n_embd as i32);
                             self.kernels.launch(&self.cu, self.kernels.moe_grouped_expert, (((n_embd + 15) / 16) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq8_2), cptr(&mut p_dy), cptr(&mut nin_dn), cptr(&mut nout_dn)])?;
                         } else {
                             let (mut t_dn, mut p_ds, mut p_id3, mut p_sq8_2, mut p_dy, mut xe_2, mut cnt_3, mut nin_dn, mut nout_dn, mut nex_2, mut zm_1) =
-                                (lw.dn_ty as i32, self.moe.d_dn_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.scratch.d_dec_situ_q80.ptr, self.scratch.d_moe_dn_y.ptr, 1i32, count_i, n_ff as i32, n_embd as i32, self.spec.n_expert as i32, 1i32);
+                                (lw.dn_ty as i32, self.moe.d_dn_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.scratch.d_dec_situ_q80, self.scratch.d_moe_dn_y.ptr, 1i32, count_i, n_ff as i32, n_embd as i32, self.spec.n_expert as i32, 1i32);
                             self.kernels.launch(&self.cu, self.kernels.moe_ids_expert, (((n_embd + 15) / 16) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq8_2), cptr(&mut p_dy), cptr(&mut xe_2), cptr(&mut cnt_3), cptr(&mut nin_dn), cptr(&mut nout_dn), cptr(&mut nex_2), cptr(&mut zm_1)])?;
                         }
                     } else if has_gpu_exps {
@@ -18829,7 +18829,7 @@ mod engine {
                     if par {
                         // issue #63: one fixed-order sum over every pick, wherever it was computed
                         let (mut p_dy2, mut p_rw2, mut p_pj2, mut p_acc, mut ne_a, mut nu_a, mut nr_a, mut p_bl2, mut p_sq2, mut p_hy2) =
-                            (p_dy_sum, self.scratch.d_moe_w.ptr, self.scratch.d_dec_pick_job.ptr, self.scratch.d_delta.ptr, n_embd as i32, self.spec.n_used as i32, rows as i32,
+                            (p_dy_sum, self.scratch.d_moe_w.ptr, self.scratch.d_dec_pick_job, self.scratch.d_delta.ptr, n_embd as i32, self.spec.n_used as i32, rows as i32,
                              self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.hy_pin.dev);
                         self.kernels.launch(&self.cu, self.kernels.bell_sum_fixed, (1, 1, 1), (768, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_pj2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
                     } else {
