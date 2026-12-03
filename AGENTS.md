@@ -160,6 +160,12 @@ Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED 
 - **Self-test buffers**: `DevBuf::alloc` is NOT zeroed. Every buffer a test reads must be uploaded with known bytes
   first, and a comparison must cover only the elements the kernel actually writes (a 1-column launch writes one
   column, not the whole 2-column buffer). Three issue #45 tests failed on this, not on the kernels (3 Dec 2026).
+- **Fusions must keep the weight-read-once property.** The multi-column kernels (`mmvq_finish_row_t<NCOLS>`,
+  `moe_grouped_finish_t`) read a weight row ONCE for all rows of the call. A fused kernel that computes one dot per
+  (row, output) reads it once per row: up to 8x the weight traffic in a verify round. Issue #45's first fused conv did
+  this and cost +1.5 ms a row even though it removed 200 launches a token. Count weight bytes per visit before and
+  after a fusion, not only launches. Also: a kernel that replaces a serial per-channel walk (conv state, snapshots)
+  must keep one owner per channel, or its reads race the state write.
 
 ## Reference code (C++ PolyStrata upstream)
 The canonical C++ reference engine is pinned as a **git submodule** at `reference/polystrata`
