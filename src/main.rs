@@ -11668,6 +11668,27 @@ mod engine {
         if on { "on" } else { "OFF" }
     }
 
+    // The decode lead rule, tunable without a rebuild so a sweep runs on one binary (issue #47, lead rule):
+    // a slot changes hands only when the candidate's recent score clears `SWAP_LEAD * the coldest resident's +
+    // SWAP_ADD`.  The reference's values are 2.0 and kSwapMin = 2 (engine.cpp:3264, :3271-3283) and are the
+    // defaults; STRATA8GB_SWAP_LEAD and STRATA8GB_SWAP_ADD override them.
+    static SWAP_LEAD: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    static SWAP_ADD: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+
+    #[inline]
+    pub fn swap_lead(fallback: f32) -> f32 {
+        *SWAP_LEAD.get_or_init(|| {
+            std::env::var("STRATA8GB_SWAP_LEAD").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(fallback)
+        })
+    }
+
+    #[inline]
+    pub fn swap_add(fallback: f32) -> f32 {
+        *SWAP_ADD.get_or_init(|| {
+            std::env::var("STRATA8GB_SWAP_ADD").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(fallback)
+        })
+    }
+
     // STRATA8GB_SWAPT=1: one line a swap call - candidates above the floor, trades planned, trades installed,
     // what is still pending, and the sum of `recent` over the experts that hold slots.  It makes the swap rule
     // visible in one run instead of inferred from the totals (issue #47 iteration 3).
@@ -12846,10 +12867,12 @@ mod engine {
             }
             // Which issue-47 stages this binary runs (iteration 2's A/B, one line at load).
             eprintln!(
-                "[strata8gb] issue-47 stages: S1 counters on | S2 decay {} | S3 cadence+async {} | S4 seeding {}  (STRATA8GB_S2/S3/S4=1 turns one on; default off, measured worse)",
+                "[strata8gb] issue-47 stages: S1 counters on | S2 decay {} | S3 cadence+async {} | S4 seeding {} | lead {:.2}x+{:.2}  (STRATA8GB_S2/S3/S4=1 turns one on; STRATA8GB_SWAP_LEAD/ADD tune the lead)",
                 sw_word(sw_on(2)),
                 sw_word(sw_on(3)),
-                sw_word(sw_on(4))
+                sw_word(sw_on(4)),
+                swap_lead(2.0),
+                swap_add(2.0)
             );
             // Expected staging of the seeded plan: every visit streams its non-resident experts once.
             {
@@ -13584,6 +13607,23 @@ mod engine {
             cold_big.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             cold_small.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
+            // What the lead rule is actually facing (SWAPT only): the best candidate there is, the coldest resident
+            // it must beat, and how many of the candidates above the floor fail the lead as it stands.  With the
+            // mean resident near 32 a reader would think a candidate needs ~65; the rule compares against the
+            // COLDEST resident, and these two numbers say whether that is 3 or 30.
+            let (cands_max, res_min, cands_blocked) = if swapt_on() {
+                let res_min = cold_big
+                    .first()
+                    .map(|x| x.0)
+                    .unwrap_or(f32::INFINITY)
+                    .min(cold_small.first().map(|x| x.0).unwrap_or(f32::INFINITY));
+                let lead_now = swap_lead(2.0) * res_min + swap_add(2.0);
+                let blocked = cands.iter().filter(|c| c.0 < lead_now).count();
+                (cands.first().map(|c| c.0).unwrap_or(0.0), res_min, blocked)
+            } else {
+                (0.0f32, 0.0f32, 0usize)
+            };
+
             let (mut ib, mut is) = (0usize, 0usize);
             let mut plan: Vec<(usize, usize, usize)> = Vec::with_capacity(max_swaps);
             for (best_u, nil, ne, need) in cands {
@@ -13599,13 +13639,15 @@ mod engine {
                     }
                 };
                 let Some((cold_u, cold_slot, from_big)) = pick else { continue; };
-                // The lead a candidate must show over the coldest slot it would take.  Decode: twice that
-                // slot's recent uses plus kSwapMin (engine.cpp:3278), which a hot miss clears on its second
-                // pick while a resident expert that decode does not use now reads out at about zero and
-                // cannot hold the slot against it.  Prefill keeps the count lead it had, tightening as its
-                // chunks left shrink (chunks_done / chunks_remaining).
+                // The lead a candidate must show over the coldest slot it would take.  Decode: LEAD times that
+                // slot's recent uses plus ADD, the reference's 2x + kSwapMin by default (engine.cpp:3264,
+                // :3271-3283), tunable through STRATA8GB_SWAP_LEAD / STRATA8GB_SWAP_ADD so a sweep runs on one
+                // binary.  Note which resident this compares against: `pick` above takes the COLDEST entry of the
+                // cold list (cold_big/cold_small are sorted ascending, :13583-13593), not the mean resident, so
+                // LEAD = 1.0 with ADD = 0 reads "any candidate the coldest resident is not beating".  Prefill
+                // keeps the count lead it had, tightening as its chunks left shrink (chunks_done / chunks_remaining).
                 let lead = if decode_rule {
-                    2.0 * cold_u + 2.0
+                    swap_lead(2.0) * cold_u + swap_add(2.0)
                 } else {
                     cold_u + if self.warm_margin > 0 { self.warm_margin as f32 } else if max_swaps >= 64 { 1.0 } else { 2.0 }
                 };
@@ -13649,6 +13691,12 @@ mod engine {
                 let trade_bytes = layers[nil].gu_exp_bytes + layers[nil].dn_exp_bytes;
                 // decode only: prefill's warm bursts are its own budget and keep it (issue #7)
                 if decode_rule && swaps > 0 && staged + trade_bytes > swap_budget { break; }
+                // A traded slot has no owner until its batch installs, and that install happens at the NEXT call -
+                // a whole round later, while the copy itself takes milliseconds.  So the in-flight count is a
+                // capacity cost paid for a round, and it is bounded here at 16 slots (1.8 % of the arena) instead of
+                // the 64 the plan may name; the measured S3=1 run carried 3-17 unowned slots and lost ~1.6 points
+                // of hit rate to them (issue #47, lead rule).
+                if async_on && self.sw_pending.len() >= 16 { break; }
                 if k >= 2 {
                     // The pinned bank is refilled only after the copy that read it has finished: the copies run
                     // on across calls now, so these two events outlive the call (sw_evs).
@@ -13724,12 +13772,17 @@ mod engine {
                 }
                 let call = SWAPT_CALL.fetch_add(1, AtomicOrd::Relaxed) + 1;
                 eprintln!(
-                    "[swapt] {:5} decode={} async={} max={} | cands={} plan={} traded={} installed={} pending={} | residents={} recent_sum={:.0} mean={:.1}",
+                    "[swapt] {:5} decode={} async={} max={} lead={:.2}x+{:.2} | cands={} cand_max={:.1} blocked={} res_min={:.1} | plan={} traded={} installed={} pending={} | residents={} recent_sum={:.0} mean={:.1}",
                     call,
                     if decode_rule { 1 } else { 0 },
                     if async_on { 1 } else { 0 },
                     max_swaps,
+                    swap_lead(2.0),
+                    swap_add(2.0),
                     cands_n,
+                    cands_max,
+                    cands_blocked,
+                    res_min,
                     plan.len(),
                     swaps,
                     installed_n,
