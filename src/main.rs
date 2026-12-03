@@ -11873,20 +11873,44 @@ mod engine {
                     let dn_is_q8_0 = dn_ty.q8_act_type() == GgmlType::Q8_0 && (n_ff % 32 == 0);
 
                     let t_q0 = if do_p { Some(Instant::now()) } else { None };
-                    // The ring's activation rows in the gu type's block format - one quantization a row, shared by
-                    // every expert that row picked (the reference's cpu_experts takes the rows of the whole window
-                    // once, cpu_experts.cpp:25-40).  This was a serial loop over up to eight rows on this thread
-                    // with eleven workers waiting on it; the rows are independent, so the pool takes them.
+                    // The ring's activation rows in the gu type's block format: one quantization a row, shared by
+                    // every expert that row picked (the reference quantizes a call's rows once, cpu_experts.cpp:
+                    // 335-347).  Only the rows a pick of this window falls on get one - a row all of whose picks
+                    // are resident adds nothing to the CPU experts, and with 47.3 jobs in 1.23-row groups that is
+                    // most of the window - and up to four of them stay on this thread, as the reference's
+                    // kRowsOnCaller does, because a pool round costs more than four rows of this work.
+                    let mut need_rows = [false; 8];
+                    let mut n_need = 0usize;
+                    for j in 0..nj {
+                        let rr = bell.row[j] as usize;
+                        if rr < 8 && !need_rows[rr] {
+                            need_rows[rr] = true;
+                            n_need += 1;
+                        }
+                    }
                     {
                         let xq_addr = xq_buf.as_mut_ptr() as usize;
                         let hx_ro = hx_addr;
-                        pool.run(|tid, nt| {
-                            let xs = unsafe { std::slice::from_raw_parts(hx_ro as *const f32, nr * n_embd) };
-                            let xq = unsafe { std::slice::from_raw_parts_mut(xq_addr as *mut u8, nr * qrb_in) };
-                            for rr in (tid..nr).step_by(nt) {
-                                quant::quantize_for_type(gu_ty, &xs[rr * n_embd..(rr + 1) * n_embd], &mut xq[rr * qrb_in..(rr + 1) * qrb_in]);
+                        let q_one = |rr: usize| unsafe {
+                            let xs = std::slice::from_raw_parts(hx_ro as *const f32, nr * n_embd);
+                            let xq = std::slice::from_raw_parts_mut(xq_addr as *mut u8, nr * qrb_in);
+                            quant::quantize_for_type(gu_ty, &xs[rr * n_embd..(rr + 1) * n_embd], &mut xq[rr * qrb_in..(rr + 1) * qrb_in]);
+                        };
+                        if n_need <= 4 {
+                            for rr in 0..nr {
+                                if need_rows[rr] {
+                                    q_one(rr);
+                                }
                             }
-                        });
+                        } else {
+                            pool.run(|tid, nt| {
+                                for rr in (tid..nr).step_by(nt) {
+                                    if need_rows[rr] {
+                                        q_one(rr);
+                                    }
+                                }
+                            });
+                        }
                     }
                     hy[..nr * n_embd].fill(0.0);
                     let q_in_us = t_q0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
