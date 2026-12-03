@@ -5482,6 +5482,11 @@ extern "C" __global__ void situ_to_f16_kernel(
 extern "C" __global__ void moe_sum_rows_kernel(
     const float* __restrict__ dn, const float* __restrict__ w, const int32_t* __restrict__ inv,
     float* __restrict__ delta, int n_embd, int n_used, int rows, int c0, int cw) {
+    // A launch that disagrees with this signature (the pre-half argument list, say) would otherwise index with
+    // whatever it found past the parameter array: an impossible window is now a no-op, which the tolerance-0
+    // self-tests report as a wrong answer instead of the process dying of error 700.  Block-uniform, so every
+    // thread of the block leaves together (this kernel has no barrier).
+    if (cw <= 0 || c0 < 0 || c0 + cw > n_embd) return;
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= (size_t)rows * cw) return;
     const int t = (int)(idx / cw), i = (int)(idx - (size_t)t * cw);
@@ -6341,6 +6346,11 @@ __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, cons
     // bx is this launch's tile; bxg that tile in the FULL output-channel space, which is what picks the weight
     // rows, so a half-width launch reads its own half's rows and no weight byte is read twice (issue #58).
     const int bx = (int)blockIdx.x, bxg = bx + cb;
+    // Both of a down launch's index bases, checked before anything is read or stored: the weight row it walks
+    // (FX_ROWS*bxg .. +128 inside the blob's n_out rows) and the row of the pick it writes (FX_ROWS*bx .. +128
+    // inside the buffer's cw channels).  Uniform over the block, so the barrier below stays legal; the gate/up
+    // pass (GU) keeps its own addressing and is not affected.
+    if (GU == 0 && (cw <= 0 || cb < 0 || FX_ROWS * (bxg + 1) > n_out || FX_ROWS * (bx + 1) > cw)) return;
     const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wf = warp & 1, nb0 = 16 * (warp >> 1);
     const int lm = lane >> 3, l8 = lane & 7, gg = lane >> 2, tig = lane & 3;
@@ -20058,11 +20068,14 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             d_dn.upload_f32(&dn_h)?;
             d_w.upload_f32(&w)?;
             d_inv.upload_bytes(unsafe { std::slice::from_raw_parts(inv_h.as_ptr() as *const u8, np * 4) })?;
-            let (mut p_dn, mut p_w, mut p_inv, mut p_out, mut ne_i, mut nu_i, mut nr_i) =
-                (d_dn.ptr, d_w.ptr, d_inv.ptr, d_outs.ptr, t_ch as i32, t_used as i32, t_rows as i32);
+            // All nine parameters, always: this site kept the pre-half 7-argument list for one iteration, so
+            // the kernel read `c0`/`cw` past the end of the launch's parameter array and indexed with garbage
+            // (CUDA error 700 on the sync below).
+            let (mut p_dn, mut p_w, mut p_inv, mut p_out, mut ne_i, mut nu_i, mut nr_i, mut c0_i, mut cw_i) =
+                (d_dn.ptr, d_w.ptr, d_inv.ptr, d_outs.ptr, t_ch as i32, t_used as i32, t_rows as i32, 0i32, t_ch as i32);
             k.launch(
                 &cu, k.moe_sum_rows, ((((t_rows * t_ch) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, cu.st_main,
-                &mut [cptr(&mut p_dn), cptr(&mut p_w), cptr(&mut p_inv), cptr(&mut p_out), cptr(&mut ne_i), cptr(&mut nu_i), cptr(&mut nr_i)],
+                &mut [cptr(&mut p_dn), cptr(&mut p_w), cptr(&mut p_inv), cptr(&mut p_out), cptr(&mut ne_i), cptr(&mut nu_i), cptr(&mut nr_i), cptr(&mut c0_i), cptr(&mut cw_i)],
             )?;
             cu.sync()?;
             gpu_runs.push(d_outs.download_f32(t_rows * t_ch)?);
@@ -20133,6 +20146,101 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             }
         }
         println!("CUDA MoE sum halves (issue #58): two half-width passes through one reused buffer == the single pass bit for bit and the CPU order ({} values, half {} channels)", t_rows * t_ch, hw);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // 3c. Issue #58: the FUSED DOWN PASS in two output-channel halves, on a real expert blob, with the buffer
+    //     allocated at exactly the width the production launch is given (picks*n_embd/2 floats) and reused
+    //     between the halves - the sequence the visit runs.  The halves together must be the single full-width
+    //     pass bit for bit (tolerance 0), which is what pins cb/bxg, the store column and the row stride to the
+    //     buffer; the same case with cw = n_embd is the nhalf == 1 path every fallback model takes.  A launch
+    //     whose argument list disagreed with the kernel is the failure this section is here to catch: the first
+    //     version of this change left the sum's older call site with the pre-half 7 arguments and the process
+    //     died of error 700.
+    // ---------------------------------------------------------------------------------
+    {
+        let (n_embd_t, n_ff_t) = (2304usize, 1152usize);   // the shipped model's widths (as section 3 above)
+        let (ti_dn, raw_dn) = g.tensor_bytes("blk.0.ffn_down_exps.weight").ok_or("missing dn")?;
+        let dn_t = ti_dn.ty as i32;
+        let fx_t = dn_t == 21 || dn_t == 6 || dn_t == 20;   // what fx_body's unpack handles
+        let rb_dn0 = ti_dn.ty.row_bytes(n_ff_t);
+        let ne_avail = raw_dn.len() / rb_dn0.max(1);
+        if !fx_t || ne_avail < 2 || n_embd_t % 256 != 0 || n_ff_t % 64 != 0 {
+            println!("CUDA fused MoE down halves (issue #58): skipped, dn type {} / {}x{}, {} experts (needs 2 and the grouped-path types excluded)", dn_t, n_embd_t, n_ff_t, ne_avail);
+        } else {
+            // Two experts with 3 and 2 picks, packed by expert as the pack writes them: slots [0,3) and [3,5).
+            let (cnt0, cnt1) = (3i32, 2i32);
+            let picks = (cnt0 + cnt1) as usize;
+            let hw = n_embd_t / 2;                       // the production half width
+            let rb_dn = rb_dn0;
+            let d_blob = DevBuf::alloc(&cu, 2 * rb_dn)?;
+            d_blob.upload_bytes(&raw_dn[..2 * rb_dn])?;
+            let mut slots_h = vec![0u64; 2];
+            for e in 0..2 { slots_h[e] = d_blob.ptr + (e * rb_dn) as u64; }
+            let d_slots2 = DevBuf::alloc(&cu, 16)?;
+            let d_cnt = DevBuf::alloc(&cu, 8)?;
+            let d_off = DevBuf::alloc(&cu, 8)?;
+            d_slots2.upload_bytes(unsafe { std::slice::from_raw_parts(slots_h.as_ptr() as *const u8, 16) })?;
+            let cnt_h: [i32; 2] = [cnt0, cnt1];
+            let off_h: [i32; 2] = [0, cnt0];            // expert 0's picks start at packed slot 0
+            d_cnt.upload_bytes(unsafe { std::slice::from_raw_parts(cnt_h.as_ptr() as *const u8, 8) })?;
+            d_off.upload_bytes(unsafe { std::slice::from_raw_parts(off_h.as_ptr() as *const u8, 8) })?;
+            // The activation the down pass reads: one Q81Block row of n_ff a pick, in packed-slot order.
+            let x_h: Vec<f32> = (0..picks * n_ff_t).map(|i| ((i as f32 * 0.013).sin()) * 0.9).collect();
+            let d_x = DevBuf::alloc(&cu, picks * n_ff_t * 4)?;
+            d_x.upload_f32(&x_h)?;
+            let xrb = (n_ff_t / 32) * 36;
+            let d_xq = DevBuf::alloc(&cu, picks * xrb)?;
+            let (mut p_x, mut p_xq, mut nff_i, mut pk_i) = (d_x.ptr, d_xq.ptr, n_ff_t as i32, picks as i32);
+            k.launch(&cu, k.quantize_q8_1, (picks as u32, 1, 1), (256, 1, 1), 0, cu.st_main,
+                &mut [cptr(&mut p_x), cptr(&mut p_xq), cptr(&mut nff_i), cptr(&mut pk_i)])?;
+            // Exactly the bytes each launch writes, nothing spare: full = picks*n_embd, half = picks*hw.
+            let d_out_f = DevBuf::zero(&cu, picks * n_embd_t * 4)?;
+            let d_out_h = DevBuf::zero(&cu, picks * hw * 4)?;
+            let gz = (((cnt0.max(cnt1) + 63) / 64).max(1)) as u32;
+            let blk_full = (n_embd_t / 128) as u32;
+            let blk_half = (hw / 128) as u32;
+            let dn_launch = |out: u64, cb: i32, cw: i32, gx: u32| -> Result<(), String> {
+                let (mut p_sd, mut p_et, mut p_ct, mut p_ot, mut p_xq2) =
+                    (d_slots2.ptr, 0u64, d_cnt.ptr, d_off.ptr, d_xq.ptr);
+                let (mut p_dy, mut ty_d, mut nin_d, mut nout_d, mut cb_i, mut cw_i) =
+                    (out, dn_t, n_ff_t as i32, n_embd_t as i32, cb, cw);
+                k.launch(&cu, k.moe_fused_dn_tc, (gx, gz, 2), (256, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_xq2),
+                          cptr(&mut p_dy), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d),
+                          cptr(&mut cb_i), cptr(&mut cw_i)])?;
+                Ok(())
+            };
+            dn_launch(d_out_f.ptr, 0, n_embd_t as i32, blk_full)?;   // the single pass / nhalf == 1
+            cu.sync()?;
+            let full = d_out_f.download_f32(picks * n_embd_t)?;
+            let mut halves: Vec<f32> = vec![0.0f32; picks * n_embd_t];
+            for h in 0..2 {                                          // one half-width buffer, reused
+                dn_launch(d_out_h.ptr, (h as u32 * blk_half) as i32, hw as i32, blk_half)?;
+                cu.sync()?;
+                let part = d_out_h.download_f32(picks * hw)?;
+                for q in 0..picks {
+                    for i in 0..hw { halves[q * n_embd_t + h * hw + i] = part[q * hw + i]; }
+                }
+            }
+            if full.iter().all(|v| v.to_bits() == 0) {
+                return Err("fused MoE down pass wrote all zeros - the launch was rejected or its grid was empty".into());
+            }
+            let mut bad = 0usize;
+            let mut first = String::from("-");
+            for i in 0..picks * n_embd_t {
+                if halves[i].to_bits() != full[i].to_bits() {
+                    if bad == 0 {
+                        first = format!("pick {} channel {} half {:e} full {:e}", i / n_embd_t, i % n_embd_t, halves[i], full[i]);
+                    }
+                    bad += 1;
+                }
+            }
+            if bad != 0 {
+                return Err(format!("fused MoE down halves differ from the single pass in {} of {} values ({})", bad, picks * n_embd_t, first));
+            }
+            println!("CUDA fused MoE down halves (issue #58): two half-width passes through one {}-float buffer == the single pass bit for bit, and the full-width pass == itself ({} picks x {} channels)", picks * hw, picks, n_embd_t);
+        }
     }
 
     // ---------------------------------------------------------------------------------
