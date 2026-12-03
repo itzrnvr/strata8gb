@@ -24,6 +24,7 @@ param(
     [int]$LockMinutes = 25
 )
 $ErrorActionPreference = 'Continue'
+. D:\strata8gb-tools\bus.ps1
 $exe = 'D:\strata8gb\target\release\strata8gb.exe'
 $lock = 'D:\strata8gb-tools\gpu.lock'
 $pri = 'D:\strata8gb-tools\gpu.priority'
@@ -85,6 +86,7 @@ function Premium-Held {
 function Check-Preempt {
     $h = Premium-Held
     if ($h) {
+        Emit-Event 'round-preempted' $Owner ($Branch + " by " + $h)
         Write-Output "PREEMPTED by premium hold ($h): this round stops and unloads; postponed until release"
         Get-Process strata8gb -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Remove-Item $lock -Force -ErrorAction SilentlyContinue
@@ -102,8 +104,9 @@ if ($EnvVars -ne '') {
     }
 }
 $h0 = Premium-Held
-if ($h0) { Write-Output "POSTPONED: premium GPU hold by $h0. Nothing runs until it is released (gpu_premium.ps1 -Release)."; exit 1 }
+if ($h0) { Emit-Event 'round-postponed' $Owner ($Branch + " by " + $h0); Write-Output "POSTPONED: premium GPU hold by $h0. Nothing runs until it is released (gpu_premium.ps1 -Release)."; exit 1 }
 if (-not (Take-Lock)) { Write-Output 'RESULT: GPU LOCK TIMEOUT (another agent is running); try again later'; exit 1 }
+Emit-Event 'round-start' $Owner $Branch
 Write-Output "=== ROUND $Branch  owner=$Owner  $(Get-Date -Format 'HH:mm:ss') ==="
 try { Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8080/api/engine/stop' -TimeoutSec 30 | Out-Null } catch {}
 Start-Sleep -Seconds 4
@@ -178,5 +181,6 @@ Check-Preempt
         if ((Gpu-Temp) -gt 83 -or (Cpu-Temp) -gt 88) { Write-Output 'RESULT: STOP - over the temperature limits'; Done 1 }
     }
 }
+Emit-Event 'round-end' $Owner ($Branch + " OK")
 Write-Output ("=== END $Branch  cpu $(Cpu-Temp) C, gpu $(Gpu-Temp) C ===")
 Done 0

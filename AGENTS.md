@@ -42,6 +42,21 @@ State machine the manager runs; nothing else is a valid flow.
 Hard rules of the loop: one issue = one worktree = one branch = one PR; master only ever receives the
 manager's squash merges; two open issues never claim the same Allowed Region; every merge cites numbers.
 
+### Event bus: everyone emits, everyone reads (3 Dec 2026)
+- State changes go to `D:\strata8gb-tools\events.jsonl` via `. D:\strata8gb-tools\bus.ps1; Emit-Event <kind> <who> <what>`.
+  Kinds: `gpu-premium-acquire|granted|release`, `round-start|end|preempted|postponed`, `cpu-check`, `pr-open`,
+  `pr-merge`, `issue-claim`. The important ones are also posted to the **coordination issue #65**, so any agent
+  watching GitHub is notified immediately.
+- Read the live state before acting and after any idle period:
+  `ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\events.ps1 -N 25"`
+  prints who holds the GPU plus the last events.
+- **Premium GPU access (the owner's agent):** `gpu_premium.ps1 -Acquire -Owner <name>` kills any running
+  engine/profiler/build, stops Studio, unloads VRAM and grants immediately. Every other round checks the hold
+  before starting and between steps, prints `POSTPONED`/`PREEMPTED`, and does not restart Studio until
+  `-Release`. Only the holder may release. Workers keep writing code (CPU-only) while the hold exists.
+- The manager emits `pr-open`, `pr-merge` and `issue-claim`; workers emit `issue-claim` when they take an issue
+  and `cpu-check` requests. A state change that is not on the bus did not happen.
+
 ### Taking work: the issue is the lock (no duplicate jobs)
 - Before ANY agent starts an issue: `gh issue view <N>` and read its labels and its latest comments.
   `status/in-worktree`, or a comment naming a branch or a worker, means TAKEN: do not start it and do not
