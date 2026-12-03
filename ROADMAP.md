@@ -16,6 +16,15 @@ Against skip 5 on the same tree: decode 56.10 -> 46.64 (-17%), CPU 7.50 -> 12.18
 master at the same default. Merge blocked on separating the path effect (54.0 vs 88.4% acceptance) from the kernel
 cost (~1.1 ms/token, recoverable by the lane split). Review comment posted on PR 66.
 
+## ALL WORK ITEMS CLOSED (3 Dec 2026, master 3d05f05)
+
+Merged: #43 tensor-core prompt path, #44 recency residency, #46 AVX2 CPU kernels, #51 VRAM audit + LEAN switch,
+#47 counters + instruments, #52 deterministic MoE, #56 deterministic ZHA, #63 CPU/GPU expert parity,
+#59 drafter pack form (+56 slots), #62 per-expert staging ring with coalesced contiguous runs.
+Closed with reasons: #21, #26, #45, #58, #60. Open: #65 (coordination bus, infrastructure).
+LEAN=2 is opt-in: +104 slots for ~1 s at 16K. Default LEAN=0 is level with the pre-ring master.
+Pending: agent-main's independent confirmation round of master (GPU held by agent-prem at the time of merge).
+
 ## FINAL measured state (master b35d6ad: parity #66 + drafter pack #71 + tail_skip 0)
 
 2K prefill 864 tok/s (2,371 ms); decode 512 **48.46 tok/s @ 94.3%**, CPU Bell wall **11.81 ms**, bell_wait **9.15 ms**,
