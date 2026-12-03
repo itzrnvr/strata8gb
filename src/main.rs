@@ -23268,7 +23268,11 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                                 let gs = u16::from_le_bytes([slab[base + so + grp * 2], slab[base + so + grp * 2 + 1]]);
                                 let ws = quant::f32_to_f16_rne(dd);
                                 groups += 1;
-                                if gs != ws {
+                                // Codes must match exactly: they are what the inverse-WHT decides.  The f16 scale is
+                                // allowed 3e-3 relative (about two f16 ulps) so a cvt.rn tie need not fail the round.
+                                let gsf = quant::f16_to_f32(gs);
+                                let wsf = quant::f16_to_f32(ws);
+                                if (gsf - wsf).abs() > 3e-3 * wsf.abs().max(1e-6) {
                                     bad += 1;
                                     if first.is_empty() { first = format!("{} g{} t{} lane{} scale {} != {}", tag, g, t, lane, gs, ws); }
                                 }
