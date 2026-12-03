@@ -157,6 +157,9 @@ Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED 
   context without re-reading your whole session. Branches ARE deleted with their worktrees — if a
   decision is not in this file, it is gone.
 - Report back: commit hash, what changed, risks for the manager's test round.
+- **Self-test buffers**: `DevBuf::alloc` is NOT zeroed. Every buffer a test reads must be uploaded with known bytes
+  first, and a comparison must cover only the elements the kernel actually writes (a 1-column launch writes one
+  column, not the whole 2-column buffer). Three issue #45 tests failed on this, not on the kernels (3 Dec 2026).
 
 ## Reference code (C++ PolyStrata upstream)
 The canonical C++ reference engine is pinned as a **git submodule** at `reference/polystrata`
