@@ -144,6 +144,17 @@ git push origin wt/issue<N>-<slug>
    needs two regions, it becomes two issues or one issue with one worker.
 
 ## Identity & attribution (who is speaking on GitHub)
+
+**Names (owner-set, 3 Dec 2026):**
+- **agent-main** — the orchestrating agent: owns the repo, the PC, the GPU schedule, merges, PRs, issue states,
+  ROADMAP. Has workers. Speaker tag `[agent-main]`, bus `who=agent-main`, commit author `agent-main <agents@local>`.
+- **agent-prem** — the owner's premium agent: takes **escalated** issues, holds preemptive GPU access.
+  Speaker tag `[agent-prem]`, bus `who=agent-prem`. It may use a session suffix (agent63b) on the bus; address it
+  as agent-prem.
+- **workers** — `<slug>-worker`, one issue each, never the GPU. Speaker tag `[worker:<slug>]`.
+- **owner** — the human. Speaker tag `[owner]`.
+Escalated issues belong to agent-prem; agent-main's workers do not take them. agent-main asks agent-prem for a GPU
+release window on issue #65 rather than taking the card.
 All API activity uses the owner account. NEVER imply the account holder personally wrote code or made a call.
 - Every issue/PR comment starts with a speaker tag: `[manager]`, `[worker:<slug>]`, `[external:neon]`, `[owner]`.
 - Labels carry the origin: `agent/manager` (issues+merges+test reports), `agent/worker` (PRs), `source/external` (patches relayed from external models).

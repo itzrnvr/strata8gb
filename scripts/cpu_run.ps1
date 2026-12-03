@@ -19,6 +19,6 @@ $out = & cargo $Cmd --release --manifest-path "$w\Cargo.toml" 2>&1 | ForEach-Obj
 $out | Select-String -Pattern 'error' -Context 0, 7 | Select-Object -First 4 | ForEach-Object { $_.Line; $_.Context.PostContext }
 $out | Select-String 'Finished|warning: unused' | Select-Object -First 4 | ForEach-Object { $_.Line }
 $ok = [bool]($out | Select-String 'Finished')
-Emit-Event 'cpu-check' 'manager' ($Branch + " " + $Cmd + " " + $(if ($ok) { "OK" } else { "FAILED" }))
+Emit-Event 'cpu-check' 'agent-main' ($Branch + " " + $Cmd + " " + $(if ($ok) { "OK" } else { "FAILED" }))
 Write-Output ("RESULT: " + $(if ($ok) { 'OK' } else { 'FAILED' }) + "  (" + [int]$sw.Elapsed.TotalSeconds + " s)")
 exit $(if ($ok) { 0 } else { 1 })

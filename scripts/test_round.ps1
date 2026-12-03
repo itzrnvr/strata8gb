@@ -20,7 +20,7 @@ param(
     [switch]$Long,
     [string]$EnvVars = '',
     [int]$AcceptBase = 46,
-    [string]$Owner = 'manager',
+    [string]$Owner = 'agent-main',
     [int]$LockMinutes = 25
 )
 $ErrorActionPreference = 'Continue'
