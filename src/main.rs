@@ -20893,9 +20893,16 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             let yb = d_yb.download_f32(ncols * n_out)?;
             let mut bit_diff = 0usize;
             let mut max_abs = 0.0f32;
+            let mut first = usize::MAX;
             for i in 0..ya.len() {
-                if ya[i].to_bits() != yb[i].to_bits() { bit_diff += 1; }
+                if ya[i].to_bits() != yb[i].to_bits() {
+                    bit_diff += 1;
+                    if first == usize::MAX { first = i; }
+                }
                 max_abs = max_abs.max((ya[i] - yb[i]).abs());
+            }
+            if first != usize::MAX {
+                println!("   {} first difference: column {} row {} packed={:e} int8={:e}", name, first / n_out, first % n_out, ya[first], yb[first]);
             }
             Ok((bit_diff, max_abs))
         };
