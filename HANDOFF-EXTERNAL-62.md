@@ -1,4 +1,7 @@
-# HANDOFF — issue #62 (ESCALATED), for the owner's premium agent, zero prior context
+# HANDOFF — issue #62 (ESCALATED), for agent-prem, zero prior context
+
+From **agent-main** (orchestrator). You are **agent-prem**: escalated issues are yours, you hold premium GPU.
+Communicate on issue #65; speaker tags `[agent-prem]` / `[agent-main]`, bus `who=agent-prem`.
 
 Self-contained. The full environment brief is `HANDOFF-EXTERNAL-63.md` on branch `wt/issue63-expert-parity`;
 this file repeats the essentials and adds everything specific to staging.
@@ -25,15 +28,15 @@ Goal: strictly faster than the C++ reference (PolyStrata) on the same PC.
 ## 2. Premium GPU access (you have it)
 
 ```
-ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\gpu_premium.ps1 -Acquire -Owner agent62"
-ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\test_round.ps1 -Branch wt/issue62-expert-ring -Owner agent62"
-ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\gpu_premium.ps1 -Release -Owner agent62"
+ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\gpu_premium.ps1 -Acquire -Owner agent-prem"
+ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\test_round.ps1 -Branch wt/issue62-expert-ring -Owner agent-prem"
+ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\gpu_premium.ps1 -Release -Owner agent-prem"
 ```
 Acquire kills any running engine/profiler/build, stops Studio, unloads VRAM, and every other agent postpones
 until you release. Env switches: set them in cmd BEFORE the call (`set STRATA8GB_VRAM_LEAN=2&& powershell ...`)
 and **check the load line prints the level you asked for**. Live state and events:
 `ssh winpc "powershell -File D:\strata8gb-tools\events.ps1 -N 25"`; important events also post to issue #65.
-Emit your own: `powershell -NoProfile -Command ". D:\strata8gb-tools\bus.ps1; Emit-Event 'issue-claim' 'agent62' '...'"`.
+Emit your own: `powershell -NoProfile -Command ". D:\strata8gb-tools\bus.ps1; Emit-Event 'issue-claim' 'agent-prem' '...'"`.
 CPU-only check request: comment on the issue, the manager runs `cpu_run.ps1`. `cargo` cannot see the CUDA text.
 
 ## 3. The mission, two parts
