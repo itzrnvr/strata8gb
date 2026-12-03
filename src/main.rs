@@ -13527,7 +13527,8 @@ mod engine {
             for (k, &(cold_slot, nil, ne)) in plan.iter().enumerate() {
                 let bank = k & 1;
                 let trade_bytes = layers[nil].gu_exp_bytes + layers[nil].dn_exp_bytes;
-                if swaps > 0 && staged + trade_bytes > swap_budget { break; }
+                // decode only: prefill's warm bursts are its own budget and keep it (issue #7)
+                if decode_rule && swaps > 0 && staged + trade_bytes > swap_budget { break; }
                 if k >= 2 {
                     // The pinned bank is refilled only after the copy that read it has finished: the copies run
                     // on across calls now, so these two events outlive the call (sw_evs).
