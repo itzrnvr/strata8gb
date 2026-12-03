@@ -29,8 +29,8 @@ $exe = 'D:\strata8gb\target\release\strata8gb.exe'
 $lock = 'D:\strata8gb-tools\gpu.lock'
 $pri = 'D:\strata8gb-tools\gpu.priority'
 $env:PATH = 'C:\Users\babys\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin;' + $env:PATH
-$common = @('--use-df2', '--use-zha', '--zha-pool', '320', '--vram-reserve-mib', '96', '--tail-skip', '5',
-            '--prefill-batch', '2048', '--no-think')
+$common = @('--use-df2', '--use-zha', '--zha-pool', '320', '--vram-reserve-mib', '96',
+            '--prefill-batch', '2048', '--no-think')   # no --tail-skip: measure the DEFAULT (owner: intelligence first, 0)
 $keep = 'prompt=|Prefill total|TEXT GATE|SELF-TESTS|FAILED|panicked|Total decode wall|eval_rows wall|attn_proj|attn_kernel|moe_gpu|bell_wait|CPU Bell MoE wall|Host sample|logits|swap|VRAM hit|issue-47 stages|STG=|stager|ACCEPTANCE PARITY|CLOCK CANARY|DF2='
 
 function Gpu-Temp { [int](nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits) }
