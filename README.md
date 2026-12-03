@@ -15,7 +15,7 @@ cargo build --release
 ## Run
 
 ```
-strata8gb.exe --use-df2 --use-zha --zha-pool 320 --vram-reserve-mib 96 --tail-skip 5 --prefill-batch 256 --no-think --max-new 64 --tokens-file <ids.csv> --profile
+strata8gb.exe --use-df2 --use-zha --zha-pool 320 --vram-reserve-mib 96 --prefill-batch 256 --no-think --max-new 64 --tokens-file <ids.csv> --profile
 strata8gb.exe --serve --port 8091 [options]        # OpenAI-compatible SSE server + /v1/kv endpoints
 strata8gb.exe --self-test-cpu / --self-test-cuda   # full test suite (all must pass)
 ```

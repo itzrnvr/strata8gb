@@ -1328,6 +1328,51 @@ mod quant {
         }
     }
 
+    /// f32 -> f16, round to nearest even, the f16-subnormal range included: what the card's `cvt.rn.f16.f32`
+    /// does (issue #63).  `f32_to_f16` above has no rounding constant below 2^-14 and always returns 0 at
+    /// 2^-25, so it disagrees with round-to-nearest-even for about half of the subnormal-range inputs - and Q8_0's
+    /// scale d = amax / 127 lands there whenever a 32-value block's largest value is below 7.8e-3, which left
+    /// the host and the card holding different scales for one activation.  The expert activation's quantiser
+    /// uses this one; checked against 2,000,000 values converted by a round-to-nearest-even reference.
+    #[inline(always)]
+    pub fn f32_to_f16_rne(v: f32) -> u16 {
+        let b = v.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let exp = ((b >> 23) & 0xFF) as i32;
+        let mant = b & 0x7F_FFFF;
+        if exp == 255 {
+            if mant != 0 {
+                return sign | 0x7E00;
+            }
+            return sign | 0x7C00;
+        }
+        let e = exp - 112;
+        if e >= 31 {
+            return sign | 0x7C00;
+        }
+        if e <= 0 {
+            if e < -10 {
+                return sign;
+            }
+            // 1.mant in units of 2^(e-14): 2^(14-e) places to the right, rounded to nearest even
+            let m = mant | 0x80_0000;
+            let shift = 14 - e;
+            let round = (m + (1u32 << (shift - 1)) - 1 + ((m >> shift) & 1)) >> shift;
+            return sign | (round as u16);
+        }
+        let round = (mant + 0x0FFF + ((mant >> 13) & 1)) >> 13;
+        if round >= 0x0400 {
+            let e2 = e + 1;
+            if e2 >= 31 {
+                sign | 0x7C00
+            } else {
+                sign | ((e2 as u16) << 10)
+            }
+        } else {
+            sign | ((e as u16) << 10) | (round as u16)
+        }
+    }
+
     static F16_LUT_INIT: std::sync::Once = std::sync::Once::new();
     static mut F16_LUT: [f32; 65536] = [0.0; 65536];
 
@@ -2047,6 +2092,10 @@ mod quant {
         }
     }
 
+    /// Q8_0, the reference's quantize_row_q8_0_ref (quant/act_ref.cpp:24-46): d = amax / 127, codes x * (1/d)
+    /// rounded half away from zero, all in IEEE single precision.  The card's `q8_0_put_warp_rn` (issue #63)
+    /// makes the same bytes of the same values for the picks it computes: every division and rounding here is
+    /// an IEEE single operation, and the scale is converted by `f32_to_f16_rne`, as the card's converter does.
     pub fn quantize_row_q8_0(src: &[f32], dst: &mut [u8]) {
         for ib in 0..src.len() / 32 {
             let x = &src[ib * 32..ib * 32 + 32];
@@ -2060,7 +2109,7 @@ mod quant {
             let d = amax / 127.0;
             let id = if d != 0.0 { 1.0 / d } else { 0.0 };
             let out = &mut dst[ib * 34..ib * 34 + 34];
-            out[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+            out[0..2].copy_from_slice(&f32_to_f16_rne(d).to_le_bytes());
             for j in 0..32 {
                 let q = (x[j] * id).round().clamp(-127.0, 127.0) as i8;
                 out[2 + j] = q as u8;
@@ -3409,8 +3458,115 @@ mod quant {
         }
     }
 
+    // ---- issue #63: SiTU as a fixed sequence of IEEE single operations, the same one on the host and on the card ----
+    // The host's experts and the card's used to evaluate SiTU with two different libms (std exp/tanh here, CUDA
+    // expf/tanhf in situ_rows_kernel), and on one real gate/up row they disagreed in 22 percent of the values -
+    // enough to move a quantised code now and then, so WHICH experts were resident still moved the output after
+    // the dots were made exact.  Every step below is written twice, once here and once in the CUDA string
+    // (`det_exp`, `det_tanh`, `situ_det`), as the same IEEE operation with the same operand bits; the constants
+    // are bit patterns, so no compiler's decimal rounding can part them.  The self-test compares the two at
+    // tolerance 0.
+    /// exp(x): x = j ln2 + r with j = rint(x log2 e) and |r| <= ln2 / 2, a degree-7 Taylor polynomial of e^r,
+    /// then 2^j.  Largest relative error against a double-precision exp: 7.6e-8 over [-87, 88.7].
+    /// `inline(always)`: its fused multiply-adds must land in the caller's target features (see `situ`).
     #[inline(always)]
+    pub fn det_exp(x: f32) -> f32 {
+        if x > 88.7 {
+            return f32::INFINITY;
+        }
+        if !(x > -103.6) {
+            return 0.0;
+        }
+        let jf = (x * f32::from_bits(0x3FB8_AA3B)).round_ties_even(); // log2(e)
+        let j = jf as i32;
+        let mut r = (-jf).mul_add(f32::from_bits(0x3F31_7200), x); // ln2, high 12 significant bits: j * ln2_hi is exact
+        r = (-jf).mul_add(f32::from_bits(0x35BF_BE8E), r); // ln2 - ln2_hi
+        let mut p = f32::from_bits(0x3950_0D01); // 1/5040
+        p = p.mul_add(r, f32::from_bits(0x3AB6_0B61)); // 1/720
+        p = p.mul_add(r, f32::from_bits(0x3C08_8889)); // 1/120
+        p = p.mul_add(r, f32::from_bits(0x3D2A_AAAB)); // 1/24
+        p = p.mul_add(r, f32::from_bits(0x3E2A_AAAB)); // 1/6
+        p = p.mul_add(r, f32::from_bits(0x3F00_0000)); // 1/2
+        p = p.mul_add(r, 1.0);
+        p = p.mul_add(r, 1.0);
+        let scale = if j >= -126 {
+            f32::from_bits(((j + 127) as u32) << 23)
+        } else {
+            f32::from_bits(1u32 << (j + 149)) // a power of two down to 2^-149, as an f16-style subnormal
+        };
+        p * scale
+    }
+
+    /// tanh(x), odd.  Below 0.5 an odd Taylor polynomial of degree 15 in x (largest relative error 8.8e-8);
+    /// from 0.5 on, (1 - e^(-2x)) / (1 + e^(-2x)) (1.6e-7 just above the threshold, less beyond).
+    #[inline(always)]
+    pub fn det_tanh(x: f32) -> f32 {
+        let ax = x.abs();
+        let t;
+        if ax < 0.5 {
+            let t2 = ax * ax;
+            let mut p = f32::from_bits(0xBABE_D1B2); // -929569/638512875
+            p = p.mul_add(t2, f32::from_bits(0x3B6B_69E8)); // 21844/6081075
+            p = p.mul_add(t2, f32::from_bits(0xBC11_371B)); // -1382/155925
+            p = p.mul_add(t2, f32::from_bits(0x3CB3_27A4)); // 62/2835
+            p = p.mul_add(t2, f32::from_bits(0xBD5D_0DD1)); // -17/315
+            p = p.mul_add(t2, f32::from_bits(0x3E08_8889)); // 2/15
+            p = p.mul_add(t2, f32::from_bits(0xBEAA_AAAB)); // -1/3
+            p = p.mul_add(t2, 1.0);
+            t = p * ax;
+        } else {
+            let e = det_exp(-2.0 * ax);
+            t = (1.0 - e) / (1.0 + e);
+        }
+        if x < 0.0 {
+            -t
+        } else {
+            t
+        }
+    }
+
+    /// The SiTU activation in the reference's form (inkling2.cu:3343-3344, cpu_experts.cpp:417-419):
+    /// u = lb tanh(u / lb); h = beta tanh(g / beta) / (1 + exp(-g)) * u - with `det_tanh` and `det_exp`, so the
+    /// card's `situ_det` gives the same bits (issue #63).  The gates are g / beta and u / lb, IEEE divisions.
+    /// `mul_add` is one instruction only where the FMA feature is enabled; elsewhere it is a libm call each, some
+    /// thirty per value, which the Bell thread cannot afford.  Both routes round the same (a fused multiply-add is
+    /// exactly rounded however it is carried out), so the bits do not depend on which one runs.
     pub fn situ(g: f32, u: f32, beta: f32, lb: f32) -> f32 {
+        if has_avx2_fma() {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: has_avx2_fma() just found the instructions on this CPU.
+            unsafe {
+                return situ_fma(g, u, beta, lb);
+            }
+        }
+        situ_body(g, u, beta, lb)
+    }
+
+    #[inline(always)]
+    fn situ_body(g: f32, u: f32, beta: f32, lb: f32) -> f32 {
+        let ua = lb * det_tanh(u / lb);
+        let t = beta * det_tanh(g / beta);
+        (t / (1.0 + det_exp(-g))) * ua
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn situ_fma(g: f32, u: f32, beta: f32, lb: f32) -> f32 {
+        situ_body(g, u, beta, lb)
+    }
+
+    fn has_avx2_fma() -> bool {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        #[cfg(target_arch = "x86_64")]
+        let v = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let v = false;
+        *OK.get_or_init(|| v)
+    }
+
+    /// The libm SiTU this build used before issue #63 (the order it multiplied in, too).  Kept for the
+    /// self-test's comparison only.
+    pub fn situ_libm(g: f32, u: f32, beta: f32, lb: f32) -> f32 {
         let sig = 1.0 / (1.0 + (-g).exp());
         let g_act = beta * (g / beta).tanh() * sig;
         let u_act = lb * (u / lb).tanh();
@@ -6168,6 +6324,321 @@ moe_grouped_mmvq_kernel(int ty, const uint64_t* __restrict__ slots, const MoeGpu
     }
 }
 
+// ---- issue #63: the decode expert path in the host's arithmetic, bit for bit -----------------------------------
+// The host's Bell path and the card's used to round differently.  The card took a Q8_1 activation (a scale a 32
+// values, f16), made one float term a 32-value sub-block and folded 32 lanes by butterfly; the host took a Q8_K
+// activation (a scale a 256 values, f32) for the gate/up dot, made one exact int32 a block and residue lane, one
+// fma a block, and folded 8 lanes - and the two evaluated SiTU with two different libms.  So WHICH experts were
+// resident changed every pick's output (measured on this card, 4 experts x 4 rows: all 36,864 gate/up values
+// differed, 87 percent of the down-projection values, 1.5e-2 RMS) and with it the greedy path.
+// These kernels are the host's arithmetic, step for step: dot_iq3_s_q8_K_1row_words / _2row_words and
+// dot_iq4_nl_q8_0_x4b_avx2 / dot_q5_0_q8_0_x4b_avx2 in src/main.rs, ports of the reference's
+// quant/x86/dot_avx2.cpp.  A warp = 4 weight rows x 8 lanes; lane j of a row owns the row's residue lane j
+// (values 4j..4j+3 of every 32-value group, one int32 lane of the host's accumulator) and walks the row's
+// blocks in order, so every lane makes the host's exact int32 a block and its one fma, and the 8 lanes of a row
+// fold as the host's hsum256_ps does: ((c0+c4)+(c1+c5)) + ((c2+c6)+(c3+c7)).  The int sums are exact, so the
+// order of the float steps is all that has to agree.  Same dp4a count a row as the kernels they replace.
+struct Q8KBlock { float d; int8_t qs[256]; int16_t bsums[16]; };   // 292 bytes: ggml's block_q8_K
+struct Q80Block { uint16_t d; int8_t qs[32]; };                    // 34 bytes: ggml's block_q8_0
+
+// quantize_row_q8_K (the reference's quantize_row_q8_K_ref, quant/act_ref.cpp:84-121): the largest magnitude
+// and the SIGNED value that has it (the first of equals: a strictly greater comparison), iscale = -127 / max,
+// d = 1 / iscale, codes round(x iscale) in [-128, 127], the 16 sums of 16 codes.  One warp a 256-value block,
+// every division IEEE, so the bytes are those the host makes of the same row.
+extern "C" __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __restrict__ y, int n_in, int rows) {
+    const int r = (int)blockIdx.x;
+    if (r >= rows) return;
+    const int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31, warps = (int)blockDim.x >> 5;
+    const int nb = n_in >> 8;
+    const float* xr = x + (size_t)r * n_in;
+    for (int bi = warp; bi < nb; bi += warps) {
+        const float* xb = xr + bi * 256 + lane * 8;
+        float am = 0.0f, mx = 0.0f;
+        int at = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float a = fabsf(xb[i]);
+            if (a > am) { am = a; mx = xb[i]; at = i; }
+        }
+        int idx = lane * 8 + at;   // where in the block this lane's largest value is
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float a2 = __shfl_xor_sync(0xffffffffu, am, o);
+            const float m2 = __shfl_xor_sync(0xffffffffu, mx, o);
+            const int i2 = __shfl_xor_sync(0xffffffffu, idx, o);
+            if (a2 > am || (a2 == am && i2 < idx)) { am = a2; mx = m2; idx = i2; }
+        }
+        float iscale = 0.0f, d = 0.0f;
+        if (am != 0.0f) {
+            iscale = __fdiv_rn(-127.0f, mx);
+            d = __frcp_rn(iscale);
+        }
+        int q[8], s8 = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int v = (int)roundf(__fmul_rn(xb[i], iscale));
+            v = v < -128 ? -128 : (v > 127 ? 127 : v);
+            q[i] = v;
+            s8 += v;
+        }
+        const int s16 = s8 + __shfl_xor_sync(0xffffffffu, s8, 1);
+        uint8_t* out = y + ((size_t)r * nb + bi) * 292;
+        if (lane == 0) *(float*)out = d;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[4 + lane * 8 + i] = (uint8_t)(int8_t)q[i];
+        if ((lane & 1) == 0) *(int16_t*)(out + 260 + 2 * (lane >> 1)) = (int16_t)s16;
+    }
+}
+
+// quantize_row_q8_0 (quant/act_ref.cpp:24-46): d = amax / 127, id = 1 / d, codes round(x id) in [-127, 127],
+// the scale stored as f16.  IEEE divisions (not q8_1_div's div.full, which is an approximation) and round half
+// away from zero, as the host does; f32_to_f16 is the card's round-to-nearest-even, as the host's f32_to_f16_rne.
+__device__ __forceinline__ void q8_0_put_warp_rn(Q80Block* q8, int idx, float xi) {
+    const int lane = idx & 31;
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = __fdiv_rn(amax, 127.0f);
+    const float id = (d != 0.0f) ? __frcp_rn(d) : 0.0f;
+    const float qf = roundf(__fmul_rn(xi, id));
+    const int q = (qf > 127.0f) ? 127 : ((qf < -127.0f) ? -127 : (int)qf);
+    const int bi = idx >> 5;
+    q8[bi].qs[lane] = (int8_t)q;
+    if (lane == 0) q8[bi].d = f32_to_f16(d);
+}
+
+// exp, tanh and SiTU as ONE fixed sequence of IEEE single operations - the sequence quant::det_exp,
+// quant::det_tanh and quant::situ run on the host.  Two libms cannot be made to agree in the last bit (on one
+// real gate/up row the card's expf/tanhf and the host's exp/tanh differed in 22 percent of the SiTU values), and
+// a last bit here moves a quantised code now and then.  Every constant is a bit pattern; __fmul_rn, __fadd_rn,
+// __fmaf_rn and __fdiv_rn are what they say, whatever --fmad is.
+__device__ __forceinline__ float det_exp(float x) {
+    if (x > 88.7f) return __int_as_float(0x7f800000u);
+    if (!(x > -103.6f)) return 0.0f;
+    const float jf = rintf(__fmul_rn(x, __uint_as_float(0x3fb8aa3bu)));   // log2(e)
+    const int j = (int)jf;
+    float r = __fmaf_rn(-jf, __uint_as_float(0x3f317200u), x);            // ln2, high 12 significant bits
+    r = __fmaf_rn(-jf, __uint_as_float(0x35bfbe8eu), r);                  // ln2 - ln2_hi
+    float p = __uint_as_float(0x39500d01u);                               // 1/5040
+    p = __fmaf_rn(p, r, __uint_as_float(0x3ab60b61u));                    // 1/720
+    p = __fmaf_rn(p, r, __uint_as_float(0x3c088889u));                    // 1/120
+    p = __fmaf_rn(p, r, __uint_as_float(0x3d2aaaabu));                    // 1/24
+    p = __fmaf_rn(p, r, __uint_as_float(0x3e2aaaabu));                    // 1/6
+    p = __fmaf_rn(p, r, 0.5f);
+    p = __fmaf_rn(p, r, 1.0f);
+    p = __fmaf_rn(p, r, 1.0f);
+    const float scale = (j >= -126) ? __uint_as_float((uint32_t)(j + 127) << 23) : __uint_as_float(1u << (j + 149));
+    return __fmul_rn(p, scale);
+}
+
+__device__ __forceinline__ float det_tanh(float x) {
+    const float ax = fabsf(x);
+    float t;
+    if (ax < 0.5f) {                                                      // odd Taylor polynomial, degree 15
+        const float t2 = __fmul_rn(ax, ax);
+        float p = __uint_as_float(0xbabed1b2u);
+        p = __fmaf_rn(p, t2, __uint_as_float(0x3b6b69e8u));
+        p = __fmaf_rn(p, t2, __uint_as_float(0xbc11371bu));
+        p = __fmaf_rn(p, t2, __uint_as_float(0x3cb327a4u));
+        p = __fmaf_rn(p, t2, __uint_as_float(0xbd5d0dd1u));
+        p = __fmaf_rn(p, t2, __uint_as_float(0x3e088889u));
+        p = __fmaf_rn(p, t2, __uint_as_float(0xbeaaaaabu));
+        p = __fmaf_rn(p, t2, 1.0f);
+        t = __fmul_rn(p, ax);
+    } else {                                                              // (1 - e^(-2x)) / (1 + e^(-2x))
+        const float e = det_exp(__fmul_rn(-2.0f, ax));
+        t = __fdiv_rn(__fsub_rn(1.0f, e), __fadd_rn(1.0f, e));
+    }
+    return (x < 0.0f) ? -t : t;
+}
+
+// the reference's form (inkling2.cu:3343-3344, cpu_experts.cpp:417-419)
+__device__ __forceinline__ float situ_det(float g, float u, float beta, float lb) {
+    const float ua = __fmul_rn(lb, det_tanh(__fdiv_rn(u, lb)));
+    const float t = __fmul_rn(beta, det_tanh(__fdiv_rn(g, beta)));
+    return __fmul_rn(__fdiv_rn(t, __fadd_rn(1.0f, det_exp(-g))), ua);
+}
+
+// situ_rows_kernel for this path: the same SiTU, the activation quantised to Q8_0 (quantize_row_q8_0).
+extern "C" __global__ void situ_rows_det_kernel(const float* __restrict__ gu, float* __restrict__ out,
+                                                Q80Block* __restrict__ q8, int n, int rows, float beta, float lb) {
+    const int r = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    if (r >= rows) return;
+    const float* row = gu + (size_t)r * (2 * n);
+    float* yr = out ? (out + (size_t)r * n) : nullptr;
+    Q80Block* qr = q8 ? (q8 + (size_t)r * (n >> 5)) : nullptr;
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        const float v = situ_det(row[i], row[n + i], beta, lb);
+        if (yr) yr[i] = v;
+        if (qr) q8_0_put_warp_rn(qr, i, v);
+    }
+}
+
+// One weight row against NCOLS activation rows, a lane's residue lane of it: dot_iq3_s_q8_K_1row_words's loop
+// over the 256-value blocks, the int scale (2 ls + 1) applied to the integer products as madd_epi16 does.
+template <int NCOLS>
+__device__ __forceinline__ void moe_iq3s_rows4(
+    const uint8_t* __restrict__ w_row, const Q8KBlock* __restrict__ const (&xq)[NCOLS], int n_in,
+    const uint32_t* __restrict__ tbl, float (&acc)[NCOLS]) {
+    const int j = (int)threadIdx.x & 7;
+    const int nb = n_in >> 8;
+#pragma unroll
+    for (int c = 0; c < NCOLS; ++c) acc[c] = 0.0f;
+    for (int kb = 0; kb < nb; ++kb) {
+        const uint8_t* b = w_row + (size_t)kb * 110;
+        // every word through ld_i32_b2 (two 16-bit loads): a block is 110 bytes, so a row's blocks start at
+        // even addresses only, and an aligned 32-bit load faults on the even rows (CUDA error 716)
+        const uint32_t sc4 = (uint32_t)ld_i32_b2(b + 106, 0);    // the 8 scale nibbles
+        const uint32_t qh_lo = (uint32_t)ld_i32_b2(b + 66, 0);   // the 8 high code bits, bytes 0..3 and 4..7
+        const uint32_t qh_hi = (uint32_t)ld_i32_b2(b + 70, 0);
+        int s[NCOLS];
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) s[c] = 0;
+#pragma unroll
+        for (int ib = 0; ib < 8; ++ib) {
+            const int qh = (int)((ib < 4 ? (qh_lo >> (8 * ib)) : (qh_hi >> (8 * (ib - 4)))) & 0xFFu);
+            const uint32_t g = tbl[b[2 + 8 * ib + j] | ((qh << (8 - j)) & 0x100)];
+            const int n = (int)((b[74 + 4 * ib + (j >> 1)] >> ((j & 1) * 4)) & 0xFu);  // this lane's 4 signs, bits 0..3 (one byte load)
+            const int m = __vcmpne4(((n & 0x03u) << 7) | ((n & 0x0cu) << 21), 0u);     // 0xFF in a byte with the sign
+            const int gd = __vsub4((int)g ^ m, m);
+            const int ls = (int)((sc4 >> (4 * ib)) & 0xFu);
+#pragma unroll
+            for (int c = 0; c < NCOLS; ++c)
+                s[c] += (2 * ls + 1) * __dp4a(gd, *(const int*)(xq[c][kb].qs + 32 * ib + 4 * j), 0);   // a Q8_K block is 292 bytes and its codes start at byte 4: aligned
+        }
+        const float dw = f16_to_f32(*(const uint16_t*)b);
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c)
+            acc[c] = __fmaf_rn(__fmul_rn(dw, xq[c][kb].d), __int2float_rn(s[c]), acc[c]);
+    }
+}
+
+// The same for a Q8_0 activation: dot_iq4_nl_q8_0_1row_c / dot_q5_0_q8_0_1row_c's loop over the 32-value
+// blocks, one int32 (4 products) and one fma a block.  ty 20 is IQ4_NL (18-byte blocks), ty 6 Q5_0 (22).
+template <int NCOLS>
+__device__ __forceinline__ void moe_dn_rows4(
+    int ty, const uint8_t* __restrict__ w_row, const Q80Block* __restrict__ const (&xq)[NCOLS], int n_in,
+    float (&acc)[NCOLS]) {
+    const int j = (int)threadIdx.x & 7;
+    const int nb = n_in >> 5;
+    const int bsz = (ty == 20) ? 18 : 22;
+#pragma unroll
+    for (int c = 0; c < NCOLS; ++c) acc[c] = 0.0f;
+    for (int kb = 0; kb < nb; ++kb) {
+        const uint8_t* b = w_row + (size_t)kb * bsz;
+        const int v = ld_i32_b2(b + ((ty == 20) ? 2 : 6) + 4 * (j & 3), 0);   // 18/22-byte blocks: even addresses   // values 4 (j & 3) .. +3: low or high nibble
+        int w4;
+        if (ty == 20) {
+            const int2 t = table16_lookup(c_kvalues_iq4nl, v);
+            w4 = (j < 4) ? t.x : t.y;
+        } else {
+            const uint32_t vh = (uint32_t)ld_i32_b2(b + 2, 0) >> (4 * j);   // this lane's 4 high bits, one a value
+            const int hi = (int)(((vh << 4) & 0x10u) | ((vh << 11) & 0x1000u) | ((vh << 18) & 0x100000u) | ((vh << 25) & 0x10000000u));
+            w4 = __vsub4((j < 4 ? (v & 0x0f0f0f0f) : ((v >> 4) & 0x0f0f0f0f)) | hi, 0x10101010);
+        }
+        const float dw = f16_to_f32(*(const uint16_t*)b);
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c)
+            acc[c] = __fmaf_rn(__fmul_rn(dw, f16_to_f32(xq[c][kb].d)),
+                               __int2float_rn(__dp4a(w4, ld_i32_b2(xq[c][kb].qs + 4 * j, 0), 0)), acc[c]);   // 34-byte blocks: even addresses
+    }
+}
+
+// hsum256_ps over a row's 8 lanes: c_j + c_(j^4), then + c_(j^1), then + c_(j^2), which is
+// ((c0+c4)+(c1+c5)) + ((c2+c6)+(c3+c7)); the group's first lane keeps it.  All 32 lanes of the warp run it.
+template <int NCOLS>
+__device__ __forceinline__ void hsum8_store(const float (&acc)[NCOLS], float* __restrict__ y, int n_out, int row,
+                                            const int32_t* __restrict__ y_idx) {
+    const int lane = (int)threadIdx.x & 31;
+#pragma unroll
+    for (int c = 0; c < NCOLS; ++c) {
+        float v = acc[c];
+        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4, 8));
+        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1, 8));
+        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2, 8));
+        if (row < n_out && (lane & 7) == 0) y[(size_t)y_idx[c] * n_out + row] = v;
+    }
+}
+
+// moe_ids_mmvq_kernel's layout - one pick a blockIdx.y, a miss written as 0 when zero_miss, the gate/up pick s
+// reading activation row s / x_every and a down pick its own row (x_every 1) - with 16 rows a block.
+extern "C" __global__ void __launch_bounds__(128)
+moe_ids_expert_kernel(int ty, const uint64_t* __restrict__ slots, const int32_t* __restrict__ ids,
+                      const void* __restrict__ x_act, float* __restrict__ y,
+                      int x_every, int count, int n_in, int n_out, int n_expert, int zero_miss) {
+    const int s = (int)blockIdx.y;
+    if (s >= count) return;
+    __shared__ uint32_t s_iq3s[512];
+    if (ty == 21) {
+        for (int i = (int)threadIdx.x; i < 512; i += 128) s_iq3s[i] = __ldg(&d_iq3s_grid[i]);
+        __syncthreads();
+    }
+    const int eid = ids[s];
+    const void* wp = (eid >= 0 && eid < n_expert) ? (const void*)(uintptr_t)slots[eid] : nullptr;
+    const int lane = (int)threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 16 + (((int)threadIdx.x >> 5) << 2) + (lane >> 3);
+    if (!wp) {
+        if (zero_miss && row < n_out && (lane & 7) == 0) y[(size_t)s * n_out + row] = 0.0f;
+        return;
+    }
+    const int rowc = min(row, n_out - 1);
+    const uint8_t* w_row = (const uint8_t*)wp + (size_t)rowc * type_row_bytes_dev(ty, n_in);
+    const int xr = s / x_every;
+    float acc[1];
+    if (ty == 21) {
+        const Q8KBlock* xq[1] = { (const Q8KBlock*)x_act + (size_t)xr * (n_in >> 8) };
+        moe_iq3s_rows4<1>(w_row, xq, n_in, s_iq3s, acc);
+    } else {
+        const Q80Block* xq[1] = { (const Q80Block*)x_act + (size_t)xr * (n_in >> 5) };
+        moe_dn_rows4<1>(ty, w_row, xq, n_in, acc);
+    }
+    const int32_t yi[1] = { s };
+    hsum8_store<1>(acc, y, n_out, row, yi);
+}
+
+// moe_grouped_mmvq_kernel's layout: one expert group a blockIdx.y, the weight row read once for the group's
+// picks.  The gate/up pick reads its token's activation row (grp->row), a down pick its own (grp->slot).
+#define MOE63_XK(c) ((const Q8KBlock*)x_act + (size_t)grp->row[g][c] * (n_in >> 8))
+#define MOE63_XD(c) ((const Q80Block*)x_act + (size_t)grp->slot[g][c] * (n_in >> 5))
+#define MOE63_GROUPED(n) { \
+    float acc[n]; \
+    if (ty == 21) { \
+        const Q8KBlock* xq[n]; \
+_Pragma("unroll") for (int c = 0; c < n; ++c) xq[c] = MOE63_XK(c); \
+        moe_iq3s_rows4<n>(w_row, xq, n_in, s_iq3s, acc); \
+    } else { \
+        const Q80Block* xq[n]; \
+_Pragma("unroll") for (int c = 0; c < n; ++c) xq[c] = MOE63_XD(c); \
+        moe_dn_rows4<n>(ty, w_row, xq, n_in, acc); \
+    } \
+    hsum8_store<n>(acc, y, n_out, row, grp->slot[g]); }
+extern "C" __global__ void __launch_bounds__(128)
+moe_grouped_expert_kernel(int ty, const uint64_t* __restrict__ slots, const MoeGpuGroups* __restrict__ grp,
+                          const void* __restrict__ x_act, float* __restrict__ y, int n_in, int n_out) {
+    const int g = (int)blockIdx.y;
+    if (g >= grp->n_groups) return;
+    __shared__ uint32_t s_iq3s[512];
+    if (ty == 21) {
+        for (int i = (int)threadIdx.x; i < 512; i += 128) s_iq3s[i] = __ldg(&d_iq3s_grid[i]);
+        __syncthreads();
+    }
+    const int lane = (int)threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 16 + (((int)threadIdx.x >> 5) << 2) + (lane >> 3);
+    if (row >= n_out) return;
+    const uint8_t* w_row = (const uint8_t*)(uintptr_t)slots[grp->eid[g]] + (size_t)row * type_row_bytes_dev(ty, n_in);
+    switch (grp->cnt[g]) {
+        case 1: MOE63_GROUPED(1); break;
+        case 2: MOE63_GROUPED(2); break;
+        case 3: MOE63_GROUPED(3); break;
+        case 4: MOE63_GROUPED(4); break;
+        case 5: MOE63_GROUPED(5); break;
+        case 6: MOE63_GROUPED(6); break;
+        case 7: MOE63_GROUPED(7); break;
+        default: MOE63_GROUPED(8); break;
+    }
+}
+
 // ---- issue #11: fused int8 tensor-core MoE (port of the C++ reference's moe_fused_iq) ------------------
 // Reference (reference/polystrata/engine/src/prefill/):
 //   moe_fused_iq.cu:3-21    the arithmetic: w = d_w q, x = d_x a, sum w x = d_w d_x sum(q a), |sum| < 2^22, so the
@@ -8100,7 +8571,8 @@ extern "C" __global__ void route_rows_ring_kernel(
     int32_t* __restrict__ ids, float* __restrict__ w,
     const uint64_t* __restrict__ slots, int skip_from, int layer,
     const float* __restrict__ x, float* __restrict__ hx, int n_embd,
-    ExpertBell* __restrict__ bell, uint32_t* __restrict__ seq, int32_t* __restrict__ uses) {
+    ExpertBell* __restrict__ bell, uint32_t* __restrict__ seq, int32_t* __restrict__ uses,
+    int32_t* __restrict__ cpu_job) {
     int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
     if (warp < rows) {
         const float* lg = logits + (size_t)warp * n_expert;
@@ -8143,6 +8615,10 @@ extern "C" __global__ void route_rows_ring_kernel(
         }
     }
     __syncthreads();
+    // issue #63: the CPU job that computes each pick (r * n_used + k), -1 where the card computes it or nobody
+    // does.  bell_sum_fixed_kernel reads it to find every pick's result wherever it was computed.
+    if (cpu_job) for (int i = tid; i < rows * n_used; ++i) cpu_job[i] = -1;
+    __syncthreads();
     if (!bell || !seq) return;
     __shared__ int jobs;
     __shared__ int32_t se[64];
@@ -8164,6 +8640,7 @@ extern "C" __global__ void route_rows_ring_kernel(
                     ++miss;
                     if (j < 64) {
                         se[j] = id; sw[j] = w[r * n_used + k]; sr[j] = (int16_t)r;
+                        if (cpu_job) cpu_job[r * n_used + k] = j;
                         ++j;
                     }
                 }
@@ -8234,6 +8711,44 @@ extern "C" __global__ void bell_sum_add_kernel(
             for (int k = 0; k < n_used; ++k) t += wr[k] * xr[(size_t)k * n + i];
         }
         acc[idx] = (s != 0u && hy) ? (t + *(volatile const float*)(hy + idx)) : t;
+    }
+}
+
+// issue #63: the decode visit's MoE sum in ONE fixed order, whoever computed each pick.  bell_sum_add_kernel
+// above makes (sum of the card's picks, in k order, fma-contracted) + (sum of the host's picks, in the order the
+// host grouped them in): two partial sums whose split moves with residency even when every pick's result is bit
+// identical.  Here the host writes one UNWEIGHTED down row a CPU job, at the job's index, and this kernel walks
+// a token row's picks in router k order taking each from where it was computed - moe_out at the pick's index, or
+// hy at the pick's CPU job index (cpu_job[pick], -1 for the card's) - with the same two roundings a term as
+// moe_sum_rows_kernel, which sums the prefill arm.  cpu_job is this visit's (route_rows_ring_kernel wrote it
+// before it rang the bell), so it is only trusted under a ring that was answered.
+extern "C" __global__ void bell_sum_fixed_kernel(
+    const float* __restrict__ moe_out, const float* __restrict__ w, const int32_t* __restrict__ cpu_job,
+    float* __restrict__ acc, int n, int n_used, int rows, const ExpertBell* bell, const uint32_t* __restrict__ seq,
+    const float* __restrict__ hy) {
+    uint32_t s = seq ? seq[1] : 0u;
+    if (threadIdx.x == 0 && s != 0u && bell) {
+        while (bell->ack < s && !bell->abort_flag) {
+            __nanosleep(500);
+            __threadfence_system();
+        }
+    }
+    __syncthreads();
+    if (s != 0u) __threadfence_system();
+    int total = rows * n;
+    for (int idx = (int)threadIdx.x; idx < total; idx += (int)blockDim.x) {
+        int r = (rows == 1) ? 0 : (idx / n);
+        int i = (rows == 1) ? idx : (idx - r * n);
+        float t = 0.0f;
+        const int base = r * n_used;
+        for (int k = 0; k < n_used; ++k) {
+            const int pick = base + k;
+            const int job = (s != 0u) ? cpu_job[pick] : -1;
+            const float v = (job >= 0) ? *(volatile const float*)(hy + (size_t)job * n + i)
+                                       : (moe_out ? moe_out[(size_t)pick * n + i] : 0.0f);
+            t = __fadd_rn(t, __fmul_rn(w[pick], v));
+        }
+        acc[idx] = t;
     }
 }
 
@@ -9669,7 +10184,13 @@ __device__ __forceinline__ void df2_mma_m16n8k32_s8(int32_t c[4], uint32_t a0, u
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-extern "C" __global__ void df2_q4_tile_kernel(const uint8_t* __restrict__ src, int8_t* __restrict__ q_out,
+// The q4_0 codes now stay in VRAM in the pack's own form: 16 code bytes + 2 fp16 scale bytes a 32-weight block (18 B),
+// against 34 B for the expanded int8 tile this replaced (issue #59).  Byte j holds value j in its low nibble and value
+// j + 16 in its high nibble, exactly as the pack holds it, and df2_gemm_tc_kernel dequantises on read the way the C++
+// reference's q4 tile kernel does (mask 0F0F0F0F, __vsub4 8, second half from the same word shifted right 4).  The plane
+// order is unchanged -- 16 rows a tile, 16 blocks a step, block-contiguous -- so every index, every MMA lane and every
+// scale keeps the value it had: same codes, same scales, same dot order.
+extern "C" __global__ void df2_q4_tile_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ q_out,
                                               uint16_t* __restrict__ d_out, int n_out, int n_in) {
     int row = (int)blockIdx.x * 16 + ((int)threadIdx.x >> 4);
     int b0 = ((int)blockIdx.y * 16) + ((int)threadIdx.x & 15);
@@ -9679,14 +10200,10 @@ extern "C" __global__ void df2_q4_tile_kernel(const uint8_t* __restrict__ src, i
     int n_here = min(16, nb - b_base);
     const uint8_t* blk = src + ((size_t)row * nb + b0) * 18;
     size_t tile_blk_base = ((size_t)(row >> 4) * nb + b_base) * 16;
-    size_t d_idx = tile_blk_base + (size_t)r_in_tile * n_here + c_in_tile;
-    d_out[d_idx] = *(const uint16_t*)blk;
-    size_t q_base = (tile_blk_base + (size_t)r_in_tile * n_here + c_in_tile) * 32;
-    for (int j = 0; j < 16; ++j) {
-        uint8_t byte = blk[2 + j];
-        q_out[q_base + j] = (int8_t)((byte & 0xF) - 8);
-        q_out[q_base + 16 + j] = (int8_t)((byte >> 4) - 8);
-    }
+    size_t blk_idx = tile_blk_base + (size_t)r_in_tile * n_here + c_in_tile;
+    d_out[blk_idx] = *(const uint16_t*)blk;
+    uint8_t* o = q_out + blk_idx * 16;
+    for (int j = 0; j < 16; ++j) o[j] = blk[2 + j];
 }
 
 extern "C" __global__ void df2_quant_rows_kernel(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int K) {
@@ -9757,7 +10274,7 @@ extern "C" __global__ void df2_swiglu_quant_kernel(const float* __restrict__ gat
 }
 
 extern "C" __global__ void __launch_bounds__(128)
-df2_gemm_tc_kernel(const int8_t* __restrict__ wq, const uint16_t* __restrict__ wd,
+df2_gemm_tc_kernel(const uint8_t* __restrict__ wq, const uint16_t* __restrict__ wd,
                    const int8_t* __restrict__ xq, const float* __restrict__ xd,
                    float* __restrict__ y, int n_in, int n_out, int ncols) {
     // One block of 4 warps = 4 output row tiles of 16 (64 rows total per blockIdx.x!)
@@ -9774,10 +10291,88 @@ df2_gemm_tc_kernel(const int8_t* __restrict__ wq, const uint16_t* __restrict__ w
         int n_here = min(16, nb - b_base);
         size_t tile_blk_base = ((size_t)row_tile * nb + b_base) * 16;
         const uint16_t* dbase = wd + tile_blk_base;
+        const uint8_t* qbase = wq + tile_blk_base * 16;
+        for (int b = 0; b < n_here; ++b) {
+            int blk_k = b_base + b;
+            // rows 0..15 share m16n8k32 across warp.  The block is 16 packed bytes: byte j carries value j (low nibble)
+            // and value j + 16 (high nibble), so the two halves of one MMA lane come from one word, shifted 0 and 4.
+            const uint8_t* qrow0 = qbase + ((size_t)group * n_here + b) * 16;
+            const uint8_t* qrow1 = qbase + ((size_t)(group + 8) * n_here + b) * 16;
+            uint32_t w0 = *(const uint32_t*)(qrow0 + tid4 * 4);
+            uint32_t w1 = *(const uint32_t*)(qrow1 + tid4 * 4);
+            uint32_t a0 = (uint32_t)df2_u4x4_to_s8x4(w0);        // rows g,   k = tid4*4 .. +3
+            uint32_t a1 = (uint32_t)df2_u4x4_to_s8x4(w1);        // rows g+8, k = tid4*4 .. +3
+            uint32_t a2 = (uint32_t)df2_u4x4_to_s8x4(w0 >> 4);   // rows g,   k = 16 + tid4*4 .. +3
+            uint32_t a3 = (uint32_t)df2_u4x4_to_s8x4(w1 >> 4);   // rows g+8, k = 16 + tid4*4 .. +3
+            const int8_t* xb = xq + ((size_t)blk_k * 8 + group) * 32;
+            uint32_t b0 = (group < ncols) ? *(const uint32_t*)(xb + tid4 * 4) : 0u;
+            uint32_t b1 = (group < ncols) ? *(const uint32_t*)(xb + 16 + tid4 * 4) : 0u;
+            int32_t c[4] = {0, 0, 0, 0};
+            df2_mma_m16n8k32_s8(c, a0, a1, a2, a3, b0, b1);
+            float w_d0 = f16_to_f32(dbase[group * n_here + b]);
+            float w_d1 = f16_to_f32(dbase[(group + 8) * n_here + b]);
+            int col0 = tid4 * 2, col1 = tid4 * 2 + 1;
+            float xd0 = (col0 < ncols) ? xd[(size_t)blk_k * 8 + col0] : 0.0f;
+            float xd1 = (col1 < ncols) ? xd[(size_t)blk_k * 8 + col1] : 0.0f;
+            acc2[0] += (float)c[0] * (w_d0 * xd0);
+            acc2[1] += (float)c[1] * (w_d0 * xd1);
+            acc2[2] += (float)c[2] * (w_d1 * xd0);
+            acc2[3] += (float)c[3] * (w_d1 * xd1);
+        }
+    }
+    int col0 = tid4 * 2, col1 = tid4 * 2 + 1;
+    if (col0 < ncols) {
+        if (r0 + group < n_out) y[(size_t)col0 * n_out + r0 + group] = acc2[0];
+        if (r0 + group + 8 < n_out) y[(size_t)col0 * n_out + r0 + group + 8] = acc2[2];
+    }
+    if (col1 < ncols) {
+        if (r0 + group < n_out) y[(size_t)col1 * n_out + r0 + group] = acc2[1];
+        if (r0 + group + 8 < n_out) y[(size_t)col1 * n_out + r0 + group + 8] = acc2[3];
+    }
+}
+
+// issue #59 iteration 2: master's expanded int8 tile and its GEMM, kept as test-only kernels so the self-test can run
+// the packed read path and the old one through the same geometry on the same weights and compare the FULL output tile,
+// every lane, bit for bit.  Nothing in the engine launches these two; they exist to be the old path.
+extern "C" __global__ void df2_q4_tile_ref_kernel(const uint8_t* __restrict__ src, int8_t* __restrict__ q_out,
+                                                  uint16_t* __restrict__ d_out, int n_out, int n_in) {
+    int row = (int)blockIdx.x * 16 + ((int)threadIdx.x >> 4);
+    int b0 = ((int)blockIdx.y * 16) + ((int)threadIdx.x & 15);
+    int nb = n_in >> 5;
+    if (b0 >= nb || row >= n_out) return;
+    int tile = b0 >> 4, b_base = tile * 16, r_in_tile = row & 15, c_in_tile = b0 & 15;
+    int n_here = min(16, nb - b_base);
+    const uint8_t* blk = src + ((size_t)row * nb + b0) * 18;
+    size_t tile_blk_base = ((size_t)(row >> 4) * nb + b_base) * 16;
+    size_t blk_idx = tile_blk_base + (size_t)r_in_tile * n_here + c_in_tile;
+    d_out[blk_idx] = *(const uint16_t*)blk;
+    int8_t* o = q_out + blk_idx * 32;
+    for (int j = 0; j < 16; ++j) {
+        uint8_t byte = blk[2 + j];
+        o[j] = (int8_t)((byte & 0xF) - 8);
+        o[16 + j] = (int8_t)((byte >> 4) - 8);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+df2_gemm_tc_ref_kernel(const int8_t* __restrict__ wq, const uint16_t* __restrict__ wd,
+                       const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                       float* __restrict__ y, int n_in, int n_out, int ncols) {
+    int row_tile = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+    int r0 = row_tile * 16;
+    if (r0 >= n_out) return;
+    int lane = (int)threadIdx.x & 31;
+    int group = lane >> 2, tid4 = lane & 3;
+    int nb = n_in >> 5, nb_tiles = (nb + 15) >> 4;
+    float acc2[4] = {0.f};
+    for (int tile = 0; tile < nb_tiles; ++tile) {
+        int b_base = tile * 16;
+        int n_here = min(16, nb - b_base);
+        size_t tile_blk_base = ((size_t)row_tile * nb + b_base) * 16;
+        const uint16_t* dbase = wd + tile_blk_base;
         const int8_t* qbase = wq + tile_blk_base * 32;
         for (int b = 0; b < n_here; ++b) {
             int blk_k = b_base + b;
-            // Wait: rows 0..15 share m16n8k32 across warp!
             const int8_t* qrow0 = qbase + ((size_t)group * n_here + b) * 32;
             const int8_t* qrow1 = qbase + ((size_t)(group + 8) * n_here + b) * 32;
             uint32_t a0 = *(const uint32_t*)(qrow0 + tid4 * 4);
@@ -11002,6 +11597,12 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
         pub ink_flash_tc: CuFunction,
         pub route_rows_ring: CuFunction,
         pub bell_sum_add: CuFunction,
+        // issue #63: the decode expert path in the host's arithmetic
+        pub quantize_q8_K: CuFunction,
+        pub situ_rows_det: CuFunction,
+        pub moe_ids_expert: CuFunction,
+        pub moe_grouped_expert: CuFunction,
+        pub bell_sum_fixed: CuFunction,
         pub route_rows_only: CuFunction,
         pub moe_pack_count: CuFunction,
         pub moe_pack_prefix: CuFunction,
@@ -11037,6 +11638,8 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
         pub df2_rms_quant: CuFunction,
         pub df2_swiglu_quant: CuFunction,
         pub df2_gemm_tc: CuFunction,
+        pub df2_q4_tile_ref: CuFunction, // issue #59 iteration 2: the old int8 tile path, test-only
+        pub df2_gemm_tc_ref: CuFunction, // issue #59 iteration 2: the old read path, test-only
         pub df2_conv_quant: CuFunction,
         pub df2_conv_rms_quant: CuFunction,
         pub df2_tap_rows: CuFunction,
@@ -11151,6 +11754,11 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 },
                 route_rows_ring: get_fn("route_rows_ring_kernel")?,
                 bell_sum_add: get_fn("bell_sum_add_kernel")?,
+                quantize_q8_K: get_fn("quantize_q8_K_kernel")?,
+                situ_rows_det: get_fn("situ_rows_det_kernel")?,
+                moe_ids_expert: get_fn("moe_ids_expert_kernel")?,
+                moe_grouped_expert: get_fn("moe_grouped_expert_kernel")?,
+                bell_sum_fixed: get_fn("bell_sum_fixed_kernel")?,
                 route_rows_only: get_fn("route_rows_only_kernel")?,
                 moe_pack_count: get_fn("moe_pack_count_kernel")?,
                 moe_pack_prefix: get_fn("moe_pack_prefix_kernel")?,
@@ -11240,6 +11848,8 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 df2_rms_quant: get_fn("df2_rms_quant_kernel")?,
                 df2_swiglu_quant: get_fn("df2_swiglu_quant_kernel")?,
                 df2_gemm_tc: get_fn("df2_gemm_tc_kernel")?,
+                df2_q4_tile_ref: get_fn("df2_q4_tile_ref_kernel")?,
+                df2_gemm_tc_ref: get_fn("df2_gemm_tc_ref_kernel")?,
                 df2_conv_quant: get_fn("df2_conv_quant_kernel")?,
                 df2_conv_rms_quant: get_fn("df2_conv_rms_quant_kernel")?,
                 df2_tap_rows: get_fn("df2_tap_rows_kernel")?,
@@ -11832,8 +12442,10 @@ mod engine {
                 draft_conf: 0.0,
                 max_draft: 7,
                 profile: false,
-                tail_skip: 0,   // owner 3 Dec 2026: intelligence first, no tail skipping by default (0 = all n_used picks).
-                // Issue 63 proved parity is impossible at 5: a rank>=skip_from pick is computed only when resident.
+                // issue #63 (owner, 3 Dec 2026): no expert is skipped by default - 0 means every pick of every token
+                // is computed, on the card or on the host, so the output does not depend on residency. A value in
+                // 1..n_used is an opt-in and NOT recommended: picks of rank >= N are then computed only when resident.
+                tail_skip: 0,
                 freeze_experts: false,
                 prefill_batch: 512,
                 pinned_experts_mib: 0,
@@ -12510,6 +13122,362 @@ mod engine {
         pub dn_off: usize,
     }
 
+    /// A layer's experts take the decode path in the host's arithmetic (issue #63): IQ3_S gate/up over a Q8_K
+    /// activation and Q5_0 / IQ4_NL down over Q8_0, with the sizes those kernels divide.  The decode arm and
+    /// BellWorker both ask this, so the card and the host always agree on which path a layer is on.
+    fn layer_takes_parity_path(gu_ty: GgmlType, dn_ty: GgmlType, n_embd: usize, n_ff: usize) -> bool {
+        gu_ty as i32 == 21 && matches!(dn_ty as i32, 6 | 20) && n_embd % 256 == 0 && n_ff % 32 == 0
+    }
+
+    /// The host side of a decode visit's MoE: the CPU experts of the picks the card did not compute.  One
+    /// `process` a ring.  Issue #63 moved this loop here out of the Bell thread's closure, so that the self-test
+    /// can run THIS code - the production host path - against the card's, and changed what it hands back: one
+    /// UNWEIGHTED down row a CPU job, at the job's index in `hy`, which bell_sum_fixed_kernel then sums in router
+    /// k order with the card's rows.  It used to add w * d into the token's row - a weighted partial sum whose
+    /// split moved with residency even when every pick's result was bit identical.  A layer whose types still take
+    /// the older kernels is answered in that old form (`layer_par`).
+    pub struct BellWorker {
+        n_embd: usize,
+        n_ff: usize,
+        layer_par: Vec<bool>,
+        /// a layer: (gate/up weights, bytes of one expert, type, down weights, type), indexed by `bell.layer`
+        layer_descs: Vec<(usize, usize, GgmlType, usize, GgmlType)>,
+        dn_sizes: Vec<usize>,
+        situ_beta: f32,
+        situ_lb: f32,
+        use_avx2: bool,
+        pool: Arc<WorkerPool>,
+        prof: Option<Arc<BellProfile>>,
+        /// the host's copy of the activation rows (8 * n_embd floats) and the answers (64 * n_embd floats):
+        /// pinned memory, which the card writes and reads
+        hx_addr: usize,
+        hy_addr: usize,
+        xq_buf: Vec<u8>,
+        h_all: Vec<f32>,
+        aq_all: Vec<u8>,
+    }
+
+    impl BellWorker {
+        pub fn new(
+            layer_descs: Vec<(usize, usize, GgmlType, usize, GgmlType)>,
+            dn_sizes: Vec<usize>,
+            n_embd: usize,
+            n_ff: usize,
+            situ_beta: f32,
+            situ_lb: f32,
+            pool: Arc<WorkerPool>,
+            prof: Option<Arc<BellProfile>>,
+            hx_addr: usize,
+            hy_addr: usize,
+        ) -> Self {
+            let _ = quant::f16_lut_ptr();
+            let _ = quant::iq3_luts();
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_avx2 = false;
+            let qrb_dn_max = (((n_ff + 255) / 256) * 292).max(GgmlType::Q8_0.row_bytes(n_ff)).max(n_ff * 4);
+            Self {
+                n_embd,
+                n_ff,
+                layer_par: layer_descs.iter().map(|d| layer_takes_parity_path(d.2, d.4, n_embd, n_ff)).collect(),
+                layer_descs,
+                dn_sizes,
+                situ_beta,
+                situ_lb,
+                use_avx2,
+                pool,
+                prof,
+                hx_addr,
+                hy_addr,
+                xq_buf: vec![0u8; 8 * GgmlType::Q8_K.row_bytes(n_embd).max(n_embd * 4)],
+                h_all: vec![0.0f32; 64 * n_ff],
+                aq_all: vec![0u8; 64 * qrb_dn_max],
+            }
+        }
+
+        /// Ring `r` of the bell: the CPU jobs it lists, then the ack.  Not re-entrant.
+        pub fn process(&mut self, bell: &mut ExpertBell, r: u32) {
+            let n_embd = self.n_embd;
+            let n_ff = self.n_ff;
+            let situ_beta = self.situ_beta;
+            let situ_lb = self.situ_lb;
+            let use_avx2 = self.use_avx2;
+            let do_p = self.prof.as_ref().map(|p| p.active.load(AtomicOrd::Relaxed)).unwrap_or(false);
+            let t_all = if do_p { Some(Instant::now()) } else { None };
+
+            let il = bell.layer as usize;
+            let nj = (bell.n as usize).min(64);
+            let nr = bell.rows as usize;
+            if il >= self.layer_descs.len() || nr == 0 || nr > 8 || nj == 0 {
+                std::sync::atomic::fence(AtomicOrd::Release);
+                unsafe { ptr::write_volatile(&mut bell.ack, r) };
+                return;
+            }
+            let (gu_base, gu_bytes, gu_ty, dn_base, dn_ty) = self.layer_descs[il];
+            let dn_bytes = self.dn_sizes[il];
+            let par = self.layer_par[il];
+            let qrb_in = gu_ty.q8_act_type().row_bytes(n_embd);
+            let qrb_dn = dn_ty.q8_act_type().row_bytes(n_ff);
+            let dn_is_q8_0 = dn_ty.q8_act_type() == GgmlType::Q8_0 && (n_ff % 32 == 0);
+
+            let t_q0 = if do_p { Some(Instant::now()) } else { None };
+            // The ring's activation rows in the gu type's block format: one quantization a row, shared by
+            // every expert that row picked (the reference quantizes a call's rows once, cpu_experts.cpp:
+            // 335-347).  Only the rows a pick of this window falls on get one - a row all of whose picks
+            // are resident adds nothing to the CPU experts, and with 47.3 jobs in 1.23-row groups that is
+            // most of the window - and up to four of them stay on this thread, as the reference's
+            // kRowsOnCaller does, because a pool round costs more than four rows of this work.
+            let mut need_rows = [false; 8];
+            let mut n_need = 0usize;
+            for j in 0..nj {
+                let rr = bell.row[j] as usize;
+                if rr < 8 && !need_rows[rr] {
+                    need_rows[rr] = true;
+                    n_need += 1;
+                }
+            }
+            {
+                let xq_addr = self.xq_buf.as_mut_ptr() as usize;
+                let hx_ro = self.hx_addr;
+                let q_one = |rr: usize| unsafe {
+                    let xs = std::slice::from_raw_parts(hx_ro as *const f32, nr * n_embd);
+                    let xq = std::slice::from_raw_parts_mut(xq_addr as *mut u8, nr * qrb_in);
+                    quant::quantize_for_type(gu_ty, &xs[rr * n_embd..(rr + 1) * n_embd], &mut xq[rr * qrb_in..(rr + 1) * qrb_in]);
+                };
+                if n_need <= 4 {
+                    for rr in 0..nr {
+                        if need_rows[rr] {
+                            q_one(rr);
+                        }
+                    }
+                } else {
+                    self.pool.run(|tid, nt| {
+                        for rr in (tid..nr).step_by(nt) {
+                            if need_rows[rr] {
+                                q_one(rr);
+                            }
+                        }
+                    });
+                }
+            }
+            // issue #63: a job's row is written whole by the down pass below, so nothing is cleared first; the
+            // old form added into the token rows and needed them at zero
+            if !par {
+                let hy = unsafe { std::slice::from_raw_parts_mut(self.hy_addr as *mut f32, 64 * n_embd) };
+                hy[..nr * n_embd].fill(0.0);
+            }
+            let q_in_us = t_q0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+
+            let eids = &bell.e[..nj];
+            let wgts = &bell.w[..nj];
+            let rows_arr = &bell.row[..nj];
+
+            // Group duplicate expert picks across rows so each 4-row weight strip streams once from DDR5 into L1D
+            // (issue #44 stage 2).  This is the reference's multi-row bell (patch8_bell_multi.py: ExpertBell
+            // gains `rows` + `row[]`, route_rows_ring/bell_ring_full cover 1..8 rows, and bell_job() hands
+            // cpu_experts() one `row` a job, engine.cpp:5981-6040): one CPU job covers the picks of EVERY
+            // token of the round for the same expert, and the gu/dn passes below then read that expert's
+            // weight row once and dot it with as many activation rows as the group holds (<= 8 = the window).
+            // The group arrays are sized by kBellJobs (64 = 8 rows x 8 picks), so no group is dropped.
+            let mut uniq_e = [0usize; 64];
+            let mut grp_len = [0usize; 64];
+            let mut grp_jobs = [[0usize; 8]; 64];
+            let mut n_uniq = 0usize;
+            for j in 0..nj {
+                let eid = eids[j] as usize;
+                let mut found = None;
+                for u in 0..n_uniq {
+                    if uniq_e[u] == eid {
+                        found = Some(u);
+                        break;
+                    }
+                }
+                let u = match found {
+                    Some(u) => u,
+                    None => {
+                        let u = n_uniq;
+                        uniq_e[u] = eid;
+                        n_uniq += 1;
+                        u
+                    }
+                };
+                let gl = grp_len[u];
+                if gl < 8 {
+                    grp_jobs[u][gl] = j;
+                    grp_len[u] = gl + 1;
+                }
+            }
+
+            let h_all_addr = self.h_all.as_mut_ptr() as usize;
+            let aq_all_addr = self.aq_all.as_mut_ptr() as usize;
+            let hy_addr_mut = self.hy_addr;
+            let xq_ref = &self.xq_buf[..nr * qrb_in];
+            let rb_gu_row = gu_ty.row_bytes(n_embd);
+
+            // Barrier 1: Dynamic atomic work-stealing over 32-row tiles (eliminates 36/11 & SMT stragglers)
+            let t_gu = if do_p { Some(Instant::now()) } else { None };
+            let tiles_gu = n_ff / 32;
+            let total_gu_tasks = n_uniq * tiles_gu;
+            let next_gu = AtomicUsize::new(0);
+            self.pool.run(|_tid, _nt| {
+                let ha = unsafe { std::slice::from_raw_parts_mut(h_all_addr as *mut f32, nj * n_ff) };
+                let aqa = unsafe { std::slice::from_raw_parts_mut(aq_all_addr as *mut u8, nj * qrb_dn) };
+                let mut g2 = [0.0f32; 2];
+                let mut u2 = [0.0f32; 2];
+                let mut g_col = [0.0f32; 8];
+                let mut u_col = [0.0f32; 8];
+                let mut ys = [ptr::null::<u8>(); 8];
+                loop {
+                    let task = next_gu.fetch_add(1, AtomicOrd::Relaxed);
+                    if task >= total_gu_tasks { break; }
+                    let u = task / tiles_gu;
+                    let t_blk = task % tiles_gu;
+                    let r0 = t_blk * 32;
+                    let r1 = r0 + 32;
+                    let eid = uniq_e[u];
+                    let gl = grp_len[u];
+                    let gu_sl = unsafe { std::slice::from_raw_parts((gu_base as *const u8).add(eid * gu_bytes), gu_bytes) };
+                    if gl == 1 {
+                        let j = grp_jobs[u][0];
+                        let row = rows_arr[j] as usize;
+                        let xq_r = &xq_ref[row * qrb_in..(row + 1) * qrb_in];
+                        let mut rr = r0;
+                        while rr < r1 {
+                            let gw = &gu_sl[rr * rb_gu_row..(rr + 2) * rb_gu_row];
+                            let uw = &gu_sl[(n_ff + rr) * rb_gu_row..(n_ff + rr + 2) * rb_gu_row];
+                            quant::gemv_2rows_col1_cpu(gu_ty, n_embd, gw, rb_gu_row, xq_r, &mut g2, use_avx2);
+                            quant::gemv_2rows_col1_cpu(gu_ty, n_embd, uw, rb_gu_row, xq_r, &mut u2, use_avx2);
+                            ha[j * n_ff + rr] = quant::situ(g2[0], u2[0], situ_beta, situ_lb);
+                            ha[j * n_ff + rr + 1] = quant::situ(g2[1], u2[1], situ_beta, situ_lb);
+                            rr += 2;
+                        }
+                    } else {
+                        for m in 0..gl {
+                            ys[m] = xq_ref[rows_arr[grp_jobs[u][m]] as usize * qrb_in..].as_ptr();
+                        }
+                        for rr in r0..r1 {
+                            let gw = &gu_sl[rr * rb_gu_row..(rr + 1) * rb_gu_row];
+                            let uw = &gu_sl[(n_ff + rr) * rb_gu_row..(n_ff + rr + 1) * rb_gu_row];
+                            quant::gemv_1row_cols_cpu(gu_ty, n_embd, gw, &ys[..gl], qrb_in, &mut g_col[..gl], use_avx2);
+                            quant::gemv_1row_cols_cpu(gu_ty, n_embd, uw, &ys[..gl], qrb_in, &mut u_col[..gl], use_avx2);
+                            for m in 0..gl {
+                                ha[grp_jobs[u][m] * n_ff + rr] = quant::situ(g_col[m], u_col[m], situ_beta, situ_lb);
+                            }
+                        }
+                    }
+                    if dn_is_q8_0 {
+                        let q0 = t_blk * 34;
+                        for m in 0..gl {
+                            let j = grp_jobs[u][m];
+                            quant::quantize_row_q8_0(&ha[j * n_ff + r0..j * n_ff + r1], &mut aqa[j * qrb_dn + q0..j * qrb_dn + q0 + 34]);
+                        }
+                    }
+                }
+            });
+            let gu_us = t_gu.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+
+            let t_q1 = if do_p { Some(Instant::now()) } else { None };
+            if !dn_is_q8_0 {
+                // The jobs' SiTU rows into the dn type's block format.  Independent rows again, so the pool
+                // takes them instead of a serial loop over the window's jobs on this thread; the Q8_0 dn
+                // path quantizes its 32-row tile inside the gu pass already and skips this.
+                let aq_addr = self.aq_all.as_mut_ptr() as usize;
+                let ha_addr = self.h_all.as_ptr() as usize;
+                self.pool.run(|tid, nt| {
+                    let ha = unsafe { std::slice::from_raw_parts(ha_addr as *const f32, nj * n_ff) };
+                    let aq = unsafe { std::slice::from_raw_parts_mut(aq_addr as *mut u8, nj * qrb_dn) };
+                    for j in (tid..nj).step_by(nt) {
+                        quant::quantize_for_type(dn_ty, &ha[j * n_ff..(j + 1) * n_ff], &mut aq[j * qrb_dn..(j + 1) * qrb_dn]);
+                    }
+                });
+            }
+            let q_dn_us = t_q1.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+
+            // Barrier 2: Dynamic atomic work-stealing over 32-row (128B cache-line-aligned) output tiles.
+            // Issue #52 checked this pass for the race that made the GPU side nondeterministic and it has
+            // none: a tile owns 32 channels of EVERY row, so exactly one thread ever writes a given hy
+            // element, and that thread adds the picks in a serial, input-determined order (the group list is
+            // built in first-appearance order on this thread, then u = 0..n_uniq, then m = 0..gl). No
+            // atomics, no shuffles, no per-thread partition of a row: nothing here to make fixed-order.
+            let t_dn = if do_p { Some(Instant::now()) } else { None };
+            let rb_dn_row = dn_ty.row_bytes(n_ff);
+            let tiles_dn = n_embd / 32;
+            let next_dn = AtomicUsize::new(0);
+            self.pool.run(|_tid, _nt| {
+                let aqa = unsafe { std::slice::from_raw_parts(aq_all_addr as *const u8, nj * qrb_dn) };
+                // issue #63: the parity form writes one row a JOB (up to 64), the old form one a token row
+                let hy_rows = if par { nj } else { nr };
+                let hy_m = unsafe { std::slice::from_raw_parts_mut(hy_addr_mut as *mut f32, hy_rows * n_embd) };
+                let mut d4 = [0.0f32; 4];
+                let mut d_col = [0.0f32; 8];
+                let mut ys = [ptr::null::<u8>(); 8];
+                loop {
+                    let tile = next_dn.fetch_add(1, AtomicOrd::Relaxed);
+                    if tile >= tiles_dn { break; }
+                    let r0 = tile * 32;
+                    let r1 = r0 + 32;
+                    for u in 0..n_uniq {
+                        let eid = uniq_e[u];
+                        let gl = grp_len[u];
+                        let dn_sl = unsafe { std::slice::from_raw_parts((dn_base as *const u8).add(eid * dn_bytes), dn_bytes) };
+                        if gl == 1 {
+                            let j = grp_jobs[u][0];
+                            let wgt = wgts[j];
+                            let row = rows_arr[j] as usize;
+                            let aq_sl = &aqa[j * qrb_dn..(j + 1) * qrb_dn];
+                            let mut rr = r0;
+                            while rr < r1 {
+                                let dw = &dn_sl[rr * rb_dn_row..(rr + 4) * rb_dn_row];
+                                quant::gemv_4rows_cpu(dn_ty, n_ff, dw, rb_dn_row, aq_sl, &mut d4, use_avx2);
+                                if par {
+                                    // issue #63: the pick's own down row, at its job's index, unweighted
+                                    hy_m[j * n_embd + rr..j * n_embd + rr + 4].copy_from_slice(&d4);
+                                } else {
+                                    let dst = &mut hy_m[row * n_embd + rr..row * n_embd + rr + 4];
+                                    dst[0] += wgt * d4[0];
+                                    dst[1] += wgt * d4[1];
+                                    dst[2] += wgt * d4[2];
+                                    dst[3] += wgt * d4[3];
+                                }
+                                rr += 4;
+                            }
+                        } else {
+                            for m in 0..gl { ys[m] = aqa[grp_jobs[u][m] * qrb_dn..].as_ptr(); }
+                            for rr in r0..r1 {
+                                let dw = &dn_sl[rr * rb_dn_row..(rr + 1) * rb_dn_row];
+                                quant::gemv_1row_cols_cpu(dn_ty, n_ff, dw, &ys[..gl], qrb_dn, &mut d_col[..gl], use_avx2);
+                                for m in 0..gl {
+                                    let j = grp_jobs[u][m];
+                                    if par {
+                                        hy_m[j * n_embd + rr] = d_col[m];
+                                    } else {
+                                        hy_m[rows_arr[j] as usize * n_embd + rr] += wgts[j] * d_col[m];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            let dn_us = t_dn.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+
+            if let Some(prof) = self.prof.as_ref() {
+                if let Some(ta) = t_all {
+                    prof.total_us.fetch_add(ta.elapsed().as_micros() as u64, AtomicOrd::Relaxed);
+                    prof.gu_us.fetch_add(gu_us, AtomicOrd::Relaxed);
+                    prof.quant_us.fetch_add(q_in_us + q_dn_us, AtomicOrd::Relaxed);
+                    prof.dn_us.fetch_add(dn_us, AtomicOrd::Relaxed);
+                    prof.rings.fetch_add(1, AtomicOrd::Relaxed);
+                    prof.jobs.fetch_add(nj as u64, AtomicOrd::Relaxed);
+                    prof.unique_experts.fetch_add(n_uniq as u64, AtomicOrd::Relaxed);
+                }
+            }
+
+            std::sync::atomic::fence(AtomicOrd::Release);
+            unsafe { ptr::write_volatile(&mut bell.ack, r) };        }
+    }
+
     pub struct HybridMoECache {
         pub slot_pools: Vec<GpuAlloc>,
         pub slot_addrs: Vec<u64>,
@@ -12589,7 +13557,8 @@ mod engine {
 
             let bell_pin = PinnedAlloc::new(cu, std::mem::size_of::<ExpertBell>())?;
             let hx_pin = PinnedAlloc::new(cu, 8 * spec.n_embd * 4)?;
-            let hy_pin = PinnedAlloc::new(cu, 8 * spec.n_embd * 4)?;
+            // issue #63: one unweighted down row a CPU job (at most 8 rows x 8 picks), read by bell_sum_fixed_kernel
+            let hy_pin = PinnedAlloc::new(cu, 64 * spec.n_embd * 4)?;
             // Four words: [0] the ring counter, [1] the last ring, [2] CPU-eligible picks and [3] their misses
             // (route_rows_ring_kernel), which the decode profile prints as the VRAM hit rate (issue #47).
             let d_seq = GpuAlloc::zero(cu, 16)?;
@@ -12955,35 +13924,31 @@ mod engine {
             let stop_c = Arc::clone(&stop_flag);
             let prof_c = Arc::clone(&prof);
             let bell_addr = bell_pin.host as usize;
-            let hx_addr = hx_pin.host as usize;
-            let hy_addr = hy_pin.host as usize;
             let n_embd = spec.n_embd;
             let n_ff = spec.n_ff;
-            let situ_beta = spec.situ_beta;
-            let situ_lb = spec.situ_lb;
-            let n_threads = opts.threads.max(1);
             let layer_descs: Vec<(usize, usize, GgmlType, usize, GgmlType)> = layers
                 .iter()
                 .map(|l| (l.gu_host_ptr, l.gu_exp_bytes, l.gu_ty, l.dn_host_ptr, l.dn_ty))
                 .collect();
             let dn_sizes: Vec<usize> = layers.iter().map(|l| l.dn_exp_bytes).collect();
 
-            let pool_arc = Arc::new(WorkerPool::new(n_threads));
+            let pool_arc = Arc::new(WorkerPool::new(opts.threads.max(1)));
             let pool = Arc::clone(&pool_arc);
+            // issue #63: the loop itself is BellWorker::process, so the self-test runs the production host path
+            let mut worker = BellWorker::new(
+                layer_descs,
+                dn_sizes,
+                n_embd,
+                n_ff,
+                spec.situ_beta,
+                spec.situ_lb,
+                Arc::clone(&pool),
+                Some(Arc::clone(&prof_c)),
+                hx_pin.host as usize,
+                hy_pin.host as usize,
+            );
             let bell_handle = Some(std::thread::spawn(move || {
-                let _ = quant::f16_lut_ptr();
-                let _ = quant::iq3_luts();
-                #[cfg(target_arch = "x86_64")]
-                let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-                #[cfg(not(target_arch = "x86_64"))]
-                let use_avx2 = false;
                 let bell = unsafe { &mut *(bell_addr as *mut ExpertBell) };
-                let hx = unsafe { std::slice::from_raw_parts(hx_addr as *const f32, 8 * n_embd) };
-                let hy = unsafe { std::slice::from_raw_parts_mut(hy_addr as *mut f32, 8 * n_embd) };
-                let mut xq_buf = vec![0u8; 8 * GgmlType::Q8_K.row_bytes(n_embd).max(n_embd * 4)];
-                let qrb_dn_max = (((n_ff + 255) / 256) * 292).max(GgmlType::Q8_0.row_bytes(n_ff)).max(n_ff * 4);
-                let mut aq_all = vec![0u8; 64 * qrb_dn_max];
-                let mut h_all = vec![0.0f32; 64 * n_ff];
                 let mut last = 0u32;
                 let mut idle_spins = 0u32;
 
@@ -13001,261 +13966,7 @@ mod engine {
                     idle_spins = 0;
                     last = r;
                     std::sync::atomic::fence(AtomicOrd::Acquire);
-
-                    let do_p = prof_c.active.load(AtomicOrd::Relaxed);
-                    let t_all = if do_p { Some(Instant::now()) } else { None };
-
-                    let il = bell.layer as usize;
-                    let nj = (bell.n as usize).min(64);
-                    let nr = bell.rows as usize;
-                    if il >= layer_descs.len() || nr == 0 || nr > 8 || nj == 0 {
-                        std::sync::atomic::fence(AtomicOrd::Release);
-                        unsafe { ptr::write_volatile(&mut bell.ack, r) };
-                        continue;
-                    }
-                    let (gu_base, gu_bytes, gu_ty, dn_base, dn_ty) = layer_descs[il];
-                    let dn_bytes = dn_sizes[il];
-                    let qrb_in = gu_ty.q8_act_type().row_bytes(n_embd);
-                    let qrb_dn = dn_ty.q8_act_type().row_bytes(n_ff);
-                    let dn_is_q8_0 = dn_ty.q8_act_type() == GgmlType::Q8_0 && (n_ff % 32 == 0);
-
-                    let t_q0 = if do_p { Some(Instant::now()) } else { None };
-                    // The ring's activation rows in the gu type's block format: one quantization a row, shared by
-                    // every expert that row picked (the reference quantizes a call's rows once, cpu_experts.cpp:
-                    // 335-347).  Only the rows a pick of this window falls on get one - a row all of whose picks
-                    // are resident adds nothing to the CPU experts, and with 47.3 jobs in 1.23-row groups that is
-                    // most of the window - and up to four of them stay on this thread, as the reference's
-                    // kRowsOnCaller does, because a pool round costs more than four rows of this work.
-                    let mut need_rows = [false; 8];
-                    let mut n_need = 0usize;
-                    for j in 0..nj {
-                        let rr = bell.row[j] as usize;
-                        if rr < 8 && !need_rows[rr] {
-                            need_rows[rr] = true;
-                            n_need += 1;
-                        }
-                    }
-                    {
-                        let xq_addr = xq_buf.as_mut_ptr() as usize;
-                        let hx_ro = hx_addr;
-                        let q_one = |rr: usize| unsafe {
-                            let xs = std::slice::from_raw_parts(hx_ro as *const f32, nr * n_embd);
-                            let xq = std::slice::from_raw_parts_mut(xq_addr as *mut u8, nr * qrb_in);
-                            quant::quantize_for_type(gu_ty, &xs[rr * n_embd..(rr + 1) * n_embd], &mut xq[rr * qrb_in..(rr + 1) * qrb_in]);
-                        };
-                        if n_need <= 4 {
-                            for rr in 0..nr {
-                                if need_rows[rr] {
-                                    q_one(rr);
-                                }
-                            }
-                        } else {
-                            pool.run(|tid, nt| {
-                                for rr in (tid..nr).step_by(nt) {
-                                    if need_rows[rr] {
-                                        q_one(rr);
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    hy[..nr * n_embd].fill(0.0);
-                    let q_in_us = t_q0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
-
-                    let eids = &bell.e[..nj];
-                    let wgts = &bell.w[..nj];
-                    let rows_arr = &bell.row[..nj];
-
-                    // Group duplicate expert picks across rows so each 4-row weight strip streams once from DDR5 into L1D
-                    // (issue #44 stage 2).  This is the reference's multi-row bell (patch8_bell_multi.py: ExpertBell
-                    // gains `rows` + `row[]`, route_rows_ring/bell_ring_full cover 1..8 rows, and bell_job() hands
-                    // cpu_experts() one `row` a job, engine.cpp:5981-6040): one CPU job covers the picks of EVERY
-                    // token of the round for the same expert, and the gu/dn passes below then read that expert's
-                    // weight row once and dot it with as many activation rows as the group holds (<= 8 = the window).
-                    // The group arrays are sized by kBellJobs (64 = 8 rows x 8 picks), so no group is dropped.
-                    let mut uniq_e = [0usize; 64];
-                    let mut grp_len = [0usize; 64];
-                    let mut grp_jobs = [[0usize; 8]; 64];
-                    let mut n_uniq = 0usize;
-                    for j in 0..nj {
-                        let eid = eids[j] as usize;
-                        let mut found = None;
-                        for u in 0..n_uniq {
-                            if uniq_e[u] == eid {
-                                found = Some(u);
-                                break;
-                            }
-                        }
-                        let u = match found {
-                            Some(u) => u,
-                            None => {
-                                let u = n_uniq;
-                                uniq_e[u] = eid;
-                                n_uniq += 1;
-                                u
-                            }
-                        };
-                        let gl = grp_len[u];
-                        if gl < 8 {
-                            grp_jobs[u][gl] = j;
-                            grp_len[u] = gl + 1;
-                        }
-                    }
-
-                    let h_all_addr = h_all.as_mut_ptr() as usize;
-                    let aq_all_addr = aq_all.as_mut_ptr() as usize;
-                    let hy_addr_mut = hy.as_mut_ptr() as usize;
-                    let xq_ref = &xq_buf[..nr * qrb_in];
-                    let rb_gu_row = gu_ty.row_bytes(n_embd);
-
-                    // Barrier 1: Dynamic atomic work-stealing over 32-row tiles (eliminates 36/11 & SMT stragglers)
-                    let t_gu = if do_p { Some(Instant::now()) } else { None };
-                    let tiles_gu = n_ff / 32;
-                    let total_gu_tasks = n_uniq * tiles_gu;
-                    let next_gu = AtomicUsize::new(0);
-                    pool.run(|_tid, _nt| {
-                        let ha = unsafe { std::slice::from_raw_parts_mut(h_all_addr as *mut f32, nj * n_ff) };
-                        let aqa = unsafe { std::slice::from_raw_parts_mut(aq_all_addr as *mut u8, nj * qrb_dn) };
-                        let mut g2 = [0.0f32; 2];
-                        let mut u2 = [0.0f32; 2];
-                        let mut g_col = [0.0f32; 8];
-                        let mut u_col = [0.0f32; 8];
-                        let mut ys = [ptr::null::<u8>(); 8];
-                        loop {
-                            let task = next_gu.fetch_add(1, AtomicOrd::Relaxed);
-                            if task >= total_gu_tasks { break; }
-                            let u = task / tiles_gu;
-                            let t_blk = task % tiles_gu;
-                            let r0 = t_blk * 32;
-                            let r1 = r0 + 32;
-                            let eid = uniq_e[u];
-                            let gl = grp_len[u];
-                            let gu_sl = unsafe { std::slice::from_raw_parts((gu_base as *const u8).add(eid * gu_bytes), gu_bytes) };
-                            if gl == 1 {
-                                let j = grp_jobs[u][0];
-                                let row = rows_arr[j] as usize;
-                                let xq_r = &xq_ref[row * qrb_in..(row + 1) * qrb_in];
-                                let mut rr = r0;
-                                while rr < r1 {
-                                    let gw = &gu_sl[rr * rb_gu_row..(rr + 2) * rb_gu_row];
-                                    let uw = &gu_sl[(n_ff + rr) * rb_gu_row..(n_ff + rr + 2) * rb_gu_row];
-                                    quant::gemv_2rows_col1_cpu(gu_ty, n_embd, gw, rb_gu_row, xq_r, &mut g2, use_avx2);
-                                    quant::gemv_2rows_col1_cpu(gu_ty, n_embd, uw, rb_gu_row, xq_r, &mut u2, use_avx2);
-                                    ha[j * n_ff + rr] = quant::situ(g2[0], u2[0], situ_beta, situ_lb);
-                                    ha[j * n_ff + rr + 1] = quant::situ(g2[1], u2[1], situ_beta, situ_lb);
-                                    rr += 2;
-                                }
-                            } else {
-                                for m in 0..gl {
-                                    ys[m] = xq_ref[rows_arr[grp_jobs[u][m]] as usize * qrb_in..].as_ptr();
-                                }
-                                for rr in r0..r1 {
-                                    let gw = &gu_sl[rr * rb_gu_row..(rr + 1) * rb_gu_row];
-                                    let uw = &gu_sl[(n_ff + rr) * rb_gu_row..(n_ff + rr + 1) * rb_gu_row];
-                                    quant::gemv_1row_cols_cpu(gu_ty, n_embd, gw, &ys[..gl], qrb_in, &mut g_col[..gl], use_avx2);
-                                    quant::gemv_1row_cols_cpu(gu_ty, n_embd, uw, &ys[..gl], qrb_in, &mut u_col[..gl], use_avx2);
-                                    for m in 0..gl {
-                                        ha[grp_jobs[u][m] * n_ff + rr] = quant::situ(g_col[m], u_col[m], situ_beta, situ_lb);
-                                    }
-                                }
-                            }
-                            if dn_is_q8_0 {
-                                let q0 = t_blk * 34;
-                                for m in 0..gl {
-                                    let j = grp_jobs[u][m];
-                                    quant::quantize_row_q8_0(&ha[j * n_ff + r0..j * n_ff + r1], &mut aqa[j * qrb_dn + q0..j * qrb_dn + q0 + 34]);
-                                }
-                            }
-                        }
-                    });
-                    let gu_us = t_gu.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
-
-                    let t_q1 = if do_p { Some(Instant::now()) } else { None };
-                    if !dn_is_q8_0 {
-                        // The jobs' SiTU rows into the dn type's block format.  Independent rows again, so the pool
-                        // takes them instead of a serial loop over the window's jobs on this thread; the Q8_0 dn
-                        // path quantizes its 32-row tile inside the gu pass already and skips this.
-                        let aq_addr = aq_all.as_mut_ptr() as usize;
-                        let ha_addr = h_all.as_ptr() as usize;
-                        pool.run(|tid, nt| {
-                            let ha = unsafe { std::slice::from_raw_parts(ha_addr as *const f32, nj * n_ff) };
-                            let aq = unsafe { std::slice::from_raw_parts_mut(aq_addr as *mut u8, nj * qrb_dn) };
-                            for j in (tid..nj).step_by(nt) {
-                                quant::quantize_for_type(dn_ty, &ha[j * n_ff..(j + 1) * n_ff], &mut aq[j * qrb_dn..(j + 1) * qrb_dn]);
-                            }
-                        });
-                    }
-                    let q_dn_us = t_q1.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
-
-                    // Barrier 2: Dynamic atomic work-stealing over 32-row (128B cache-line-aligned) output tiles.
-                    // Issue #52 checked this pass for the race that made the GPU side nondeterministic and it has
-                    // none: a tile owns 32 channels of EVERY row, so exactly one thread ever writes a given hy
-                    // element, and that thread adds the picks in a serial, input-determined order (the group list is
-                    // built in first-appearance order on this thread, then u = 0..n_uniq, then m = 0..gl). No
-                    // atomics, no shuffles, no per-thread partition of a row: nothing here to make fixed-order.
-                    let t_dn = if do_p { Some(Instant::now()) } else { None };
-                    let rb_dn_row = dn_ty.row_bytes(n_ff);
-                    let tiles_dn = n_embd / 32;
-                    let next_dn = AtomicUsize::new(0);
-                    pool.run(|_tid, _nt| {
-                        let aqa = unsafe { std::slice::from_raw_parts(aq_all_addr as *const u8, nj * qrb_dn) };
-                        let hy_m = unsafe { std::slice::from_raw_parts_mut(hy_addr_mut as *mut f32, nr * n_embd) };
-                        let mut d4 = [0.0f32; 4];
-                        let mut d_col = [0.0f32; 8];
-                        let mut ys = [ptr::null::<u8>(); 8];
-                        loop {
-                            let tile = next_dn.fetch_add(1, AtomicOrd::Relaxed);
-                            if tile >= tiles_dn { break; }
-                            let r0 = tile * 32;
-                            let r1 = r0 + 32;
-                            for u in 0..n_uniq {
-                                let eid = uniq_e[u];
-                                let gl = grp_len[u];
-                                let dn_sl = unsafe { std::slice::from_raw_parts((dn_base as *const u8).add(eid * dn_bytes), dn_bytes) };
-                                if gl == 1 {
-                                    let j = grp_jobs[u][0];
-                                    let wgt = wgts[j];
-                                    let row = rows_arr[j] as usize;
-                                    let aq_sl = &aqa[j * qrb_dn..(j + 1) * qrb_dn];
-                                    let mut rr = r0;
-                                    while rr < r1 {
-                                        let dw = &dn_sl[rr * rb_dn_row..(rr + 4) * rb_dn_row];
-                                        quant::gemv_4rows_cpu(dn_ty, n_ff, dw, rb_dn_row, aq_sl, &mut d4, use_avx2);
-                                        let dst = &mut hy_m[row * n_embd + rr..row * n_embd + rr + 4];
-                                        dst[0] += wgt * d4[0];
-                                        dst[1] += wgt * d4[1];
-                                        dst[2] += wgt * d4[2];
-                                        dst[3] += wgt * d4[3];
-                                        rr += 4;
-                                    }
-                                } else {
-                                    for m in 0..gl { ys[m] = aqa[grp_jobs[u][m] * qrb_dn..].as_ptr(); }
-                                    for rr in r0..r1 {
-                                        let dw = &dn_sl[rr * rb_dn_row..(rr + 1) * rb_dn_row];
-                                        quant::gemv_1row_cols_cpu(dn_ty, n_ff, dw, &ys[..gl], qrb_dn, &mut d_col[..gl], use_avx2);
-                                        for m in 0..gl {
-                                            let j = grp_jobs[u][m];
-                                            hy_m[rows_arr[j] as usize * n_embd + rr] += wgts[j] * d_col[m];
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    let dn_us = t_dn.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
-
-                    if let Some(ta) = t_all {
-                        prof_c.total_us.fetch_add(ta.elapsed().as_micros() as u64, AtomicOrd::Relaxed);
-                        prof_c.gu_us.fetch_add(gu_us, AtomicOrd::Relaxed);
-                        prof_c.quant_us.fetch_add(q_in_us + q_dn_us, AtomicOrd::Relaxed);
-                        prof_c.dn_us.fetch_add(dn_us, AtomicOrd::Relaxed);
-                        prof_c.rings.fetch_add(1, AtomicOrd::Relaxed);
-                        prof_c.jobs.fetch_add(nj as u64, AtomicOrd::Relaxed);
-                        prof_c.unique_experts.fetch_add(n_uniq as u64, AtomicOrd::Relaxed);
-                    }
-
-                    std::sync::atomic::fence(AtomicOrd::Release);
-                    unsafe { ptr::write_volatile(&mut bell.ack, r) };
+                    worker.process(bell, r);
                 }
             }));
 
@@ -13928,8 +14639,8 @@ mod engine {
 
     // ---- DFlash2 Speculative Block-Diffusion Drafter (DF2P v1 + SM80 INT8 MMA + Q4 Codebooks) ----
     pub struct Df2TiledMat {
-        pub d_wq: GpuAlloc,
-        pub d_wd: GpuAlloc,
+        pub d_wq: GpuAlloc, // the q4_0 codes packed as the pack holds them: 16 B a 32-weight block (issue #59)
+        pub d_wd: GpuAlloc, // its fp16 scale, 2 B a block: 18 B per 32 weights, the pack's own size
         pub n_out: usize,
         pub n_in: usize,
     }
@@ -14023,6 +14734,10 @@ mod engine {
         pub d_out_prob: GpuAlloc,
 
         pub vram_bytes: usize,
+        // issue #59 iteration 2: a diagnostic reserve.  STRATA8GB_DF2_RSV=<MiB> holds that much DRAM back inside the
+        // drafter, so one round can hand the MoE master's free-VRAM level (187 => ~902 slots) while still reading the
+        // packed weights: if acceptance returns with it, the fault is the slot count, not the weight read path.
+        pub pack_rsv: Vec<GpuAlloc>,
         pub total_drafts: usize,
         pub total_accepted: usize,
         pub total_rounds: usize,
@@ -14048,7 +14763,9 @@ mod engine {
             cu.htod(stage.ptr, bytes)?;
             let nb = t.cols / 32;
             let out_pad = ((t.rows + 15) / 16) * 16;
-            let d_wq = GpuAlloc::new(cu, out_pad * nb * 32)?;
+            // 16 bytes a 32-weight block for the q4_0 codes (verbatim from the pack) + 2 for its fp16 scale: the
+            // pack's own 18 B, against the 34 B of the expanded int8 tile (issue #59, ~187 MiB of DRAM on the drafter).
+            let d_wq = GpuAlloc::new(cu, out_pad * nb * 16)?;
             let d_wd = GpuAlloc::new(cu, out_pad * nb * 2)?;
             *vram += d_wq.bytes + d_wd.bytes;
             let (mut ps, mut pq, mut pd, mut no_i, mut ni_i) =
@@ -14205,6 +14922,16 @@ mod engine {
             let d_out_tok = alloc_sz(ndraft * 4, &mut vram)?;
             let d_out_prob = alloc_sz(ndraft * 4, &mut vram)?;
 
+            // issue #59 iteration 2: the diagnostic reserve (0 unless STRATA8GB_DF2_RSV is set).  It is allocated last
+            // and kept, so it moves free VRAM and nothing else: the same code, the same weights, the same read path.
+            let mut pack_rsv: Vec<GpuAlloc> = Vec::new();
+            let rsv_mib: usize = std::env::var("STRATA8GB_DF2_RSV").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if rsv_mib > 0 {
+                pack_rsv.push(GpuAlloc::zero(cu, rsv_mib << 20)?);
+                vram += rsv_mib << 20;
+                eprintln!("[strata8gb] DF2 pack reserve: {} MiB held back inside the drafter (STRATA8GB_DF2_RSV), the slot bisect", rsv_mib);
+            }
+
             Ok(Self {
                 n_embd,
                 n_layer,
@@ -14271,6 +14998,7 @@ mod engine {
                 d_toptok,
                 d_out_tok,
                 d_out_prob,
+                pack_rsv,
                 vram_bytes: vram,
                 total_drafts: 0,
                 total_accepted: 0,
@@ -15138,6 +15866,17 @@ mod engine {
         pub d_moe_gu_y: GpuAlloc,   // fallback/decode y workspace, sized by pf_pick_rows (issue #23)
         pub d_moe_situ_q8: GpuAlloc,
         pub d_moe_dn_y: GpuAlloc,
+        // issue #63: the decode expert path's small buffers - the Q8_K gate/up activation of 8 token rows, the
+        // Q8_0 SiTU activation of 64 picks, the CPU job of each pick, and a zeroed slot table for
+        // STRATA8GB_BELL_ALL.  A decode visit uses only the first 8*n_used picks of d_moe_dn_y, so where that
+        // buffer has room past them they sit in its tail and no VRAM is added (a prefill overwrites them, and
+        // every decode visit rewrites what it reads: the slot table is re-zeroed when the switch asks for it);
+        // at a small --prefill-batch they get a block of their own.
+        pub d_dec_x_q8k: CuDevPtr,
+        pub d_dec_situ_q80: CuDevPtr,
+        pub d_dec_pick_job: CuDevPtr,
+        pub d_dec_zero_slots: CuDevPtr,
+        pub d_dec_own: Option<GpuAlloc>,
         pub d_logits: GpuAlloc,
         pub d_argmax: GpuAlloc,
         pub target_topk: Option<TargetTopK>, // the verify rows' target candidates (this issue); with a draft model only
@@ -15732,6 +16471,19 @@ mod engine {
                 && layers.iter().all(|lw| fx_ty(lw.gu_ty as i32) && fx_ty(lw.dn_ty as i32));
             let pf_pick_rows = if pf_all_fused { 8 } else { max_rows };
 
+            // issue #63: where the decode expert path's small buffers live (see EngineScratch)
+            let (d_moe_dn_y, d_dec_base, d_dec_own) = {
+                let dn_y = GpuAlloc::zero(&cu, max_rows * spec.n_used * n_embd * 4)?;
+                let need = 8 * (n_embd / 256) * 292 + 64 * (n_ff / 32) * 34 + 64 * 4 + spec.n_expert * 8;
+                let past_decode = 64 * n_embd * 4;
+                if dn_y.bytes >= past_decode + need {
+                    let base = dn_y.ptr + past_decode as u64;
+                    (dn_y, base, None)
+                } else {
+                    let own = GpuAlloc::zero(&cu, need)?;
+                    (dn_y, own.ptr, Some(own))
+                }
+            };
             let scratch = EngineScratch {
                 max_rows,
                 d_ids: GpuAlloc::zero(&cu, max_rows * 4)?,
@@ -15771,7 +16523,12 @@ mod engine {
                 // the planner's 3.42 MiB expert slots at --prefill-batch 2048 (the planner reads free VRAM after
                 // this allocation); d_moe_gu_y keeps pf_pick_rows, since the fused gate/up pass never leaves
                 // registers and shared memory.
-                d_moe_dn_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * n_embd * 4)?,
+                d_moe_dn_y,
+                d_dec_x_q8k: d_dec_base,
+                d_dec_situ_q80: d_dec_base + (8 * (n_embd / 256) * 292) as u64,
+                d_dec_pick_job: d_dec_base + (8 * (n_embd / 256) * 292 + 64 * (n_ff / 32) * 34) as u64,
+                d_dec_zero_slots: d_dec_base + (8 * (n_embd / 256) * 292 + 64 * (n_ff / 32) * 34 + 64 * 4) as u64,
+                d_dec_own,
                 d_logits: GpuAlloc::zero(&cu, 8 * spec.n_vocab * 4)?,
                 d_argmax: GpuAlloc::zero(&cu, 8 * 4)?,
                 target_topk: if opts.draft_model.is_some() {
@@ -15912,6 +16669,9 @@ mod engine {
             // (a cmd `set` keeps its trailing space; the level printed here is the one that sized the banks).
             let stg_mib = (n_slots * max_exp_bytes) as f64 / (1u64 << 20) as f64;
             let pin_mib = (n_pin * max_exp_bytes) as f64 / (1u64 << 20) as f64;
+            if opts.tail_skip > 0 && opts.tail_skip < spec.n_used {
+                eprintln!("[strata8gb] WARNING --tail-skip {}: picks of rank >= {} are dropped unless resident, so the output depends on VRAM residency (issue #63). Not recommended; the default 0 computes every pick.", opts.tail_skip, opts.tail_skip);
+            }
             eprintln!(
                 "[strata8gb] Loaded Inkling 2 Mini in {:.1} ms | KV={} ({:.1} MiB VRAM, {:.1} MiB ZHA RAM, ctx={}){} | STG={}x{:.2} MiB VRAM ({}x{} window, depth {})+{}x{:.2} MiB pin (STRATA8GB_VRAM_LEAN={}, kick={}, fence={}, coalesce={}) | MoE GPU={}/{} slots ({:.1} MiB free VRAM remaining)",
                 t0.elapsed().as_secs_f64() * 1000.0,
@@ -18476,19 +19236,33 @@ mod engine {
                     }
                     if self.opts.profile { if let Some(pe) = &self.prof_events { let ev = pe.evs[v_idx * 6 + 5]; self.cu.record_event(ev)?; } }
                 } else {
-
+                    // issue #63: this layer's experts take the decode path in the host's arithmetic (IQ3_S gate/up
+                    // over a Q8_K activation, Q5_0 / IQ4_NL down over Q8_0, moe_ids_expert_kernel and
+                    // moe_grouped_expert_kernel), so that WHICH picks the card computes cannot change the output.
+                    // Any other type keeps the kernels below that predate it and the old sum, and the host
+                    // answers it in the old form (BellWorker::process, `par`).
+                    let par = layer_takes_parity_path(lw.gu_ty, lw.dn_ty, n_embd, n_ff);
+                    let count_i = (rows * self.spec.n_used) as i32;
+                    // Diagnostic: STRATA8GB_BELL_ALL=1 hands every pick to the host.  The ring sees a zeroed slot
+                    // table, so each CPU-eligible pick becomes a host job and nothing runs on the card: a run to
+                    // compare, acceptance and text, with a normal run of the same binary.
+                    let bell_all = par && strata_bell_all();
+                    if bell_all {
+                        self.cu.memset_zero_async(self.scratch.d_dec_zero_slots, (self.spec.n_expert * 8) as usize, self.cu.st_main)?;
+                    }
                     {
                         let (mut p_rl, mut ne_e, mut nu_e, mut nr_e, mut p_bi, mut ws_e) =
                             (self.scratch.d_r_logits.ptr, self.spec.n_expert as i32, self.spec.n_used as i32, rows as i32, lw.exp_probs_b.gpu.ptr, self.spec.w_scale);
                         let (mut p_ids, mut p_rw, mut p_sl, mut sf_i, mut ly_i, mut p_xm2, mut p_hxp, mut ne_m) =
-                            (self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, self.moe.d_gu_slots[il].ptr, skip_from, il as i32, self.scratch.d_x_norm[0].ptr, self.moe.hx_pin.dev, n_embd as i32);
-                        let (mut p_bl, mut p_sq, mut p_us) = (self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.d_uses[il].ptr);
+                            (self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, if bell_all { self.scratch.d_dec_zero_slots } else { self.moe.d_gu_slots[il].ptr }, skip_from, il as i32, self.scratch.d_x_norm[0].ptr, self.moe.hx_pin.dev, n_embd as i32);
+                        let (mut p_bl, mut p_sq, mut p_us, mut p_pj) = (self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.d_uses[il].ptr, self.scratch.d_dec_pick_job);
                         self.kernels.launch(
                             &self.cu, self.kernels.route_rows_ring, (1, 1, 1), (256, 1, 1), 0, self.cu.st_main,
                             &mut [
                                 cptr(&mut p_rl), cptr(&mut ne_e), cptr(&mut nu_e), cptr(&mut nr_e), cptr(&mut p_bi), cptr(&mut ws_e),
                                 cptr(&mut p_ids), cptr(&mut p_rw), cptr(&mut p_sl), cptr(&mut sf_i), cptr(&mut ly_i),
                                 cptr(&mut p_xm2), cptr(&mut p_hxp), cptr(&mut ne_m), cptr(&mut p_bl), cptr(&mut p_sq), cptr(&mut p_us),
+                                cptr(&mut p_pj),
                             ],
                         )?;
                     }
@@ -18501,9 +19275,43 @@ mod engine {
                         let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6 + 3];
                         self.cu.record_event(ev)?;
                     }
-                    let count_i = (rows * self.spec.n_used) as i32;
-                    let has_gpu_exps = self.moe.layer_gpu_count[il] > 0;
-                    if has_gpu_exps {
+                    let has_gpu_exps = self.moe.layer_gpu_count[il] > 0 && !bell_all;
+                    if has_gpu_exps && par {
+                        // (1) the token rows' activation in the gu type's Q8_K form - the bytes the host's
+                        // quantize_row_q8_K makes of their copy in hx, so both sides dot the same codes with the
+                        // same scale.
+                        let (mut p_xn, mut p_xk, mut ne_q, mut nr_q) = (self.scratch.d_x_norm[0].ptr, self.scratch.d_dec_x_q8k, n_embd as i32, rows as i32);
+                        self.kernels.launch(&self.cu, self.kernels.quantize_q8_K, (rows as u32, 1, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_xn), cptr(&mut p_xk), cptr(&mut ne_q), cptr(&mut nr_q)])?;
+                        // (2) gate/up, 16 rows a block: one expert group a blockIdx.y (rows > 1) or one pick (rows == 1)
+                        if rows > 1 {
+                            let (mut p_gs0, mut p_id0, mut xe0, mut cnt0, mut nex0, mut p_grp) =
+                                (self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.spec.n_used as i32, count_i, self.spec.n_expert as i32, self.scratch.d_moe_groups.ptr);
+                            self.kernels.launch(&self.cu, self.kernels.moe_group_gpu, (1, 1, 1), (32, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gs0), cptr(&mut p_id0), cptr(&mut xe0), cptr(&mut cnt0), cptr(&mut nex0), cptr(&mut p_grp)])?;
+                            let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nin_gu, mut nout_gu) =
+                                (lw.gu_ty as i32, self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_groups.ptr, self.scratch.d_dec_x_q8k, self.scratch.d_moe_gu_y.ptr, n_embd as i32, (2 * n_ff) as i32);
+                            self.kernels.launch(&self.cu, self.kernels.moe_grouped_expert, (((2 * n_ff + 15) / 16) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nin_gu), cptr(&mut nout_gu)])?;
+                        } else {
+                            let (mut t_gu, mut p_gs, mut p_id2, mut p_x2, mut p_gy, mut xe_1, mut cnt_1, mut nin_gu, mut nout_gu, mut nex_i, mut zm_0) =
+                                (lw.gu_ty as i32, self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.scratch.d_dec_x_q8k, self.scratch.d_moe_gu_y.ptr, self.spec.n_used as i32, count_i, n_embd as i32, (2 * n_ff) as i32, self.spec.n_expert as i32, 0i32);
+                            self.kernels.launch(&self.cu, self.kernels.moe_ids_expert, (((2 * n_ff + 15) / 16) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id2), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut xe_1), cptr(&mut cnt_1), cptr(&mut nin_gu), cptr(&mut nout_gu), cptr(&mut nex_i), cptr(&mut zm_0)])?;
+                        }
+                        // (3) SiTU, the same operations the host's quant::situ performs, quantised to Q8_0 as the
+                        // host's quantize_row_q8_0 does
+                        let (mut p_gy2, mut p_no, mut p_sq8, mut nff_i, mut cnt_2, mut b_s, mut lb_s) =
+                            (self.scratch.d_moe_gu_y.ptr, 0u64, self.scratch.d_dec_situ_q80, n_ff as i32, count_i, self.spec.situ_beta, self.spec.situ_lb);
+                        self.kernels.launch(&self.cu, self.kernels.situ_rows_det, (1, count_i as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_gy2), cptr(&mut p_no), cptr(&mut p_sq8), cptr(&mut nff_i), cptr(&mut cnt_2), cptr(&mut b_s), cptr(&mut lb_s)])?;
+                        // (4) down, each pick over its own SiTU row (x_every 1), unweighted at its pick index
+                        if rows > 1 {
+                            self.cu.memset_zero_async(self.scratch.d_moe_dn_y.ptr, (count_i as usize) * n_embd * 4, self.cu.st_main)?;
+                            let (mut t_dn, mut p_ds, mut p_g2, mut p_sq8_2, mut p_dy, mut nin_dn, mut nout_dn) =
+                                (lw.dn_ty as i32, self.moe.d_dn_slots[il].ptr, self.scratch.d_moe_groups.ptr, self.scratch.d_dec_situ_q80, self.scratch.d_moe_dn_y.ptr, n_ff as i32, n_embd as i32);
+                            self.kernels.launch(&self.cu, self.kernels.moe_grouped_expert, (((n_embd + 15) / 16) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq8_2), cptr(&mut p_dy), cptr(&mut nin_dn), cptr(&mut nout_dn)])?;
+                        } else {
+                            let (mut t_dn, mut p_ds, mut p_id3, mut p_sq8_2, mut p_dy, mut xe_2, mut cnt_3, mut nin_dn, mut nout_dn, mut nex_2, mut zm_1) =
+                                (lw.dn_ty as i32, self.moe.d_dn_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.scratch.d_dec_situ_q80, self.scratch.d_moe_dn_y.ptr, 1i32, count_i, n_ff as i32, n_embd as i32, self.spec.n_expert as i32, 1i32);
+                            self.kernels.launch(&self.cu, self.kernels.moe_ids_expert, (((n_embd + 15) / 16) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq8_2), cptr(&mut p_dy), cptr(&mut xe_2), cptr(&mut cnt_3), cptr(&mut nin_dn), cptr(&mut nout_dn), cptr(&mut nex_2), cptr(&mut zm_1)])?;
+                        }
+                    } else if has_gpu_exps {
                         if rows > 1 {
                             let (mut p_gs0, mut p_id0, mut xe0, mut cnt0, mut nex0, mut p_grp) =
                                 (self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.spec.n_used as i32, count_i, self.spec.n_expert as i32, self.scratch.d_moe_groups.ptr);
@@ -18534,16 +19342,23 @@ mod engine {
                         let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6 + 4];
                         self.cu.record_event(ev)?;
                     }
-                    let (mut p_dy2, mut p_rw2, mut p_acc, mut ne_a, mut nu_a, mut nr_a, mut p_bl2, mut p_sq2, mut p_hy2) = (
-                        if has_gpu_exps { self.scratch.d_moe_dn_y.ptr } else { 0u64 },
-                        self.scratch.d_moe_w.ptr, self.scratch.d_delta.ptr, n_embd as i32, self.spec.n_used as i32, rows as i32,
-                        self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.hy_pin.dev,
-                    );
-                    // 768 threads, as the reference's bell_sum_add_kernel is launched (kernels.cu): the block's
-                    // first thread waits for the host and the rest then sum rows*n outputs of n_used terms each,
-                    // reading the host's answers out of pinned memory - at 256 threads that tail was 72 outputs a
-                    // thread, and this kernel's whole span is the profile's bell_wait bucket.
-                    self.kernels.launch(&self.cu, self.kernels.bell_sum_add, (1, 1, 1), (768, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
+                    let p_dy_sum = if has_gpu_exps { self.scratch.d_moe_dn_y.ptr } else { 0u64 };
+                    if par {
+                        // issue #63: one fixed-order sum over every pick, wherever it was computed
+                        let (mut p_dy2, mut p_rw2, mut p_pj2, mut p_acc, mut ne_a, mut nu_a, mut nr_a, mut p_bl2, mut p_sq2, mut p_hy2) =
+                            (p_dy_sum, self.scratch.d_moe_w.ptr, self.scratch.d_dec_pick_job, self.scratch.d_delta.ptr, n_embd as i32, self.spec.n_used as i32, rows as i32,
+                             self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.hy_pin.dev);
+                        self.kernels.launch(&self.cu, self.kernels.bell_sum_fixed, (1, 1, 1), (768, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_pj2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
+                    } else {
+                        let (mut p_dy2, mut p_rw2, mut p_acc, mut ne_a, mut nu_a, mut nr_a, mut p_bl2, mut p_sq2, mut p_hy2) =
+                            (p_dy_sum, self.scratch.d_moe_w.ptr, self.scratch.d_delta.ptr, n_embd as i32, self.spec.n_used as i32, rows as i32,
+                             self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.hy_pin.dev);
+                        // 768 threads, as the reference's bell_sum_add_kernel is launched (kernels.cu): the block's
+                        // first thread waits for the host and the rest then sum rows*n outputs of n_used terms each,
+                        // reading the host's answers out of pinned memory - at 256 threads that tail was 72 outputs a
+                        // thread, and this kernel's whole span is the profile's bell_wait bucket.
+                        self.kernels.launch(&self.cu, self.kernels.bell_sum_add, (1, 1, 1), (768, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
+                    }
                     if do_prof {
                         let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6 + 5];
                         self.cu.record_event(ev)?;
@@ -19430,6 +20245,14 @@ fn cptr<T>(v: &mut T) -> *mut c_void {
     v as *mut T as *mut c_void
 }
 
+/// STRATA8GB_BELL_ALL=1 (issue #63 diagnostic): every pick of a decode visit goes to the host's experts and none
+/// to the card's, with the residency and the swaps untouched - a run to compare, acceptance and text, against a
+/// normal run of the same binary.  Read once; the decode arm asks per visit.
+fn strata_bell_all() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("STRATA8GB_BELL_ALL").map(|v| v == "1").unwrap_or(false))
+}
+
 fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result<(), String> {
     println!("=== strata8gb CUDA Self-Test (RTX 3070 Ti sm_86) ===");
     let cu = cu::CuContextState::new(0)?;
@@ -20098,6 +20921,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let (mut p_ids, mut p_rw, mut p_sl, mut sf_i, mut ly_i, mut p_xm2, mut p_hxp, mut ne_m) =
             (d_ids.ptr, d_rw.ptr, d_gu_slots.ptr, n_used as i32, 0i32, d_x_moe.ptr, hx_d, n_embd as i32);
         let (mut p_bl, mut p_sq, mut p_us) = (bell_d, d_seq.ptr, 0u64);
+        let mut p_pj = 0u64; // no cpu_job table here: this test keeps the old weighted hand-back and bell_sum_add
         k.launch(
             &cu,
             k.route_rows_ring,
@@ -20109,6 +20933,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 cptr(&mut p_rl), cptr(&mut ne_e), cptr(&mut nu_e), cptr(&mut nr_e), cptr(&mut p_bi), cptr(&mut ws_e),
                 cptr(&mut p_ids), cptr(&mut p_rw), cptr(&mut p_sl), cptr(&mut sf_i), cptr(&mut ly_i),
                 cptr(&mut p_xm2), cptr(&mut p_hxp), cptr(&mut ne_m), cptr(&mut p_bl), cptr(&mut p_sq), cptr(&mut p_us),
+                cptr(&mut p_pj),
             ],
         )?;
         let count_i = (rows * n_used) as i32;
@@ -20307,6 +21132,533 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             }
         }
         println!("CUDA MoE sum (issue #52): exact vs CPU fixed order, repeatable, pack-order independent ({} values)", t_rows * t_ch);
+    }
+
+    // ---------------------------------------------------------------------------------
+    // 3c. (issue #63) The two expert paths, bit for bit.  Real experts and activation rows go through the card's
+    //     decode kernels (quantize_q8_K -> moe_ids_expert / moe_grouped_expert -> situ_rows_det -> moe_ids_expert
+    //     / moe_grouped_expert) and through the host functions the Bell thread calls, step by step at tolerance 0;
+    //     then one whole visit four ways - some experts resident, a different split, all on the host, all on the
+    //     card - through the real route_rows_ring_kernel, the production BellWorker::process and
+    //     bell_sum_fixed_kernel, which must give one answer.  Before issue #63 the same measurements read: every
+    //     gate/up value different (7.9e-3 RMS), 22 percent of the SiTU values different on one identical input,
+    //     87 percent of the down-projection values different (1.47e-2 RMS).
+    // ---------------------------------------------------------------------------------
+    {
+        let meta_f = |name: &str, d: f32| g.meta.get(name).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
+        let (beta, lb) = (meta_f("activation.situ_beta", 4.0), meta_f("activation.situ_linear_beta", 25.0));
+        let (ti_gu, raw_gu) = g.tensor_bytes("blk.0.ffn_gate_up_exps.weight").ok_or("missing gu")?;
+        if ti_gu.dims.len() < 3 {
+            return Err(format!("issue #63: unexpected gate_up dims {:?}", ti_gu.dims));
+        }
+        let n_expert = ti_gu.dims[2];
+        let n_in_gu = ti_gu.dims[0];
+        let n_out_gu = ti_gu.dims[1];
+        let n_ff = n_out_gu / 2;
+        let n_embd = n_in_gu;
+        let rb_gu_row = ti_gu.ty.row_bytes(n_in_gu);
+        let rb_gu = rb_gu_row * n_out_gu;
+        if ti_gu.ty as i32 != 21 || n_embd % 256 != 0 || n_ff % 32 != 0 {
+            return Err(format!("issue #63: this path needs IQ3_S gate/up experts (ty {}) and sizes it divides; n_embd {} n_ff {}", ti_gu.ty as i32, n_embd, n_ff));
+        }
+        let experts: Vec<usize> = [3usize, 17, 40, 66, 77, 98, 120, 125].iter().copied().filter(|&e| e < n_expert).collect();
+        let ne = experts.len();
+        let nrows = 8usize;
+        let qkb = (n_embd / 256) * 292; // a Q8_K row
+        let q0b = (n_ff / 32) * 34; // a Q8_0 row
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+
+        let bytes_equal = |what: &str, a: &[u8], b: &[u8]| -> Result<(), String> {
+            let bad = a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
+            match bad {
+                0 => Ok(()),
+                _ => {
+                    let i = a.iter().zip(b.iter()).position(|(x, y)| x != y).unwrap();
+                    Err(format!("{}: {} of {} bytes differ, the first at {} (card {:#04x}, host {:#04x})", what, bad, a.len(), i, a[i], b[i]))
+                }
+            }
+        };
+        let bits_equal = |what: &str, a: &[f32], b: &[f32]| -> Result<(), String> {
+            let bad = a.iter().zip(b.iter()).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            match bad {
+                0 => Ok(()),
+                _ => {
+                    let i = a.iter().zip(b.iter()).position(|(x, y)| x.to_bits() != y.to_bits()).unwrap();
+                    Err(format!("{}: {} of {} values differ, the first at {} (card {:e}, host {:e})", what, bad, a.len(), i, a[i], b[i]))
+                }
+            }
+        };
+        let dl_bytes = |ptr: u64, n: usize| -> Result<Vec<u8>, String> {
+            let mut b = vec![0u8; n];
+            cu.dtoh(&mut b, ptr)?;
+            Ok(b)
+        };
+        let as_bytes = |v: &[u64]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) };
+        let as_i32_bytes = |v: &[i32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+
+        // eight activation rows: four of pseudo-Gaussian values at four scales (1.0 is about a normalised hidden
+        // state; the small ones take Q8_0's f16 scale into its subnormal range), two with a tie for the largest
+        // magnitude in either order (the first of equals must win, on both sides), one of zeros, one tiny
+        let mut rng = 0x243F_6A88_85A3_08D3u64;
+        let mut gauss = || {
+            let mut u = || {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((rng >> 11) as f32 + 0.5) * (1.0 / (1u64 << 53) as f32)
+            };
+            (-2.0f32 * u().ln()).sqrt() * (6.28318530718 * u()).cos()
+        };
+        let mut x_h = vec![0.0f32; nrows * n_embd];
+        for r in 0..nrows {
+            let sc = [1.0f32, 0.25, 0.02, 0.001, 0.3, 0.3, 1.0, 1e-5][r];
+            for i in 0..n_embd {
+                x_h[r * n_embd + i] = if r == 6 { 0.0 } else { gauss() * sc };
+            }
+        }
+        x_h[4 * n_embd + 10] = -0.9;
+        x_h[4 * n_embd + 500] = 0.9;
+        x_h[5 * n_embd + 10] = 0.9;
+        x_h[5 * n_embd + 500] = -0.9;
+
+        // (a) the gate/up activation: the card's Q8_K against quantize_row_q8_K, byte for byte
+        let d_x = DevBuf::alloc(&cu, x_h.len() * 4)?;
+        d_x.upload_f32(&x_h)?;
+        let d_xq8k = DevBuf::zero(&cu, nrows * qkb)?;
+        {
+            let (mut p_x, mut p_y, mut nin_i, mut nr_i) = (d_x.ptr, d_xq8k.ptr, n_in_gu as i32, nrows as i32);
+            k.launch(&cu, k.quantize_q8_K, (nrows as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_x), cptr(&mut p_y), cptr(&mut nin_i), cptr(&mut nr_i)])?;
+            cu.sync()?;
+        }
+        let mut xq_cpu = vec![0u8; nrows * qkb];
+        for r in 0..nrows {
+            quant::quantize_row_q8_K(&x_h[r * n_embd..(r + 1) * n_embd], &mut xq_cpu[r * qkb..(r + 1) * qkb]);
+        }
+        bytes_equal("Q8_K activation, quantize_q8_K_kernel against quantize_row_q8_K (8 rows)", &dl_bytes(d_xq8k.ptr, nrows * qkb)?, &xq_cpu)?;
+        println!("EXPERT PARITY issue-63 (a) Q8_K activation: 8 rows, byte for byte");
+
+        // the experts on the card, as the engine keeps them: a slot table of pointers
+        let d_gu_all = DevBuf::alloc(&cu, ne * rb_gu)?;
+        let mut gu_slots_h = vec![0u64; n_expert];
+        for (i, &e) in experts.iter().enumerate() {
+            cu.htod(d_gu_all.ptr + (i * rb_gu) as u64, &raw_gu[e * rb_gu..(e + 1) * rb_gu])?;
+            gu_slots_h[e] = d_gu_all.ptr + (i * rb_gu) as u64;
+        }
+        let d_gslots = DevBuf::alloc(&cu, n_expert * 8)?;
+        d_gslots.upload_bytes(as_bytes(&gu_slots_h))?;
+
+        // (b) gate/up, one pick a row (moe_ids_expert_kernel, as a one-token visit launches it) against
+        // gemv_2rows_col1_cpu, the kernel the Bell gives a pick that is alone in its group
+        let count = ne * nrows;
+        let ids_b: Vec<i32> = (0..nrows).flat_map(|_| experts.iter().map(|&e| e as i32)).collect();
+        let d_ids = DevBuf::alloc(&cu, count * 4)?;
+        d_ids.upload_bytes(as_i32_bytes(&ids_b))?;
+        let d_gu_y = DevBuf::alloc(&cu, count * n_out_gu * 4)?;
+        {
+            let (mut t_gu, mut p_gs, mut p_id, mut p_xq, mut p_y, mut xe, mut cnt, mut nig, mut nog, mut nex, mut zm) =
+                (ti_gu.ty as i32, d_gslots.ptr, d_ids.ptr, d_xq8k.ptr, d_gu_y.ptr, ne as i32, count as i32, n_in_gu as i32, n_out_gu as i32, n_expert as i32, 0i32);
+            k.launch(&cu, k.moe_ids_expert, (((n_out_gu + 15) / 16) as u32, count as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id), cptr(&mut p_xq), cptr(&mut p_y), cptr(&mut xe), cptr(&mut cnt), cptr(&mut nig), cptr(&mut nog), cptr(&mut nex), cptr(&mut zm)])?;
+            cu.sync()?;
+        }
+        let gu_gpu = d_gu_y.download_f32(count * n_out_gu)?;
+        let mut gu_cpu = vec![0.0f32; count * n_out_gu];
+        for (ei, &e) in experts.iter().enumerate() {
+            let gu_sl = &raw_gu[e * rb_gu..(e + 1) * rb_gu];
+            for r in 0..nrows {
+                let s = r * ne + ei;
+                let xq_r = &xq_cpu[r * qkb..(r + 1) * qkb];
+                let (mut g2, mut u2) = ([0.0f32; 2], [0.0f32; 2]);
+                let mut rr = 0usize;
+                while rr < n_ff {
+                    quant::gemv_2rows_col1_cpu(ti_gu.ty, n_in_gu, &gu_sl[rr * rb_gu_row..(rr + 2) * rb_gu_row], rb_gu_row, xq_r, &mut g2, use_avx2);
+                    quant::gemv_2rows_col1_cpu(ti_gu.ty, n_in_gu, &gu_sl[(n_ff + rr) * rb_gu_row..(n_ff + rr + 2) * rb_gu_row], rb_gu_row, xq_r, &mut u2, use_avx2);
+                    gu_cpu[s * n_out_gu + rr] = g2[0];
+                    gu_cpu[s * n_out_gu + rr + 1] = g2[1];
+                    gu_cpu[s * n_out_gu + n_ff + rr] = u2[0];
+                    gu_cpu[s * n_out_gu + n_ff + rr + 1] = u2[1];
+                    rr += 2;
+                }
+            }
+        }
+        bits_equal("gate/up (IQ3_S), moe_ids_expert_kernel against gemv_2rows_col1_cpu", &gu_gpu, &gu_cpu)?;
+        println!("EXPERT PARITY issue-63 (b) gate/up, one pick a row: {} experts x {} rows x {} outputs, bit for bit", ne, nrows, n_out_gu);
+
+        // groups of every size 1..8 for moe_grouped_expert_kernel: expert i takes (8 - i) of the rows
+        let groups_gu: Vec<(usize, Vec<(usize, usize)>)> = experts
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| {
+                let n = ne - i;
+                (e, (0..n).map(|c| (i * 8 + c, c)).collect())
+            })
+            .collect();
+        // MoeGpuGroups as the card lays it out: n_groups; eid[256]; cnt[256]; slot[256][8]; then row[256][8]
+        let groups_bytes = |groups: &[(usize, Vec<(usize, usize)>)]| -> Vec<u8> {
+            let mut b = vec![0u8; 4 + 1024 + 1024 + 8192 + 8192];
+            let put = |b: &mut [u8], off: usize, v: i32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            put(&mut b, 0, groups.len() as i32);
+            for (gi, (e, picks)) in groups.iter().enumerate() {
+                put(&mut b, 4 + 4 * gi, *e as i32);
+                put(&mut b, 4 + 1024 + 4 * gi, picks.len() as i32);
+                for (c, &(slot, row)) in picks.iter().enumerate() {
+                    put(&mut b, 4 + 2048 + 32 * gi + 4 * c, slot as i32);
+                    put(&mut b, 4 + 2048 + 8192 + 32 * gi + 4 * c, row as i32);
+                }
+            }
+            b
+        };
+        let count_c = groups_gu.iter().map(|(_, p)| p.len()).sum::<usize>();
+        let d_grp_gu = DevBuf::alloc(&cu, 18436)?;
+        d_grp_gu.upload_bytes(&groups_bytes(&groups_gu))?;
+        // the slots run to 8 a expert, so the answers need a row a slot, not a row a pick
+        let cap_c = ne * 8;
+        let d_gu_yc = DevBuf::zero(&cu, cap_c * n_out_gu * 4)?;
+        {
+            let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nig, mut nog) =
+                (ti_gu.ty as i32, d_gslots.ptr, d_grp_gu.ptr, d_xq8k.ptr, d_gu_yc.ptr, n_in_gu as i32, n_out_gu as i32);
+            k.launch(&cu, k.moe_grouped_expert, (((n_out_gu + 15) / 16) as u32, groups_gu.len() as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nig), cptr(&mut nog)])?;
+            cu.sync()?;
+        }
+        let guc_gpu = d_gu_yc.download_f32(cap_c * n_out_gu)?;
+        let mut guc_cpu = vec![0.0f32; cap_c * n_out_gu];
+        for &(e, ref picks) in groups_gu.iter() {
+            let gu_sl = &raw_gu[e * rb_gu..(e + 1) * rb_gu];
+            let gl = picks.len();
+            let ys: Vec<*const u8> = picks.iter().map(|&(_, row)| xq_cpu[row * qkb..].as_ptr()).collect();
+            let mut o = [0.0f32; 8];
+            for rr in 0..n_out_gu {
+                quant::gemv_1row_cols_cpu(ti_gu.ty, n_in_gu, &gu_sl[rr * rb_gu_row..(rr + 1) * rb_gu_row], &ys[..gl], qkb, &mut o[..gl], use_avx2);
+                for (c, &(slot, _)) in picks.iter().enumerate() {
+                    guc_cpu[slot * n_out_gu + rr] = o[c];
+                }
+            }
+        }
+        bits_equal("gate/up (IQ3_S), moe_grouped_expert_kernel (groups of 1..8) against gemv_1row_cols_cpu", &guc_gpu, &guc_cpu)?;
+        println!("EXPERT PARITY issue-63 (c) gate/up, grouped, every group size 1..8: {} picks, bit for bit", count_c);
+
+        // (d) SiTU: the card's against quant::situ on the gate/up values the card just made (the real experts'
+        // outputs for the eight rows), and on a sweep built to sit on the branch points - g / beta = +-0.5,
+        // u / lb = +-0.5, 0, and both ends - plus the Q8_0 both make of it
+        let mut sw = vec![0.0f32; 16 * 2 * n_ff];
+        for row in 0..16usize {
+            for i in 0..n_ff {
+                let t = (i as f32 + 0.5) / n_ff as f32;
+                let a = (t * 43.0 + row as f32 * 0.618034).rem_euclid(1.0);
+                let b = (t * 29.0 + row as f32 * 0.754878).rem_euclid(1.0);
+                let gv = 80.0 * (a - 0.5) * (a - 0.5) * (if row % 2 == 0 { 1.0 } else { -1.0 });
+                let uv = 400.0 * (b - 0.5) * (b - 0.5) * (if row % 3 == 0 { 1.0 } else { -1.0 });
+                let (g, u) = match (row % 4, i % 16) {
+                    (0, 1) => (0.5 * beta, uv),           // the tanh branch point of g
+                    (0, 2) => (-0.5 * beta, uv),
+                    (0, 3) => (f32::from_bits((0.5f32 * beta).to_bits() + 1) * 1.0, uv),
+                    (0, 4) => (f32::from_bits((0.5f32 * beta).to_bits() - 1), uv),
+                    (1, 1) => (gv, 0.5 * lb),             // of u
+                    (1, 2) => (gv, -0.5 * lb),
+                    (1, 3) => (gv, f32::from_bits((0.5f32 * lb).to_bits() + 1)),
+                    (1, 4) => (gv, f32::from_bits((0.5f32 * lb).to_bits() - 1)),
+                    (2, 1) => (0.0, uv),
+                    (2, 2) => (-0.0, uv),
+                    (2, 3) => (gv, 0.0),
+                    (2, 4) => (gv, -0.0),
+                    (3, 1) => (1e4, uv),
+                    (3, 2) => (-1e4, uv),
+                    (3, 3) => (gv, 1e4),
+                    (3, 4) => (gv, -1e4),
+                    (3, 5) => (1e-30, -1e-30),
+                    _ => (gv, uv),
+                };
+                sw[row * 2 * n_ff + i] = g;
+                sw[row * 2 * n_ff + n_ff + i] = u;
+            }
+        }
+        let d_sw = DevBuf::alloc(&cu, sw.len() * 4)?;
+        d_sw.upload_f32(&sw)?;
+        let mut situ_checks = 0usize;
+        for (what, gu_dev, gu_host, rows) in [("the card's gate/up outputs", d_gu_y.ptr, &gu_gpu[..], count), ("the sweep", d_sw.ptr, &sw[..], 16)] {
+            let d_h = DevBuf::alloc(&cu, rows * n_ff * 4)?;
+            let d_sq = DevBuf::zero(&cu, rows * q0b)?;
+            let (mut p_gy, mut p_out, mut p_q8, mut nff_i, mut cnt2, mut b_s, mut lb_s) = (gu_dev, d_h.ptr, d_sq.ptr, n_ff as i32, rows as i32, beta, lb);
+            k.launch(&cu, k.situ_rows_det, (1, rows as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy), cptr(&mut p_out), cptr(&mut p_q8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s), cptr(&mut lb_s)])?;
+            cu.sync()?;
+            let h_gpu = d_h.download_f32(rows * n_ff)?;
+            let q_gpu = dl_bytes(d_sq.ptr, rows * q0b)?;
+            let mut h_cpu = vec![0.0f32; rows * n_ff];
+            let mut q_cpu = vec![0u8; rows * q0b];
+            let (mut nlibm, mut rlibm) = (0usize, 0.0f32);
+            for r in 0..rows {
+                for i in 0..n_ff {
+                    let (gv, uv) = (gu_host[r * 2 * n_ff + i], gu_host[r * 2 * n_ff + n_ff + i]);
+                    h_cpu[r * n_ff + i] = quant::situ(gv, uv, beta, lb);
+                    let old = quant::situ_libm(gv, uv, beta, lb);
+                    if old.to_bits() != h_cpu[r * n_ff + i].to_bits() {
+                        nlibm += 1;
+                        rlibm = rlibm.max((old - h_cpu[r * n_ff + i]).abs() / old.abs().max(h_cpu[r * n_ff + i].abs()).max(1e-30));
+                    }
+                }
+                quant::quantize_row_q8_0(&h_cpu[r * n_ff..(r + 1) * n_ff], &mut q_cpu[r * q0b..(r + 1) * q0b]);
+            }
+            bits_equal(&format!("SiTU, situ_rows_det_kernel against quant::situ on {}", what), &h_gpu, &h_cpu)?;
+            bytes_equal(&format!("the Q8_0 SiTU activation on {}", what), &q_gpu, &q_cpu)?;
+            println!(
+                "EXPERT PARITY issue-63 (d) SiTU on {}: {} values bit for bit, and their Q8_0 bytes (against the libm SiTU this build had: {} differ, largest {} relative)",
+                what,
+                rows * n_ff,
+                nlibm,
+                rlibm
+            );
+            situ_checks += rows;
+        }
+
+        // (e) the down projection, for each type the model has, over the card's own Q8_0 SiTU rows
+        let d_sq_b = DevBuf::zero(&cu, count * q0b)?;
+        {
+            let (mut p_gy, mut p_out, mut p_q8, mut nff_i, mut cnt2, mut b_s, mut lb_s) = (d_gu_y.ptr, 0u64, d_sq_b.ptr, n_ff as i32, count as i32, beta, lb);
+            k.launch(&cu, k.situ_rows_det, (1, count as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy), cptr(&mut p_out), cptr(&mut p_q8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s), cptr(&mut lb_s)])?;
+            cu.sync()?;
+        }
+        let sq_host = dl_bytes(d_sq_b.ptr, count * q0b)?;
+        let mut dn_tensors: Vec<(quant::GgmlType, usize, usize, Vec<u8>)> = Vec::new(); // (type, bytes of one expert, bytes of a row, 8 experts)
+        for dn_name in ["blk.0.ffn_down_exps.weight", "blk.6.ffn_down_exps.weight"] {
+            if let Some((ti_dn, raw_dn)) = g.tensor_bytes(dn_name) {
+                let rb_dn_row = ti_dn.ty.row_bytes(n_ff);
+                let rb_dn = rb_dn_row * n_embd;
+                let mut eight = Vec::with_capacity(ne * rb_dn);
+                for &e in experts.iter() {
+                    eight.extend_from_slice(&raw_dn[e * rb_dn..(e + 1) * rb_dn]);
+                }
+                if dn_tensors.iter().all(|(t, _, _, _)| *t != ti_dn.ty) {
+                    dn_tensors.push((ti_dn.ty, rb_dn, rb_dn_row, eight));
+                }
+            }
+        }
+        for &(dn_ty, rb_dn, rb_dn_row, ref eight) in dn_tensors.iter() {
+            if !matches!(dn_ty as i32, 6 | 20) {
+                return Err(format!("issue #63: down experts of type {} are not on this path", dn_ty as i32));
+            }
+            let d_dn_all = DevBuf::alloc(&cu, eight.len())?;
+            d_dn_all.upload_bytes(eight)?;
+            let mut dn_slots_h = vec![0u64; n_expert];
+            for (i, &e) in experts.iter().enumerate() {
+                dn_slots_h[e] = d_dn_all.ptr + (i * rb_dn) as u64;
+            }
+            let d_dslots = DevBuf::alloc(&cu, n_expert * 8)?;
+            d_dslots.upload_bytes(as_bytes(&dn_slots_h))?;
+            let ty_i = dn_ty as i32;
+            // one pick a row: the Bell's kernel for a pick alone in its group is gemv_4rows_cpu
+            let mut dn_ok = 0usize;
+            for &e in experts.iter() {
+                let ids: Vec<i32> = vec![e as i32; 8];
+                cu.htod(d_ids.ptr, as_i32_bytes(&ids))?;
+                let d_dn_y = DevBuf::alloc(&cu, 8 * n_embd * 4)?;
+                let (mut t_dn, mut p_ds, mut p_id3, mut p_sq, mut p_dy, mut xe2, mut cnt3, mut nid, mut nod, mut nex2, mut zm1) =
+                    (ty_i, d_dslots.ptr, d_ids.ptr, d_sq_b.ptr, d_dn_y.ptr, 1i32, 8i32, n_ff as i32, n_embd as i32, n_expert as i32, 1i32);
+                k.launch(&cu, k.moe_ids_expert, (((n_embd + 15) / 16) as u32, 8, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut xe2), cptr(&mut cnt3), cptr(&mut nid), cptr(&mut nod), cptr(&mut nex2), cptr(&mut zm1)])?;
+                cu.sync()?;
+                let dn_gpu = d_dn_y.download_f32(8 * n_embd)?;
+                let ei = experts.iter().position(|&x| x == e).unwrap();
+                let dn_sl = &eight[ei * rb_dn..(ei + 1) * rb_dn];
+                let mut dn_cpu = vec![0.0f32; 8 * n_embd];
+                for (r, aq) in sq_host[..8 * q0b].chunks(q0b).enumerate() {
+                    let mut d4 = [0.0f32; 4];
+                    let mut rr = 0usize;
+                    while rr < n_embd {
+                        quant::gemv_4rows_cpu(dn_ty, n_ff, &dn_sl[rr * rb_dn_row..(rr + 4) * rb_dn_row], rb_dn_row, aq, &mut d4, use_avx2);
+                        dn_cpu[r * n_embd + rr..r * n_embd + rr + 4].copy_from_slice(&d4);
+                        rr += 4;
+                    }
+                }
+                bits_equal(&format!("down ({:?}), moe_ids_expert_kernel against gemv_4rows_cpu", dn_ty), &dn_gpu, &dn_cpu)?;
+                dn_ok += 8 * n_embd;
+            }
+            // grouped, every size 1..8: a down pick reads its own SiTU row, so the slots are the rows
+            let groups_dn: Vec<(usize, Vec<(usize, usize)>)> = experts.iter().enumerate().map(|(i, &e)| (e, (0..ne - i).map(|c| (i * 8 + c, i * 8 + c)).collect())).collect();
+            let cnt_dn = groups_dn.iter().map(|(_, p)| p.len()).sum::<usize>();
+            let d_grp_dn = DevBuf::alloc(&cu, 18436)?;
+            d_grp_dn.upload_bytes(&groups_bytes(&groups_dn))?;
+            let cap_dn = ne * 8;
+            let d_dn_yc = DevBuf::zero(&cu, cap_dn * n_embd * 4)?;
+            {
+                let (mut t_dn, mut p_ds, mut p_g2, mut p_sq, mut p_dy, mut nid, mut nod) =
+                    (ty_i, d_dslots.ptr, d_grp_dn.ptr, d_sq_b.ptr, d_dn_yc.ptr, n_ff as i32, n_embd as i32);
+                k.launch(&cu, k.moe_grouped_expert, (((n_embd + 15) / 16) as u32, groups_dn.len() as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut nid), cptr(&mut nod)])?;
+                cu.sync()?;
+            }
+            let dnc_gpu = d_dn_yc.download_f32(cap_dn * n_embd)?;
+            let mut dnc_cpu = vec![0.0f32; cap_dn * n_embd];
+            for &(e, ref picks) in groups_dn.iter() {
+                let ei = experts.iter().position(|&x| x == e).unwrap();
+                let dn_sl = &eight[ei * rb_dn..(ei + 1) * rb_dn];
+                let gl = picks.len();
+                let ys: Vec<*const u8> = picks.iter().map(|&(_, row)| sq_host[row * q0b..].as_ptr()).collect();
+                let mut o = [0.0f32; 8];
+                for rr in 0..n_embd {
+                    quant::gemv_1row_cols_cpu(dn_ty, n_ff, &dn_sl[rr * rb_dn_row..(rr + 1) * rb_dn_row], &ys[..gl], q0b, &mut o[..gl], use_avx2);
+                    for (c, &(slot, _)) in picks.iter().enumerate() {
+                        dnc_cpu[slot * n_embd + rr] = o[c];
+                    }
+                }
+            }
+            bits_equal(&format!("down ({:?}), moe_grouped_expert_kernel (groups of 1..8) against gemv_1row_cols_cpu", dn_ty), &dnc_gpu, &dnc_cpu)?;
+            println!("EXPERT PARITY issue-63 (e) down ({:?}): {} experts x 8 rows, one pick a row and grouped in every size 1..8: {} + {} outputs, bit for bit", dn_ty, ne, dn_ok, cnt_dn * n_embd);
+        }
+
+        // (f) one whole visit, four ways.  The same three token rows and the same router through the production
+        // sequence - route_rows_ring_kernel (which rings the bell and names each pick's CPU job), the card's
+        // kernels for the resident picks, BellWorker::process on the host for the others, bell_sum_fixed_kernel -
+        // with experts 0..63 resident, with 64..127 resident, with none, with all.  Four splits of the picks
+        // between the two paths: one answer.
+        {
+            let vrows = 3usize;
+            let n_used = 8usize;
+            let count_v = vrows * n_used;
+            let (ti_dn0, raw_dn0) = g.tensor_bytes("blk.0.ffn_down_exps.weight").ok_or("missing dn")?;
+            let rb_dn_row0 = ti_dn0.ty.row_bytes(n_ff);
+            let rb_dn0 = rb_dn_row0 * n_embd;
+            let d_x_v = DevBuf::alloc(&cu, vrows * n_embd * 4)?;
+            d_x_v.upload_f32(&x_h[..vrows * n_embd])?;
+            let mut r_logits = vec![0.0f32; vrows * n_expert];
+            for r in 0..vrows {
+                for e in 0..n_expert {
+                    r_logits[r * n_expert + e] = ((e as f32 * 0.37 + r as f32 * 1.1).sin()) * 2.5 + ((e as f32 * 0.11 - r as f32 * 0.7).cos()) * 1.5;
+                }
+            }
+            let d_rlogits = DevBuf::alloc(&cu, r_logits.len() * 4)?;
+            d_rlogits.upload_f32(&r_logits)?;
+            let (bell_h, bell_d) = cu.alloc_pinned(std::mem::size_of::<cuda_src::ExpertBell>())?;
+            let (hx_h, hx_d) = cu.alloc_pinned(8 * n_embd * 4)?;
+            let (hy_h, hy_d) = cu.alloc_pinned(64 * n_embd * 4)?;
+            unsafe { ptr::write_bytes(bell_h as *mut u8, 0, std::mem::size_of::<cuda_src::ExpertBell>()) };
+            let d_seq = DevBuf::zero(&cu, 16)?;
+            let d_v_ids = DevBuf::alloc(&cu, count_v * 4)?;
+            let d_v_w = DevBuf::alloc(&cu, count_v * 4)?;
+            let d_v_gy = DevBuf::alloc(&cu, count_v * n_out_gu * 4)?;
+            let d_v_xk = DevBuf::zero(&cu, 8 * qkb)?;
+            let d_v_sq = DevBuf::zero(&cu, 64 * q0b)?;
+            let d_v_dy = DevBuf::alloc(&cu, count_v * n_embd * 4)?;
+            let d_v_acc = DevBuf::alloc(&cu, vrows * n_embd * 4)?;
+            let d_v_pj = DevBuf::alloc(&cu, 64 * 4)?;
+            let d_v_grp = DevBuf::alloc(&cu, 24576)?;
+            let d_v_zslots = DevBuf::zero(&cu, n_expert * 8)?;
+            let d_v_gslots = DevBuf::alloc(&cu, n_expert * 8)?;
+            let d_v_dslots = DevBuf::alloc(&cu, n_expert * 8)?;
+            // every expert of layer 0 on the card for the all-resident way: 128 x (gate/up + down)
+            let d_all_gu = DevBuf::alloc(&cu, n_expert * rb_gu)?;
+            cu.htod(d_all_gu.ptr, &raw_gu[..n_expert * rb_gu])?;
+            let d_all_dn = DevBuf::alloc(&cu, n_expert * rb_dn0)?;
+            cu.htod(d_all_dn.ptr, &raw_dn0[..n_expert * rb_dn0])?;
+            let all_gu: Vec<u64> = (0..n_expert).map(|e| d_all_gu.ptr + (e * rb_gu) as u64).collect();
+            let all_dn: Vec<u64> = (0..n_expert).map(|e| d_all_dn.ptr + (e * rb_dn0) as u64).collect();
+            let zeros = vec![0u64; n_expert];
+            let pool = Arc::new(quant::WorkerPool::new(12));
+            let hx_addr = hx_h as usize;
+            let hy_addr = hy_h as usize;
+            let bell_addr = bell_h as usize;
+            let mut accs: Vec<(String, Vec<f32>)> = Vec::new();
+            for (what, lo, hi) in [("experts 0..63 resident", 0usize, 64usize), ("experts 64..127 resident", 64, 128), ("none resident: every pick on the host", 0, 0), ("all 128 experts resident: every pick on the card", 0, 128)] {
+                let mut gs = vec![0u64; n_expert];
+                let mut ds = vec![0u64; n_expert];
+                for e in lo..hi.min(n_expert) {
+                    gs[e] = all_gu[e];
+                    ds[e] = all_dn[e];
+                }
+                let gpu_side = hi > lo;
+                cu.htod(d_v_gslots.ptr, as_bytes(if gpu_side { &gs } else { &zeros }))?;
+                cu.htod(d_v_dslots.ptr, as_bytes(if gpu_side { &ds } else { &zeros }))?;
+                cu.htod(d_seq.ptr, &[0u8; 16])?;
+                {
+                    // a fresh ring number and no ack from an earlier way, written before the host thread starts
+                    let bell = unsafe { &mut *(bell_addr as *mut cuda_src::ExpertBell) };
+                    unsafe { ptr::write_volatile(&mut bell.ring, 0) };
+                    unsafe { ptr::write_volatile(&mut bell.ack, 0) };
+                    std::sync::atomic::fence(AtomicOrd::Release);
+                }
+                let mut worker = engine::BellWorker::new(
+                    vec![(raw_gu.as_ptr() as usize, rb_gu, ti_gu.ty, raw_dn0.as_ptr() as usize, ti_dn0.ty)],
+                    vec![rb_dn0],
+                    n_embd,
+                    n_ff,
+                    beta,
+                    lb,
+                    Arc::clone(&pool),
+                    None,
+                    hx_addr,
+                    hy_addr,
+                );
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop2 = Arc::clone(&stop);
+                let handle = std::thread::spawn(move || {
+                    let bell = unsafe { &mut *(bell_addr as *mut cuda_src::ExpertBell) };
+                    let mut last = 0u32;
+                    while !stop2.load(AtomicOrd::Acquire) {
+                        let r = unsafe { ptr::read_volatile(&bell.ring) };
+                        if r == last {
+                            std::hint::spin_loop();
+                            continue;
+                        }
+                        last = r;
+                        std::sync::atomic::fence(AtomicOrd::Acquire);
+                        worker.process(bell, r);
+                    }
+                });
+                {
+                    let (mut p_rl, mut ne_e, mut nu_e, mut nr_e, mut p_bi, mut ws_e) = (d_rlogits.ptr, n_expert as i32, n_used as i32, vrows as i32, 0u64, 1.0f32);
+                    let (mut p_ids, mut p_rw, mut p_sl, mut sf_i, mut ly_i, mut p_xm, mut p_hxp, mut ne_m) =
+                        (d_v_ids.ptr, d_v_w.ptr, if gpu_side { d_v_gslots.ptr } else { d_v_zslots.ptr }, n_used as i32, 0i32, d_x_v.ptr, hx_d, n_embd as i32);
+                    let (mut p_bl, mut p_sq, mut p_us, mut p_pj) = (bell_d, d_seq.ptr, 0u64, d_v_pj.ptr);
+                    k.launch(&cu, k.route_rows_ring, (1, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [
+                        cptr(&mut p_rl), cptr(&mut ne_e), cptr(&mut nu_e), cptr(&mut nr_e), cptr(&mut p_bi), cptr(&mut ws_e),
+                        cptr(&mut p_ids), cptr(&mut p_rw), cptr(&mut p_sl), cptr(&mut sf_i), cptr(&mut ly_i),
+                        cptr(&mut p_xm), cptr(&mut p_hxp), cptr(&mut ne_m), cptr(&mut p_bl), cptr(&mut p_sq), cptr(&mut p_us), cptr(&mut p_pj),
+                    ])?;
+                    if gpu_side {
+                        let (mut p_xn, mut p_xk, mut ne_q, mut nr_q) = (d_x_v.ptr, d_v_xk.ptr, n_embd as i32, vrows as i32);
+                        k.launch(&cu, k.quantize_q8_K, (vrows as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_xn), cptr(&mut p_xk), cptr(&mut ne_q), cptr(&mut nr_q)])?;
+                        let (mut p_gs0, mut p_id0, mut xe0, mut cnt0, mut nex0, mut p_grp) = (d_v_gslots.ptr, d_v_ids.ptr, n_used as i32, count_v as i32, n_expert as i32, d_v_grp.ptr);
+                        k.launch(&cu, k.moe_group_gpu, (1, 1, 1), (32, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gs0), cptr(&mut p_id0), cptr(&mut xe0), cptr(&mut cnt0), cptr(&mut nex0), cptr(&mut p_grp)])?;
+                        let (mut t_gu, mut p_gs, mut p_g1, mut p_x2, mut p_gy, mut nig, mut nog) = (ti_gu.ty as i32, d_v_gslots.ptr, d_v_grp.ptr, d_v_xk.ptr, d_v_gy.ptr, n_embd as i32, n_out_gu as i32);
+                        k.launch(&cu, k.moe_grouped_expert, (((n_out_gu + 15) / 16) as u32, count_v as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_g1), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut nig), cptr(&mut nog)])?;
+                        let (mut p_gy2, mut p_no, mut p_sq8, mut nff_i, mut cnt_2, mut b_s, mut lb_s) = (d_v_gy.ptr, 0u64, d_v_sq.ptr, n_ff as i32, count_v as i32, beta, lb);
+                        k.launch(&cu, k.situ_rows_det, (1, count_v as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy2), cptr(&mut p_no), cptr(&mut p_sq8), cptr(&mut nff_i), cptr(&mut cnt_2), cptr(&mut b_s), cptr(&mut lb_s)])?;
+                        cu.memset_zero_async(d_v_dy.ptr, count_v * n_embd * 4, cu.st_main)?;
+                        let (mut t_dn, mut p_ds, mut p_g2, mut p_sq2, mut p_dy, mut nid, mut nod) = (ti_dn0.ty as i32, d_v_dslots.ptr, d_v_grp.ptr, d_v_sq.ptr, d_v_dy.ptr, n_ff as i32, n_embd as i32);
+                        k.launch(&cu, k.moe_grouped_expert, (((n_embd + 15) / 16) as u32, count_v as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq2), cptr(&mut p_dy), cptr(&mut nid), cptr(&mut nod)])?;
+                    }
+                    let (mut p_dy2, mut p_rw2, mut p_pj2, mut p_acc, mut ne_a, mut nu_a, mut nr_a, mut p_bl2, mut p_sq2, mut p_hy2) =
+                        (if gpu_side { d_v_dy.ptr } else { 0u64 }, d_v_w.ptr, d_v_pj.ptr, d_v_acc.ptr, n_embd as i32, n_used as i32, vrows as i32, bell_d, d_seq.ptr, hy_d);
+                    k.launch(&cu, k.bell_sum_fixed, (1, 1, 1), (768, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_pj2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
+                }
+                cu.sync()?;
+                stop.store(true, AtomicOrd::Release);
+                let _ = handle.join();
+                let acc = d_v_acc.download_f32(vrows * n_embd)?;
+                let mut seq_h = [0u8; 16];
+                cu.dtoh(&mut seq_h, d_seq.ptr)?;
+                let answered = u32::from_le_bytes([seq_h[4], seq_h[5], seq_h[6], seq_h[7]]) != 0;
+                let ncpu = if answered { unsafe { ptr::read_volatile(&(*(bell_addr as *const cuda_src::ExpertBell)).n) }.max(0) as usize } else { 0 };
+                accs.push((format!("{} ({} of {} picks on the host)", what, ncpu, count_v), acc));
+            }
+            for i in 1..accs.len() {
+                bits_equal(&format!("the whole visit with {} against with {}", accs[i].0, accs[0].0), &accs[i].1, &accs[0].1)?;
+            }
+            let mag = accs[0].1.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            println!(
+                "EXPERT PARITY issue-63 (f) one visit, 3 rows x {} picks, four ways - {}; one answer, {} values bit for bit (largest {})",
+                n_used,
+                accs.iter().map(|a| a.0.as_str()).collect::<Vec<_>>().join("; "),
+                vrows * n_embd,
+                mag
+            );
+            cu.free_pinned(bell_h);
+            cu.free_pinned(hx_h);
+            cu.free_pinned(hy_h);
+            let _ = (situ_checks, ti_gu, raw_gu, d_gu_all, d_gslots, d_ids, d_gu_yc, d_grp_gu, d_sq_b, d_sw, d_x, d_xq8k);
+        }
+        // one line the test round's filter keeps, so a round log shows the parity result
+        println!(
+            "SELF-TESTS: issue-63 expert parity at tolerance 0 PASS - Q8_K activation; IQ3_S gate/up one pick a row and in groups of 1..8; SiTU and its Q8_0; down types {:?} one pick a row and in groups of 1..8; one visit of 3 rows four ways",
+            dn_tensors.iter().map(|d| d.0 as i32).collect::<Vec<_>>()
+        );
     }
 
     // ---------------------------------------------------------------------------------
@@ -20938,8 +22290,8 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let nb = n_in / 32;
         let out_pad = ((n_out + 15) / 16) * 16;
         let d_src = DevBuf::alloc(&cu, tbytes.len())?; d_src.upload_bytes(tbytes)?;
-        let d_wq = DevBuf::alloc(&cu, out_pad * nb * 32)?;
-        let d_wd = DevBuf::alloc(&cu, out_pad * nb * 2)?;
+        let d_wq = DevBuf::zero(&cu, out_pad * nb * 16)?;
+        let d_wd = DevBuf::zero(&cu, out_pad * nb * 2)?;
         let (mut ps, mut pq, mut pd, mut no_i, mut ni_i) = (d_src.ptr, d_wq.ptr, d_wd.ptr, n_out as i32, n_in as i32);
         k.launch(&cu, k.df2_q4_tile, (((n_out + 15) / 16) as u32, ((nb + 15) / 16) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ps), cptr(&mut pq), cptr(&mut pd), cptr(&mut no_i), cptr(&mut ni_i)])?;
 
@@ -20995,6 +22347,158 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             return Err(format!("df2_gemm_tc error too high: {}", max_abs));
         }
 
+        // issue #59: the drafter now keeps the q4_0 codes in the pack's own 16-byte form instead of the expanded int8
+        // tile.  Two exact checks on this real pack tensor, no tolerance: (1) the plane the tile kernel wrote is
+        // byte-for-byte the pack's codes and scales at the same tile slots, (2) decoded the way df2_gemm_tc_kernel
+        // decodes it, it holds exactly the int8 values the old tile held, so every MMA lane's products are identical.
+        {
+            let mut q_got = vec![0u8; out_pad * nb * 16];
+            cu.dtoh(&mut q_got, d_wq.ptr)?;
+            let mut d_got = vec![0u8; out_pad * nb * 2];
+            cu.dtoh(&mut d_got, d_wd.ptr)?;
+            // the tiled slot of (row, block), as both df2_q4_tile_kernel and df2_gemm_tc_kernel compute it
+            let tidx = |row: usize, b0: usize| -> usize {
+                let b_base = (b0 >> 4) * 16;
+                let n_here = 16usize.min(nb - b_base);
+                ((row >> 4) * nb + b_base) * 16 + (row & 15) * n_here + (b0 & 15)
+            };
+            let mut q_exp = vec![0u8; q_got.len()];
+            let mut d_exp = vec![0u8; d_got.len()];
+            for row in 0..n_out {
+                for b0 in 0..nb {
+                    let src = (row * nb + b0) * 18; // the pack: fp16 d, then 16 code bytes
+                    let at = tidx(row, b0);
+                    d_exp[at * 2] = tbytes[src];
+                    d_exp[at * 2 + 1] = tbytes[src + 1];
+                    q_exp[at * 16..at * 16 + 16].copy_from_slice(&tbytes[src + 2..src + 18]);
+                }
+            }
+            let q_bad = q_got.iter().zip(&q_exp).filter(|(a, b)| a != b).count();
+            let d_bad = d_got.iter().zip(&d_exp).filter(|(a, b)| a != b).count();
+            // the old tile path: byte j = low nibble - 8, byte j + 16 = high nibble - 8.
+            // the new read: df2_u4x4_to_s8x4(w) and df2_u4x4_to_s8x4(w >> 4) on the packed word.
+            let u4x4 = |w: u32| -> [i8; 4] {
+                let m = w & 0x0f0f_0f0f;
+                [0u32, 8, 16, 24].map(|sh| (((m >> sh) & 0xff) as i32 - 8) as i8)
+            };
+            let word = |row: usize, b0: usize, tig: usize| -> u32 {
+                let at = tidx(row, b0) * 16 + tig * 4;
+                u32::from_le_bytes([q_got[at], q_got[at + 1], q_got[at + 2], q_got[at + 3]])
+            };
+            let mut xq_h = vec![0u8; nb * 8 * 32];
+            cu.dtoh(&mut xq_h, d_xq.ptr)?; // the quantised activations this test just used
+            let mut i8_bad = 0usize;
+            let mut dot_bad = 0usize;
+            for row in 0..n_out {
+                for b0 in 0..nb {
+                    let at = tidx(row, b0) * 16;
+                    let mut old = [0i8; 32];
+                    for j in 0..16 {
+                        old[j] = ((q_exp[at + j] & 0xF) as i32 - 8) as i8;
+                        old[16 + j] = ((q_exp[at + j] >> 4) as i32 - 8) as i8;
+                    }
+                    let mut new = [0i8; 32];
+                    for tig in 0..4 {
+                        let w = word(row, b0, tig);
+                        let (lo, hi) = (u4x4(w), u4x4(w >> 4));
+                        for k in 0..4 {
+                            new[tig * 4 + k] = lo[k];
+                            new[16 + tig * 4 + k] = hi[k];
+                        }
+                    }
+                    if old != new {
+                        i8_bad += 1;
+                        continue;
+                    }
+                    for col in 0..ncols_df2 { // one MMA lane's 32 products, both paths, over every block of this row
+                        let mut p_old = 0i64;
+                        let mut p_new = 0i64;
+                        for k in 0..32 {
+                            let xv = xq_h[(b0 * 8 + col) * 32 + k] as i8 as i64;
+                            p_old += old[k] as i64 * xv;
+                            p_new += new[k] as i64 * xv;
+                        }
+                        if p_old != p_new {
+                            dot_bad += 1;
+                        }
+                    }
+                }
+            }
+            println!(
+                "CUDA df2 q4_0 pack form (18 B/32w, was 34) vs int8 tile on {}x{} pack rows: code_bytes_diff={} scale_bytes_diff={} value_blocks_diff={} product_diffs={}",
+                n_out, n_in, q_bad, d_bad, i8_bad, dot_bad
+            );
+            if q_bad != 0 || d_bad != 0 || i8_bad != 0 || dot_bad != 0 {
+                return Err(format!("df2 pack form mismatch: q={} d={} i8={} dot={}", q_bad, d_bad, i8_bad, dot_bad));
+            }
+        }
+
+        // issue #59 iteration 2: the packed read path against master's int8 tile path, on the same weights and the same
+        // quantised activations, through the same GEMM geometry -- the FULL output tile, every row and every column, and
+        // so every lane and both row groups.  A k or lane mapping error anywhere shows up here; a single-lane check
+        // cannot see one.  The old path is master's own kernel text (df2_q4_tile_ref_kernel / df2_gemm_tc_ref_kernel).
+        let ab_old_path = |name: &str, ncols: usize| -> Result<(usize, f32), String> {
+            let (t, bytes) = df2.tensor_slice(name)?;
+            let (n_out, n_in) = (t.rows, t.cols);
+            let nb = n_in / 32;
+            let pad = ((n_out + 15) / 16) * 16;
+            let d_src = DevBuf::alloc(&cu, bytes.len())?; d_src.upload_bytes(bytes)?;
+            let d_pk = DevBuf::zero(&cu, pad * nb * 16)?;
+            let d_pkd = DevBuf::zero(&cu, pad * nb * 2)?;
+            let (mut ps, mut pq, mut pd, mut no_i, mut ni_i) = (d_src.ptr, d_pk.ptr, d_pkd.ptr, n_out as i32, n_in as i32);
+            k.launch(&cu, k.df2_q4_tile, (((n_out + 15) / 16) as u32, ((nb + 15) / 16) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ps), cptr(&mut pq), cptr(&mut pd), cptr(&mut no_i), cptr(&mut ni_i)])?;
+            let d_i8 = DevBuf::zero(&cu, pad * nb * 32)?;
+            let d_i8d = DevBuf::zero(&cu, pad * nb * 2)?;
+            let (mut ps2, mut pq2, mut pd2, mut no2, mut ni2) = (d_src.ptr, d_i8.ptr, d_i8d.ptr, n_out as i32, n_in as i32);
+            k.launch(&cu, k.df2_q4_tile_ref, (((n_out + 15) / 16) as u32, ((nb + 15) / 16) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ps2), cptr(&mut pq2), cptr(&mut pd2), cptr(&mut no2), cptr(&mut ni2)])?;
+            let x: Vec<f32> = (0..ncols * n_in).map(|i| ((i as f32 * 0.017).sin()) * 1.7).collect();
+            let d_x = DevBuf::alloc(&cu, x.len() * 4)?; d_x.upload_f32(&x)?;
+            let d_xq = DevBuf::alloc(&cu, nb * 8 * 32)?;
+            let d_xd = DevBuf::alloc(&cu, nb * 8 * 4)?;
+            let (mut px, mut pxq, mut pxd, mut nki) = (d_x.ptr, d_xq.ptr, d_xd.ptr, n_in as i32);
+            k.launch(&cu, k.df2_quant_rows, (ncols as u32, nb as u32, 1), (32, 1, 1), 0, cu.st_main, &mut [cptr(&mut px), cptr(&mut pxq), cptr(&mut pxd), cptr(&mut nki)])?;
+            let d_ya = DevBuf::alloc(&cu, ncols * n_out * 4)?;
+            let d_yb = DevBuf::alloc(&cu, ncols * n_out * 4)?;
+            let (mut pwq, mut pwd, mut pxq2, mut pxd2, mut py, mut ni_g, mut no_g, mut nc_g) =
+                (d_pk.ptr, d_pkd.ptr, d_xq.ptr, d_xd.ptr, d_ya.ptr, n_in as i32, n_out as i32, ncols as i32);
+            k.launch(&cu, k.df2_gemm_tc, (((n_out + 63) / 64) as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut pwq), cptr(&mut pwd), cptr(&mut pxq2), cptr(&mut pxd2), cptr(&mut py), cptr(&mut ni_g), cptr(&mut no_g), cptr(&mut nc_g)])?;
+            let (mut pwq_b, mut pwd_b, mut pxq_b, mut pxd_b, mut py_b, mut ni_b, mut no_b, mut nc_b) =
+                (d_i8.ptr, d_i8d.ptr, d_xq.ptr, d_xd.ptr, d_yb.ptr, n_in as i32, n_out as i32, ncols as i32);
+            k.launch(&cu, k.df2_gemm_tc_ref, (((n_out + 63) / 64) as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut pwq_b), cptr(&mut pwd_b), cptr(&mut pxq_b), cptr(&mut pxd_b), cptr(&mut py_b), cptr(&mut ni_b), cptr(&mut no_b), cptr(&mut nc_b)])?;
+            cu.sync()?;
+            let ya = d_ya.download_f32(ncols * n_out)?;
+            let yb = d_yb.download_f32(ncols * n_out)?;
+            let mut bit_diff = 0usize;
+            let mut max_abs = 0.0f32;
+            let mut first = usize::MAX;
+            for i in 0..ya.len() {
+                if ya[i].to_bits() != yb[i].to_bits() {
+                    bit_diff += 1;
+                    if first == usize::MAX { first = i; }
+                }
+                max_abs = max_abs.max((ya[i] - yb[i]).abs());
+            }
+            if first != usize::MAX {
+                println!("   {} first difference: column {} row {} packed={:e} int8={:e}", name, first / n_out, first % n_out, ya[first], yb[first]);
+            }
+            Ok((bit_diff, max_abs))
+        };
+        let (mut ab_bits, mut ab_max) = (0usize, 0.0f32);
+        for (nm, nc) in [
+            ("layers.0.mlp.gate_proj.weight", 7usize),
+            ("layers.0.mlp.down_proj.weight", 8),
+            ("fc.weight", 8),
+            ("layers.0.attention_conv.kernel_projection.weight", 6),
+        ] {
+            let (bits, mx) = ab_old_path(nm, nc)?;
+            println!("CUDA df2 packed vs int8 tile {} (ncols={}): bit_diffs={} max_abs={:.9}", nm, nc, bits, mx);
+            ab_bits += bits;
+            ab_max = ab_max.max(mx);
+        }
+        if ab_max > 1e-6 {
+            return Err(format!("df2 packed read path differs from the int8 tile path: {} bit diffs, max_abs {:.9}", ab_bits, ab_max));
+        }
+
         // Also verify fc.weight (2304 x 9216, ncols=8) with df2_quant_rows + df2_gemm_tc
         {
             let (fc_info, fc_bytes) = df2.tensor_slice("fc.weight")?;
@@ -21002,7 +22506,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             let fc_nb = fc_in / 32;
             let fc_pad = ((fc_out + 15) / 16) * 16;
             let fc_src = DevBuf::alloc(&cu, fc_bytes.len())?; fc_src.upload_bytes(fc_bytes)?;
-            let fc_wq = DevBuf::alloc(&cu, fc_pad * fc_nb * 32)?;
+            let fc_wq = DevBuf::alloc(&cu, fc_pad * fc_nb * 16)?;
             let fc_wd = DevBuf::alloc(&cu, fc_pad * fc_nb * 2)?;
             let (mut ps, mut pq, mut pd, mut no_i, mut ni_i) = (fc_src.ptr, fc_wq.ptr, fc_wd.ptr, fc_out as i32, fc_in as i32);
             k.launch(&cu, k.df2_q4_tile, (((fc_out + 15) / 16) as u32, ((fc_nb + 15) / 16) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ps), cptr(&mut pq), cptr(&mut pd), cptr(&mut no_i), cptr(&mut ni_i)])?;
@@ -21531,6 +23035,8 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
              \x20 --vram-reserve-mib <N>      VRAM reserve above buffers/MoE slots (default 384)\n\
              \x20 --gpu-experts <N>           Cap GPU resident expert slots\n\
              \x20 --no-expert-swaps           Disable hot expert swapping\n\
+             \x20 --tail-skip <N>             NOT RECOMMENDED. Drop picks of rank >= N unless their expert is resident:\n\
+             \x20                             faster, but the output then depends on VRAM residency. Default 0: none\n\
              \x20 --threads <N>               CPU threads for hybrid Bell MoE (default 12)\n\
              \x20 --session-reuse / --no-session-reuse  Prefix KV reuse (default on)\n\
              \x20 --park-mib <N>              Host RAM session parking budget MiB (default 1024)\n\
