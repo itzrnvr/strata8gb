@@ -21111,7 +21111,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             }
             let mag = accs[0].1.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             println!(
-                "EXPERT PARITY issue-63 (f) one visit, 3 rows x {} picks, four ways - {}; {} - one answer, {} values bit for bit (largest {})",
+                "EXPERT PARITY issue-63 (f) one visit, 3 rows x {} picks, four ways - {}; one answer, {} values bit for bit (largest {})",
                 n_used,
                 accs.iter().map(|a| a.0.as_str()).collect::<Vec<_>>().join("; "),
                 vrows * n_embd,
