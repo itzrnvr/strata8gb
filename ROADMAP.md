@@ -6,6 +6,18 @@ State lives in three places, this file is the durable truth:
 - Rule: the manager flips labels AND checkboxes in the SAME action.
 - Dependency: `Blocked by: #N` in issue bodies; workers only get `status/ready`.
 
+## Owner decision, 3 Dec 2026: intelligence first, no tail-skip by default
+
+`tail_skip` default changed 5 -> 0 (all 8 picks computed), commit 45a8d72. Issue 63 proved parity is impossible at
+5: a pick of rank >= skip_from is computed only when resident, so residency changes the output. At 0/8 the owner's
+agent measured byte-identical text across 898 slots, 814 slots and all-picks-on-host (sha256 038d1823...), and
+identical prefill hashes across all 48 visits.
+**Cost, measured by the agent without a drafter: CPU expert wall 7.5 -> 15.6 ms/token.** The 1.8 ms target is
+therefore harder, and the slot levers (62, 58, 59) matter more. The compensation: residency no longer changes the
+output, so every later measurement is clean and the model computes all picks instead of dropping ranks 5-7.
+Re-baseline of master at tail-skip 0 (2K, 16K, 32K, 512-token decode, new acceptance fingerprint) is PENDING the
+premium GPU release. The acceptance-parity baseline in test_round.ps1 (46/86) must be updated to the new fingerprint.
+
 ## Convergence plan (3 Dec 2026, agreed with the owner: no new issues)
 
 **Closed with measured reasons:** #21 (superseded by #62), #45 (fusions a wash), #60 (gu interleave slower),
