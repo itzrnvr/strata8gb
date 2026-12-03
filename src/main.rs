@@ -18104,8 +18104,6 @@ mod engine {
                         let ring_ptr = self.scratch.d_exp_ring.ptr;
                         let slot_stride = self.scratch.pin_stride;
                         let nsl = self.scratch.n_slots.max(1);
-                        let bankw = self.spec.n_expert.max(1);
-                        let _ = bankw;
                         let mut hg: Vec<u64> = Vec::with_capacity(nb);
                         let mut hd: Vec<u64> = Vec::with_capacity(nb);
                         for ei in 0..nb { let p = ring_ptr + (((g * self.scratch.stream_bank_exps + ei) % nsl) * slot_stride) as u64; hg.push(p); hd.push(p + gu_len as u64); }
