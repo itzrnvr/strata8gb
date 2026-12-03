@@ -20,8 +20,9 @@ function Gpu-Temp { [int](nvidia-smi --query-gpu=temperature.gpu --format=csv,no
 function Cpu-Temp {
     # the live Windows thermal zone (D:\FanControl\status.json is stale); -1 when the counter cannot be read
     try {
-        $s = (Get-Counter '\Thermal Zone Information(_tz.thrm)\Temperature' -ErrorAction Stop).CounterSamples | Select-Object -First 1
-        [int][math]::Round($s.CookedValue - 273.15)
+        $s = (Get-Counter '\Thermal Zone Information(*)\Temperature' -ErrorAction Stop).CounterSamples |
+            Where-Object { $_.InstanceName -like '*thrm*' } | Select-Object -First 1
+        if ($s) { [int][math]::Round($s.CookedValue - 273.15) } else { -1 }
     } catch { -1 }
 }
 function Cool([int]$to = 72) {
@@ -49,6 +50,11 @@ if (-not $NoBuild) {
     $b | Select-Object -First 12 | ForEach-Object { $_.Line }
     if (-not ($b | Select-String 'Finished')) { Write-Output 'RESULT: BUILD FAILED'; exit 1 }
 }
+
+Write-Output '--- Tier 0: CPU self-tests (kernel A/B, issue 46 hooks) ---'
+$sc = & $exe --self-test-cpu 2>&1 | ForEach-Object { "$_" }
+$sc | Select-String 'CPU kernel|SELF-TEST FAILED|panicked' | ForEach-Object { $_.Line }
+if ($LASTEXITCODE -ne 0) { Write-Output 'RESULT: CPU SELF-TESTS FAILED'; exit 1 }
 
 Write-Output '--- Tier 0: CUDA self-tests ---'
 $t = Cool
