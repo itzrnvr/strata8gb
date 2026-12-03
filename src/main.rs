@@ -15177,6 +15177,10 @@ mod engine {
         // visits <= k-2 read, so its host fence waits for the copy of the window just before visit k-1, which is
         // always issued by then (unlike the last window of visit k-1, which may still be ahead of the issue point).
         pub pf_fence_base: usize,
+        // agent-prem: (seq_start, seq_end, last global window) of the last few staged visits on the pinned path, so
+        // a fill fences on exactly the newest visit whose pins it overwrites (usually two or three visits back,
+        // long copied) instead of the previous visit's tail, which at the top of a visit can still be in flight.
+        pub pf_seq_hist: Vec<(usize, usize, usize)>,
         pub h_fill_flags: PinnedAlloc,
         pub stager_rec: [StagerRec; 2],
         pub stager_last_seq: u64,
@@ -15260,6 +15264,8 @@ mod engine {
     pub static STG_EV_BASE: AtomicUsize = AtomicUsize::new(0);
     pub static STG_POOL_WALL_NS: AtomicU64 = AtomicU64::new(0);
     pub static STG_VISITS: AtomicU64 = AtomicU64::new(0);
+    // agent-prem: experts whose copy had to wait on the GPU for its fill flag (the fill was behind the issue point)
+    pub static STG_FILL_BEHIND: AtomicU64 = AtomicU64::new(0);
 
     /// STRATA8GB_STAGET=1: the per-chunk staging report.  Every number names the stage it measures; the per-thread
     /// fill rate and the fill's throughput are both printed so one is never read as the other.
@@ -15277,12 +15283,12 @@ mod engine {
         let rate = |b: u64, ns: u64| if ns == 0 { 0.0 } else { b as f64 / ns as f64 };
         let busy = if fw == 0 { 0.0 } else { hc as f64 / fw as f64 };
         eprintln!(
-            "[strata8gb] stager {}: ring {} slots x {} bank, depth {} windows, {} pin slots | staged {:.2} GB in {} issues ({} a visit over {} visits, {} windows) | fill {:.1} ms wall {:.2} GB/s, {:.1} threads busy, {:.2} GB/s a thread | DMA {:.1} ms ({:.2} GB/s), copy span {:.1} ms | miss span {:.1} ms (holds the bank waits) | host fence {:.1} ms",
+            "[strata8gb] stager {}: ring {} slots x {} bank, depth {} windows, {} pin slots | staged {:.2} GB in {} issues ({} a visit over {} visits, {} windows) | fill {:.1} ms wall {:.2} GB/s, {:.1} threads busy, {:.2} GB/s a thread | DMA {:.1} ms ({:.2} GB/s), copy span {:.1} ms | miss span {:.1} ms (holds the bank waits) | host fence {:.1} ms | fill behind {} of {} experts",
             label, n_slots, bank, depth, n_pin, gb(db.max(hb)), is,
             if nv == 0 { 0.0 } else { is as f64 / nv as f64 }, nv, nw,
             fw as f64 / 1e6, rate(hb, fw), busy, rate(hb, hc),
             dc as f64 / 1e6, rate(db, dc), cs as f64 / 1e6, ms as f64 / 1e6,
-            ws as f64 / 1e6
+            ws as f64 / 1e6, STG_FILL_BEHIND.swap(0, AtomicOrd::Relaxed), is
         );
     }
     // the fill closure must be non-capturing (run_bg keeps a raw pointer to it past this frame): the
@@ -15837,6 +15843,7 @@ mod engine {
                 pf_exp_seq: 0,
                 pf_issued: 0,
                 pf_fence_base: 0,
+                pf_seq_hist: Vec::new(),
                 h_fill_flags: PinnedAlloc::new(&cu, n_pin * 8)?,
                 stager_rec: [StagerRec::new(), StagerRec::new()],
                 stager_last_seq: 0,
@@ -16757,6 +16764,262 @@ mod engine {
             }
             // base = first enqueue of the chunk, the zero of the elapsed-time table
             if ph_on { if let Some(&e) = self.scratch.ph_evs.first() { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_base")?; } } }
+            // ---- STAGER, stream-ahead (C++ STRATA_PREFILL_STREAM_AHEAD, prefill.cpp:348-358): the fills
+            // for visit k are kicked at visit k-1, so the host->pinned copy of the next visit
+            // overlaps this visit's DMA and compute instead of alternating with them. Windows come
+            // from the resident mask alone (no pack dependency); each window's DMA chains behind its
+            // fill flag through a GPU wait kernel; the schedule and the worker barrier live in scratch,
+            // so the fill closure borrows nothing from this frame and the host never waits on a fill.
+            let stage_visit = |layers: &[LayerWeights], visits: &[(usize, usize)], spec: &ModelSpec, moe: &HybridMoECache,
+                               scratch: &mut EngineScratch, cu: &CuContextState, kernels: &CudaKernels, k: usize|
+             -> Result<(), String> {
+                let (il_k, _) = visits[k];
+                let lk = &layers[il_k];
+                let gu_len_k = lk.gu_exp_bytes;
+                let dn_len_k = lk.dn_exp_bytes;
+                let exp_stride_k = (gu_len_k + dn_len_k + 255) & !255;
+                let bank_exps_k = scratch.stream_bank_exps;
+                let mut win_exps_k: Vec<Vec<i32>> = Vec::new();
+                {
+                    let mut cur: Vec<i32> = Vec::new();
+                    for e in 0..spec.n_expert {
+                        if moe.resident[il_k][e] >= 0 { continue; }
+                        cur.push(e as i32);
+                        if cur.len() == bank_exps_k { win_exps_k.push(std::mem::take(&mut cur)); }
+                    }
+                    if !cur.is_empty() { win_exps_k.push(cur); }
+                }
+                let n_windows_k = win_exps_k.len();
+                let slot = k & 1;
+                let win_base_k = scratch.pf_win_seq;
+                {
+                    // the pool runs ONE background job at a time: the previous batch (any slot) must be
+                    // complete before its workers are handed the next one, or completion accounting tears
+                    let prev_seq = scratch.stager_last_seq;
+                    if prev_seq != 0 {
+                        while !moe.pool.bg_done(prev_seq) { std::hint::spin_loop(); }
+                    }
+                    let r = &mut scratch.stager_rec[slot];
+                    r.win_base = win_base_k;
+                    r.n_windows = n_windows_k;
+                    r.direct = scratch.pinned_pool.is_some();
+                    r.il = il_k;
+                    r.pool_off = scratch.pinned_stride.iter().take(il_k).map(|sp| sp * spec.n_expert).sum();
+                    if n_windows_k > 0 {
+                        r.exp_stride = exp_stride_k;
+                        r.gu_len = gu_len_k;
+                        r.dn_len = dn_len_k;
+                        r.gu_host = lk.gu_host_ptr as usize;
+                        r.dn_host = lk.dn_host_ptr as usize;
+                        r.seq_base = scratch.pf_exp_seq;
+                        r.flat.clear();
+                        r.woff.clear();
+                        r.woff.push(0);
+                        for w in &win_exps_k { r.flat.extend_from_slice(w); r.woff.push(r.flat.len()); }
+                        r.tick.store(0, AtomicOrd::Release);
+                    }
+                }
+                if n_windows_k > 0 && !scratch.pinned_pool.is_some() {
+                    // issue #62: ONE host fence a visit.  Copies leave st_swap in order, so waiting for the
+                    // copy of the previous visit's last window (the newest record in that event slot, since
+                    // the next window to reuse it is this visit's own) means every copy that could still be
+                    // reading a pin is done.  The pinned ring is two visits deep, so this never has far to
+                    // wait: the fill of a visit runs while the previous visit's copies read their pins.
+                    let t_fence = Instant::now();
+                    let d_k = scratch.ring_depth.max(1);
+                    // agent-prem: fence on the last window BEFORE the previous visit (see pf_fence_base).
+                    // That window is issued (its visit is computed), so the newest record in its event slot
+                    // is that copy or a later one, and copies leave st_swap in order.  The old slot, the
+                    // previous visit's last window, can still be unissued when that visit has more windows
+                    // than the issue point is ahead, and then the slot's newest record is an OLDER window.
+                    let fb = scratch.pf_fence_base;
+                    // the fill writes seqs [S, S + c) into pins seq % n_pin, so it overwrites seqs below
+                    // S + c - n_pin, and only the copies that read those must be done: fence on the last window of
+                    // the newest visit holding such a seq.  n_pin = 2 x n_expert keeps that visit at least two back,
+                    // so it is computed and its last window issued.  No history (first visits): the old bound.
+                    let c_new: usize = win_exps_k.iter().map(|w| w.len()).sum();
+                    let n_pin_k = scratch.n_pin.max(1);
+                    let s_new = scratch.pf_exp_seq;
+                    if s_new + c_new > n_pin_k {
+                        let limit = s_new + c_new - n_pin_k;
+                        let tgt = scratch.pf_seq_hist.iter().filter(|h| h.0 < limit).max_by_key(|h| h.0).map(|h| h.2);
+                        match tgt {
+                            Some(w) => unsafe { let _e = (cu.api.cu_event_sync)(scratch.pf_ev_dma[w % d_k] as *mut c_void); },
+                            _ => if fb >= 1 { unsafe { let _e = (cu.api.cu_event_sync)(scratch.pf_ev_dma[(fb - 1) % d_k] as *mut c_void); } },
+                        }
+                    }
+                    STG_FENCE_NS.fetch_add(t_fence.elapsed().as_nanos() as u64, AtomicOrd::Relaxed);
+                    STAGER_REC_ADDR.store(&scratch.stager_rec[slot] as *const StagerRec as usize, AtomicOrd::Release);
+                    STAGER_FLAGS_ADDR.store(scratch.h_fill_flags.host as usize, AtomicOrd::Release);
+                    STG_PIN_BASE.store(scratch.h_pin_ring.host as usize, AtomicOrd::Release);
+                    STG_NPIN.store(scratch.n_pin.max(1), AtomicOrd::Release);
+                    STG_PSTRIDE.store(scratch.pin_stride, AtomicOrd::Release);
+                    // issue #62: one ticket an EXPERT (the reference's per-blob unit), no barrier at all: the
+                    // worker that draws expert j copies its gate/up and its down into pin slot
+                    // (seq_base + j) % n_pin and then publishes that slot's flag as the expert's sequence
+                    // number, which is what the copy stream waits for before that one expert's DMA.
+                    let bg_fill = |tid: usize, nt: usize| {
+                        let _ = (tid, nt);
+                        let r = unsafe { &*(STAGER_REC_ADDR.load(AtomicOrd::Acquire) as *const StagerRec) };
+                        let pin_base = STG_PIN_BASE.load(AtomicOrd::Acquire);
+                        let npin = STG_NPIN.load(AtomicOrd::Acquire).max(1);
+                        let pstride = STG_PSTRIDE.load(AtomicOrd::Acquire);
+                        let flags = STAGER_FLAGS_ADDR.load(AtomicOrd::Acquire) as *const AtomicU64;
+                        let total = r.flat.len();
+                        let t_job = Instant::now();
+                        loop {
+                            let t = r.tick.fetch_add(1, AtomicOrd::Relaxed);
+                            if t >= total { break; }
+                            let e = r.flat[t] as usize;
+                            let seq = r.seq_base + t;
+                            let pin = seq % npin;
+                            let dst = (pin_base + pin * pstride) as *mut u8;
+                            let t_c = Instant::now();
+                            unsafe {
+                                quant::fast_stream_copy((r.gu_host as *const u8).add(e * r.gu_len), dst, r.gu_len);
+                                quant::fast_stream_copy((r.dn_host as *const u8).add(e * r.dn_len), dst.add(r.gu_len), r.dn_len);
+                                (&*flags.add(pin)).store(seq as u64, AtomicOrd::Release);
+                            }
+                            STG_HCOPY_NS.fetch_add(t_c.elapsed().as_nanos() as u64, AtomicOrd::Relaxed);
+                            STG_HCOPY_BYTES.fetch_add((r.gu_len + r.dn_len) as u64, AtomicOrd::Relaxed);
+                        }
+                        STG_POOL_WALL_NS.fetch_add(t_job.elapsed().as_nanos() as u64, AtomicOrd::Relaxed);
+                    };
+                    let bg_seq = moe.pool.run_bg(&bg_fill);
+                    scratch.stager_last_seq = bg_seq;
+                    let c_k: usize = win_exps_k.iter().map(|w| w.len()).sum();
+                    scratch.pf_seq_hist.push((scratch.pf_exp_seq, scratch.pf_exp_seq + c_k, win_base_k + n_windows_k - 1));
+                    if scratch.pf_seq_hist.len() > 8 { scratch.pf_seq_hist.remove(0); }
+                }
+                if n_windows_k > 0 { STG_VISITS.fetch_add(1, AtomicOrd::Relaxed); }
+                scratch.pf_win_seq = win_base_k + n_windows_k;
+                scratch.pf_fence_base = win_base_k;
+                if n_windows_k > 0 { scratch.pf_exp_seq += win_exps_k.iter().map(|w| w.len()).sum::<usize>(); }
+                Ok(())
+            };
+            // issue #62: the copy of ONE window, at the reference's granularity (prefill.cpp:4730-4753
+            // issue_until): a slot is refilled only once the compute of the window that read it has been
+            // recorded (pf_ev_cmp, ring_depth windows back), each expert is one cuMemcpyHtoDAsync gated by
+            // its own fill flag, and one event per window tells the compute that its experts are in.  The
+            // caller issues window w + ring_depth right after enqueueing window w's kernels, so the copy
+            // stream always runs ring_depth windows ahead and never needs a device bank wider than that.
+            let issue_win = |scratch: &mut EngineScratch, cu: &CuContextState, kernels: &CudaKernels, slot: usize, wl: usize| -> Result<(), String> {
+                let (win_base, n_windows, exp_stride, seq_base, direct, pool_off, st, en, flat_k) = {
+                    let r = &scratch.stager_rec[slot];
+                    if wl >= r.n_windows { return Ok(()); }
+                    (r.win_base, r.n_windows, r.exp_stride, r.seq_base, r.direct, r.pool_off,
+                     r.woff[wl], r.woff[wl + 1], r.flat.clone())
+                };
+                let _ = n_windows;
+                let d = scratch.ring_depth.max(1);
+                let bank = scratch.stream_bank_exps.max(1);
+                let n_slots = scratch.n_slots.max(1);
+                let n_pin = scratch.n_pin.max(1);
+                let pstride = scratch.pin_stride;
+                let g = win_base + wl;
+                // agent-prem: windows go out strictly in order, through issue_until only.  The old watermark
+                // (`if g < pf_issued return; pf_issued = g + 1`) let a visit with fewer than ring_depth
+                // windows issue the NEXT visit's window d - n first, which jumped pf_issued over that visit's
+                // windows 0..d-n-1: they were never copied, and their compute waited on a stale pf_ev_dma
+                // record and read whatever the slot held.
+                if g != scratch.pf_issued { return Ok(()); }
+                scratch.pf_issued = g + 1;
+                let ring = scratch.d_exp_ring.ptr;
+                let pin_base = scratch.h_pin_ring.host as usize;
+                let flags_h = scratch.h_fill_flags.host as *const AtomicU64;
+                let flags_d = scratch.h_fill_flags.dev;
+                let pool_base = scratch.pinned_pool.as_ref().map(|p| p.host as usize).unwrap_or(0);
+                let n_ex = en - st;
+                STG_ISSUES.fetch_add(n_ex as u64, AtomicOrd::Relaxed);
+                STG_WINS.fetch_add(1, AtomicOrd::Relaxed);
+                STG_LAST_ISSUED.store(g as u64, AtomicOrd::Relaxed);
+                let ev_i = if scratch.stg_on && scratch.stg_ev.len() >= 4 + 2 * d { Some(4 + 2 * (g % d)) } else { None };
+                if let Some(i) = ev_i {
+                    // the previous window that used this slot ran at least `d` windows ago and its compute
+                    // has read it, so its timing pair is complete; an incomplete pair returns an error and
+                    // is simply not counted (the last d windows of a chunk are the ones that can miss)
+                    let (mut ms, a, b) = (0.0f32, scratch.stg_ev[i] as *mut c_void, scratch.stg_ev[i + 1] as *mut c_void);
+                    let rc = unsafe { (cu.api.cu_event_elapsed_time)(&mut ms, a, b) };
+                    if rc == 0 && ms > 0.0 { STG_DMA_CNT_NS.fetch_add((ms * 1e6) as u64, AtomicOrd::Relaxed); }
+                }
+                unsafe {
+                    if let Some(i) = ev_i { let _ = (cu.api.cu_event_record)(scratch.stg_ev[i] as *mut c_void, cu.st_swap); }
+                    if g >= d { let _e = (cu.api.cu_stream_wait_event)(cu.st_swap, scratch.pf_ev_cmp[g % d] as *mut c_void, 0); }
+                    // agent-prem: copies are coalesced over RUNS of experts whose ring slots and sources are
+                    // contiguous (no wrap) and, on the pinned side, whose fill flags are ALL already published
+                    // (host reads).  One cuMemcpyHtoDAsync a run instead of one an expert; an expert whose fill
+                    // is behind keeps the per-expert path (GPU wait on its flag, then its own copy), so the
+                    // ordering guarantees are the same.  STRATA8GB_STG_COALESCE=0 restores one copy an expert.
+                    let coalesce = stg_coalesce_on();
+                    let mut i = 0usize;
+                    while i < n_ex {
+                        let seq = seq_base + st + i;
+                        let slot0 = (g * bank + i) % n_slots;
+                        let dst = ring + (slot0 * pstride) as u64;
+                        if direct {
+                            let e = flat_k[st + i] as usize;
+                            let src = pool_base + pool_off + e * exp_stride;
+                            let mut run = 1usize;
+                            if coalesce && exp_stride == pstride {
+                                while i + run < n_ex && slot0 + run < n_slots && flat_k[st + i + run] as usize == e + run { run += 1; }
+                            }
+                            let len = (run - 1) * pstride + exp_stride;
+                            cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, len), cu.st_swap)?;
+                            STG_DMA_BYTES.fetch_add((run * exp_stride) as u64, AtomicOrd::Relaxed);
+                            i += run;
+                        } else {
+                            let pin = seq % n_pin;
+                            let src = pin_base + pin * pstride;
+                            // the fill is usually ahead, so the GPU wait is only enqueued when the flag has
+                            // not reached this expert yet: a per-expert host read instead of a launch
+                            if (*(flags_h.add(pin))).load(AtomicOrd::Acquire) < seq as u64 {
+                                let (mut p_f, mut until) = (flags_d + ((pin * 8) as u64), seq as u64);
+                                kernels.launch(cu, kernels.stager_wait, (1, 1, 1), (32, 1, 1), 0, cu.st_swap, &mut [cptr(&mut p_f), cptr(&mut until)])?;
+                                STG_FILL_BEHIND.fetch_add(1, AtomicOrd::Relaxed);
+                                cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, exp_stride), cu.st_swap)?;
+                                STG_DMA_BYTES.fetch_add(exp_stride as u64, AtomicOrd::Relaxed);
+                                i += 1;
+                                continue;
+                            }
+                            let mut run = 1usize;
+                            if coalesce {
+                                while i + run < n_ex && slot0 + run < n_slots && pin + run < n_pin
+                                    && (*(flags_h.add(pin + run))).load(AtomicOrd::Acquire) >= (seq + run) as u64 { run += 1; }
+                            }
+                            let len = (run - 1) * pstride + exp_stride;
+                            cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, len), cu.st_swap)?;
+                            STG_DMA_BYTES.fetch_add((run * exp_stride) as u64, AtomicOrd::Relaxed);
+                            i += run;
+                        }
+                    }
+                    cu.api.ck((cu.api.cu_event_record)(scratch.pf_ev_dma[g % d] as *mut c_void, cu.st_swap), "ev_pd_n")?;
+                    if let Some(i) = ev_i { let _ = (cu.api.cu_event_record)(scratch.stg_ev[i + 1] as *mut c_void, cu.st_swap); }
+                    let _ = (cu.api.cu_stream_query)(cu.st_swap);
+                }
+                Ok(())
+            };
+
+            // agent-prem: the reference's issue_until(n) proper - issue EVERY window from pf_issued up to the
+            // global window `upto`, in order, from whichever staged visit (this one or the next) holds it,
+            // and stop at the first window not staged yet (it goes out once its visit is staged).  Every
+            // caller passes an `upto` whose window - ring_depth has already had its compute recorded, which
+            // is what makes the cuStreamWaitEvent(pf_ev_cmp) inside issue_win wait on the right record.
+            let issue_until = |scratch: &mut EngineScratch, cu: &CuContextState, kernels: &CudaKernels, upto: usize| -> Result<(), String> {
+                while scratch.pf_issued <= upto {
+                    let g = scratch.pf_issued;
+                    let mut hit: Option<(usize, usize)> = None;
+                    for s in 0..2 {
+                        let r = &scratch.stager_rec[s];
+                        if r.n_windows > 0 && g >= r.win_base && g < r.win_base + r.n_windows { hit = Some((s, g - r.win_base)); break; }
+                    }
+                    match hit {
+                        Some((s, wl)) => issue_win(scratch, cu, kernels, s, wl)?,
+                        None => break,
+                    }
+                }
+                Ok(())
+            };
+
             for v_idx in 0..nv_visits {
                 if self.opts.profile { if let Some(pe) = &self.prof_events { let ev = pe.evs[v_idx * 6 + 3]; self.cu.record_event(ev)?; } }
                 if do_prof {
@@ -16766,6 +17029,25 @@ mod engine {
                 if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b0")?; } } }
                 let (il, pass) = self.visits[v_idx];
                 let lw = &self.layers[il];
+                // issue #62 (agent-prem): kick the staging at the TOP of the visit.  Windows come from the resident
+                // mask alone (no pack dependency), so the fill of visit k+1 can start before visit k's attention is
+                // even enqueued, instead of after the host has waited for visit k's pack: the copies of visit k+1
+                // were waiting on that fill (copy span ~= miss span at 2K).  Visit 0 also gets its first copies
+                // issued here, so they overlap its own attention.
+                if rows > 8 {
+                    let ring_d0 = self.scratch.ring_depth.max(1);
+                    if v_idx == 0 {
+                        stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 0)?;
+                        let (n0, b0) = (self.scratch.stager_rec[0].n_windows, self.scratch.stager_rec[0].win_base);
+                        // a chunk starts clean: every window before it belongs to a computed chunk (an aborted one
+                        // could only leave windows that will never be read), so the issue point cannot lag behind it
+                        if self.scratch.pf_issued < b0 { self.scratch.pf_issued = b0; }
+                        if n0 > 0 { issue_until(&mut self.scratch, &self.cu, &self.kernels, b0 + ring_d0.min(n0) - 1)?; }
+                        if 1 < nv_visits { stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 1)?; }
+                    } else if v_idx + 1 < nv_visits {
+                        stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, v_idx + 1)?;
+                    }
+                }
 
                 if il == self.spec.loop_start && pass > 0 && pass != loop_pass_prev {
                     loop_pass_prev = pass;
@@ -17821,264 +18103,9 @@ mod engine {
                     )?;
                     self.cu.kick();
 
-                    // ---- STAGER, stream-ahead (C++ STRATA_PREFILL_STREAM_AHEAD, prefill.cpp:348-358): the fills
-                    // for visit k are kicked at visit k-1, so the host->pinned copy of the next visit
-                    // overlaps this visit's DMA and compute instead of alternating with them. Windows come
-                    // from the resident mask alone (no pack dependency); each window's DMA chains behind its
-                    // fill flag through a GPU wait kernel; the schedule and the worker barrier live in scratch,
-                    // so the fill closure borrows nothing from this frame and the host never waits on a fill.
-                    let stage_visit = |layers: &[LayerWeights], visits: &[(usize, usize)], spec: &ModelSpec, moe: &HybridMoECache,
-                                       scratch: &mut EngineScratch, cu: &CuContextState, kernels: &CudaKernels, k: usize|
-                     -> Result<(), String> {
-                        let (il_k, _) = visits[k];
-                        let lk = &layers[il_k];
-                        let gu_len_k = lk.gu_exp_bytes;
-                        let dn_len_k = lk.dn_exp_bytes;
-                        let exp_stride_k = (gu_len_k + dn_len_k + 255) & !255;
-                        let bank_exps_k = scratch.stream_bank_exps;
-                        let mut win_exps_k: Vec<Vec<i32>> = Vec::new();
-                        {
-                            let mut cur: Vec<i32> = Vec::new();
-                            for e in 0..spec.n_expert {
-                                if moe.resident[il_k][e] >= 0 { continue; }
-                                cur.push(e as i32);
-                                if cur.len() == bank_exps_k { win_exps_k.push(std::mem::take(&mut cur)); }
-                            }
-                            if !cur.is_empty() { win_exps_k.push(cur); }
-                        }
-                        let n_windows_k = win_exps_k.len();
-                        let slot = k & 1;
-                        let win_base_k = scratch.pf_win_seq;
-                        {
-                            // the pool runs ONE background job at a time: the previous batch (any slot) must be
-                            // complete before its workers are handed the next one, or completion accounting tears
-                            let prev_seq = scratch.stager_last_seq;
-                            if prev_seq != 0 {
-                                while !moe.pool.bg_done(prev_seq) { std::hint::spin_loop(); }
-                            }
-                            let r = &mut scratch.stager_rec[slot];
-                            r.win_base = win_base_k;
-                            r.n_windows = n_windows_k;
-                            r.direct = scratch.pinned_pool.is_some();
-                            r.il = il_k;
-                            r.pool_off = scratch.pinned_stride.iter().take(il_k).map(|sp| sp * spec.n_expert).sum();
-                            if n_windows_k > 0 {
-                                r.exp_stride = exp_stride_k;
-                                r.gu_len = gu_len_k;
-                                r.dn_len = dn_len_k;
-                                r.gu_host = lk.gu_host_ptr as usize;
-                                r.dn_host = lk.dn_host_ptr as usize;
-                                r.seq_base = scratch.pf_exp_seq;
-                                r.flat.clear();
-                                r.woff.clear();
-                                r.woff.push(0);
-                                for w in &win_exps_k { r.flat.extend_from_slice(w); r.woff.push(r.flat.len()); }
-                                r.tick.store(0, AtomicOrd::Release);
-                            }
-                        }
-                        if n_windows_k > 0 && !scratch.pinned_pool.is_some() {
-                            // issue #62: ONE host fence a visit.  Copies leave st_swap in order, so waiting for the
-                            // copy of the previous visit's last window (the newest record in that event slot, since
-                            // the next window to reuse it is this visit's own) means every copy that could still be
-                            // reading a pin is done.  The pinned ring is two visits deep, so this never has far to
-                            // wait: the fill of a visit runs while the previous visit's copies read their pins.
-                            let t_fence = Instant::now();
-                            let d_k = scratch.ring_depth.max(1);
-                            // agent-prem: fence on the last window BEFORE the previous visit (see pf_fence_base).
-                            // That window is issued (its visit is computed), so the newest record in its event slot
-                            // is that copy or a later one, and copies leave st_swap in order.  The old slot, the
-                            // previous visit's last window, can still be unissued when that visit has more windows
-                            // than the issue point is ahead, and then the slot's newest record is an OLDER window.
-                            let fb = scratch.pf_fence_base;
-                            if fb >= 1 {
-                                unsafe { let _e = (cu.api.cu_event_sync)(scratch.pf_ev_dma[(fb - 1) % d_k] as *mut c_void); }
-                            }
-                            STG_FENCE_NS.fetch_add(t_fence.elapsed().as_nanos() as u64, AtomicOrd::Relaxed);
-                            STAGER_REC_ADDR.store(&scratch.stager_rec[slot] as *const StagerRec as usize, AtomicOrd::Release);
-                            STAGER_FLAGS_ADDR.store(scratch.h_fill_flags.host as usize, AtomicOrd::Release);
-                            STG_PIN_BASE.store(scratch.h_pin_ring.host as usize, AtomicOrd::Release);
-                            STG_NPIN.store(scratch.n_pin.max(1), AtomicOrd::Release);
-                            STG_PSTRIDE.store(scratch.pin_stride, AtomicOrd::Release);
-                            // issue #62: one ticket an EXPERT (the reference's per-blob unit), no barrier at all: the
-                            // worker that draws expert j copies its gate/up and its down into pin slot
-                            // (seq_base + j) % n_pin and then publishes that slot's flag as the expert's sequence
-                            // number, which is what the copy stream waits for before that one expert's DMA.
-                            let bg_fill = |tid: usize, nt: usize| {
-                                let _ = (tid, nt);
-                                let r = unsafe { &*(STAGER_REC_ADDR.load(AtomicOrd::Acquire) as *const StagerRec) };
-                                let pin_base = STG_PIN_BASE.load(AtomicOrd::Acquire);
-                                let npin = STG_NPIN.load(AtomicOrd::Acquire).max(1);
-                                let pstride = STG_PSTRIDE.load(AtomicOrd::Acquire);
-                                let flags = STAGER_FLAGS_ADDR.load(AtomicOrd::Acquire) as *const AtomicU64;
-                                let total = r.flat.len();
-                                let t_job = Instant::now();
-                                loop {
-                                    let t = r.tick.fetch_add(1, AtomicOrd::Relaxed);
-                                    if t >= total { break; }
-                                    let e = r.flat[t] as usize;
-                                    let seq = r.seq_base + t;
-                                    let pin = seq % npin;
-                                    let dst = (pin_base + pin * pstride) as *mut u8;
-                                    let t_c = Instant::now();
-                                    unsafe {
-                                        quant::fast_stream_copy((r.gu_host as *const u8).add(e * r.gu_len), dst, r.gu_len);
-                                        quant::fast_stream_copy((r.dn_host as *const u8).add(e * r.dn_len), dst.add(r.gu_len), r.dn_len);
-                                        (&*flags.add(pin)).store(seq as u64, AtomicOrd::Release);
-                                    }
-                                    STG_HCOPY_NS.fetch_add(t_c.elapsed().as_nanos() as u64, AtomicOrd::Relaxed);
-                                    STG_HCOPY_BYTES.fetch_add((r.gu_len + r.dn_len) as u64, AtomicOrd::Relaxed);
-                                }
-                                STG_POOL_WALL_NS.fetch_add(t_job.elapsed().as_nanos() as u64, AtomicOrd::Relaxed);
-                            };
-                            let bg_seq = moe.pool.run_bg(&bg_fill);
-                            scratch.stager_last_seq = bg_seq;
-                        }
-                        if n_windows_k > 0 { STG_VISITS.fetch_add(1, AtomicOrd::Relaxed); }
-                        scratch.pf_win_seq = win_base_k + n_windows_k;
-                        scratch.pf_fence_base = win_base_k;
-                        if n_windows_k > 0 { scratch.pf_exp_seq += win_exps_k.iter().map(|w| w.len()).sum::<usize>(); }
-                        Ok(())
-                    };
-                    // issue #62: the copy of ONE window, at the reference's granularity (prefill.cpp:4730-4753
-                    // issue_until): a slot is refilled only once the compute of the window that read it has been
-                    // recorded (pf_ev_cmp, ring_depth windows back), each expert is one cuMemcpyHtoDAsync gated by
-                    // its own fill flag, and one event per window tells the compute that its experts are in.  The
-                    // caller issues window w + ring_depth right after enqueueing window w's kernels, so the copy
-                    // stream always runs ring_depth windows ahead and never needs a device bank wider than that.
-                    let issue_win = |scratch: &mut EngineScratch, cu: &CuContextState, kernels: &CudaKernels, slot: usize, wl: usize| -> Result<(), String> {
-                        let (win_base, n_windows, exp_stride, seq_base, direct, pool_off, st, en, flat_k) = {
-                            let r = &scratch.stager_rec[slot];
-                            if wl >= r.n_windows { return Ok(()); }
-                            (r.win_base, r.n_windows, r.exp_stride, r.seq_base, r.direct, r.pool_off,
-                             r.woff[wl], r.woff[wl + 1], r.flat.clone())
-                        };
-                        let _ = n_windows;
-                        let d = scratch.ring_depth.max(1);
-                        let bank = scratch.stream_bank_exps.max(1);
-                        let n_slots = scratch.n_slots.max(1);
-                        let n_pin = scratch.n_pin.max(1);
-                        let pstride = scratch.pin_stride;
-                        let g = win_base + wl;
-                        // agent-prem: windows go out strictly in order, through issue_until only.  The old watermark
-                        // (`if g < pf_issued return; pf_issued = g + 1`) let a visit with fewer than ring_depth
-                        // windows issue the NEXT visit's window d - n first, which jumped pf_issued over that visit's
-                        // windows 0..d-n-1: they were never copied, and their compute waited on a stale pf_ev_dma
-                        // record and read whatever the slot held.
-                        if g != scratch.pf_issued { return Ok(()); }
-                        scratch.pf_issued = g + 1;
-                        let ring = scratch.d_exp_ring.ptr;
-                        let pin_base = scratch.h_pin_ring.host as usize;
-                        let flags_h = scratch.h_fill_flags.host as *const AtomicU64;
-                        let flags_d = scratch.h_fill_flags.dev;
-                        let pool_base = scratch.pinned_pool.as_ref().map(|p| p.host as usize).unwrap_or(0);
-                        let n_ex = en - st;
-                        STG_ISSUES.fetch_add(n_ex as u64, AtomicOrd::Relaxed);
-                        STG_WINS.fetch_add(1, AtomicOrd::Relaxed);
-                        STG_LAST_ISSUED.store(g as u64, AtomicOrd::Relaxed);
-                        let ev_i = if scratch.stg_on && scratch.stg_ev.len() >= 4 + 2 * d { Some(4 + 2 * (g % d)) } else { None };
-                        if let Some(i) = ev_i {
-                            // the previous window that used this slot ran at least `d` windows ago and its compute
-                            // has read it, so its timing pair is complete; an incomplete pair returns an error and
-                            // is simply not counted (the last d windows of a chunk are the ones that can miss)
-                            let (mut ms, a, b) = (0.0f32, scratch.stg_ev[i] as *mut c_void, scratch.stg_ev[i + 1] as *mut c_void);
-                            let rc = unsafe { (cu.api.cu_event_elapsed_time)(&mut ms, a, b) };
-                            if rc == 0 && ms > 0.0 { STG_DMA_CNT_NS.fetch_add((ms * 1e6) as u64, AtomicOrd::Relaxed); }
-                        }
-                        unsafe {
-                            if let Some(i) = ev_i { let _ = (cu.api.cu_event_record)(scratch.stg_ev[i] as *mut c_void, cu.st_swap); }
-                            if g >= d { let _e = (cu.api.cu_stream_wait_event)(cu.st_swap, scratch.pf_ev_cmp[g % d] as *mut c_void, 0); }
-                            // agent-prem: copies are coalesced over RUNS of experts whose ring slots and sources are
-                            // contiguous (no wrap) and, on the pinned side, whose fill flags are ALL already published
-                            // (host reads).  One cuMemcpyHtoDAsync a run instead of one an expert; an expert whose fill
-                            // is behind keeps the per-expert path (GPU wait on its flag, then its own copy), so the
-                            // ordering guarantees are the same.  STRATA8GB_STG_COALESCE=0 restores one copy an expert.
-                            let coalesce = stg_coalesce_on();
-                            let mut i = 0usize;
-                            while i < n_ex {
-                                let seq = seq_base + st + i;
-                                let slot0 = (g * bank + i) % n_slots;
-                                let dst = ring + (slot0 * pstride) as u64;
-                                if direct {
-                                    let e = flat_k[st + i] as usize;
-                                    let src = pool_base + pool_off + e * exp_stride;
-                                    let mut run = 1usize;
-                                    if coalesce && exp_stride == pstride {
-                                        while i + run < n_ex && slot0 + run < n_slots && flat_k[st + i + run] as usize == e + run { run += 1; }
-                                    }
-                                    let len = (run - 1) * pstride + exp_stride;
-                                    cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, len), cu.st_swap)?;
-                                    STG_DMA_BYTES.fetch_add((run * exp_stride) as u64, AtomicOrd::Relaxed);
-                                    i += run;
-                                } else {
-                                    let pin = seq % n_pin;
-                                    let src = pin_base + pin * pstride;
-                                    // the fill is usually ahead, so the GPU wait is only enqueued when the flag has
-                                    // not reached this expert yet: a per-expert host read instead of a launch
-                                    if (*(flags_h.add(pin))).load(AtomicOrd::Acquire) < seq as u64 {
-                                        let (mut p_f, mut until) = (flags_d + ((pin * 8) as u64), seq as u64);
-                                        kernels.launch(cu, kernels.stager_wait, (1, 1, 1), (32, 1, 1), 0, cu.st_swap, &mut [cptr(&mut p_f), cptr(&mut until)])?;
-                                        cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, exp_stride), cu.st_swap)?;
-                                        STG_DMA_BYTES.fetch_add(exp_stride as u64, AtomicOrd::Relaxed);
-                                        i += 1;
-                                        continue;
-                                    }
-                                    let mut run = 1usize;
-                                    if coalesce {
-                                        while i + run < n_ex && slot0 + run < n_slots && pin + run < n_pin
-                                            && (*(flags_h.add(pin + run))).load(AtomicOrd::Acquire) >= (seq + run) as u64 { run += 1; }
-                                    }
-                                    let len = (run - 1) * pstride + exp_stride;
-                                    cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, len), cu.st_swap)?;
-                                    STG_DMA_BYTES.fetch_add((run * exp_stride) as u64, AtomicOrd::Relaxed);
-                                    i += run;
-                                }
-                            }
-                            cu.api.ck((cu.api.cu_event_record)(scratch.pf_ev_dma[g % d] as *mut c_void, cu.st_swap), "ev_pd_n")?;
-                            if let Some(i) = ev_i { let _ = (cu.api.cu_event_record)(scratch.stg_ev[i + 1] as *mut c_void, cu.st_swap); }
-                            let _ = (cu.api.cu_stream_query)(cu.st_swap);
-                        }
-                        Ok(())
-                    };
-
-                    // agent-prem: the reference's issue_until(n) proper - issue EVERY window from pf_issued up to the
-                    // global window `upto`, in order, from whichever staged visit (this one or the next) holds it,
-                    // and stop at the first window not staged yet (it goes out once its visit is staged).  Every
-                    // caller passes an `upto` whose window - ring_depth has already had its compute recorded, which
-                    // is what makes the cuStreamWaitEvent(pf_ev_cmp) inside issue_win wait on the right record.
-                    let issue_until = |scratch: &mut EngineScratch, cu: &CuContextState, kernels: &CudaKernels, upto: usize| -> Result<(), String> {
-                        while scratch.pf_issued <= upto {
-                            let g = scratch.pf_issued;
-                            let mut hit: Option<(usize, usize)> = None;
-                            for s in 0..2 {
-                                let r = &scratch.stager_rec[s];
-                                if r.n_windows > 0 && g >= r.win_base && g < r.win_base + r.n_windows { hit = Some((s, g - r.win_base)); break; }
-                            }
-                            match hit {
-                                Some((s, wl)) => issue_win(scratch, cu, kernels, s, wl)?,
-                                None => break,
-                            }
-                        }
-                        Ok(())
-                    };
-
-                    // kick order: visit 0 stages itself and visit 1; every later visit stages its successor
-                    let direct_all = self.scratch.pinned_pool.is_some();
+                    // agent-prem: the fill kick and visit 0's first copies moved to the top of the visit (see
+                    // the visit loop), so the fill of visit k+1 overlaps visit k's attention as well as its MoE.
                     let ring_d = self.scratch.ring_depth.max(1);
-                    if v_idx == 0 {
-                        // the first visit stages itself and primes the ring with the windows its compute will
-                        // need first; every later visit is filled one visit ahead and its copies are issued
-                        // ring_depth windows before their compute, from inside the compute loop below
-                        stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 0)?;
-                        let (n0, b0) = (self.scratch.stager_rec[0].n_windows, self.scratch.stager_rec[0].win_base);
-                        // a chunk starts clean: every window before it belongs to a computed chunk (an aborted one
-                        // could only leave windows that will never be read), so the issue point cannot lag behind it
-                        if self.scratch.pf_issued < b0 { self.scratch.pf_issued = b0; }
-                        if n0 > 0 { issue_until(&mut self.scratch, &self.cu, &self.kernels, b0 + ring_d.min(n0) - 1)?; }
-                        if 1 < nv_visits { stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 1)?; }
-                    } else if v_idx + 1 < nv_visits {
-                        stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, v_idx + 1)?;
-                    }
-                    let _ = direct_all;
                     // this visit's own windows were staged one visit ago (or just now for visit 0)
                     let (win_base, n_windows, win_exps): (usize, usize, Vec<Vec<i32>>) = {
                         let r = &self.scratch.stager_rec[v_idx & 1];

@@ -25,6 +25,10 @@
   overwrite (n_pin = 2 x n_expert) and it is always issued; the old slot (previous visit's last window) could be unissued, binding an older record.
 - **agent-prem: copies coalesced** over runs of contiguous ring slots whose pins are contiguous and all already filled (one `htod` a run); an
   expert whose fill is behind keeps the per-expert wait + copy. `STRATA8GB_STG_COALESCE=0` restores one copy an expert for the A/B.
+- **agent-prem: fill kicked at the TOP of each visit** (closures hoisted out of the MoE block): the windows need only the resident mask, so
+  visit k+1's fill now overlaps visit k's attention too. 503aa84 at 2K: copy span 1,928 ms ~= miss span 1,944 ms, coalescing never fired
+  (no run was filled at issue time), host fence 208 ms. The pin fence is now exact (`pf_seq_hist`: the newest visit whose pins are overwritten).
+  The report prints `fill behind N of M experts` (copies that had to wait on the GPU for their fill flag).
 - **agent-prem: `STRATA8GB_PF_HASH=1`** prints `[pfhash] pos0 L rows h l1` per staged visit (FNV-1a of `d_delta` after the fixed-order sum). Diff LEAN=2 against LEAN=0.
 - **Compute untouched**: same kernels, group tables and blob offsets inside a slot; only which slot holds an expert and when it is ready moved
   (`hg`/`hd` from the ring slot instead of `bank.ptr + ei*stride`). HybridMoECache, planner, dn buffer, drafter, attention, ZHA untouched.
