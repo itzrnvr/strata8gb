@@ -6,6 +6,41 @@ State lives in three places, this file is the durable truth:
 - Rule: the manager flips labels AND checkboxes in the SAME action.
 - Dependency: `Blocked by: #N` in issue bodies; workers only get `status/ready`.
 
+## State at the 30-minute deadline (3 Dec 2026, ~14:25 PC)
+
+**Merged and measured on master:** #43 tensor-core sparse prompt path (PR 48), #44 recency residency + hand-off
+(PR 49), #46 AVX2 CPU kernels (PR 53), #51 VRAM audit + LEAN switch (PR 54), #47 hit/miss counters (PR 55),
+#52 deterministic MoE sum (PR 57), #56 deterministic ZHA selection (PR 61), #47 explicit decode flag + SWAPT (PR 64).
+
+| axis | master | C++ reference |
+|---|---|---|
+| 2K prefill | 927 tok/s | 632 |
+| 16K prefill | ~964 tok/s (17.1 s) | 1,050 (15.6 s) |
+| 32K prefill | ~959 tok/s (34.4 s) | 1,069 (30.7 s) |
+| decode 512 tokens | 56.7 tok/s @ 88.1% | 50.5 @ 80.0% |
+| CPU expert wall | 7.30 ms/token | 1.8 |
+| GPU wait on experts | 4.90 ms/token | 0.3 |
+| hit rate / misses | 82.4% / 47.0 | 90.6% |
+| slots (ctx 4096) | 898 | 1,080 |
+
+**Delivered, NOT merged, with reasons:**
+- #59 drafter pack form: **bit-exact, verified every lane and by a DF2_RSV A/B that reproduces master's acceptance
+  exactly**. +52 slots. Held because the slot change moves the greedy path (acceptance 36.4% on the id fixture) and
+  that cannot be judged until #63 lands. Branch ready, DF2_RSV default 0.
+- #62 per-expert staging ring: both stages ported (prefill.cpp:4730-4753, 814-843), compile fixed by the manager,
+  **unmeasured**. Expected 125 MiB staging at LEAN=2 and ~955-1,008 slots. Needs a round at LEAN=0 (no-regression)
+  then LEAN=2.
+- #58 dn buffer halves: fixture bug fixed (a 792-byte blob for a 1.82 MB expert), round running at the deadline.
+- #63 bit-identical CPU/GPU expert paths: worker on it. **This is the gate for judging every slot lever.**
+- #47 S3: mechanism fixed but still measures worse; the SWAPT line shows the LEAD rule binds (cands 500-650, plan
+  falls to 3-10 once recent_sum saturates ~30). Next experiment is kSwapMin / the lead rule, not the cadence.
+- Bounced with numbers: #45 fusions (a wash), #60 gu interleave (16.4 vs 17.6 GB/s), #21 window implementation
+  (worse at both widths; its finding became #62).
+
+**Ordered next steps:** #63 → re-judge #59 and #58 on a stable path → #62 round (LEAN=0 then 2) → #47 lead-rule
+experiment → #26 one sync per round → the 128K/500K/1M ladder. The 1.8 ms / 0.3 ms targets need misses near 19 a
+token; measured scaling is about 0.04 misses a slot, so they need the policy fix AND the ring, not slots alone.
+
 ## Measured state (master `780c0e3`, 3 Dec 2026, RTX 3070 Ti Laptop 8 GB, one fan)
 
 Cold-cache runs. Ours: `scripts/tier1.ps1`, direct runs, `bench/run_chat_ab.ps1`. The C++ reference (`D:\PolyStrata-v3`,
