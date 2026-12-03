@@ -12972,6 +12972,58 @@ mod engine {
         }
     }
 
+    /// Issue #74 D1 (paper piece 4, "lazy host slabs"): one BasinKV host slab that is allocated on FIRST
+    /// USE and then grows with the context actually reached, instead of pinning the whole host budget
+    /// (`--basin-host-mib`, 12 GiB by default, ~8.1 GiB at 1M) when the engine loads.  The store, index,
+    /// promote and spill paths address a token through ONE base pointer (`base + (pos*n_kv + g)*vec_bytes`),
+    /// so the four slabs each keep a single linear buffer: growth is a re-allocate plus host-to-host copy.
+    /// That copy is only safe between launches and after a device sync (a promote queued on st_swap may
+    /// still be reading the old buffer), which is why `ensure_host_toks` syncs before it grows.  `cap_toks`
+    /// is the allocated capacity in tokens and is also the bound the store kernel must receive; `max_toks`
+    /// is the logical budget from `host_cap_toks` and is never exceeded.
+    pub struct BasinHostSlab {
+        buf: Option<PinnedAlloc>,
+        pub cap_toks: usize,
+        pub max_toks: usize,
+        pub vec_bytes: usize, // 64 = WHT-INT4 nibble codes, 4 = one f32 scale
+        pub n_kv: usize,
+    }
+
+    impl BasinHostSlab {
+        pub fn lazy(n_kv: usize, max_toks: usize, vec_bytes: usize) -> Self {
+            Self { buf: None, cap_toks: 0, max_toks, vec_bytes, n_kv }
+        }
+        pub fn dev(&self) -> CuDevPtr {
+            self.buf.as_ref().map(|b| b.dev).unwrap_or(0)
+        }
+        pub fn bytes(&self) -> usize {
+            self.buf.as_ref().map(|b| b.bytes).unwrap_or(0)
+        }
+        pub fn bytes_per_tok(&self) -> usize {
+            self.n_kv * self.vec_bytes
+        }
+        /// Grow the buffer to `toks` tokens.  The caller has already chosen the target and checked free RAM.
+        /// Only [0, old cap) holds data, so only that prefix is copied.
+        pub fn grow_to(&mut self, cu: &CuContextState, toks: usize) -> Result<(), String> {
+            let target = toks.min(self.max_toks).max(self.cap_toks);
+            if target <= self.cap_toks { return Ok(()); }
+            let nb = PinnedAlloc::new(cu, target * self.bytes_per_tok())?;
+            if let Some(old) = self.buf.as_ref() {
+                let copy = old.bytes.min(nb.bytes);
+                unsafe { ptr::copy_nonoverlapping(old.host as *const u8, nb.host as *mut u8, copy); }
+            }
+            self.buf = Some(nb);
+            self.cap_toks = target;
+            Ok(())
+        }
+        pub fn as_slice(&self) -> &[u8] {
+            match self.buf.as_ref() {
+                Some(b) => b.as_slice(),
+                None => &[],
+            }
+        }
+    }
+
     pub struct BasinLayerCache {
         pub blk_size: usize,
         pub max_blocks: usize,
@@ -12983,10 +13035,12 @@ mod engine {
         pub recent_ring: usize,
         pub host_cap_toks: usize,
         pub built_blocks: usize,
-        pub h_kc: PinnedAlloc,
-        pub h_ks: PinnedAlloc,
-        pub h_vc: PinnedAlloc,
-        pub h_vs: PinnedAlloc,
+        /// Issue #74 D1: set once when the free-RAM guard stops a growth; the warn line prints once.
+        pub host_short: bool,
+        pub h_kc: BasinHostSlab,
+        pub h_ks: BasinHostSlab,
+        pub h_vc: BasinHostSlab,
+        pub h_vs: BasinHostSlab,
         pub nvme: Option<win::NvmeStore>,
         pub d_idx: GpuAlloc,
         pub d_slab_k: GpuAlloc,
@@ -13008,7 +13062,49 @@ mod engine {
                 + self.d_recent_k.bytes + self.d_recent_v.bytes
         }
         pub fn host_bytes(&self) -> usize {
-            self.h_kc.bytes + self.h_ks.bytes + self.h_vc.bytes + self.h_vs.bytes
+            self.h_kc.bytes() + self.h_ks.bytes() + self.h_vc.bytes() + self.h_vs.bytes()
+        }
+        /// Issue #74 D1: cover token positions [0, need_toks) in all four host slabs.  Growth is geometric
+        /// (`max(need, 2*cap)`, at least four blocks) up to `host_cap_toks`, and only when the free physical RAM
+        /// can take the whole step plus a 2 GiB reserve.  Returns the covered capacity, which is also the bound
+        /// the store kernel must receive; it is below `need_toks` only when RAM is short (warned once), and then
+        /// positions past the cap are not stored, exactly like a context past `host_cap_toks` today.
+        pub fn ensure_host_toks(&mut self, cu: &CuContextState, need_toks: usize) -> Result<usize, String> {
+            let cap = self.h_kc.cap_toks;
+            let need = need_toks.min(self.host_cap_toks);
+            if need <= cap { return Ok(cap); }
+            let blk = self.blk_size.max(1);
+            let mut target = ((need + blk - 1) / blk * blk).max(cap.saturating_mul(2)).max(blk * 4).min(self.host_cap_toks);
+            let per_tok = self.h_kc.bytes_per_tok() + self.h_ks.bytes_per_tok()
+                + self.h_vc.bytes_per_tok() + self.h_vs.bytes_per_tok();
+            let add = target.saturating_sub(cap) * per_tok;
+            let have = win::available_ram_bytes() as usize;
+            const RESERVE: usize = 2usize << 30;
+            if have < add + RESERVE {
+                let fit = if have > RESERVE { ((have - RESERVE) / per_tok.max(1) / blk) * blk } else { 0 };
+                if fit <= cap {
+                    if !self.host_short {
+                        self.host_short = true;
+                        eprintln!(
+                            "[strata8gb] WARN BasinKV host slabs capped at {} tokens/visit ({} MiB pinned): free RAM {} MiB cannot take {} MiB more plus a {} MiB reserve. Positions past the cap are not stored.",
+                            cap, self.host_bytes() >> 20, have >> 20, add >> 20, RESERVE >> 20,
+                        );
+                    }
+                    return Ok(cap);
+                }
+                target = fit.min(self.host_cap_toks);
+            }
+            cu.sync()?; // a promote still queued on st_swap may be reading the old buffer
+            self.h_kc.grow_to(cu, target)?;
+            self.h_ks.grow_to(cu, target)?;
+            self.h_vc.grow_to(cu, target)?;
+            self.h_vs.grow_to(cu, target)?;
+            eprintln!(
+                "[strata8gb] BasinKV host slabs grown to {} tokens/visit ({:.1} MiB/visit, {} MiB pinned total, free RAM {} MiB) - lazy allocation, issue #74 D1",
+                self.h_kc.cap_toks, (self.host_bytes() as f64) / (1u64 << 20) as f64,
+                self.host_bytes() >> 20, win::available_ram_bytes() >> 20,
+            );
+            Ok(self.h_kc.cap_toks)
         }
         pub fn reset(&mut self, cu: &CuContextState) -> Result<(), String> {
             let neg1 = vec![-1i32; self.d_cmap.bytes / 4];
@@ -13049,6 +13145,10 @@ mod engine {
             let n_vecs = self.blk_size * n_kv;
             let cb = n_vecs * 64;
             let sb = n_vecs * 4;
+            // Issue #74 D1: a lazily grown slab can be shorter than the logical budget when the free-RAM guard
+            // capped it.  A ring slot past the allocated capacity was never stored, so there is nothing to copy
+            // out; skipping it keeps the slice below in bounds.
+            if t0 * n_kv * 64 + cb > self.h_kc.bytes() { return Ok(()); }
             let mut packed = Vec::with_capacity(2 * (cb + sb));
             packed.extend_from_slice(&self.h_kc.as_slice()[t0 * n_kv * 64..t0 * n_kv * 64 + cb]);
             packed.extend_from_slice(&self.h_ks.as_slice()[t0 * n_kv * 4..t0 * n_kv * 4 + sb]);
@@ -16189,10 +16289,14 @@ mod engine {
                     let visit_host_bytes = (opts.basin_host_mib.max(64) << 20) / n_full_visits;
                     let bytes_per_tok_host = spec.n_kv * 68 * 2;
                     let host_cap_toks = ((visit_host_bytes / bytes_per_tok_host).min(opts.max_context).max(blk_size * 4) / blk_size) * blk_size;
-                    let h_kc = PinnedAlloc::new(&cu, host_cap_toks * spec.n_kv * 64)?;
-                    let h_ks = PinnedAlloc::new(&cu, host_cap_toks * spec.n_kv * 4)?;
-                    let h_vc = PinnedAlloc::new(&cu, host_cap_toks * spec.n_kv * 64)?;
-                    let h_vs = PinnedAlloc::new(&cu, host_cap_toks * spec.n_kv * 4)?;
+                    // Issue #74 D1: lazy host slabs.  Nothing is pinned here; the four slabs take their first
+                    // allocation at the first BasinKV store and then grow geometrically with the context
+                    // (ensure_host_toks), so a 1M run does not pin ~8.1 GiB before the first token and a
+                    // short-context run pins only what it reaches.  host_cap_toks stays the logical budget.
+                    let h_kc = BasinHostSlab::lazy(spec.n_kv, host_cap_toks, 64);
+                    let h_ks = BasinHostSlab::lazy(spec.n_kv, host_cap_toks, 4);
+                    let h_vc = BasinHostSlab::lazy(spec.n_kv, host_cap_toks, 64);
+                    let h_vs = BasinHostSlab::lazy(spec.n_kv, host_cap_toks, 4);
                     let nvme = if let Some(ref np) = opts.basin_nvme {
                         let p = PathBuf::from(format!("{}.v{}", np.display(), full_v_ord));
                         Some(win::NvmeStore::create(&p, blk_size * bytes_per_tok_host)?)
@@ -16211,6 +16315,7 @@ mod engine {
                     let mut bc = BasinLayerCache {
                         blk_size, max_blocks, w_blocks, top_k, index_mode, slab_fmt,
                         ring_fmt: ring_fmt_enum as i32, recent_ring, host_cap_toks, built_blocks: 0,
+                        host_short: false,
                         h_kc, h_ks, h_vc, h_vs, nvme, d_idx, d_slab_k, d_slab_v, d_cmap, d_owner, d_hand,
                         d_sel_ids, d_sel_cnt, d_recent_k, d_recent_v,
                     };
@@ -18137,7 +18242,10 @@ mod engine {
                 // 4) Attention (SWA / FullDense / ZHA / BasinKV)
                 let mut zha_built_needed = false;
                 if let VisitKv::Basin(ref mut b) = self.kvs[v_idx] {
-                    // 1) Store [pos0..pos0+rows) into pinned host WHT-INT4 (and spill old blocks to NVMe if wrapped)
+                    // 1) Store [pos0..pos0+rows) into pinned host WHT-INT4 (and spill old blocks to NVMe if wrapped).
+                    //    Issue #74 D1: the host slabs are lazy; this is their first use at short context and
+                    //    every growth step after it (geometric, RAM-guarded, bounded by host_cap_toks).
+                    let host_cap_now = b.ensure_host_toks(&self.cu, pos0 + rows)?;
                     if b.nvme.is_some() {
                         let first_blk = pos0 / b.blk_size;
                         let last_blk = (pos0 + rows - 1) / b.blk_size;
@@ -18146,21 +18254,27 @@ mod engine {
                         }
                     }
                     {
-                        let total_w = rows * n_kv;
-                        let (mut pk, mut pv, mut phkc, mut phks, mut phvc, mut phvs) =
-                            (self.scratch.d_k.ptr, self.scratch.d_v.ptr, b.h_kc.dev, b.h_ks.dev, b.h_vc.dev, b.h_vs.dev);
-                        let (mut nkv_i, mut p0_i, mut nr_i, mut hcap_i) = (n_kv as i32, pos0 as i64, rows as i32, b.host_cap_toks as i64);
-                        self.kernels.launch(
-                            &self.cu, self.kernels.basin_store_wht4, (((total_w + 3) / 4) as u32, 1, 1),
-                            (128, 1, 1), 0, self.cu.st_main,
-                            &mut [cptr(&mut pk), cptr(&mut pv), cptr(&mut phkc), cptr(&mut phks), cptr(&mut phvc), cptr(&mut phvs), cptr(&mut nkv_i), cptr(&mut p0_i), cptr(&mut nr_i), cptr(&mut hcap_i)],
-                        )?;
+                        // D1: never store past the covered capacity; the kernel bounds by hcap as well.
+                        let store_rows = rows.min(host_cap_now.saturating_sub(pos0));
+                        if store_rows > 0 {
+                            let total_w = store_rows * n_kv;
+                            let (mut pk, mut pv, mut phkc, mut phks, mut phvc, mut phvs) =
+                                (self.scratch.d_k.ptr, self.scratch.d_v.ptr, b.h_kc.dev(), b.h_ks.dev(), b.h_vc.dev(), b.h_vs.dev());
+                            let (mut nkv_i, mut p0_i, mut nr_i, mut hcap_i) = (n_kv as i32, pos0 as i64, store_rows as i32, host_cap_now as i64);
+                            self.kernels.launch(
+                                &self.cu, self.kernels.basin_store_wht4, (((total_w + 3) / 4) as u32, 1, 1),
+                                (128, 1, 1), 0, self.cu.st_main,
+                                &mut [cptr(&mut pk), cptr(&mut pv), cptr(&mut phkc), cptr(&mut phks), cptr(&mut phvc), cptr(&mut phvs), cptr(&mut nkv_i), cptr(&mut p0_i), cptr(&mut nr_i), cptr(&mut hcap_i)],
+                            )?;
+                        }
                     }
                     // 2) Build Quest/Sphere GPU index for newly sealed 64-token blocks
-                    let target_blks = ((pos0 + rows) / b.blk_size).min(b.max_blocks);
+                    //    Issue #74 D1: bounded by the host capacity actually covered, so a short (RAM-capped)
+                    //    slab is never read past its end and no block is indexed before it was stored.
+                    let target_blks = ((pos0 + rows) / b.blk_size).min(b.max_blocks).min(b.h_kc.cap_toks / b.blk_size);
                     if target_blks > b.built_blocks {
                         let new_b = target_blks - b.built_blocks;
-                        let (mut phkc, mut phks, mut pidx) = (b.h_kc.dev, b.h_ks.dev, b.d_idx.ptr);
+                        let (mut phkc, mut phks, mut pidx) = (b.h_kc.dev(), b.h_ks.dev(), b.d_idx.ptr);
                         let (mut nkv_i, mut bsz_i, mut b0_i, mut nb_i, mut mb_i, mut im_i) =
                             (n_kv as i32, b.blk_size as i32, b.built_blocks as i32, new_b as i32, b.max_blocks as i32, b.index_mode);
                         self.kernels.launch(
@@ -18210,7 +18324,7 @@ mod engine {
                                 self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_swap, self.cu.ev_swap, 0), "ev_bsw1")?;
                             }
                             let (mut phkc, mut phks, mut phvc, mut phvs, mut pcm2, mut pow, mut phn, mut psi2, mut psc2, mut psk, mut psv) =
-                                (b.h_kc.dev, b.h_ks.dev, b.h_vc.dev, b.h_vs.dev, b.d_cmap.ptr, b.d_owner.ptr, b.d_hand.ptr, b.d_sel_ids.ptr, b.d_sel_cnt.ptr, b.d_slab_k.ptr, b.d_slab_v.ptr);
+                                (b.h_kc.dev(), b.h_ks.dev(), b.h_vc.dev(), b.h_vs.dev(), b.d_cmap.ptr, b.d_owner.ptr, b.d_hand.ptr, b.d_sel_ids.ptr, b.d_sel_cnt.ptr, b.d_slab_k.ptr, b.d_slab_v.ptr);
                             let (mut nkv_p, mut bsz_p, mut wb_p, mut mb_p, mut sf_p) = (n_kv as i32, b.blk_size as i32, b.w_blocks as i32, b.max_blocks as i32, b.slab_fmt);
                             self.kernels.launch(
                                 &self.cu, self.kernels.basin_promote_wht4, (n_kv as u32, 1, 1), (128, 1, 1), 0, self.cu.st_swap,
