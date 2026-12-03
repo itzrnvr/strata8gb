@@ -11202,14 +11202,44 @@ mod engine {
                 Ok(())
             };
 
+            // Which expert of a layer takes which of its slots: by value a slot byte, the reference's ranking
+            // (engine.cpp:2409-2417 builds every (layer, expert) as used / slot_bytes, :2533-2538 fills the arena
+            // greedily down that order, ties by expert id).  Its value is (prior + use), which a cold load does
+            // not have; the one per-expert hotness this engine knows at load is the router's expert bias
+            // (ffn_exp_probs.bias, added to every expert's score before the top-k), so that is the value here.
+            // The per-layer SLOT TOTALS stay the traffic-aware planner's (issue #29), so prefill staging is
+            // untouched - only which experts hold those slots changes (issue #47 stage 4).
+            let mut seed_order: Vec<Vec<usize>> = Vec::with_capacity(spec.n_layer);
+            {
+                let mut bias = vec![0.0f32; spec.n_expert];
+                for il in 0..spec.n_layer {
+                    let mat = &layers[il].exp_probs_b;
+                    if mat.ty == GgmlType::F32 && mat.n_in.saturating_mul(mat.n_out) >= spec.n_expert {
+                        let ok = cu.dtoh(
+                            unsafe { std::slice::from_raw_parts_mut(bias.as_mut_ptr() as *mut u8, spec.n_expert * 4) },
+                            mat.gpu.ptr,
+                        );
+                        if ok.is_err() { for b in bias.iter_mut() { *b = 0.0; } }
+                    } else {
+                        for b in bias.iter_mut() { *b = 0.0; }
+                    }
+                    let mut order: Vec<usize> = (0..spec.n_expert).collect();
+                    order.sort_unstable_by(|&a, &b| {
+                        bias[b].partial_cmp(&bias[a]).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.cmp(&b))
+                    });
+                    seed_order.push(order);
+                }
+            }
+            let mut seed_at = vec![0usize; spec.n_layer];
             // 1) Seed in rank order: big-class layers into the big pool [0, n_big_alloc), each to its plan.
             let mut plan_seeded = vec![0usize; spec.n_layer];
             let mut cur_big = 0usize;
             for &il in &rank {
                 if !is_big(il) { continue; }
-                for e in 0..plan[il].min(spec.n_expert) {
-                    if cur_big >= n_big_alloc { break; }
+                while seed_at[il] < plan[il].min(spec.n_expert) && cur_big < n_big_alloc {
+                    let e = seed_order[il][seed_at[il]];
                     seed_slot(cur_big, il, e)?;
+                    seed_at[il] += 1;
                     cur_big += 1;
                     plan_seeded[il] += 1;
                     if (cur_big & 15) == 0 { cu.sync()?; }
@@ -11219,9 +11249,10 @@ mod engine {
             let mut cur_small = n_big_alloc;
             for &il in &rank {
                 if is_big(il) { continue; }
-                for e in 0..plan[il].min(spec.n_expert) {
-                    if cur_small >= n_slots { break; }
+                while seed_at[il] < plan[il].min(spec.n_expert) && cur_small < n_slots {
+                    let e = seed_order[il][seed_at[il]];
                     seed_slot(cur_small, il, e)?;
+                    seed_at[il] += 1;
                     cur_small += 1;
                     plan_seeded[il] += 1;
                     if (cur_small & 15) == 0 { cu.sync()?; }
@@ -11233,9 +11264,10 @@ mod engine {
                 for &il in &rank {
                     if cur_small >= n_slots { break; }
                     if is_big(il) { continue; }
-                    let e = plan_seeded[il];
-                    if e >= spec.n_expert { continue; }
+                    if seed_at[il] >= spec.n_expert { continue; }
+                    let e = seed_order[il][seed_at[il]];
                     seed_slot(cur_small, il, e)?;
+                    seed_at[il] += 1;
                     cur_small += 1;
                     plan_seeded[il] += 1;
                     progress = true;
