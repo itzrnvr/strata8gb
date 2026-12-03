@@ -16,7 +16,7 @@
   b5 14107 = **post**: ink_mul_sigmoid + attn_output projection, ink_conv_update, FFN AttnRes mix + FFN ink_ctrl_down/ink_control3;
   b6 14128 = **rout**: launch_proj_one(ffn_gate_inp) + route_rows_only;
   b7 14170 = **pack**: moe_pack_count + moe_pack_prefix + moe_pack_emit + both DtoH to the pinned ids/header, immediately before the ev_swap record;
-  report 14993-15029 = per-visit row, TOTAL, MEAN over `self.visits.len().min(64)` visits.
+  report 14993-15031 = per-visit row, TOTAL, MEAN over `self.visits.len().min(64)` visits.
 
 ## Measured vs inferred
 - Verified by reading the code: every boundary sits between the last launch of one stage and the first launch of the next, and no st_main launch is missed between boundaries (all launch helpers and cuBLAS use st_main).
