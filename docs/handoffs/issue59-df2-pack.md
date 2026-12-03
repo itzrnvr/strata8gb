@@ -11,6 +11,7 @@
 - Measured (pack index, read-only CPU): 47 q4_0 weight tensors, 12,248,064 blocks, tiled 416,434,176 B (397.12 MiB) against 220,465,152 B (210.25 MiB) packed = 186.89 MiB freed, `DF2=252.7 MiB` in the load line, ~52 slots at 3.60 MiB.
 - Measured (manager, this round): `DF2=252.8 MiB`, 954 slots — the storage claim holds.
 - Inferred, and now the only candidate inside this change: the 187 MiB of extra free VRAM bought 52 slots, so the target's verifier runs at 954 slots against ~902. If its residency path mis-slots an expert there, the verifier's logits move and a bit-identical drafter still loses acceptance.
+- In the load order the drafter is followed only by `HybridMoECache::new` (the slot planner) and `KvSessionStore::new(&opts)` (`main.rs:15768-15773`), and `df2.vram_bytes` is only reported, never used to size anything: the freed 187 MiB reaches the slot count and nothing else.
 - Not measured yet: the A/B tile comparison on the GPU, and the RSV bisect.
 
 ## Untested risks
