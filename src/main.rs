@@ -19209,6 +19209,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut tl_i), cptr(&mut nr_i), cptr(&mut mc_i), cptr(&mut ms_i), cptr(&mut p0_i),
                     cptr(&mut rc_i), cptr(&mut nrel_i), cptr(&mut ext_i), cptr(&mut qs_f),
                 ])?;
+            }
                 } else {
                 let (mut pq, mut pkhc, mut pkhs, mut pbh) = (d_q.ptr, d_khc.ptr, d_khs.ptr, d_bhat.ptr);
                 let (mut psc, mut prs, mut ptp) = (d_pf_score.ptr, d_pf_rstar.ptr, d_pf_top.ptr);
@@ -19260,7 +19261,6 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut ext_i), cptr(&mut qs_f),
                 ])?;
             }
-                }
                 cu.sync()?;
                 let out = d_out.download_f32(n_rows * n_head * hd)?;
                 let cnt = d_pf_cnt.download_i32(n_kv * tiles)?;
