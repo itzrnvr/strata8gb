@@ -12401,6 +12401,10 @@ mod engine {
         pub threads: usize,
         pub zha_pool: usize,
         pub zha_max_sel: usize,
+        /// Issue #73 (A2): MiB of pinned host RAM the ZHA 4-bit leaves (every position's K and V) may use, shared
+        /// across the full-attention visits.  Mirrors `basin_host_mib`: 12288 by default, and a budget below what the
+        /// configured context needs is refused at load with both numbers instead of being pinned past.
+        pub zha_host_mib: usize,
         pub gpu_experts_limit: Option<usize>,
         pub expert_swaps: bool,
         pub session_reuse: bool,
@@ -12435,6 +12439,7 @@ mod engine {
                 threads: 11,
                 zha_pool: 320,
                 zha_max_sel: 64,
+                zha_host_mib: 12288,
                 gpu_experts_limit: None,
                 expert_swaps: true,
                 session_reuse: true,
@@ -16257,6 +16262,33 @@ mod engine {
                     let d_refs = GpuAlloc::from_bytes(&cu, unsafe {
                         std::slice::from_raw_parts(zr.refs[sidx].as_ptr() as *const u8, zr.refs[sidx].len() * 4)
                     })?;
+                    // Issue #73 (A2): these four pinned buffers hold the 4-bit K and V of EVERY position of the
+                    // context, so one visit pins ctx * n_kv * (hd/2 + 8) * 2 bytes - 1,152 MiB at 1M (512 MiB of K
+                    // codes + 64 of K scales, the same again for V), 9,216 MiB over the 8 full visits - and the old
+                    // code allocated them unconditionally from `--max-context`.  They are now bounded by
+                    // `--zha-host-mib` (MiB, shared across the visits, default 12288 like `--basin-host-mib`), and a
+                    // budget that cannot hold the configured context is REFUSED here with both numbers, instead of
+                    // pinning past it or silently shrinking what the index can address: a budget that is quietly
+                    // ignored is worse than no budget, and shrinking it needs a store-side cap in zha_store_q4 plus a
+                    // smaller `zpf_chunks` in the prompt path, neither of which lives in this branch.  Allocation
+                    // itself stays eager (one cuMemHostAlloc a visit, at load): on-demand commit needs
+                    // cuMemAddressReserve + cuMemCreate/cuMemMap on a budgeted window, which is its own change.
+                    let leaf_bytes_per_tok = spec.n_kv * (spec.head_dim / 2 + 8) * 2;
+                    let visit_host_budget = (opts.zha_host_mib.max(64) << 20) / n_full_visits;
+                    let visit_host_need = opts.max_context * leaf_bytes_per_tok;
+                    if visit_host_need > visit_host_budget {
+                        return Err(format!(
+                            "ZHA host leaves need {} MiB a visit ({} MiB for {} full visits, {} B a token), \
+                             --zha-host-mib {} gives {} MiB a visit: raise the budget or lower --max-context to <= {}",
+                            visit_host_need >> 20,
+                            (visit_host_need * n_full_visits) >> 20,
+                            n_full_visits,
+                            leaf_bytes_per_tok,
+                            opts.zha_host_mib,
+                            visit_host_budget >> 20,
+                            visit_host_budget / leaf_bytes_per_tok.max(1),
+                        ));
+                    }
                     let h_lkc = PinnedAlloc::new(&cu, opts.max_context * spec.n_kv * (spec.head_dim / 2))?;
                     let h_lks = PinnedAlloc::new(&cu, opts.max_context * spec.n_kv * 4 * 2)?;
                     let h_lvc = PinnedAlloc::new(&cu, opts.max_context * spec.n_kv * (spec.head_dim / 2))?;
@@ -16311,6 +16343,57 @@ mod engine {
                         d_recent_v,
                     };
                     zc.reset(&cu)?;
+                    // Issue #73 (A3): the exact VRAM this visit holds, read from the allocations themselves, plus what
+                    // the same shapes cost at 128K/256K/512K/1M - the numbers a 1M decision needs, at load, no profile
+                    // run.  The per-context line sums all `n_full_visits` visits and the engine's shared ZHA scratch
+                    // (`d_zha_score`/`rstar`/`sel_mask` and the prompt pass's `d_zha_pf_*`, sized once, not a visit).
+                    {
+                        let (nkv, hd, nh) = (spec.n_kv, spec.head_dim, spec.n_head);
+                        let summaries = zc.d_khc.bytes + zc.d_khs.bytes + zc.d_vhc.bytes + zc.d_vhs.bytes + zc.d_bhat.bytes;
+                        let pool = zc.d_pkc.bytes + zc.d_pks.bytes + zc.d_pvc.bytes + zc.d_pvs.bytes + zc.d_owner.bytes;
+                        let ring = zc.d_recent_k.bytes + zc.d_recent_v.bytes;
+                        let index = zc.d_cmap.bytes + zc.d_hand.bytes + zc.d_sel_ids.bytes + zc.d_sel_cnt.bytes + zc.d_refs.bytes;
+                        let mib = |b: usize| b as f64 / (1u64 << 20) as f64;
+                        eprintln!(
+                            "[strata8gb] ZHA visit {} (layer {}, pass {}): VRAM {:.1} MiB = summaries {:.1} + pool {:.1} + ring {:.1} + index {:.1}; pinned leaves {:.1} MiB | chunks {} of {} cap, sel {}, recent {}",
+                            sidx, il, pass, mib(zc.vram_bytes()), mib(summaries), mib(pool), mib(ring), mib(index),
+                            mib(zc.host_bytes()), max_chunks, ZHA_MAX_CHUNKS, max_sel, recent_ring,
+                        );
+                        static ZHA_VRAM_PRINTED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !ZHA_VRAM_PRINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            let zpf_msel = opts.zha_max_sel.clamp(1, 64);
+                            let proj = |toks: usize| -> (f64, f64) {
+                                let ch = ((toks + csz - 1) / csz).clamp(1, ZHA_MAX_CHUNKS);
+                                let summ = ch * (2 * rcnt * nkv * (hd / 2) + 2 * rcnt * nkv * 8 + rcnt * nkv * 4);
+                                let idx = ch * nkv * 4 + ch * nkv + nkv * max_sel * 4 + nkv * 8;
+                                let pf_fixed = ZHA_PF_ROWS * nh * hd
+                                    + ZHA_PF_ROWS * nh * (hd / 32) * 2
+                                    + nkv * ZHA_PF_TILES * zpf_msel * 4
+                                    + nkv * ZHA_PF_TILES * 4
+                                    + 2 * nkv * ZHA_PF_TILES * zpf_msel * csz * (hd / 2)
+                                    + 2 * nkv * ZHA_PF_TILES * zpf_msel * csz * 4 * 2
+                                    + nh * ZHA_PF_ROWS * 4;
+                                let scratch = ch * (8 * nh * 4 + 8 * nh + nkv + nkv * ZHA_PF_TILES + nh * ZHA_PF_ROWS * 5)
+                                    + pf_fixed;
+                                ((summ + idx + pool + ring) * n_full_visits, scratch)
+                            };
+                            let (t128, s128) = proj(131_072);
+                            let (t256, s256) = proj(262_144);
+                            let (t512, s512) = proj(524_288);
+                            let (t1m, s1m) = proj(1_048_576);
+                            eprintln!(
+                                "[strata8gb] ZHA VRAM at 128K/256K/512K/1M (issue #73): {:.0} / {:.0} / {:.0} / {:.0} MiB total ({} visits + shared scratch); 1M = 8x{:.1} + {:.1}",
+                                mib(t128 + s128), mib(t256 + s256), mib(t512 + s512), mib(t1m + s1m),
+                                n_full_visits, mib(t1m) / n_full_visits as f64, mib(s1m),
+                            );
+                            eprintln!(
+                                "[strata8gb] ZHA host leaves (issue #73, A2): {:.1} MiB a visit x {} = {:.1} MiB of a {} MiB budget ({} B a token, pinned at load)",
+                                mib(zc.host_bytes()), n_full_visits, mib(zc.host_bytes() * n_full_visits),
+                                opts.zha_host_mib, leaf_bytes_per_tok,
+                            );
+                        }
+                    }
                     kvs.push(VisitKv::Zha(zc));
                 } else {
                     let cap = opts.max_context;
@@ -21935,10 +22018,13 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
     // from the construction and not from the histogram search: B = max(min(16, 15), min(15, lrint(0.04*8000))) = 15,
     // need 15, level 1 finds the bin holding the forty ties (1 above, 41 from it), level 2 refines to its lower edge -8,
     // so pass 1 takes the single chunk strictly above it and pass 2 the ties, capped at 16 with the sink in slot 0.
-    {
-        let (n_head_s, n_kv_s, max_chunks_s) = (24usize, 8usize, 8192usize);
+    // Issue #73 (F1): the same construction at the lifted cap.  Two cases: the 524K one above (8,192 chunk slots,
+    // 8,001 chunks) and 1M (16,384 slots = ZHA_MAX_CHUNKS, 16,384 chunks), which is the case the 512K clamp used to
+    // forbid and the one whose dynamic shared memory (16,384 floats = 65,536 B) is exactly the kernel's attribute.
+    for (max_chunks_s, n_chunks_s) in [(8192usize, 8001usize), (engine::ZHA_MAX_CHUNKS, engine::ZHA_MAX_CHUNKS)] {
+        let (n_head_s, n_kv_s) = (24usize, 8usize);
         let (per_s, rows_s) = (n_head_s / n_kv_s, 4usize);
-        let (n_chunks_s, max_sel_s) = (8001usize, 16usize); // nf = 8000 far chunks, the 524K-context case
+        let max_sel_s = 16usize;
         let nf_s = n_chunks_s - 1;
         let d_score_s = DevBuf::alloc(&cu, n_kv_s * per_s * rows_s * max_chunks_s * 4)?;
         let d_cmap_s = DevBuf::alloc(&cu, n_kv_s * max_chunks_s * 4)?;
@@ -21948,7 +22034,8 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let cmap_s = vec![-1i32; n_kv_s * max_chunks_s]; // no cache stickiness, so pk is the score's own offset
         d_cmap_s.upload_bytes(unsafe { std::slice::from_raw_parts(cmap_s.as_ptr() as *const u8, cmap_s.len() * 4) })?;
         for mirrored in [false, true] {
-            // The same values with the index order reversed: chunk 1 <-> 8000, the ties and the strict chunk mirrored.
+            // The same values with the index order reversed: chunk 1 <-> the last far chunk, the ties and the strict
+            // chunk mirrored.
             let m_id = |id: usize| if mirrored { nf_s + 1 - id } else { id };
             let mut delta = vec![-100i32; nf_s];
             let mut tie_ids: Vec<usize> = Vec::new();
@@ -21956,10 +22043,13 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 delta[m_id(1 + 37 * k) - 1] = -8;
                 tie_ids.push(m_id(1 + 37 * k));
             }
-            delta[m_id(5000) - 1] = 0;    // the only chunk strictly above the threshold
-            delta[m_id(8000) - 1] = -1024; // the minimum, so hi - lo is exactly 1024 and every level-1 bin is an integer
+            // Issue #73: the strict chunk sits above 8,192 in the deep case, so a chunk index past the old cap is
+            // in the selected slots and not only in the score/mask writes.
+            let strict_at = if nf_s > 9000 { 16000 } else { 5000 };
+            delta[m_id(strict_at) - 1] = 0;    // the only chunk strictly above the threshold
+            delta[m_id(nf_s) - 1] = -1024; // the minimum, so hi - lo is exactly 1024 and every level-1 bin is an integer
             tie_ids.sort();
-            let strict_s = m_id(5000);
+            let strict_s = m_id(strict_at);
             let mut score_s = vec![0.0f32; n_kv_s * per_s * rows_s * max_chunks_s];
             for g in 0..n_kv_s {
                 for p in 0..per_s {
@@ -22043,7 +22133,12 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let pos0 = 616i64;
         let ring = 512usize;
         let recent = 256i32;
-        let max_chunks = n_tok / csz;
+        // Issue #73 (F1): the stride is the 1M cap - 16,384 chunks - not the 10 chunks this fixture fills, so build,
+        // score, select and attend run at the lifted cap's sizes (score/rstar strides of 16,384 chunk slots, 64 KiB
+        // of selection shared memory = the whole attribute) while the token count stays small enough for the CPU
+        // reference below to check every position.  `n_chunks` remains the fixture's own count, as in the engine.
+        let n_chunks = n_tok / csz;
+        let max_chunks = engine::ZHA_MAX_CHUNKS;
         let tiles = 1usize;        // one tile (ZHA_PF_ROWS/ZHA_PF_TILES = 64 rows) holds all 24 rows
         let qsc = 1.0f32 / (hd as f32).sqrt();
         let (lkc_h, lkc_d) = cu.alloc_pinned(n_tok * n_kv * (hd / 2))?;
@@ -22144,8 +22239,8 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             let (mut plkc, mut plks, mut plvc, mut plvs, mut pre) = (lkc_d, lks_d, lvc_d, lvs_d, d_refs.ptr);
             let (mut pkhc, mut pkhs, mut pvhc, mut pvhs, mut pbh) = (d_khc.ptr, d_khs.ptr, d_vhc.ptr, d_vhs.ptr, d_bhat.ptr);
             let (mut nkv_i, mut hd_i, mut c_i, mut r_i, mut c0_i, mut nc_i, mut mc_i) =
-                (n_kv as i32, hd as i32, csz as i32, rcnt as i32, 0i32, max_chunks as i32, max_chunks as i32);
-            k.launch(&cu, k.zha_build_chunk, (max_chunks as u32, n_kv as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                (n_kv as i32, hd as i32, csz as i32, rcnt as i32, 0i32, n_chunks as i32, max_chunks as i32);
+            k.launch(&cu, k.zha_build_chunk, (n_chunks as u32, n_kv as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
                 cptr(&mut plkc), cptr(&mut plks), cptr(&mut plvc), cptr(&mut plvs), cptr(&mut pre),
                 cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pvhc), cptr(&mut pvhs), cptr(&mut pbh),
                 cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut c_i), cptr(&mut r_i), cptr(&mut c0_i), cptr(&mut nc_i), cptr(&mut mc_i),
@@ -23075,6 +23170,7 @@ mod server {
              \x20 --zha <PATH>                ZHAR hierarchical sparse KV reference file (--use-zha uses default path)\n\
              \x20 --zha-pool <N>              ZHA resident chunks per KV head (default 48)\n\
              \x20 --zha-max-sel <N>           ZHA selected top chunks per step (default 16)\n\
+             \x20 --zha-host-mib <N>          Pinned host RAM budget MiB for the ZHA 4-bit leaves, all full-attn visits (default 12288)\n\
              \x20 --use-basin                 Enable BasinKV 1M-context host/NVMe KV offload (WHT-INT4 + Quest/Sphere)\n\
              \x20 --basin-resident <N>        Fixed GPU resident KV tokens per full-attn head (default 2048)\n\
              \x20 --basin-host-mib <N>        Pinned host RAM budget MiB for BasinKV WHT-INT4 (default 12288)\n\
@@ -23193,6 +23289,7 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                 "--zha" => cfg.zha = Some(PathBuf::from(next_val(args, &mut i, a)?)),
                 "--zha-pool" => cfg.run_opts.zha_pool = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-pool")?,
                 "--zha-max-sel" => cfg.run_opts.zha_max_sel = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-max-sel")?,
+                "--zha-host-mib" => cfg.run_opts.zha_host_mib = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-host-mib")?,
                 "--use-basin" | "--basinkv" => cfg.run_opts.use_basin = true,
                 "--basin-resident" => cfg.run_opts.basin_resident = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --basin-resident")?,
                 "--basin-host-mib" => cfg.run_opts.basin_host_mib = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --basin-host-mib")?,
