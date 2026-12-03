@@ -5096,14 +5096,31 @@ extern "C" __global__ void situ_to_f16_kernel(
     out_f16[idx] = f32_to_f16(ga * (lb * tanhf(u / lb)));
 }
 
-extern "C" __global__ void moe_scatter_add_kernel(
-    const float* __restrict__ dn, const int32_t* __restrict__ ridx,
-    const float* __restrict__ wts, float* __restrict__ delta, int n_embd, int k_rows) {
+// The weighted MoE sum in a FIXED order, with no atomics: the reference's ink_moe_sum_rows_kernel
+// (reference/polystrata-v3speed/engine/src/poly/inkling2.cu:1064-1078), one thread per (row t, channel i):
+//     s = 0; for k in 0..n_used: s += w[t*n_used+k] * x[(t*n_used+k)*channels + i];  fo[t*channels+i] = s
+// `dn` holds the down projection of every pick of this visit at that pick's PACKED slot, and `inv` is the
+// pack's inverse map (moe_pack_emit_kernel: original index t*n_used+k -> the slot the expert kernel wrote),
+// so the walk above visits the row's picks in the order the router wrote them whatever order the pack put
+// them in.  This replaces two order-dependent accumulations (issue #52): moe_scatter_add_kernel's
+// read-modify-write `delta[ridx[r]*n_embd+c] += wts[r]*dn[idx]` over the grouped path's buffer, and the fused
+// down phase's atomicAdd into delta.  Float addition is not associative, so both orders changed run to run,
+// the prompt's last hidden state changed with them, and greedy decode diverged at the first token.
+extern "C" __global__ void moe_sum_rows_kernel(
+    const float* __restrict__ dn, const float* __restrict__ w, const int32_t* __restrict__ inv,
+    float* __restrict__ delta, int n_embd, int n_used, int rows) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (size_t)k_rows * n_embd) return;
-    int r = (int)(idx / n_embd);
-    int c = (int)(idx - (size_t)r * n_embd);
-    delta[(size_t)ridx[r] * n_embd + c] += wts[r] * dn[idx];
+    if (idx >= (size_t)rows * n_embd) return;
+    const int t = (int)(idx / n_embd), i = (int)(idx - (size_t)t * n_embd);
+    const int base = t * n_used;
+    float s = 0.0f;
+    // __fmul_rn + __fadd_rn, not `s += w*x`: nvcc contracts the latter into an FMA, and an FMA's single rounding
+    // is a different result from the two the CPU reference (and any other compiler) performs.  Fixed operations
+    // are what makes this reproducible, so both roundings are written down here, and the self-test compares
+    // against a CPU walk of the same order at tolerance 0.
+    for (int k = 0; k < n_used; ++k)
+        s = __fadd_rn(s, __fmul_rn(w[base + k], dn[(size_t)inv[base + k] * n_embd + i]));
+    delta[idx] = s;
 }
 
 extern "C" __global__ void f32_to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, size_t n) {
@@ -5931,9 +5948,8 @@ __device__ __forceinline__ int fx_wrow_index(int bx, int ur, int n_out) {
 template <int GU>
 __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, const int32_t* __restrict__ eid_tab,
                                         const int32_t* __restrict__ cnt_tab, const int32_t* __restrict__ off_tab,
-                                        const uint8_t* __restrict__ x_q8, float* __restrict__ delta,
-                                        uint8_t* __restrict__ hq8, const int32_t* __restrict__ rowmap,
-                                        const float* __restrict__ wts, int ty, int n_in, int n_out, float beta,
+                                        const uint8_t* __restrict__ x_q8, float* __restrict__ dn_y,
+                                        uint8_t* __restrict__ hq8, int ty, int n_in, int n_out, float beta,
                                         float lb) {
     const int y = (int)blockIdx.z;
     const int e = eid_tab ? (int)eid_tab[y] : y;
@@ -6123,10 +6139,14 @@ __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, cons
             }
         }
     } else {
-        // the down rows of this tile, weighted, summed into the row's delta.  atomicAdd is not an optimisation
-        // here: two picks of one row (from different experts) meet in the same float, and moe_scatter_add_kernel's
-        // read-modify-write loses one of them (the pack keeps a row's picks apart inside a launch segment, not
-        // across the experts of a chunk).
+        // the down rows of this tile, stored UNWEIGHTED at this pick's own packed slot p (issue #52).  The
+        // mapping (channel, pick) -> thread is a bijection - channels 128*bx + 64*wf + 16*i + 8*(q>>1) + gg with
+        // i < 4, q&1 < 2, gg < 8 are distinct, picks nb0 + 8*n + 2*tig + (q&1) with n, tig, q&1 likewise - so
+        // every element is written once by one thread and the store needs no atomic.  This used to be an
+        // atomicAdd into the row's delta because two picks of one row (from different experts) meet in the same
+        // float, and the atomic's order is the hardware's, i.e. not reproducible; the weight is applied and the
+        // picks are summed in fixed k order by moe_sum_rows_kernel, as the reference does
+        // (inkling2.cu:1064-1078: `s += wk * x[...]`, one product per (pick, channel), same operands).
 #pragma unroll
         for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -6136,9 +6156,7 @@ __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, cons
                 for (int q = 0; q < 4; ++q) {
                     const int r = nb0 + 8 * n + 2 * tig + (q & 1);
                     if (r >= np) continue;
-                    const int p = pbase + r;
-                    atomicAdd(&delta[(size_t)(int)rowmap[p] * n_out + FX_ROWS * bx + 64 * wf + 16 * i + 8 * (q >> 1) + gg],
-                              wts[p] * acc[i][n][q]);
+                    dn_y[(size_t)(pbase + r) * n_out + FX_ROWS * bx + 64 * wf + 16 * i + 8 * (q >> 1) + gg] = acc[i][n][q];
                 }
             }
     }
@@ -6149,16 +6167,14 @@ moe_fused_gu_tc_kernel(const uint64_t* __restrict__ slots, const int32_t* __rest
                        const int32_t* __restrict__ cnt_tab, const int32_t* __restrict__ off_tab,
                        const uint8_t* __restrict__ x_q8, uint8_t* __restrict__ hq8, int ty, int n_in, int n_out,
                        float beta, float lb) {
-    fx_body<1>(slots, eid_tab, cnt_tab, off_tab, x_q8, (float*)0, hq8, (const int32_t*)0, (const float*)0, ty, n_in,
-               n_out, beta, lb);
+    fx_body<1>(slots, eid_tab, cnt_tab, off_tab, x_q8, (float*)0, hq8, ty, n_in, n_out, beta, lb);
 }
 
 extern "C" __global__ void __launch_bounds__(FX_NT, 2)
 moe_fused_dn_tc_kernel(const uint64_t* __restrict__ slots, const int32_t* __restrict__ eid_tab,
                        const int32_t* __restrict__ cnt_tab, const int32_t* __restrict__ off_tab,
-                       const uint8_t* __restrict__ x_q8, float* __restrict__ delta,
-                       const int32_t* __restrict__ rowmap, const float* __restrict__ wts, int ty, int n_in, int n_out) {
-    fx_body<0>(slots, eid_tab, cnt_tab, off_tab, x_q8, delta, (uint8_t*)0, rowmap, wts, ty, n_in, n_out, 0.0f, 0.0f);
+                       const uint8_t* __restrict__ x_q8, float* __restrict__ dn_y, int ty, int n_in, int n_out) {
+    fx_body<0>(slots, eid_tab, cnt_tab, off_tab, x_q8, dn_y, (uint8_t*)0, ty, n_in, n_out, 0.0f, 0.0f);
 }
 "#;
 
@@ -7968,7 +7984,7 @@ moe_pack_emit_kernel(
     const int32_t* __restrict__ ids, const float* __restrict__ wts,
     int total, int n_used, int n_expert,
     int32_t* __restrict__ pf_rows, float* __restrict__ pf_wts, int32_t* __restrict__ pf_eid,
-    const int32_t* __restrict__ d_off) {
+    const int32_t* __restrict__ d_off, int32_t* __restrict__ pf_inv) {
     int warp = (int)(threadIdx.x >> 5), lane = (int)(threadIdx.x & 31);
     int e = (int)blockIdx.x * (int)(blockDim.x >> 5) + warp;
     if (e >= n_expert) return;
@@ -7984,6 +8000,10 @@ moe_pack_emit_kernel(
             pf_rows[p] = i / n_used;
             pf_wts[p] = wts[i];
             pf_eid[p] = e;
+            // Issue #52: the inverse of this packing, original index i = row*n_used + k -> packed slot p, so
+            // the fixed-order sum can walk a row's picks k = 0..n_used-1 and still find each pick's down
+            // result.  Nothing else in the engine can recover k from p (pf_rows gives the row, not the slot).
+            pf_inv[i] = p;
         }
         pos += __popc(m);
     }
@@ -10560,7 +10580,7 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
         pub situ_rows: CuFunction,
         pub moe_gather_f16: CuFunction,
         pub situ_to_f16: CuFunction,
-        pub moe_scatter_add: CuFunction,
+        pub moe_sum_rows: CuFunction,
         pub f32_to_f16: CuFunction,
         pub dequant_to_f16: CuFunction,
         pub mmvq: CuFunction,
@@ -10691,7 +10711,7 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 situ_rows: get_fn("situ_rows_kernel")?,
                 moe_gather_f16: get_fn("moe_gather_f16_kernel")?,
                 situ_to_f16: get_fn("situ_to_f16_kernel")?,
-                moe_scatter_add: get_fn("moe_scatter_add_kernel")?,
+                moe_sum_rows: get_fn("moe_sum_rows_kernel")?,
                 f32_to_f16: get_fn("f32_to_f16_kernel")?,
                 dequant_to_f16: get_fn("dequant_to_f16_kernel")?,
                 mmvq: get_fn("mmvq_kernel")?,
@@ -12386,7 +12406,12 @@ mod engine {
                     }
                     let q_dn_us = t_q1.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
 
-                    // Barrier 2: Dynamic atomic work-stealing over 32-row (128B cache-line-aligned) output tiles
+                    // Barrier 2: Dynamic atomic work-stealing over 32-row (128B cache-line-aligned) output tiles.
+                    // Issue #52 checked this pass for the race that made the GPU side nondeterministic and it has
+                    // none: a tile owns 32 channels of EVERY row, so exactly one thread ever writes a given hy
+                    // element, and that thread adds the picks in a serial, input-determined order (the group list is
+                    // built in first-appearance order on this thread, then u = 0..n_uniq, then m = 0..gl). No
+                    // atomics, no shuffles, no per-thread partition of a row: nothing here to make fixed-order.
                     let t_dn = if do_p { Some(Instant::now()) } else { None };
                     let rb_dn_row = dn_ty.row_bytes(n_ff);
                     let tiles_dn = n_embd / 32;
@@ -14109,6 +14134,8 @@ mod engine {
     //   d_eid_ids                    32        0.06  pick, expert id table (<= 768 picks are used)
     //   d_moe_gu_y               73,728      144.00  fallback + decode: 8 rows (0.56 MiB total) when
     //   d_moe_dn_y               73,728      144.00  every layer runs fused, else max_rows (unchanged)
+    //   d_moe_dn_y (issue #52)               144.00  always max_rows now: the deterministic sum reads every
+    //                                                pick's down projection (packed slot < rows*n_used)
     //   d_taps_tmp[3]            27,648       54.00  draft
     //   d_taps_all               36,864       72.00  draft
     //   d_x_f16                   6,144       12.00  dense (cuBLAS f16 activation)
@@ -14204,6 +14231,8 @@ mod engine {
         pub d_eid_ids: GpuAlloc,
         pub d_pf_x_q8: GpuAlloc,
         pub d_pf_eid: GpuAlloc,
+        // issue #52: the pack's inverse map, original pick index (row*n_used + k) -> packed slot
+        pub d_pf_inv: GpuAlloc,
         pub d_pf_sort: GpuAlloc,
         pub h_pf_hdr: PinnedAlloc,
         pub d_bank_gu: GpuAlloc,
@@ -14660,7 +14689,15 @@ mod engine {
                 d_moe_groups: GpuAlloc::zero(&cu, 24576)?,
                 d_moe_gu_y: GpuAlloc::zero(&cu, pf_pick_rows * spec.n_used * (2 * n_ff) * 4)?,
                 d_moe_situ_q8: GpuAlloc::zero(&cu, max_rows * spec.n_used * (n_ff / 32) * 36)?,
-                d_moe_dn_y: GpuAlloc::zero(&cu, pf_pick_rows * spec.n_used * n_embd * 4)?,
+                // Issue #52: pick-sized, NOT pf_pick_rows-sized.  The deterministic sum reads the down projection
+                // of every pick of the chunk at its packed slot (p < rows*n_used), so the buffer must hold all of
+                // them: max_rows*n_used*n_embd*4 = 37.7 MiB at --prefill-batch 512 and 150.99 MB (144 MiB) at
+                // 2048, the size issue #23 shrank to 8 rows when only decode used it.  The reference allocates the
+                // same buffer for the same reason (inkling2.cu's `d_`, rows*n_used*channels).  Cost: about 42 of
+                // the planner's 3.42 MiB expert slots at --prefill-batch 2048 (the planner reads free VRAM after
+                // this allocation); d_moe_gu_y keeps pf_pick_rows, since the fused gate/up pass never leaves
+                // registers and shared memory.
+                d_moe_dn_y: GpuAlloc::zero(&cu, max_rows * spec.n_used * n_embd * 4)?,
                 d_logits: GpuAlloc::zero(&cu, 8 * spec.n_vocab * 4)?,
                 d_argmax: GpuAlloc::zero(&cu, 8 * 4)?,
                 target_topk: if opts.draft_model.is_some() {
@@ -14775,6 +14812,7 @@ mod engine {
                 d_eid_ids: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_pf_x_q8: GpuAlloc::zero(&cu, max_rows * spec.n_used * ((n_embd / 32) * 36))?,
                 d_pf_eid: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
+                d_pf_inv: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 // issue #10 pack scratch: [cnt[n_expert] | off[n_expert] | hdr(2) | pad(2)] int32s
                 d_pf_sort: GpuAlloc::zero(&cu, (2 * spec.n_expert + 4) * 4)?,
                 h_pf_hdr: PinnedAlloc::new(&cu, 8)?,
@@ -16688,14 +16726,14 @@ mod engine {
                         &self.cu, self.kernels.moe_pack_prefix, (1, 1, 1), (256, 1, 1), 0, self.cu.st_main,
                         &mut [cptr(&mut p_pcnt), cptr(&mut p_pne), cptr(&mut p_pgus), cptr(&mut p_poff), cptr(&mut p_phdr)],
                     )?;
-                    let (mut p_eids, mut p_ewts, mut p_etot, mut p_enu, mut p_ene, mut p_er, mut p_ew, mut p_ee, mut p_eoff) = (
+                    let (mut p_eids, mut p_ewts, mut p_etot, mut p_enu, mut p_ene, mut p_er, mut p_ew, mut p_ee, mut p_eoff, mut p_einv) = (
                         self.scratch.d_moe_ids.ptr, self.scratch.d_moe_w.ptr, total_picks, n_used as i32,
                         self.spec.n_expert as i32, self.scratch.d_pf_rows.ptr, self.scratch.d_pf_wts.ptr,
-                        self.scratch.d_pf_eid.ptr, sort_off,
+                        self.scratch.d_pf_eid.ptr, sort_off, self.scratch.d_pf_inv.ptr,
                     );
                     self.kernels.launch(
                         &self.cu, self.kernels.moe_pack_emit, (pack_blocks, 1, 1), (256, 1, 1), 0, self.cu.st_main,
-                        &mut [cptr(&mut p_eids), cptr(&mut p_ewts), cptr(&mut p_etot), cptr(&mut p_enu), cptr(&mut p_ene), cptr(&mut p_er), cptr(&mut p_ew), cptr(&mut p_ee), cptr(&mut p_eoff)],
+                        &mut [cptr(&mut p_eids), cptr(&mut p_ewts), cptr(&mut p_etot), cptr(&mut p_enu), cptr(&mut p_ene), cptr(&mut p_er), cptr(&mut p_ew), cptr(&mut p_ee), cptr(&mut p_eoff), cptr(&mut p_einv)],
                     )?;
                     // d_cnt and d_hdr are untouched by the emit, so the copies carry exactly the prefix's numbers.
                     self.cu.dtoh_async(
@@ -17025,13 +17063,12 @@ mod engine {
                                 &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut p_sl), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_xq), cptr(&mut p_hq), cptr(&mut ty_g), cptr(&mut nin_g), cptr(&mut nout_g), cptr(&mut bt), cptr(&mut lbt)],
                             )?;
-                            let (mut p_sd, mut p_dl, mut p_rm, mut p_wt, mut ty_d, mut nin_d, mut nout_d) = (
-                                self.moe.d_dn_slots[il].ptr, self.scratch.d_delta.ptr, self.scratch.d_pf_rows.ptr,
-                                self.scratch.d_pf_wts.ptr, dn_ty_i, n_ff as i32, n_embd as i32,
+                            let (mut p_sd, mut p_dly, mut ty_d, mut nin_d, mut nout_d) = (
+                                self.moe.d_dn_slots[il].ptr, self.scratch.d_moe_dn_y.ptr, dn_ty_i, n_ff as i32, n_embd as i32,
                             );
                             self.kernels.launch(
                                 &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
-                                &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_hq), cptr(&mut p_dl), cptr(&mut p_rm), cptr(&mut p_wt), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d)],
+                                &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_hq), cptr(&mut p_dly), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d)],
                             )?;
                             self.cu.kick();
                         }
@@ -17056,9 +17093,9 @@ mod engine {
                         let (mut t_dn, mut p_ds, mut p_g2, mut p_sq2, mut p_dy, mut nin_dn, mut nout_dn, mut is_dn1) =
                             (dn_ty_i, self.moe.d_dn_slots[il].ptr, self.scratch.d_moe_groups.ptr, sq, dy, n_ff as i32, n_embd as i32, 1i32);
                         self.kernels.launch(&self.cu, self.kernels.moe_grouped_mmvq, (((n_embd + 3) / 4) as u32, cc as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq2), cptr(&mut p_dy), cptr(&mut nin_dn), cptr(&mut nout_dn), cptr(&mut is_dn1)])?;
-                        let (mut pdn, mut pr2, mut pw2, mut pdel, mut ne_s, mut kr_d) =
-                            (dy, self.scratch.d_pf_rows.ptr + (rc * 4) as u64, self.scratch.d_pf_wts.ptr + (rc * 4) as u64, self.scratch.d_delta.ptr, n_embd as i32, cc as i32);
-                        self.kernels.launch(&self.cu, self.kernels.moe_scatter_add, ((((cc * n_embd) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pdn), cptr(&mut pr2), cptr(&mut pw2), cptr(&mut pdel), cptr(&mut ne_s), cptr(&mut kr_d)])?;
+                        // No scatter-add here any more (issue #52): the grouped down pass already wrote this
+                        // chunk's picks at their packed slots in `dy`, and the visit's single moe_sum_rows_kernel
+                        // below applies the weights and sums them in fixed k order.
                         rc += cc;
                     }
                     if res_u > 0 { self.cu.kick(); }
@@ -17105,13 +17142,12 @@ mod engine {
                                 &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut p_sl), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_xq), cptr(&mut p_hq), cptr(&mut ty_g), cptr(&mut nin_g), cptr(&mut nout_g), cptr(&mut bt), cptr(&mut lbt)],
                             )?;
-                            let (mut p_sd, mut p_dl, mut p_rm, mut p_wt, mut ty_d, mut nin_d, mut nout_d) = (
-                                self.scratch.d_bank_dn.ptr, self.scratch.d_delta.ptr, self.scratch.d_pf_rows.ptr,
-                                self.scratch.d_pf_wts.ptr, dn_ty_i, n_ff as i32, n_embd as i32,
+                            let (mut p_sd, mut p_dly, mut ty_d, mut nin_d, mut nout_d) = (
+                                self.scratch.d_bank_dn.ptr, self.scratch.d_moe_dn_y.ptr, dn_ty_i, n_ff as i32, n_embd as i32,
                             );
                             self.kernels.launch(
                                 &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
-                                &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_hq), cptr(&mut p_dl), cptr(&mut p_rm), cptr(&mut p_wt), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d)],
+                                &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_hq), cptr(&mut p_dly), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d)],
                             )?;
                         } else {
                         // Compute in <= pf_grp_chunk pick slices: a window carries whole experts'
@@ -17137,9 +17173,8 @@ mod engine {
                             let (mut t_dn, mut p_ds, mut p_g2, mut p_sq2, mut p_dy, mut nin_dn, mut nout_dn, mut is_dn1) =
                                 (dn_ty_i, self.scratch.d_bank_dn.ptr, self.scratch.d_moe_groups.ptr, sq, dy, n_ff as i32, n_embd as i32, 1i32);
                             self.kernels.launch(&self.cu, self.kernels.moe_grouped_mmvq, (((n_embd + 3) / 4) as u32, cc as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_g2), cptr(&mut p_sq2), cptr(&mut p_dy), cptr(&mut nin_dn), cptr(&mut nout_dn), cptr(&mut is_dn1)])?;
-                            let (mut pdn, mut pr2, mut pw2, mut pdel, mut ne_s, mut kr_d) =
-                                (dy, self.scratch.d_pf_rows.ptr + (off * 4) as u64, self.scratch.d_pf_wts.ptr + (off * 4) as u64, self.scratch.d_delta.ptr, n_embd as i32, cc as i32);
-                            self.kernels.launch(&self.cu, self.kernels.moe_scatter_add, ((((cc * n_embd) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pdn), cptr(&mut pr2), cptr(&mut pw2), cptr(&mut pdel), cptr(&mut ne_s), cptr(&mut kr_d)])?;
+                            // No scatter-add here any more (issue #52): `dy` already holds this chunk's
+                            // picks at their packed slots; the visit's moe_sum_rows_kernel sums them.
                             p0 += cc;
                         }
                         }
@@ -17147,6 +17182,20 @@ mod engine {
                             self.cu.api.ck((self.cu.api.cu_event_record)(self.scratch.pf_ev_cmp[bank] as *mut c_void, self.cu.st_main), "ev_pc_r")?;
                             self.cu.kick();
                         }
+                    }
+                    // The visit's MoE sum, once, in FIXED order (issue #52): every resident and miss pick's down
+                    // projection is in d_moe_dn_y at its packed slot by now, so one launch over rows x n_embd turns
+                    // them into the row's delta.  Replaces the fused path's atomicAdd and the grouped path's
+                    // scatter-add; both were order-dependent, and one of them could also lose an update.
+                    {
+                        let (mut p_dn_s, mut p_w_s, mut p_inv_s, mut p_del_s, mut ne_s2, mut nu_s2, mut nr_s2) = (
+                            self.scratch.d_moe_dn_y.ptr, self.scratch.d_moe_w.ptr, self.scratch.d_pf_inv.ptr,
+                            self.scratch.d_delta.ptr, n_embd as i32, n_used as i32, rows as i32,
+                        );
+                        self.kernels.launch(
+                            &self.cu, self.kernels.moe_sum_rows, ((((rows * n_embd) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main,
+                            &mut [cptr(&mut p_dn_s), cptr(&mut p_w_s), cptr(&mut p_inv_s), cptr(&mut p_del_s), cptr(&mut ne_s2), cptr(&mut nu_s2), cptr(&mut nr_s2)],
+                        )?;
                     }
                     if v_idx + 1 < nv_visits && !direct_all {
                         stage_dma(&mut self.scratch, &self.cu, &self.kernels, v_idx + 1)?;
@@ -18870,6 +18919,101 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         if merr > 0.15 {
             return Err(format!("Hybrid MoE doorbell mismatch {}", merr));
         }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // 3b. Test the deterministic MoE sum (issue #52): moe_sum_rows_kernel against a CPU reference that adds
+    //     in the same fixed k order (tolerance 0), and two GPU runs of the same inputs across DIFFERENT pack
+    //     orders (the pack sorts picks by expert, so a run whose arithmetic depended on that order would move).
+    // ---------------------------------------------------------------------------------
+    {
+        let (t_rows, t_used, t_ch) = (3usize, 8usize, 64usize);
+        let np = t_rows * t_used;
+        let mut w = vec![0.0f32; np];
+        for i in 0..np {
+            w[i] = (0.25 + ((i as f32) * 0.37).sin() * 0.2) * ((i % 5) as f32 + 1.0);
+        }
+        // The down projection of original pick i, channel c.  The 1e-6 term is there so that two summation
+        // orders really do land on different bits (a same-magnitude set can hide an order change).
+        let dval = |i: usize, c: usize| -> f32 {
+            let a = ((i * 37 + c * 11) % 101) as f32;
+            let b = ((i * 7 + c * 3) % 17) as f32;
+            (a - 50.0) * 0.017 + (b - 8.0) * 1e-6
+        };
+        // Two pack orders of the same 24 picks: identity (as if the router's order survived) and reversed.
+        let order_a: Vec<usize> = (0..np).collect();
+        let mut order_b: Vec<usize> = (0..np).collect();
+        order_b.reverse();
+        let build = |order: &Vec<usize>| -> (Vec<f32>, Vec<i32>) {
+            let mut dn = vec![0.0f32; np * t_ch];
+            let mut inv = vec![0i32; np];
+            for (p, &orig) in order.iter().enumerate() {
+                for c in 0..t_ch { dn[p * t_ch + c] = dval(orig, c); }
+                inv[orig] = p as i32;
+            }
+            (dn, inv)
+        };
+        // The reference's own order (inkling2.cu:1072-1075): s = 0; for k: s += w[base+k] * x[(base+k)*channels+i].
+        let cpu_ref = |dn: &Vec<f32>, inv: &Vec<i32>| -> Vec<f32> {
+            let mut out = vec![0.0f32; t_rows * t_ch];
+            for t in 0..t_rows {
+                let base = t * t_used;
+                for c in 0..t_ch {
+                    let mut acc = 0.0f32;
+                    for k in 0..t_used {
+                        acc += w[base + k] * dn[inv[base + k] as usize * t_ch + c];
+                    }
+                    out[t * t_ch + c] = acc;
+                }
+            }
+            out
+        };
+        let mut gpu_runs: Vec<Vec<f32>> = Vec::new();
+        let mut cpu_runs: Vec<Vec<f32>> = Vec::new();
+        for (run, order) in [&order_a, &order_a, &order_b].iter().enumerate() {
+            let (dn_h, inv_h) = build(*order);
+            let d_dn = DevBuf::alloc(&cu, np * t_ch * 4)?;
+            let d_w = DevBuf::alloc(&cu, np * 4)?;
+            let d_inv = DevBuf::alloc(&cu, np * 4)?;
+            let d_outs = DevBuf::zero(&cu, t_rows * t_ch * 4)?;
+            d_dn.upload_f32(&dn_h)?;
+            d_w.upload_f32(&w)?;
+            d_inv.upload_bytes(unsafe { std::slice::from_raw_parts(inv_h.as_ptr() as *const u8, np * 4) })?;
+            let (mut p_dn, mut p_w, mut p_inv, mut p_out, mut ne_i, mut nu_i, mut nr_i) =
+                (d_dn.ptr, d_w.ptr, d_inv.ptr, d_outs.ptr, t_ch as i32, t_used as i32, t_rows as i32);
+            k.launch(
+                &cu, k.moe_sum_rows, ((((t_rows * t_ch) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, cu.st_main,
+                &mut [cptr(&mut p_dn), cptr(&mut p_w), cptr(&mut p_inv), cptr(&mut p_out), cptr(&mut ne_i), cptr(&mut nu_i), cptr(&mut nr_i)],
+            )?;
+            cu.sync()?;
+            gpu_runs.push(d_outs.download_f32(t_rows * t_ch)?);
+            cpu_runs.push(cpu_ref(&dn_h, &inv_h));
+            println!("CUDA MoE sum, run {} (pack order {}, {} picks): compared", run, if run == 2 { "reversed" } else { "identity" }, np);
+        }
+        // Tolerance 0 against the CPU order, on the elements the kernel writes (rows*channels), nothing else.
+        for run in 0..gpu_runs.len() {
+            let mut bad = 0usize;
+            let mut first = String::from("-");
+            for i in 0..t_rows * t_ch {
+                if gpu_runs[run][i].to_bits() != cpu_runs[run][i].to_bits() {
+                    if bad == 0 { first = format!("idx {} gpu {:e} cpu {:e}", i, gpu_runs[run][i], cpu_runs[run][i]); }
+                    bad += 1;
+                }
+            }
+            if bad != 0 {
+                return Err(format!("deterministic MoE sum run {} differs from the CPU fixed-order reference in {} of {} elements ({})", run, bad, t_rows * t_ch, first));
+            }
+        }
+        // The determinism property itself: same picks, different pack order -> bit-identical delta.
+        for i in 0..t_rows * t_ch {
+            if gpu_runs[0][i].to_bits() != gpu_runs[2][i].to_bits() {
+                return Err(format!("deterministic MoE sum is pack-order dependent at element {} ({:e} vs {:e})", i, gpu_runs[0][i], gpu_runs[2][i]));
+            }
+            if gpu_runs[0][i].to_bits() != gpu_runs[1][i].to_bits() {
+                return Err(format!("deterministic MoE sum is not repeatable at element {} ({:e} vs {:e})", i, gpu_runs[0][i], gpu_runs[1][i]));
+            }
+        }
+        println!("CUDA MoE sum (issue #52): exact vs CPU fixed order, repeatable, pack-order independent ({} values)", t_rows * t_ch);
     }
 
     // ---------------------------------------------------------------------------------
