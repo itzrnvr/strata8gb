@@ -10179,17 +10179,86 @@ mod engine {
             let reserve = opts.vram_reserve_mib.max(64) << 20;
             let avail_for_exps = free.saturating_sub(reserve);
             let total_model_exps = spec.n_layer * spec.n_expert;
-            let big_layers: Vec<usize> = (0..spec.n_layer)
-                .filter(|&il| layers[il].gu_exp_bytes + layers[il].dn_exp_bytes > slot_stride)
+            let layer_bytes: Vec<usize> = (0..spec.n_layer)
+                .map(|il| layers[il].gu_exp_bytes + layers[il].dn_exp_bytes)
                 .collect();
-            let small_outer: Vec<usize> = (0..spec.n_layer)
-                .filter(|&il| (il < spec.loop_start || il >= spec.loop_end) && layers[il].gu_exp_bytes + layers[il].dn_exp_bytes <= slot_stride)
+            let big_layers: Vec<usize> = (0..spec.n_layer)
+                .filter(|&il| layer_bytes[il] > slot_stride)
                 .collect();
             let max_cap_total = opts.gpu_experts_limit.unwrap_or(total_model_exps).min(total_model_exps);
 
-            // Reserve ~22 large (Q5_0) slots/layer for hot L0..5 experts; give maximum tight slots to 3x-visited core L6..17.
+            // ---- Issue #29: traffic-aware split; no fixed big-first 22/layer any more ----
+            // Prefill streams EVERY non-resident expert of a visited layer once per visit (stage_visit builds
+            // its windows from the resident mask alone and stage_dma copies all of them), so a resident expert
+            // of layer il saves visits[il] * exp_stride(il) bytes per prefill chunk and costs one slot. Rank
+            // slots by bytes saved per MiB of VRAM and spend the budget down that ranking.
+            let mut layer_visits = vec![0usize; spec.n_layer];
+            for &(il, _pass) in &spec.visits() {
+                if il < spec.n_layer { layer_visits[il] += 1; }
+            }
+            let is_big = |il: usize| -> bool { layer_bytes[il] > slot_stride };
+            let slot_cost = |il: usize| -> usize { if is_big(il) { max_stride } else { slot_stride } };
+            // saved bytes per MiB of VRAM = visits * bytes / cost, compared exactly (u128 cross-multiply,
+            // no float in the ranking). Ties break to the cheaper slot class, then to the layer index.
+            let better = |a: usize, b: usize| -> std::cmp::Ordering {
+                let lhs = (layer_visits[a] as u128) * (layer_bytes[a] as u128) * (slot_cost(b) as u128);
+                let rhs = (layer_visits[b] as u128) * (layer_bytes[b] as u128) * (slot_cost(a) as u128);
+                rhs.cmp(&lhs)
+                    .then_with(|| slot_cost(a).cmp(&slot_cost(b)))
+                    .then_with(|| a.cmp(&b))
+            };
+            let same_benefit = |a: usize, b: usize| -> bool {
+                (layer_visits[a] as u128) * (layer_bytes[a] as u128) * (slot_cost(b) as u128)
+                    == (layer_visits[b] as u128) * (layer_bytes[b] as u128) * (slot_cost(a) as u128)
+            };
+            let mut rank: Vec<usize> = (0..spec.n_layer).collect();
+            rank.sort_by(|a, b| better(*a, *b));
+            // The split's one knob: residents every layer keeps whatever its rank. n_used (8) is what one
+            // token picks per visit, so no layer loses its GPU MoE path (has_gpu_exps stays true for all 24)
+            // and no visit can miss more than n_used experts. 22 reproduces the pre-#29 shape exactly
+            // (132 big + 827 tight, core 57.9/layer); 0 squeezes another ~5% of staging at the price of
+            // layers with no resident expert at all, which is the decode path this worker cannot measure.
+            let floor_per_layer = spec.n_used.min(spec.n_expert);
+            let mut plan = vec![0usize; spec.n_layer];
+            let mut planned = 0usize;
+            let mut spent = 0usize;
+            'floors: for _round in 0..floor_per_layer {
+                for &il in &rank {
+                    if planned >= max_cap_total { break 'floors; }
+                    let c = slot_cost(il);
+                    if spent + c > avail_for_exps { break 'floors; }
+                    plan[il] += 1;
+                    spent += c;
+                    planned += 1;
+                }
+            }
+            // Top-up by benefit class, best class first, spread EVENLY inside a class (one slot per layer
+            // per pass, so a class ends at counts that differ by at most one). Equal-benefit slots are
+            // interchangeable for staging, and an even spread keeps every layer's decode hit rate up; the
+            // 3x-visited core class therefore takes the whole remainder before any 1x layer passes its floor.
+            let mut gi = 0usize;
+            while gi < rank.len() {
+                let mut gj = gi + 1;
+                while gj < rank.len() && same_benefit(rank[gi], rank[gj]) { gj += 1; }
+                loop {
+                    let mut placed = false;
+                    for &il in &rank[gi..gj] {
+                        if planned >= max_cap_total || plan[il] >= spec.n_expert { continue; }
+                        let c = slot_cost(il);
+                        if spent + c > avail_for_exps { continue; }
+                        plan[il] += 1;
+                        spent += c;
+                        planned += 1;
+                        placed = true;
+                    }
+                    if !placed { break; }
+                }
+                gi = gj;
+            }
+            let big_planned: usize = (0..spec.n_layer).filter(|&il| is_big(il)).map(|il| plan[il]).sum();
+            let tight_planned = planned.saturating_sub(big_planned);
             let mut n_big = if !big_layers.is_empty() && max_stride > slot_stride {
-                (big_layers.len() * 22).min(avail_for_exps / max_stride / 5).min(max_cap_total)
+                big_planned
             } else {
                 0
             };
@@ -10211,7 +10280,7 @@ mod engine {
             }
             let n_big_alloc = slot_addrs.len();
             let free_after_big = cu.free_vram();
-            let rem_cap = max_cap_total.saturating_sub(n_big_alloc);
+            let rem_cap = tight_planned.min(max_cap_total.saturating_sub(n_big_alloc));
             let mut n_small = (free_after_big.saturating_sub(reserve) / slot_stride).min(rem_cap);
             while n_small >= 16 {
                 match GpuAlloc::new(cu, n_small * slot_stride) {
@@ -10282,50 +10351,91 @@ mod engine {
                 Ok(())
             };
 
-            // 1) Seed big slots round-robin across L0..5 (Q5_0 layers)
+            // 1) Seed in rank order: big-class layers into the big pool [0, n_big_alloc), each to its plan.
+            let mut plan_seeded = vec![0usize; spec.n_layer];
             let mut cur_big = 0usize;
-            'seed_big: for e in 0..spec.n_expert {
-                for &il in &big_layers {
-                    if cur_big >= n_big_alloc { break 'seed_big; }
+            for &il in &rank {
+                if !is_big(il) { continue; }
+                for e in 0..plan[il].min(spec.n_expert) {
+                    if cur_big >= n_big_alloc { break; }
                     seed_slot(cur_big, il, e)?;
                     cur_big += 1;
+                    plan_seeded[il] += 1;
+                    if (cur_big & 15) == 0 { cu.sync()?; }
                 }
-                if (e & 15) == 15 { cu.sync()?; }
             }
-            // 2) Seed ~22 slots/layer across L18..23 (IQ4_NL outer), then ALL remaining tight slots across L6..17 (core)
+            // 2) Tight layers into the tight pool [n_big_alloc, n_slots), each to its plan, rank order.
             let mut cur_small = n_big_alloc;
-            let mut seeded_outer = vec![vec![false; spec.n_expert]; spec.n_layer];
-            let outer_target = (small_outer.len() * 22).min((n_slots - n_big_alloc) / 5);
-            let outer_end = n_big_alloc + outer_target;
-            'seed_outer: for e in 0..spec.n_expert {
-                for &il in &small_outer {
-                    if cur_small >= outer_end { break 'seed_outer; }
+            for &il in &rank {
+                if is_big(il) { continue; }
+                for e in 0..plan[il].min(spec.n_expert) {
+                    if cur_small >= n_slots { break; }
                     seed_slot(cur_small, il, e)?;
-                    seeded_outer[il][e] = true;
                     cur_small += 1;
+                    plan_seeded[il] += 1;
+                    if (cur_small & 15) == 0 { cu.sync()?; }
                 }
-                if (e & 15) == 15 { cu.sync()?; }
             }
-            'seed_core: for e in 0..spec.n_expert {
-                for il in spec.loop_start..spec.loop_end {
-                    if cur_small >= n_slots { break 'seed_core; }
+            // 3) Spare tight slots (WDDM reclaim, rounding) go round-robin by rank, up to n_expert per layer.
+            while cur_small < n_slots {
+                let mut progress = false;
+                for &il in &rank {
+                    if cur_small >= n_slots { break; }
+                    if is_big(il) { continue; }
+                    let e = plan_seeded[il];
+                    if e >= spec.n_expert { continue; }
                     seed_slot(cur_small, il, e)?;
                     cur_small += 1;
+                    plan_seeded[il] += 1;
+                    progress = true;
+                    if (cur_small & 15) == 0 { cu.sync()?; }
                 }
-                if (e & 15) == 15 { cu.sync()?; }
-            }
-            // Any leftover slots (if > 1536 tight slots): top up small_outer
-            'seed_rest: for e in 0..spec.n_expert {
-                for &il in &small_outer {
-                    if cur_small >= n_slots { break 'seed_rest; }
-                    if seeded_outer[il][e] { continue; }
-                    seed_slot(cur_small, il, e)?;
-                    seeded_outer[il][e] = true;
-                    cur_small += 1;
-                }
-                if (e & 15) == 15 { cu.sync()?; }
+                if !progress { break; }
             }
             let cur_slot = cur_big + (cur_small - n_big_alloc);
+            if big_planned > 0 && n_big_alloc == 0 {
+                eprintln!(
+                    "[strata8gb] MoE split: {} big-class slots planned but the big pool is not allocated (the pool builder needs >= 16 slots); those layers keep no resident expert",
+                    big_planned
+                );
+            }
+            // Expected staging of the seeded plan: every visit streams its non-resident experts once.
+            {
+                let (mut copies, mut bytes) = (0usize, 0u64);
+                let (mut core_res, mut core_n) = (0usize, 0usize);
+                let (mut out_res, mut out_n) = (0usize, 0usize);
+                let (mut big_res, mut big_n) = (0usize, 0usize);
+                for il in 0..spec.n_layer {
+                    let miss = spec.n_expert.saturating_sub(plan_seeded[il]);
+                    let stride = (layer_bytes[il] + 255) & !255;
+                    copies += layer_visits[il] * miss;
+                    bytes += (layer_visits[il] * miss) as u64 * stride as u64;
+                    if il >= spec.loop_start && il < spec.loop_end {
+                        core_res += plan_seeded[il];
+                        core_n += 1;
+                    } else if is_big(il) {
+                        big_res += plan_seeded[il];
+                        big_n += 1;
+                    } else {
+                        out_res += plan_seeded[il];
+                        out_n += 1;
+                    }
+                }
+                eprintln!(
+                    "[strata8gb] MoE split (issue #29): rank = visits x bytes/MiB, floor={}/layer -> {}/{} slots seeded, core {:.1}/layer ({} layers x {} visits), outer {:.1}/layer, big {:.1}/layer | est staging {:.2} GiB + {} expert copies per {}-token prefill chunk",
+                    floor_per_layer,
+                    cur_slot,
+                    n_slots,
+                    core_res as f64 / core_n.max(1) as f64,
+                    core_n,
+                    spec.loop_count,
+                    out_res as f64 / out_n.max(1) as f64,
+                    big_res as f64 / big_n.max(1) as f64,
+                    bytes as f64 / (1u64 << 30) as f64,
+                    copies,
+                    opts.prefill_batch.clamp(8, 2048)
+                );
+            }
             cu.sync()?;
             for il in 0..spec.n_layer {
                 let gu_b = unsafe { std::slice::from_raw_parts(h_gu_slots[il].as_ptr() as *const u8, spec.n_expert * 8) };
