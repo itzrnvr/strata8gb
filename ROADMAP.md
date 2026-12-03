@@ -85,8 +85,15 @@ the slot gap (890 against the reference's 1,080).
       accepted, 435/499 drafts, 954 swaps; tok/s 52.35/52.05/51.78. Before: 82.0% then 49.9% on the same binary.
       Cost: the dn buffer is now 144 MiB at prefill-batch 2048 (was 0.56 MiB), about 42 slots; halving it via two
       channel halves is the named next step. Every later A/B is now trustworthy.
-- [ ] #56 deterministic ZHA decode selection (slot order from atomicAdd): worker on it; #52 alone already gave
-      reproducibility on the 2K fixture, so this is robustness for other workloads.
+- [x] #56 deterministic ZHA decode selection: **merged PR 61.** Ascending-slot ballot compaction replaces the
+      atomicAdd handout; two runs identical (88.1%, 436/495 drafts, 1012 swaps), no speed cost. With #52 the engine
+      is reproducible end to end on this fixture.
+- [ ] #58 dn buffer halves (+21 slots) and #59 drafter pack form (+52 slots, DF2 439.6 → 252.7 MiB): delivered,
+      CPU checks green, combined round running on wt/test-58-59. Expected about 971 slots at ctx 4096.
+- [ ] #60 gu IQ3_S interleave: dispatched (17.2 GB/s at 12 threads against 24-30; gu is 5.03 of the 7.30 ms CPU wall).
+- [ ] residency policy bisect: the three #47 stages are individually switchable in master; next experiment is one
+      stage at a time (S2=1, S3=1, S4=1) to find which hurts. We get 82.4% hit at 898 slots, the reference 90.6% at
+      1,080; part is slots, part is policy.
 - [ ] #21 staging: **the fill was the ceiling, not the DMA** (barrier fill 3.6 GB/s against ticket fill 13.6-14;
       the DMA already ran at 13.5 GB/s). Ticket fill + per-chunk DMA delivered, CPU check green, GPU round next
       with STRATA8GB_VRAM_LEAN=2 and STRATA8GB_STAGET=1.
