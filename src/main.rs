@@ -11931,11 +11931,32 @@ mod engine {
         pub max_draft: usize,
         pub draft_conf: f32,
         pub cold_streak: usize,
+        // What this run measured about the verify, keyed the way PolyStrata keys it: ms_rows[r] is a round that
+        // verified r rows (spec/guesses.hpp:114-117, ms_[t]) and surv[i] is how often draft position i stood
+        // (the product form of guesses.hpp:99-101, sure_ *= p).  `width` stays the draft WIDTH the block is asked
+        // for (poly/inkling2.cpp:781-785); `depth` is how many of those drafts a round verifies.
+        pub ms_rows: [f64; 9],
+        pub n_rows: [u32; 9],
+        pub surv: [f64; 7],
+        pub n_surv: [u32; 7],
+        pub rounds: u32,
+        pub depth: usize,
     }
 
     impl SpecController {
         pub fn new(max_draft: usize, draft_conf: f32) -> Self {
-            Self { width: max_draft.clamp(1, 7), max_draft: max_draft.clamp(1, 7), draft_conf, cold_streak: 0 }
+            Self {
+                width: max_draft.clamp(1, 7),
+                max_draft: max_draft.clamp(1, 7),
+                draft_conf,
+                cold_streak: 0,
+                ms_rows: [0.0; 9],
+                n_rows: [0; 9],
+                surv: [0.0; 7],
+                n_surv: [0; 7],
+                rounds: 0,
+                depth: 0,
+            }
         }
         pub fn filter_drafts(&self, toks: &[i32], probs: &[f32], n_unpadded: usize) -> usize {
             let cap = self.width.min(toks.len()).min(probs.len());
@@ -11968,6 +11989,106 @@ mod engine {
             } else if self.width < self.max_draft {
                 self.width += 1;
                 self.cold_streak = 0;
+            }
+        }
+
+        // How often draft position i stood, from this run's own rounds: a round that drafted w and accepted m
+        // proves positions 0..m and refutes position m, so every verified position is one sample and nothing has
+        // to be assumed about the drafter's probabilities (at temp > 0 the drawn token's own q mass is not the
+        // acceptance rate - docs/handoffs/issue13-sampled-drafts.md).  A position never observed takes the value
+        // of the position before it, 0.8 at the head, so a deeper window cannot look better than what earned it.
+        pub fn surv_rate(&self, i: usize) -> f64 {
+            if i < 7 && self.n_surv[i] > 0 {
+                return self.surv[i];
+            }
+            if i == 0 {
+                0.8
+            } else {
+                self.surv_rate(i - 1)
+            }
+        }
+
+        // What a round that verified `rows` rows takes, in ms: this run's measurement for that row count, else
+        // scaled from the nearest row count it has measured - the same "a length not run is priced from one that
+        // was" rule as guesses.hpp:131-132 round_ms(t), which prices an unmeasured t from t - 1 plus a step.
+        pub fn cost_ms(&self, rows: usize) -> f64 {
+            let rows = rows.clamp(1, 8);
+            if self.n_rows[rows] > 0 {
+                return self.ms_rows[rows];
+            }
+            let mut best = 0usize;
+            for k in 1..=8 {
+                if self.n_rows[k] == 0 {
+                    continue;
+                }
+                if best == 0 || (k as i64 - rows as i64).abs() < (best as i64 - rows as i64).abs() {
+                    best = k;
+                }
+            }
+            if best == 0 {
+                return 0.0;
+            }
+            self.ms_rows[best] * rows as f64 / best as f64
+        }
+
+        // How many of the `cap` drafts a round should verify.  PolyStrata never verifies `df2_width_ - 1` drafts
+        // blindly: the width is what the block is ASKED for (poly/inkling2.cpp:781-785) and the depth is a policy
+        // choice of expected tokens per row (poly/main.cpp:648 `use.t`; a guess more joins only while
+        // `sure_ * round_ms(n + 1) > tokens_ * more_ * one_`, guesses.hpp:99-101).  A window of d drafts writes
+        // 1 + p0 + p0p1 + ... tokens - guesses.hpp:99-101's own `sure_` product - over d + 1 verified rows, so
+        // the depth is the d that maximises tokens per row.  Every 8th round verifies the full width so a length
+        // that was given up stays measured (guesses.hpp:12-15, "the block behind is asked every 8th round").
+        pub fn depth_for(&mut self, cap: usize) -> usize {
+            let cap = cap.min(7);
+            if cap == 0 {
+                return 0;
+            }
+            let mut measured = false;
+            for k in 1..=8 {
+                measured |= self.n_rows[k] > 0;
+            }
+            self.rounds = self.rounds.wrapping_add(1);
+            if !measured || self.rounds % 8 == 0 {
+                self.depth = cap;   // nothing priced yet, or the refresh round: run the width and let it speak
+                return self.depth;
+            }
+            let mut best_d = 1usize;
+            let mut best = 0.0f64;
+            let mut sure = 1.0f64;
+            let mut tokens = 1.0f64;
+            for d in 1..=cap {
+                sure *= self.surv_rate(d - 1);
+                tokens += sure;
+                let cost = self.cost_ms(d + 1);
+                if cost <= 0.0 {
+                    continue;
+                }
+                let score = tokens / cost;
+                if score > best {
+                    best = score;
+                    best_d = d;
+                }
+            }
+            self.depth = best_d;
+            self.depth
+        }
+
+        // The round that just ran: its verified rows and the ms they took, and one sample per draft position.
+        pub fn saw_round(&mut self, drafted: usize, accepted: usize, rows: usize, ms: f64) {
+            let rows = rows.clamp(1, 8);
+            if ms > 0.0 {
+                let keep = if self.n_rows[rows] == 0 { 0.0 } else { 0.7 };
+                self.ms_rows[rows] = self.ms_rows[rows] * keep + ms * (1.0 - keep);
+                self.n_rows[rows] = self.n_rows[rows].saturating_add(1);
+            }
+            for i in 0..drafted.min(7) {
+                if i > accepted {
+                    break;   // past the first miss nothing was observed
+                }
+                let hit = if i < accepted { 1.0 } else { 0.0 };
+                let keep = if self.n_surv[i] == 0 { 0.0 } else { 0.9 };
+                self.surv[i] = self.surv[i] * keep + hit * (1.0 - keep);
+                self.n_surv[i] = self.n_surv[i].saturating_add(1);
             }
         }
     }
@@ -15273,6 +15394,14 @@ mod engine {
                     }
                     if self.prof_active { self.prof.draft_ms += td0.elapsed().as_secs_f64() * 1000.0; }
                     let w = spec_ctrl.filter_drafts(&draft_toks, &draft_probs, self.spec.n_unpadded).min(max_new - out.len());
+                    // ... and, on the sampled path only, verify just the depth this run's rows and its
+                    // per-position acceptance say pays (poly/main.cpp:648 use.t; guesses.hpp:99-101).  Every
+                    // emitted token is still an exact draw from the target's p: a window that stops early only
+                    // ends the round sooner.  Greedy keeps the whole width - its token stream is the same argmax
+                    // chain either way, but a shorter round count would move the expert-residency trajectory
+                    // (`maybe_swap_hot` is keyed on step_idx) and residency is a numerics path: issue #23's PR 27
+                    // was bounced by the text gate for exactly that.  So temp 0 stays bit-identical to master.
+                    let w = if sub_greedy { w } else { spec_ctrl.depth_for(w) };
                     if w > 0 {
                         let mut verify_ids = Vec::with_capacity(1 + w);
                         verify_ids.push(cur);
@@ -15345,6 +15474,9 @@ mod engine {
                         }
                         self.sessions.active_tokens.extend_from_slice(&verify_ids[..accepted_rows]);
                         spec_ctrl.observe(w, m);
+                        // the round's own time, draft included (td0), the quantity guesses.hpp:114-117 prices as ms_[t]:
+                        // a shallow window pays a whole draft a round more often, and a verify-only price would hide it
+                        spec_ctrl.saw_round(w, m, 1 + w, td0.elapsed().as_secs_f64() * 1000.0);
                         spec_drafted += w;
                         spec_accepted += m;
 
