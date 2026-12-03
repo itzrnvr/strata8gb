@@ -12390,6 +12390,11 @@ mod engine {
         pub d_pf_rows: GpuAlloc,
         pub d_pf_wts: GpuAlloc,
         pub h_pf_ids: PinnedAlloc,
+        // Phase probe (issue #30, STRATA8GB_PHASES=1): a PRIVATE pool of persistent timing events,
+        // 1 base + 8 boundaries per visit for up to 64 visits, created lazily in eval_rows on the first
+        // prefilled visit that runs with the variable set. Deliberately NOT prof_events: the decode path
+        // re-records those slots after prefill, which is why the earlier prefill probe in them read zero.
+        pub ph_evs: Vec<usize>,
     }
 
     pub struct InklingEngine {
@@ -12911,6 +12916,7 @@ mod engine {
                 d_pf_rows: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 d_pf_wts: GpuAlloc::zero(&cu, max_rows * spec.n_used * 4)?,
                 h_pf_ids: PinnedAlloc::new(&cu, max_rows * spec.n_used * 4)?,
+                ph_evs: Vec::new(),
             };
 
             let df2 = if let Some(ref dp) = opts.draft_model {
@@ -13720,12 +13726,27 @@ mod engine {
             let mut loop_pass_prev = usize::MAX;
 
             let nv_visits = self.visits.len();
+            // Phase probe (issue #30): lazy private pool, never self.prof_events. Zero cost unless
+            // STRATA8GB_PHASES=1: one env lookup per eval_rows call, one bool test per boundary below.
+            // The slots are re-recorded per eval_rows call, so the table always describes ONE chunk (the
+            // last one prefilled) and never mixes events of two chunks.
+            let ph_on = rows > 8 && std::env::var_os("STRATA8GB_PHASES").is_some();
+            const PH_MAX_VISITS: usize = 64;
+            if ph_on && self.scratch.ph_evs.is_empty() {
+                for _ in 0..(1 + 8 * PH_MAX_VISITS) {
+                    let ev = self.cu.create_timing_event()?;
+                    self.scratch.ph_evs.push(ev as usize);
+                }
+            }
+            // base = first enqueue of the chunk, the zero of the elapsed-time table
+            if ph_on { if let Some(&e) = self.scratch.ph_evs.first() { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_base")?; } } }
             for v_idx in 0..nv_visits {
                 if self.opts.profile { if let Some(pe) = &self.prof_events { let ev = pe.evs[v_idx * 6 + 3]; self.cu.record_event(ev)?; } }
                 if do_prof {
                     let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6];
                     self.cu.record_event(ev)?;
                 }
+                if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b0")?; } } }
                 let (il, pass) = self.visits[v_idx];
                 let lw = &self.layers[il];
 
@@ -13836,6 +13857,7 @@ mod engine {
                     }
                 }
 
+                if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 1) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b1")?; } } }
                 // 2) Q, Gate, Rel, Sink, K, V projections (MMVQ for rows<=8, cuBLAS FP16 TC for prefill rows>8)
                 if lw.is_full {
                     self.launch_proj_batch(
@@ -13877,6 +13899,7 @@ mod engine {
                     self.launch_proj_one(&lw.attn_v, self.scratch.d_x_norm[2].ptr, self.scratch.d_x_q8[2].ptr, self.scratch.d_vraw.ptr, rows, false)?;
                 }
 
+                if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 2) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b2")?; } } }
                 // 3) K/V ShortConvs, Q/K/R clips, V rms, and KV cache store
                 let cbase = self.scratch.d_conv_states.ptr + (v_idx * self.scratch.conv_visit_stride_bytes) as u64;
                 let ks_ptr = cbase + self.scratch.conv_k_off as u64;
@@ -13938,6 +13961,7 @@ mod engine {
                     let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6 + 1];
                     self.cu.record_event(ev)?;
                 }
+                if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 3) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b3")?; } } }
                 // 4) Attention (SWA / FullDense / ZHA / BasinKV)
                 let mut zha_built_needed = false;
                 if let VisitKv::Basin(ref mut b) = self.kvs[v_idx] {
@@ -14255,6 +14279,7 @@ mod engine {
                     let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6 + 2];
                     self.cu.record_event(ev)?;
                 }
+                if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 4) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b4")?; } } }
                 // 5) Fused Gate * Sigmoid -> Q8_1 (decode/verify) or cuBLAS FP16 (prefill rows > 8)
                 if rows <= 8 {
                     let (mut px, mut pg, mut pq, mut ni, mut nr) =
@@ -14310,6 +14335,7 @@ mod engine {
                     self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8, (1, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                 }
 
+                if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 5) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b5")?; } } }
                 // 7) MoE router + Doorbell (rows <= 8) OR Overlapped 64-Row Prefill GPU+CPU MoE (rows > 8)
                 self.launch_proj_one(&lw.ffn_gate_inp, self.scratch.d_x_norm[0].ptr, self.scratch.d_x_q8[0].ptr, self.scratch.d_r_logits.ptr, rows, false)?;
                 let skip_from = if self.opts.tail_skip == 0 || self.opts.tail_skip > self.spec.n_used {
@@ -14330,6 +14356,7 @@ mod engine {
                         &self.cu, self.kernels.route_rows_only, (rows as u32, 1, 1), (32, 1, 1), 0, self.cu.st_main,
                         &mut [cptr(&mut p_rl), cptr(&mut ne_e), cptr(&mut nu_e), cptr(&mut nr_e), cptr(&mut p_bi), cptr(&mut ws_e), cptr(&mut p_ids), cptr(&mut p_rw), cptr(&mut p_us)],
                     )?;
+                    if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 6) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b6")?; } } }
                     // Route+pack (issue #10): one warp per expert counts its picks, one small block scans the 128
                     // counts into the two segments, then one warp per expert emits its picks in ascending pick
                     // order - three launches on st_main, no atomics, no memset, and no kernel store to host
@@ -14371,6 +14398,7 @@ mod engine {
                         unsafe { std::slice::from_raw_parts_mut(self.scratch.h_pf_hdr.host as *mut u8, 8) },
                         sort_hdr, self.cu.st_main,
                     )?;
+                    if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 7) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b7")?; } } }
                     unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(self.cu.ev_swap, self.cu.st_main), "ev_pk")?; }
                     // Queue delta zero + single layer-wide FP16 gather BEFORE syncing ev_swap!
                     self.cu.memset_zero_async(self.scratch.d_delta.ptr, rows * n_embd * 4, self.cu.st_main)?;
@@ -15189,6 +15217,47 @@ mod engine {
                         next_ckpt += self.sessions.ckpt_every;
                     }
                 }
+            }
+            // Phase probe report (issue #30): one sync, then the table, before any decode has
+            // re-recorded an event and before the end-of-prompt checkpoint. Base = the chunk's first
+            // enqueue; b0..b7 are the visit boundaries in st_main order (docs/handoffs/issue30-phases.md).
+            if !self.scratch.ph_evs.is_empty() && std::env::var_os("STRATA8GB_PHASES").is_some() {
+                self.cu.sync()?;
+                let nv = self.visits.len().min(64);
+                let ms = |i: usize| -> f64 {
+                    match self.scratch.ph_evs.get(i) {
+                        Some(&e) => self.cu.elapsed_ms(self.scratch.ph_evs[0] as *mut c_void, e as *mut c_void) as f64,
+                        None => 0.0,
+                    }
+                };
+                let z = |x: f64| -> f64 { if x.abs() < 0.005 { 0.0 } else { x } };
+                eprintln!("    phases STRATA8GB_PHASES=1, ms on st_main per visit, GPU order; boundaries b0..b7 of the visit loop:");
+                eprintln!("    visit | {:>5} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} | {:>6}",
+                    "pre", "in0", "qkvp", "kvwr", "attn", "post", "rout", "pack", "dense", "whole");
+                let mut tot = [0.0f64; 10];
+                for v in 0..nv {
+                    let b = |k: usize| ms(1 + 8 * v + k);
+                    let (b0, b1, b2, b3, b4, b5, b6, b7) = (b(0), b(1), b(2), b(3), b(4), b(5), b(6), b(7));
+                    // pre = from the previous visit's pack (v0: from the chunk's base) to this visit start:
+                    // memset+pack gather, the host pack wait, the whole MoE compute, ffn conv, taps.
+                    let prev_pack = if v == 0 { ms(0) } else { ms(1 + 8 * (v - 1) + 7) };
+                    let pre = b0 - prev_pack;
+                    let st = [b1 - b0, b2 - b1, b3 - b2, b4 - b3, b5 - b4, b6 - b5, b7 - b6];
+                    let dense = b7 - b0;                       // b0 -> pack DtoH = the dense section
+                    let whole = pre + dense;                   // whole visit = dense + its tail
+                    eprintln!("      {:3} | {:5.2} | {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} | {:6.2} | {:6.2}",
+                        v, z(pre), z(st[0]), z(st[1]), z(st[2]), z(st[3]), z(st[4]), z(st[5]), z(st[6]), z(dense), z(whole));
+                    tot[0] += pre;
+                    for i in 0..7 { tot[1 + i] += st[i]; }
+                    tot[8] += dense;
+                    tot[9] += whole;
+                }
+                eprintln!("    TOTAL over {} visits: pre {:.2}  in0 {:.2}  kvproj {:.2}  kvwrt {:.2}  attn {:.2}  post {:.2}  route {:.2}  pack {:.2} | dense {:.2} | whole {:.2}",
+                    nv, z(tot[0]), z(tot[1]), z(tot[2]), z(tot[3]), z(tot[4]), z(tot[5]), z(tot[6]), z(tot[7]), z(tot[8]), z(tot[9]));
+                let nd = if nv > 0 { nv as f64 } else { 1.0 };
+                eprintln!("    MEAN per visit: pre {:.2}  in0 {:.2}  kvproj {:.2}  kvwrt {:.2}  attn {:.2}  post {:.2}  route {:.2}  pack {:.2} | dense {:.2} | whole {:.2}",
+                    z(tot[0] / nd), z(tot[1] / nd), z(tot[2] / nd), z(tot[3] / nd), z(tot[4] / nd), z(tot[5] / nd), z(tot[6] / nd),
+                    z(tot[7] / nd), z(tot[8] / nd), z(tot[9] / nd));
             }
             let end_ck = self.capture_prompt_checkpoint(self.pos)?;
             self.sessions.push_ckpt(end_ck);
