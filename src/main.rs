@@ -20156,14 +20156,22 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
     //     buffer; the same case with cw = n_embd is the nhalf == 1 path every fallback model takes.  A launch
     //     whose argument list disagreed with the kernel is the failure this section is here to catch: the first
     //     version of this change left the sum's older call site with the pre-half 7 arguments and the process
-    //     died of error 700.
+    //     died of error 700.  Iteration 2 then failed it with "295 of 11520 differ, pick 0 channel 42 half NaN";
+    //     the grid and the guard were fine (channel 42 is block 0 of half 0, where bx = 0 and cb = 0, i.e. the same
+    //     weight rows, activation and column as the single pass) - the FIXTURE was short: the expert slots held one
+    //     weight row instead of n_embd rows, so both passes read garbage and disagreed with each other.  Every
+    //     element the pass must write is now pre-filled with a sentinel, so a block that writes nothing is a
+    //     counted error, not a NaN that could equally come from garbage weights.
     // ---------------------------------------------------------------------------------
     {
         let (n_embd_t, n_ff_t) = (2304usize, 1152usize);   // the shipped model's widths (as section 3 above)
         let (ti_dn, raw_dn) = g.tensor_bytes("blk.0.ffn_down_exps.weight").ok_or("missing dn")?;
         let dn_t = ti_dn.ty as i32;
         let fx_t = dn_t == 21 || dn_t == 6 || dn_t == 20;   // what fx_body's unpack handles
-        let rb_dn0 = ti_dn.ty.row_bytes(n_ff_t);
+        // One EXPERT is n_embd weight rows - the doorbell test's rb_dn (section 3 above) is `row_bytes(n_ff) * n_embd`.
+        // This was `row_bytes(n_ff)` for one iteration: the slots then pointed at a 792-byte row and the kernel walked
+        // 2,304 rows past it into arbitrary VRAM, whose 2-byte f16 scales decode to Inf/NaN - the NaN the manager saw.
+        let rb_dn0 = ti_dn.ty.row_bytes(n_ff_t) * n_embd_t;
         let ne_avail = raw_dn.len() / rb_dn0.max(1);
         if !fx_t || ne_avail < 2 || n_embd_t % 256 != 0 || n_ff_t % 64 != 0 {
             println!("CUDA fused MoE down halves (issue #58): skipped, dn type {} / {}x{}, {} experts (needs 2 and the grouped-path types excluded)", dn_t, n_embd_t, n_ff_t, ne_avail);
@@ -20194,9 +20202,37 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             let (mut p_x, mut p_xq, mut nff_i, mut pk_i) = (d_x.ptr, d_xq.ptr, n_ff_t as i32, picks as i32);
             k.launch(&cu, k.quantize_q8_1, (picks as u32, 1, 1), (256, 1, 1), 0, cu.st_main,
                 &mut [cptr(&mut p_x), cptr(&mut p_xq), cptr(&mut nff_i), cptr(&mut pk_i)])?;
-            // Exactly the bytes each launch writes, nothing spare: full = picks*n_embd, half = picks*hw.
-            let d_out_f = DevBuf::zero(&cu, picks * n_embd_t * 4)?;
-            let d_out_h = DevBuf::zero(&cu, picks * hw * 4)?;
+            // Exactly the bytes each launch writes, nothing spare: full = picks*n_embd, half = picks*hw.  Both are
+            // filled with a sentinel first: a finite 1.7e38 (exponent 0xFE) that no dot of these inputs reaches, so
+            // "a block never wrote this element" is counted and named instead of showing up as a NaN.
+            const SENT: u32 = 0x7F00_0BAD;
+            let d_out_f = DevBuf::alloc(&cu, picks * n_embd_t * 4)?;
+            let d_out_h = DevBuf::alloc(&cu, picks * hw * 4)?;
+            d_out_f.upload_f32(&vec![f32::from_bits(SENT); picks * n_embd_t])?;
+            d_out_h.upload_f32(&vec![f32::from_bits(SENT); picks * hw])?;
+            // row_w is the buffer's width a pick, so an index names itself: (pick, channel of this launch).
+            // A dot of 1152 int8 products with these activations is O(1..100); a short weight blob reads junk f16
+            // scales instead and lands at 1e3..1e38 (iteration 2 saw -1.06e4 and NaN), so magnitude is bounded too.
+            let coverage = |what: &str, v: &[f32], row_w: usize| -> Result<(), String> {
+                let (mut left, mut nan, mut far) = (0usize, 0usize, 0usize);
+                let mut first = String::from("-");
+                for (i, x) in v.iter().enumerate() {
+                    if x.to_bits() == SENT {
+                        if left == 0 { first = format!("pick {}, channel {} never written", i / row_w, i % row_w); }
+                        left += 1;
+                    } else if x.is_nan() {
+                        if nan == 0 { first = format!("pick {}, channel {} is NaN", i / row_w, i % row_w); }
+                        nan += 1;
+                    } else if x.abs() > 1.0e6 {
+                        if far == 0 { first = format!("pick {}, channel {} is {:e} - a garbage weight scale, short blob?", i / row_w, i % row_w, x); }
+                        far += 1;
+                    }
+                }
+                if left != 0 || nan != 0 || far != 0 {
+                    return Err(format!("{}: {} of {} values never written, {} NaN, {} out of range (first: {})", what, left, v.len(), nan, far, first));
+                }
+                Ok(())
+            };
             let gz = (((cnt0.max(cnt1) + 63) / 64).max(1)) as u32;
             let blk_full = (n_embd_t / 128) as u32;
             let blk_half = (hw / 128) as u32;
@@ -20214,17 +20250,16 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             dn_launch(d_out_f.ptr, 0, n_embd_t as i32, blk_full)?;   // the single pass / nhalf == 1
             cu.sync()?;
             let full = d_out_f.download_f32(picks * n_embd_t)?;
+            coverage("fused MoE down single pass (nhalf = 1)", &full, n_embd_t)?;
             let mut halves: Vec<f32> = vec![0.0f32; picks * n_embd_t];
             for h in 0..2 {                                          // one half-width buffer, reused
                 dn_launch(d_out_h.ptr, (h as u32 * blk_half) as i32, hw as i32, blk_half)?;
                 cu.sync()?;
                 let part = d_out_h.download_f32(picks * hw)?;
+                coverage(&format!("fused MoE down half {} (channels {}..{})", h, h * hw, (h + 1) * hw), &part, hw)?;
                 for q in 0..picks {
                     for i in 0..hw { halves[q * n_embd_t + h * hw + i] = part[q * hw + i]; }
                 }
-            }
-            if full.iter().all(|v| v.to_bits() == 0) {
-                return Err("fused MoE down pass wrote all zeros - the launch was rejected or its grid was empty".into());
             }
             let mut bad = 0usize;
             let mut first = String::from("-");
@@ -20239,7 +20274,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             if bad != 0 {
                 return Err(format!("fused MoE down halves differ from the single pass in {} of {} values ({})", bad, picks * n_embd_t, first));
             }
-            println!("CUDA fused MoE down halves (issue #58): two half-width passes through one {}-float buffer == the single pass bit for bit, and the full-width pass == itself ({} picks x {} channels)", picks * hw, picks, n_embd_t);
+            println!("CUDA fused MoE down halves (issue #58): two half-width passes through one {}-float buffer == the single pass bit for bit, every one of {} x {} channels written, none NaN ({} picks)", picks * hw, picks, n_embd_t, picks);
         }
     }
 
