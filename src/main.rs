@@ -16546,6 +16546,12 @@ mod engine {
         // activation row base - the Q/Gate/Rel/Sink group reads the Q norm, K and V their own - which
         // mmvq_mixed_c1_kernel / mmvq_mixed_kernel pick up per block from MixedMatDesc::x.  Block mapping, dot and
         // warp reduction are that kernel's, so the result is bit-identical to the two or three launches it replaces.
+        // Manager A/B switch for the issue #45 fusions (bit-exact, so the greedy path is the same either way).
+        fn fuse45_on() -> bool {
+            static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *F.get_or_init(|| std::env::var("STRATA8GB_FUSE45").unwrap_or_default() != "0")
+        }
+
         fn launch_proj_batch_x(
             &self,
             mats: &[(&DenseMat, CuDevPtr, CuDevPtr)],
@@ -16865,7 +16871,7 @@ mod engine {
                         // Issue #45: the controller's rank dots and the gate/RMS/Q8 pass are one launch for
                         // rows <= 8 (ink_ctrl_gate_rms_q8_kernel: ink_ctrl_down_kernel's reduction, then
                         // ink_control3_gate_rms_q8_kernel's body), the same two launches otherwise.
-                        if rows <= 8 {
+                        if Self::fuse45_on() && rows <= 8 {
                             self.kernels.launch(&self.cu, self.kernels.ink_ctrl_gate_rms_q8, (3, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         } else {
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
@@ -16912,7 +16918,7 @@ mod engine {
                         // Issue #45: the controller's rank dots and the gate/RMS/Q8 pass are one launch for
                         // rows <= 8 (ink_ctrl_gate_rms_q8_kernel: ink_ctrl_down_kernel's reduction, then
                         // ink_control3_gate_rms_q8_kernel's body), the same two launches otherwise.
-                        if rows <= 8 {
+                        if Self::fuse45_on() && rows <= 8 {
                             self.kernels.launch(&self.cu, self.kernels.ink_ctrl_gate_rms_q8, (3, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         } else {
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
@@ -16927,7 +16933,7 @@ mod engine {
                 if lw.is_full {
                     let kcp = lw.attn_k_conv_proj.as_ref().unwrap();
                     let vcp = lw.attn_v_conv_proj.as_ref().unwrap();
-                    if rows <= 8 {
+                    if Self::fuse45_on() && rows <= 8 {
                         // Issue #45: the three groups above read three different norms; with the row base in the
                         // descriptor they are one launch instead of three (same dots, same reductions).
                         self.launch_proj_batch_x(
@@ -16968,7 +16974,7 @@ mod engine {
                         ],
                         self.scratch.d_x_norm[0].ptr, self.scratch.d_x_q8[0].ptr, n_embd, rows,
                     )?;
-                } else if rows <= 8 {
+                } else if Self::fuse45_on() && rows <= 8 {
                     // Issue #45: Q/Gate/Rel/Sink, K and V in one launch (same dots, same reductions).
                     self.launch_proj_batch_x(
                         &[
@@ -17113,7 +17119,7 @@ mod engine {
                 // so step 5 below must not run ink_mul_sigmoid_q8_1 again.  The kernel needs dim a multiple of 32
                 // and at most four 32-wide quant blocks a head (128 threads a block).
                 let mut gate_fused = false;
-                let gate_ok = rows <= 8 && (dim & 31) == 0 && (dim >> 5) <= 4 && n_head * dim != 0
+                let gate_ok = Self::fuse45_on() && rows <= 8 && (dim & 31) == 0 && (dim >> 5) <= 4 && n_head * dim != 0
                     && lw.attn_gate.n_out == n_head * dim;
                 if let VisitKv::Basin(ref mut b) = self.kvs[v_idx] {
                     // 1) Store [pos0..pos0+rows) into pinned host WHT-INT4 (and spill old blocks to NVMe if wrapped)
@@ -17764,7 +17770,7 @@ mod engine {
                 // Issue #45: on the decode/verify path the gate is ink_flash_exact_kernel's epilogue (gate_fused)
                 // and the attention output projection is folded into the conv below (ao_conv_fused), so one visit
                 // runs neither of these launches.
-                let ao_conv_fused = rows <= 8 && lw.attn_output.n_out == n_embd && lw.attn_output.n_in == n_head * dim
+                let ao_conv_fused = Self::fuse45_on() && rows <= 8 && lw.attn_output.n_out == n_embd && lw.attn_output.n_in == n_head * dim
                     && !matches!(lw.attn_output.ty, GgmlType::F32 | GgmlType::BF16);
                 if rows <= 8 {
                     if !gate_fused {
