@@ -7762,15 +7762,27 @@ extern "C" __global__ void route_rows_ring_kernel(
     __shared__ int16_t sr[64];
     if (tid == 0) {
         int j = 0;
+        // The residency the swap rule cannot see from d_uses: how many of this window's CPU-eligible picks
+        // (rank < skip_from, the ones that become CPU jobs) came from VRAM and how many did not, into seq[2] and
+        // seq[3] (issue #47 stage 1; d_seq carries two spare words, so no launch site changes).  Hits are the
+        // eligible picks the slot table answered; misses are the CPU jobs the ring is about to hand over.
+        int eligible = 0, miss = 0;
         for (int r = 0; r < rows; ++r) {
-            for (int k = 0; k < n_used && j < 64; ++k) {
+            for (int k = 0; k < n_used; ++k) {
                 int id = ids[r * n_used + k];
-                if (id >= 0 && id < n_expert && slots[id] == 0 && k < skip_from) {
-                    se[j] = id; sw[j] = w[r * n_used + k]; sr[j] = (int16_t)r;
-                    ++j;
+                if (id < 0 || id >= n_expert || k >= skip_from) continue;
+                ++eligible;
+                if (slots[id] == 0) {
+                    ++miss;
+                    if (j < 64) {
+                        se[j] = id; sw[j] = w[r * n_used + k]; sr[j] = (int16_t)r;
+                        ++j;
+                    }
                 }
             }
         }
+        seq[2] += (uint32_t) eligible;
+        seq[3] += (uint32_t) miss;
         jobs = j;
     }
     __syncthreads();
@@ -10973,7 +10985,9 @@ mod engine {
             let bell_pin = PinnedAlloc::new(cu, std::mem::size_of::<ExpertBell>())?;
             let hx_pin = PinnedAlloc::new(cu, 8 * spec.n_embd * 4)?;
             let hy_pin = PinnedAlloc::new(cu, 8 * spec.n_embd * 4)?;
-            let d_seq = GpuAlloc::zero(cu, 8)?;
+            // Four words: [0] the ring counter, [1] the last ring, [2] CPU-eligible picks and [3] their misses
+            // (route_rows_ring_kernel), which the decode profile prints as the VRAM hit rate (issue #47).
+            let d_seq = GpuAlloc::zero(cu, 16)?;
 
             let mut d_gu_slots = Vec::with_capacity(spec.n_layer);
             let mut d_dn_slots = Vec::with_capacity(spec.n_layer);
@@ -13917,6 +13931,16 @@ mod engine {
             let rings = bp.rings.load(AtomicOrd::Relaxed);
             let jobs = bp.jobs.load(AtomicOrd::Relaxed);
             let uniq = bp.unique_experts.load(AtomicOrd::Relaxed);
+            // The ring's own pick counters (issue #47 stage 1): every CPU-eligible pick of the decode and, of
+            // those, the ones the slot table did not answer.  Read and then zeroed, so a second profile run
+            // starts from nothing.
+            let mut pick_buf = [0u32; 4];
+            let _ = self.cu.dtoh(
+                unsafe { std::slice::from_raw_parts_mut(pick_buf.as_mut_ptr() as *mut u8, 16) },
+                self.moe.d_seq.ptr,
+            );
+            let (picks, misses) = (pick_buf[2] as u64, pick_buf[3] as u64);
+            let _ = self.cu.memset_zero_async(self.moe.d_seq.ptr + 8, 8, self.cu.st_main);
             let gpu_sum = p.attn_proj_ms + p.attn_kern_ms + p.moe_gpu_ms + p.bell_wait_ms + p.post_conv_ms + p.logits_ms;
             if p.pf_tokens > 0 {
                 let pf_other = (p.pf_wall_ms - p.pf_route_pack_ms - p.pf_res_moe_ms - p.pf_miss_copy_ms - p.pf_miss_dma_cmp_ms - p.pf_df2_feed_ms - p.pf_swap_ms).max(0.0);
@@ -13958,6 +13982,11 @@ mod engine {
             eprintln!("  CPU Bell MoE wall : {:7.2} ms/tok (gu={:.2}, quant={:.2}, dn={:.2}) | rings={} jobs={} uniq={} (batch {:.2}x)",
                 cpu_tot / n, cpu_gu / n, cpu_q / n, cpu_dn / n, rings, jobs, uniq,
                 if uniq > 0 { jobs as f64 / uniq as f64 } else { 1.0 });
+            if picks > 0 {
+                eprintln!("  VRAM hit rate     : {:7.2} % ({:.1} of {:.1} CPU-eligible picks a tok from VRAM, {:.1} misses)",
+                    100.0 * (picks - misses) as f64 / picks as f64,
+                    (picks - misses) as f64 / n, picks as f64 / n, misses as f64 / n);
+            }
             eprintln!("  Drafter (DF2)     : {:7.2} ms/tok (draft={:.2}, feed={:.2}, rewind={:.2})",
                 (p.draft_ms + p.df2_feed_ms + p.rewind_ms) / n, p.draft_ms / n, p.df2_feed_ms / n, p.rewind_ms / n);
             eprintln!("  Host sample/swap  : {:7.2} ms/tok (sample={:.2}, swaps={:.2})",
@@ -17464,7 +17493,8 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let (bell_h, bell_d) = cu.alloc_pinned(std::mem::size_of::<cuda_src::ExpertBell>())?;
         let (hx_h, hx_d) = cu.alloc_pinned(rows * n_embd * 4)?;
         let (hy_h, hy_d) = cu.alloc_pinned(rows * n_embd * 4)?;
-        let d_seq = DevBuf::zero(&cu, 8)?;
+        // four words, as HybridMoECache::new sizes it: [2] and [3] are the ring's pick counters
+        let d_seq = DevBuf::zero(&cu, 16)?;
         let d_gu_y = DevBuf::alloc(&cu, rows * n_used * 2 * n_ff * 4)?;
         let d_sy = DevBuf::alloc(&cu, rows * n_used * (n_ff / 32) * 36)?;
         let d_dn_y = DevBuf::alloc(&cu, rows * n_used * n_embd * 4)?;
