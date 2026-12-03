@@ -16,7 +16,7 @@ function Bus-Count { if (Test-Path $bus) { (Get-Content $bus).Count } else { 0 }
 function Comment-Ids([string]$n) {
     try { return (& gh api "repos/$repo/issues/$n/comments" --jq '.[].id' 2>$null) } catch { return @() }
 }
-function Heads { try { return (& git ls-remote --heads https://github.com/$repo 2>$null) } catch { return @() } }
+function Heads { try { return (& git ls-remote --heads https://github.com/$repo 2>$null | Where-Object { $_ -notmatch 'refs/heads/master$' }) } catch { return @() } }
 
 $busBase = Bus-Count
 $cBase = @{}
