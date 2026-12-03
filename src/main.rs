@@ -4547,10 +4547,37 @@ mod cuda_src {
     pub struct MixedMatDesc {
         pub w: [u64; 8],
         pub y: [u64; 8],
+        // Issue #45: each mat's own quantized activation row.  The Q, K and V projections of one visit read three
+        // different norms, so one mmvq_mixed launch only covers them if the row base travels with the mat.  Every
+        // mat still runs the same dot over the same n_in values, so the outputs are bit-identical to one launch a mat.
+        pub x: [u64; 8],
         pub first: [i32; 9],
         pub ty: [i32; 8],
         pub count: i32,
         pub pad: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct AttnOutArgs {
+        pub x: u64,
+        pub w: u64,
+        pub y: u64,
+        pub out: u64,
+        pub state: u64,
+        pub snap: u64,
+        pub wconv: u64,
+        pub acc: u64,
+        pub keep: u64,
+        pub n_in: i32,
+        pub n_out: i32,
+        pub channels: i32,
+        pub taps: i32,
+        pub rows: i32,
+        pub ty: i32,
+        pub mode: i32,
+        pub pad: i32,
+        pub norm: f32,
     }
 
     #[repr(C)]
@@ -5500,6 +5527,7 @@ mmvq_kernel(int ty, const void* __restrict__ w, const void* __restrict__ x_act,
 struct MixedMatDesc {
     uint64_t w[8];
     uint64_t y[8];
+    uint64_t x[8];
     int first[9];
     int ty[8];
     int count;
@@ -5517,15 +5545,16 @@ mmvq_mixed_kernel(MixedMatDesc d, const Q81Block* __restrict__ x_q8, int n_in, i
     int ty = d.ty[j];
     const uint8_t* w_row = (const uint8_t*)(uintptr_t)d.w[j] + (size_t)row * type_row_bytes_dev(ty, n_in);
     float* y = (float*)(uintptr_t)d.y[j];
+    const Q81Block* xq = (const Q81Block*)(uintptr_t)d.x[j];
     switch (ncols) {
-        case 1: mmvq_finish_row_t<1>(ty, w_row, x_q8, y, n_in, n_out, row, d_iq3s_grid); break;
-        case 2: mmvq_finish_row_t<2>(ty, w_row, x_q8, y, n_in, n_out, row, d_iq3s_grid); break;
-        case 3: mmvq_finish_row_t<3>(ty, w_row, x_q8, y, n_in, n_out, row, d_iq3s_grid); break;
-        case 4: mmvq_finish_row_t<4>(ty, w_row, x_q8, y, n_in, n_out, row, d_iq3s_grid); break;
-        case 5: mmvq_finish_row_t<5>(ty, w_row, x_q8, y, n_in, n_out, row, d_iq3s_grid); break;
-        case 6: mmvq_finish_row_t<6>(ty, w_row, x_q8, y, n_in, n_out, row, d_iq3s_grid); break;
-        case 7: mmvq_finish_row_t<7>(ty, w_row, x_q8, y, n_in, n_out, row, d_iq3s_grid); break;
-        default: mmvq_finish_row_t<8>(ty, w_row, x_q8, y, n_in, n_out, row, d_iq3s_grid); break;
+        case 1: mmvq_finish_row_t<1>(ty, w_row, xq, y, n_in, n_out, row, d_iq3s_grid); break;
+        case 2: mmvq_finish_row_t<2>(ty, w_row, xq, y, n_in, n_out, row, d_iq3s_grid); break;
+        case 3: mmvq_finish_row_t<3>(ty, w_row, xq, y, n_in, n_out, row, d_iq3s_grid); break;
+        case 4: mmvq_finish_row_t<4>(ty, w_row, xq, y, n_in, n_out, row, d_iq3s_grid); break;
+        case 5: mmvq_finish_row_t<5>(ty, w_row, xq, y, n_in, n_out, row, d_iq3s_grid); break;
+        case 6: mmvq_finish_row_t<6>(ty, w_row, xq, y, n_in, n_out, row, d_iq3s_grid); break;
+        case 7: mmvq_finish_row_t<7>(ty, w_row, xq, y, n_in, n_out, row, d_iq3s_grid); break;
+        default: mmvq_finish_row_t<8>(ty, w_row, xq, y, n_in, n_out, row, d_iq3s_grid); break;
     }
 }
 
@@ -5570,12 +5599,13 @@ mmvq_mixed_c1_kernel(MixedMatDesc d, const Q81Block* __restrict__ x_q8, int n_in
     int row = gx - d.first[j];
     int ty = d.ty[j];
     const uint8_t* w_row = (const uint8_t*)(uintptr_t)d.w[j] + (size_t)row * type_row_bytes_dev(ty, n_in);
+    const Q81Block* xq = (const Q81Block*)(uintptr_t)d.x[j];
     float s;
     if (ty == 8) {
-        s = q8_0_row_dot_c1(w_row, x_q8, n_in);
+        s = q8_0_row_dot_c1(w_row, xq, n_in);
     } else {
         float acc[1];
-        mmvq_compute_row_t<1>(ty, w_row, x_q8, n_in, acc, d_iq3s_grid);
+        mmvq_compute_row_t<1>(ty, w_row, xq, n_in, acc, d_iq3s_grid);
         s = warp_sum(acc[0]);
     }
     if (((int)threadIdx.x & 31) == 0) ((float*)(uintptr_t)d.y[j])[row] = s;
@@ -6678,6 +6708,112 @@ ink_control3_gate_rms_q8_kernel(CtrlKernelArgs c) {
     }
 }
 
+// Issue #45: ink_ctrl_down_kernel followed by ink_control3_gate_rms_q8_kernel in ONE launch for the attention
+// control chain (rows <= 8).  The gate needs every one of the controller's rank outputs, so this block makes them
+// itself, one o at a time, with ink_ctrl_down_kernel's reduction exactly: a thread sums i = tid, tid + blockDim, ...
+// of both halves (cur against the first n_embd weights, msg against the second), warp_sum, then the shared tree over
+// the warps in warp order.  Those sums - and therefore ch[j][o] - are the same floats the rank-block kernel writes,
+// and the gate/RMS/Q8 pass that follows is ink_control3_gate_rms_q8_kernel's body reading s_ch that this block
+// filled, so ch, out, norm_out and the Q8_1 blocks are all bit-identical to the two-launch pair.
+extern "C" __global__ void __launch_bounds__(256)
+ink_ctrl_gate_rms_q8_kernel(CtrlKernelArgs c) {
+    __shared__ float s_ch[64];
+    __shared__ float red[8][4];
+    __shared__ float part[8];
+    const int j = (int)blockIdx.x, r = (int)blockIdx.y, tid = (int)threadIdx.x;
+    if (j >= c.count) return;
+    const int warps = (int)blockDim.x >> 5;
+    size_t row = (size_t)r * c.n_embd;
+    const float* cur = (const float*)(uintptr_t)c.cur[j] + row;
+    const float* msg = (const float*)(uintptr_t)c.msg[j] + row;
+    float cc = 0.0f, mm = 0.0f;
+    for (int i = tid; i < c.n_embd; i += (int)blockDim.x) {
+        float cv = cur[i], mv = msg[i];
+        cc += cv * cv;
+        mm += mv * mv;
+    }
+    cc = warp_sum(cc); mm = warp_sum(mm);
+    if ((tid & 31) == 0) { red[tid >> 5][2] = cc; red[tid >> 5][3] = mm; }
+    __syncthreads();
+    float ia, ib;
+    {
+        float v2 = 0.0f, v3 = 0.0f;
+        for (int w = 0; w < warps; ++w) { v2 += red[w][2]; v3 += red[w][3]; }
+        ia = rsqrtf(v2 / (float)c.n_embd + 1e-6f);
+        ib = rsqrtf(v3 / (float)c.n_embd + 1e-6f);
+    }
+    for (int o = 0; o < c.rank; ++o) {
+        const uint8_t* wb = (const uint8_t*)(uintptr_t)c.w_down[j] + (size_t)o * 2 * c.n_embd * (c.bf16 ? 2 : 4);
+        float dl = 0.0f, dr = 0.0f;
+        for (int i = tid; i < c.n_embd; i += (int)blockDim.x) {
+            dl += ctrl_wval(wb, i, c.bf16) * cur[i];
+            dr += ctrl_wval(wb, (size_t)c.n_embd + i, c.bf16) * msg[i];
+        }
+        dl = warp_sum(dl); dr = warp_sum(dr);
+        if ((tid & 31) == 0) { red[tid >> 5][0] = dl; red[tid >> 5][1] = dr; }
+        __syncthreads();
+        if (tid == 0) {
+            float v0 = 0.0f, v1 = 0.0f;
+            for (int w = 0; w < warps; ++w) { v0 += red[w][0]; v1 += red[w][1]; }
+            float chv = v0 * ia + v1 * ib;
+            s_ch[o] = chv;
+            ((float*)(uintptr_t)c.ch[j])[(size_t)r * c.rank + o] = chv;
+        }
+        __syncthreads();
+    }
+    const float* cur_p = cur;
+    const float* msg_p = msg;
+    const uint8_t* gw = (const uint8_t*)(uintptr_t)c.w_gain[j];
+    const uint8_t* fw = (const uint8_t*)(uintptr_t)c.w_forget[j];
+    const float* nw = (const float*)(uintptr_t)c.norm_w[j];
+    float* nout = (float*)(uintptr_t)c.norm_out[j];
+    Q81Block* q8 = c.q8_out[j] ? ((Q81Block*)(uintptr_t)c.q8_out[j] + (size_t)r * (c.n_embd >> 5)) : nullptr;
+    if (c.n_embd == 2304) {
+        float val[9], ss = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 9; ++e) {
+            int i = e * 256 + tid;
+            float cv = cur_p[i], mv = msg_p[i], gsum = 0.0f, fsum = 0.0f;
+            for (int k = 0; k < c.rank; ++k) {
+                float ck = s_ch[k];
+                size_t idx = (size_t)k * 2304 + i;
+                gsum += ctrl_wval(gw, idx, c.bf16) * ck;
+                fsum += ctrl_wval(fw, idx, c.bf16) * ck;
+            }
+            float v = cv - tanhf(fsum) * cv + tanhf(gsum) * mv;
+            val[e] = v; ss += v * v;
+        }
+        float sc = rsqrtf(block_sum(ss, part) / 2304.0f + c.eps);
+#pragma unroll
+        for (int e = 0; e < 9; ++e) {
+            int i = e * 256 + tid;
+            float y = val[e] * sc * (nw ? nw[i] : 1.0f);
+            if (nout) nout[row + i] = y;
+            if (q8) q8_1_put_warp(q8, i, y);
+        }
+    } else {
+        float* tmp_out = (float*)(uintptr_t)c.out[j] + row;
+        float ss = 0.0f;
+        for (int i = tid; i < c.n_embd; i += 256) {
+            float cv = cur_p[i], mv = msg_p[i], gsum = 0.0f, fsum = 0.0f;
+            for (int k = 0; k < c.rank; ++k) {
+                float ck = s_ch[k];
+                size_t idx = (size_t)k * c.n_embd + i;
+                gsum += ctrl_wval(gw, idx, c.bf16) * ck;
+                fsum += ctrl_wval(fw, idx, c.bf16) * ck;
+            }
+            float v = cv - tanhf(fsum) * cv + tanhf(gsum) * mv;
+            tmp_out[i] = v; ss += v * v;
+        }
+        float sc = rsqrtf(block_sum(ss, part) / (float)c.n_embd + c.eps);
+        for (int i = tid; i < c.n_embd; i += 256) {
+            float y = tmp_out[i] * sc * (nw ? nw[i] : 1.0f);
+            if (nout) nout[row + i] = y;
+            if (q8) q8_1_put_warp(q8, i, y);
+        }
+    }
+}
+
 // Prefill (rows > 8, n_embd == 2304): ink_control3_gate_rms_q8_kernel's arithmetic with 8 tokens a block, so one
 // read of the gain and forget rows (2 x rank x 2304 x 2 B = 590 KB a controller) serves 8 tokens.  The one-token
 // form reads that whole matrix for every token - 3.6 GB a visit at 2048 rows, one 2-byte weight a multiply, which
@@ -7114,6 +7250,73 @@ extern "C" __global__ void ink_conv_state_kernel(const float* __restrict__ x, fl
     }
 }
 
+// Issue #45: the attention output projection and the ShortConv that consumes its result in ONE launch for the
+// decode and verify path (rows <= 8).  Warp w of a block owns output row 4*blockIdx.x + w, exactly as
+// mmvq_q8_0_c1_kernel and mmvq_mixed_c1_kernel do, and blockIdx.y is the token: the dot is q8_0_row_dot_c1() for a
+// Q8_0 weight at rows == 1 and mmvq_compute_row_t<1>() otherwise - the same branches, the same n_in values, the same
+// warp_sum - so each output float is bit-identical to the launch it replaces.  Lane 0 then owns channel c == row and
+// applies ink_conv_update_kernel's conv_val_dev() to it: one thread a channel walking the taps in the same order, the
+// ring state written once (by the t == 0 block) with the same expression, so the conv is bit-identical too.
+struct AttnOutArgs {
+    uint64_t x, w, y, out, state, snap, wconv, acc, keep;
+    int n_in, n_out, channels, taps, rows, ty, mode, pad;
+    float norm;
+};
+
+extern "C" __global__ void __launch_bounds__(128)
+ink_attn_out_conv_kernel(AttnOutArgs a) {
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int t = (int)blockIdx.y;
+    if (t >= a.rows) return;
+    const int c = (int)blockIdx.x * 4 + warp;
+    if (c >= a.n_out) return;
+    const Q81Block* xr = (const Q81Block*)(uintptr_t)a.x + (size_t)t * (a.n_in >> 5);
+    const uint8_t* w_row = (const uint8_t*)(uintptr_t)a.w + (size_t)c * type_row_bytes_dev(a.ty, a.n_in);
+    float s;
+    if (a.ty == 8 && a.rows == 1) {
+        s = q8_0_row_dot_c1(w_row, xr, a.n_in);
+    } else {
+        float acc1[1];
+        mmvq_compute_row_t<1>(a.ty, w_row, xr, a.n_in, acc1, d_iq3s_grid);
+        s = warp_sum(acc1[0]);
+    }
+    if (lane != 0) return;
+    float* ybase = (float*)(uintptr_t)a.y;
+    ybase[(size_t)t * a.channels + c] = s;
+    float* outp = (float*)(uintptr_t)a.out;
+    float yv = conv_val_dev(ybase, (const float*)(uintptr_t)a.state, (const float*)(uintptr_t)a.wconv, nullptr,
+                            a.channels, 1, a.taps, t, c, a.norm);
+    outp[(size_t)t * a.channels + c] = yv;
+    float* accp = (float*)(uintptr_t)a.acc;
+    if (accp) {
+        float old = accp[(size_t)t * a.channels + c];
+        if (a.mode == 0) {
+            accp[(size_t)t * a.channels + c] = old + yv;
+        } else {
+            float* keepp = (float*)(uintptr_t)a.keep;
+            if (a.mode == 1 && keepp) keepp[(size_t)t * a.channels + c] = old;
+            accp[(size_t)t * a.channels + c] = yv;
+        }
+    }
+    const int k_keep = a.taps - 1;
+    if (a.snap) {
+        float* dst = (float*)(uintptr_t)a.snap + (size_t)t * k_keep * a.channels;
+        for (int kk = 0; kk < k_keep; ++kk) {
+            int u = t + 1 - k_keep + kk;
+            dst[(size_t)kk * a.channels + c] = (u >= 0) ? ybase[(size_t)u * a.channels + c]
+                                                        : ((const float*)(uintptr_t)a.state)[(size_t)(k_keep + u) * a.channels + c];
+        }
+    }
+    if (t == 0) {
+        float* st = (float*)(uintptr_t)a.state;
+        for (int kk = 0; kk < k_keep; ++kk) {
+            int u = a.rows - k_keep + kk;
+            st[(size_t)kk * a.channels + c] = (u >= 0) ? ybase[(size_t)u * a.channels + c]
+                                                        : st[(size_t)(k_keep + u) * a.channels + c];
+        }
+    }
+}
+
 __device__ __forceinline__ void load_kv_elem(const void* cache, int kv_fmt, long long row,
                                              int n_kv, int dim, int g, int lane, int is_v, float out[4]) {
     if (kv_fmt == 0) {
@@ -7151,13 +7354,19 @@ __device__ __forceinline__ void load_kv_elem(const void* cache, int kv_fmt, long
 }
 
 // Fast exact Inkling 2 FlashAttention with rel_bias + sink virtual logit 0.0 (supports decode, 2..8 verify, AND prefill T)
-extern "C" __global__ void __launch_bounds__(128)
-ink_flash_exact_kernel(const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+// Issue #45: the gate (x * sigmoid(gate)) and its Q8_1 quantisation moved from ink_mul_sigmoid_q8_1_kernel into
+// this epilogue, one launch less a visit.  Each head owns dim contiguous elements, dim is a multiple of 32 and the
+// quantisation is per 32 of them, so warp w of the block quantises block w of the head with the very call
+// ink_mul_sigmoid_q8_1_kernel makes (same divide, same full-warp max/sum, same rounding) after the same merge the
+// ungated kernel writes - so q8_out is bit-identical to the pair, and out keeps the ungated value the pair left there.
+__device__ __forceinline__ void
+ink_flash_exact_body(const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
                        const float* __restrict__ rel_bias,
                        const void* __restrict__ keys, const void* __restrict__ vals,
                        float* __restrict__ out,
                        int n_head, int n_kv, int dim, int n_rel, int extent, int window,
-                       int ring, int kv_fmt, float q_scale, long long pos0, int rows) {
+                       int ring, int kv_fmt, float q_scale, long long pos0, int rows,
+                       const float* __restrict__ gate, Q81Block* __restrict__ q8_out) {
     int h = (int)blockIdx.x;
     int t = (int)blockIdx.y;
     if (h >= n_head || t >= rows) return;
@@ -7203,6 +7412,7 @@ ink_flash_exact_kernel(const float* __restrict__ q, const float* __restrict__ r,
     for (int c = 0; c < 4; ++c) wo[warp][lane * 4 + c] = o_w[c];
     __syncthreads();
 
+    __shared__ float sgate[128];
     if (warp == 0) {
         float m_all = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
         float c0 = expf(wm[0] - m_all), c1 = expf(wm[1] - m_all), c2 = expf(wm[2] - m_all), c3 = expf(wm[3] - m_all);
@@ -7211,9 +7421,45 @@ ink_flash_exact_kernel(const float* __restrict__ q, const float* __restrict__ r,
         float* op = out + ((size_t)t * n_head + h) * dim;
         for (int c = 0; c < 4; ++c) {
             int d = lane * 4 + c;
-            op[d] = (wo[0][d] * c0 + wo[1][d] * c1 + wo[2][d] * c2 + wo[3][d] * c3) * inv_l;
+            float val = (wo[0][d] * c0 + wo[1][d] * c1 + wo[2][d] * c2 + wo[3][d] * c3) * inv_l;
+            op[d] = val;
+            if (gate) sgate[d] = val;
         }
     }
+    if (gate) {
+        __syncthreads();
+        int idx = warp * 32 + lane;
+        if (idx < dim) {
+            float gv = gate[((size_t)t * n_head + h) * dim + idx];
+            float v = sgate[idx] / (1.0f + expf(-gv));
+            q8_1_put_warp(q8_out + ((size_t)t * n_head + h) * (dim >> 5), idx, v);
+        }
+    }
+}
+
+// The decode/verify kernel: gate == 0 keeps the pre-issue-#45 behaviour exactly (the caller runs the gate itself).
+extern "C" __global__ void __launch_bounds__(128)
+ink_flash_exact_kernel(const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+                       const float* __restrict__ rel_bias,
+                       const void* __restrict__ keys, const void* __restrict__ vals,
+                       float* __restrict__ out,
+                       int n_head, int n_kv, int dim, int n_rel, int extent, int window,
+                       int ring, int kv_fmt, float q_scale, long long pos0, int rows) {
+    ink_flash_exact_body(q, r, sink, rel_bias, keys, vals, out, n_head, n_kv, dim, n_rel, extent, window,
+                         ring, kv_fmt, q_scale, pos0, rows, nullptr, nullptr);
+}
+
+// Issue #45: the same attention with the gate + Q8_1 epilogue in this launch (decode/verify, rows <= 8).
+extern "C" __global__ void __launch_bounds__(128)
+ink_flash_exact_gate_kernel(const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+                            const float* __restrict__ rel_bias,
+                            const void* __restrict__ keys, const void* __restrict__ vals,
+                            float* __restrict__ out,
+                            int n_head, int n_kv, int dim, int n_rel, int extent, int window,
+                            int ring, int kv_fmt, float q_scale, long long pos0, int rows,
+                            const float* __restrict__ gate, Q81Block* __restrict__ q8_out) {
+    ink_flash_exact_body(q, r, sink, rel_bias, keys, vals, out, n_head, n_kv, dim, n_rel, extent, window,
+                         ring, kv_fmt, q_scale, pos0, rows, gate, q8_out);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
@@ -9711,6 +9957,7 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub ink_ctrl_down_prep: CuFunction,
         pub ink_control3_gate: CuFunction,
         pub ink_control3_gate_rms_q8: CuFunction,
+        pub ink_ctrl_gate_rms_q8: CuFunction,
         pub ink_control3_gate_rms_q8_rows: CuFunction,
         pub ink_qkv_win: CuFunction,
         pub ink_qkv_win_big: CuFunction,
@@ -9719,9 +9966,11 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub ink_mul_sigmoid: CuFunction,
         pub ink_mul_sigmoid_q8_1: CuFunction,
         pub ink_conv_update: CuFunction,
+        pub ink_attn_out_conv: CuFunction,
         pub ink_conv_rows: CuFunction,
         pub ink_conv_state: CuFunction,
         pub ink_flash_exact: CuFunction,
+        pub ink_flash_exact_gate: CuFunction,
         pub ink_flash_gqa3: CuFunction,
         pub ink_flash_gqa3_tile: CuFunction,
         pub ink_flash_tc: CuFunction,
@@ -9836,6 +10085,7 @@ extern "C" __global__ void df2_select_q4_kernel(
                 ink_ctrl_down_prep: get_fn("ink_ctrl_down_prep_kernel")?,
                 ink_control3_gate: get_fn("ink_control3_gate_kernel")?,
                 ink_control3_gate_rms_q8: get_fn("ink_control3_gate_rms_q8_kernel")?,
+                ink_ctrl_gate_rms_q8: get_fn("ink_ctrl_gate_rms_q8_kernel")?,
                 ink_control3_gate_rms_q8_rows: get_fn("ink_control3_gate_rms_q8_rows_kernel")?,
                 ink_qkv_win: get_fn("ink_qkv_win_kernel")?,
                 ink_qkv_win_big: get_fn("ink_qkv_win_big_kernel")?,
@@ -9844,9 +10094,11 @@ extern "C" __global__ void df2_select_q4_kernel(
                 ink_mul_sigmoid: get_fn("ink_mul_sigmoid_kernel")?,
                 ink_mul_sigmoid_q8_1: get_fn("ink_mul_sigmoid_q8_1_kernel")?,
                 ink_conv_update: get_fn("ink_conv_update_kernel")?,
+                ink_attn_out_conv: get_fn("ink_attn_out_conv_kernel")?,
                 ink_conv_rows: get_fn("ink_conv_rows_kernel")?,
                 ink_conv_state: get_fn("ink_conv_state_kernel")?,
                 ink_flash_exact: get_fn("ink_flash_exact_kernel")?,
+                ink_flash_exact_gate: get_fn("ink_flash_exact_gate_kernel")?,
                 ink_flash_gqa3: get_fn("ink_flash_gqa3_kernel")?,
                 ink_flash_gqa3_tile: get_fn("ink_flash_gqa3_tile_kernel")?,
                 ink_flash_tc: {
@@ -10120,7 +10372,7 @@ fn self_test_cpu(model_path: &Path, df2_path: Option<&Path>, zha_path: Option<&P
 mod engine {
     use super::*;
     use crate::cu::{CuContextState, CuDevPtr, CudaApi};
-    use crate::cuda_src::{CtrlKernelArgs, CudaKernels, ExpertBell, MixKernelArgs, MixedMatDesc};
+    use crate::cuda_src::{AttnOutArgs, CtrlKernelArgs, CudaKernels, ExpertBell, MixKernelArgs, MixedMatDesc};
     use crate::gguf::{GgufFile, ZhaRefsFile};
     use crate::quant::{self, GgmlType, WorkerPool};
 
@@ -14371,17 +14623,114 @@ mod engine {
         }
 
         fn launch_mmvq_mixed(&self, mats: &[(&DenseMat, CuDevPtr)], x_q8: CuDevPtr, n_in: usize, rows: usize) -> Result<(), String> {
-            let mut d = MixedMatDesc { w: [0; 8], y: [0; 8], first: [0; 9], ty: [0; 8], count: mats.len() as i32, pad: 0 };
+            let mut d = MixedMatDesc { w: [0; 8], y: [0; 8], x: [0; 8], first: [0; 9], ty: [0; 8], count: mats.len() as i32, pad: 0 };
             let mut tot = 0i32;
             for (i, (m, y_ptr)) in mats.iter().enumerate().take(8) {
                 d.w[i] = m.gpu.ptr;
                 d.y[i] = *y_ptr;
+                d.x[i] = x_q8;
                 d.first[i] = tot;
                 d.ty[i] = m.ty as i32;
                 tot += m.n_out as i32;
             }
             d.first[mats.len()] = tot;
             let (mut xp, mut ni, mut nc) = (x_q8, n_in as i32, rows as i32);
+            if rows == 1 {
+                return self.kernels.launch(
+                    &self.cu, self.kernels.mmvq_mixed_c1, (((tot + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, self.cu.st_main,
+                    &mut [cptr(&mut d), cptr(&mut xp), cptr(&mut ni)],
+                );
+            }
+            self.kernels.launch(
+                &self.cu,
+                self.kernels.mmvq_mixed,
+                (((tot + 3) / 4) as u32, 1, 1),
+                (128, 1, 1),
+                0,
+                self.cu.st_main,
+                &mut [cptr(&mut d), cptr(&mut xp), cptr(&mut ni), cptr(&mut nc)],
+            )
+        }
+
+        // Issue #45: gate*content is already in d_x_q8 (written by the attention kernel's epilogue), so the
+        // attention output projection and the ShortConv behind it are one launch: ink_attn_out_conv_kernel.
+        // Per-channel conv state, snap and the d_r accumulation are ink_conv_update_kernel's, thread for thread.
+        fn launch_attn_out_conv(
+            &self,
+            x_q8: CuDevPtr,
+            w: &DenseMat,
+            y: CuDevPtr,
+            out: CuDevPtr,
+            state: CuDevPtr,
+            snap: CuDevPtr,
+            wconv: CuDevPtr,
+            acc: CuDevPtr,
+            keep: CuDevPtr,
+            channels: usize,
+            taps: usize,
+            rows: usize,
+            norm: f32,
+            mode: i32,
+        ) -> Result<(), String> {
+            if rows > 8 || w.n_out != channels {
+                return Err(format!("launch_attn_out_conv: rows {} n_out {} channels {}", rows, w.n_out, channels));
+            }
+            let mut a = AttnOutArgs {
+                x: x_q8,
+                w: w.gpu.ptr,
+                y,
+                out,
+                state,
+                snap,
+                wconv,
+                acc,
+                keep,
+                n_in: w.n_in as i32,
+                n_out: w.n_out as i32,
+                channels: channels as i32,
+                taps: taps as i32,
+                rows: rows as i32,
+                ty: w.ty as i32,
+                mode,
+                pad: 0,
+                norm,
+            };
+            self.kernels.launch(
+                &self.cu,
+                self.kernels.ink_attn_out_conv,
+                (((w.n_out + 3) / 4) as u32, rows as u32, 1),
+                (128, 1, 1),
+                0,
+                self.cu.st_main,
+                &mut [cptr(&mut a)],
+            )
+        }
+
+        // Issue #45: every attention projection of one visit in a single launch.  Each mat carries its own quantized
+        // activation row base - the Q/Gate/Rel/Sink group reads the Q norm, K and V their own - which
+        // mmvq_mixed_c1_kernel / mmvq_mixed_kernel pick up per block from MixedMatDesc::x.  Block mapping, dot and
+        // warp reduction are that kernel's, so the result is bit-identical to the two or three launches it replaces.
+        fn launch_proj_batch_x(
+            &self,
+            mats: &[(&DenseMat, CuDevPtr, CuDevPtr)],
+            n_in: usize,
+            rows: usize,
+        ) -> Result<(), String> {
+            if rows > 8 || mats.is_empty() {
+                return Err(format!("launch_proj_batch_x: rows {} mats {}", rows, mats.len()));
+            }
+            let mut d = MixedMatDesc { w: [0; 8], y: [0; 8], x: [0; 8], first: [0; 9], ty: [0; 8], count: mats.len() as i32, pad: 0 };
+            let mut tot = 0i32;
+            for (i, (m, y_ptr, x_ptr)) in mats.iter().enumerate().take(8) {
+                d.w[i] = m.gpu.ptr;
+                d.y[i] = *y_ptr;
+                d.x[i] = *x_ptr;
+                d.first[i] = tot;
+                d.ty[i] = m.ty as i32;
+                tot += m.n_out as i32;
+            }
+            d.first[mats.len()] = tot;
+            let (mut xp, mut ni, mut nc) = (mats[0].2, n_in as i32, rows as i32);
             if rows == 1 {
                 return self.kernels.launch(
                     &self.cu, self.kernels.mmvq_mixed_c1, (((tot + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, self.cu.st_main,
@@ -14677,8 +15026,15 @@ mod engine {
                             }
                             self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         } else {
+                        // Issue #45: the controller's rank dots and the gate/RMS/Q8 pass are one launch for
+                        // rows <= 8 (ink_ctrl_gate_rms_q8_kernel: ink_ctrl_down_kernel's reduction, then
+                        // ink_control3_gate_rms_q8_kernel's body), the same two launches otherwise.
+                        if rows <= 8 {
+                            self.kernels.launch(&self.cu, self.kernels.ink_ctrl_gate_rms_q8, (3, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        } else {
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8, (3, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        }
                         }
                     }
                 } else {
@@ -14717,8 +15073,15 @@ mod engine {
                             }
                             self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         } else {
+                        // Issue #45: the controller's rank dots and the gate/RMS/Q8 pass are one launch for
+                        // rows <= 8 (ink_ctrl_gate_rms_q8_kernel: ink_ctrl_down_kernel's reduction, then
+                        // ink_control3_gate_rms_q8_kernel's body), the same two launches otherwise.
+                        if rows <= 8 {
+                            self.kernels.launch(&self.cu, self.kernels.ink_ctrl_gate_rms_q8, (3, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        } else {
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8, (3, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        }
                         }
                     }
                 }
@@ -14726,19 +15089,37 @@ mod engine {
                 if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 1) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b1")?; } } }
                 // 2) Q, Gate, Rel, Sink, K, V projections (MMVQ for rows<=8, cuBLAS FP16 TC for prefill rows>8)
                 if lw.is_full {
-                    self.launch_proj_batch(
-                        &[
-                            (&lw.attn_q, self.scratch.d_q.ptr),
-                            (&lw.attn_gate, self.scratch.d_gate.ptr),
-                            (&lw.attn_rel, self.scratch.d_rel.ptr),
-                            (&lw.attn_sink_proj, self.scratch.d_sink.ptr),
-                        ],
-                        self.scratch.d_x_norm[0].ptr, self.scratch.d_x_q8[0].ptr, n_embd, rows,
-                    )?;
                     let kcp = lw.attn_k_conv_proj.as_ref().unwrap();
                     let vcp = lw.attn_v_conv_proj.as_ref().unwrap();
-                    self.launch_proj_batch(&[(&lw.attn_k, self.scratch.d_kraw.ptr), (kcp, self.scratch.d_kdyn.ptr)], self.scratch.d_x_norm[1].ptr, self.scratch.d_x_q8[1].ptr, n_embd, rows)?;
-                    self.launch_proj_batch(&[(&lw.attn_v, self.scratch.d_vraw.ptr), (vcp, self.scratch.d_vdyn.ptr)], self.scratch.d_x_norm[2].ptr, self.scratch.d_x_q8[2].ptr, n_embd, rows)?;
+                    if rows <= 8 {
+                        // Issue #45: the three groups above read three different norms; with the row base in the
+                        // descriptor they are one launch instead of three (same dots, same reductions).
+                        self.launch_proj_batch_x(
+                            &[
+                                (&lw.attn_q, self.scratch.d_q.ptr, self.scratch.d_x_q8[0].ptr),
+                                (&lw.attn_gate, self.scratch.d_gate.ptr, self.scratch.d_x_q8[0].ptr),
+                                (&lw.attn_rel, self.scratch.d_rel.ptr, self.scratch.d_x_q8[0].ptr),
+                                (&lw.attn_sink_proj, self.scratch.d_sink.ptr, self.scratch.d_x_q8[0].ptr),
+                                (&lw.attn_k, self.scratch.d_kraw.ptr, self.scratch.d_x_q8[1].ptr),
+                                (kcp, self.scratch.d_kdyn.ptr, self.scratch.d_x_q8[1].ptr),
+                                (&lw.attn_v, self.scratch.d_vraw.ptr, self.scratch.d_x_q8[2].ptr),
+                                (vcp, self.scratch.d_vdyn.ptr, self.scratch.d_x_q8[2].ptr),
+                            ],
+                            n_embd, rows,
+                        )?;
+                    } else {
+                        self.launch_proj_batch(
+                            &[
+                                (&lw.attn_q, self.scratch.d_q.ptr),
+                                (&lw.attn_gate, self.scratch.d_gate.ptr),
+                                (&lw.attn_rel, self.scratch.d_rel.ptr),
+                                (&lw.attn_sink_proj, self.scratch.d_sink.ptr),
+                            ],
+                            self.scratch.d_x_norm[0].ptr, self.scratch.d_x_q8[0].ptr, n_embd, rows,
+                        )?;
+                        self.launch_proj_batch(&[(&lw.attn_k, self.scratch.d_kraw.ptr), (kcp, self.scratch.d_kdyn.ptr)], self.scratch.d_x_norm[1].ptr, self.scratch.d_x_q8[1].ptr, n_embd, rows)?;
+                        self.launch_proj_batch(&[(&lw.attn_v, self.scratch.d_vraw.ptr), (vcp, self.scratch.d_vdyn.ptr)], self.scratch.d_x_norm[2].ptr, self.scratch.d_x_q8[2].ptr, n_embd, rows)?;
+                    }
                 } else if pass == 0 {
                     self.launch_proj_batch(
                         &[
@@ -14750,6 +15131,19 @@ mod engine {
                             (&lw.attn_sink_proj, self.scratch.d_sink.ptr),
                         ],
                         self.scratch.d_x_norm[0].ptr, self.scratch.d_x_q8[0].ptr, n_embd, rows,
+                    )?;
+                } else if rows <= 8 {
+                    // Issue #45: Q/Gate/Rel/Sink, K and V in one launch (same dots, same reductions).
+                    self.launch_proj_batch_x(
+                        &[
+                            (&lw.attn_q, self.scratch.d_q.ptr, self.scratch.d_x_q8[0].ptr),
+                            (&lw.attn_gate, self.scratch.d_gate.ptr, self.scratch.d_x_q8[0].ptr),
+                            (&lw.attn_rel, self.scratch.d_rel.ptr, self.scratch.d_x_q8[0].ptr),
+                            (&lw.attn_sink_proj, self.scratch.d_sink.ptr, self.scratch.d_x_q8[0].ptr),
+                            (&lw.attn_k, self.scratch.d_kraw.ptr, self.scratch.d_x_q8[1].ptr),
+                            (&lw.attn_v, self.scratch.d_vraw.ptr, self.scratch.d_x_q8[2].ptr),
+                        ],
+                        n_embd, rows,
                     )?;
                 } else {
                     self.launch_proj_batch(
@@ -14879,6 +15273,12 @@ mod engine {
                 if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 3) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b3")?; } } }
                 // 4) Attention (SWA / FullDense / ZHA / BasinKV)
                 let mut zha_built_needed = false;
+                // Issue #45: true when ink_flash_exact_gate_kernel already applied the gate + Q8_1 in its epilogue,
+                // so step 5 below must not run ink_mul_sigmoid_q8_1 again.  The kernel needs dim a multiple of 32
+                // and at most four 32-wide quant blocks a head (128 threads a block).
+                let mut gate_fused = false;
+                let gate_ok = rows <= 8 && (dim & 31) == 0 && (dim >> 5) <= 4 && n_head * dim != 0
+                    && lw.attn_gate.n_out == n_head * dim;
                 if let VisitKv::Basin(ref mut b) = self.kvs[v_idx] {
                     // 1) Store [pos0..pos0+rows) into pinned host WHT-INT4 (and spill old blocks to NVMe if wrapped)
                     if b.nvme.is_some() {
@@ -15245,6 +15645,27 @@ mod engine {
                     } else {
                         (self.kernels.ink_flash_exact, (n_head as u32, rows as u32, 1), (128, 1, 1), 0u32)
                     };
+                    // rows <= 8 always lands on ink_flash_exact above, which is the kernel with the #45 gate
+                    // epilogue; rows > 8 keeps the three prefill kernels and the separate gate.
+                    if gate_ok {
+                        let (mut pgt, mut pqq) = (self.scratch.d_gate.ptr, self.scratch.d_x_q8[0].ptr);
+                        self.kernels.launch(
+                            &self.cu,
+                            self.kernels.ink_flash_exact_gate,
+                            attn_grid,
+                            attn_blk,
+                            attn_smem,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
+                                cptr(&mut pkc), cptr(&mut pvc), cptr(&mut po),
+                                cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i), cptr(&mut ext_i),
+                                cptr(&mut win_i), cptr(&mut r_i), cptr(&mut fmt_i), cptr(&mut qs_f), cptr(&mut p0_i), cptr(&mut nrw_i),
+                                cptr(&mut pgt), cptr(&mut pqq),
+                            ],
+                        )?;
+                        gate_fused = true;
+                    } else {
                     self.kernels.launch(
                         &self.cu,
                         attn_fn,
@@ -15259,6 +15680,7 @@ mod engine {
                             cptr(&mut win_i), cptr(&mut r_i), cptr(&mut fmt_i), cptr(&mut qs_f), cptr(&mut p0_i), cptr(&mut nrw_i),
                         ],
                     )?;
+                    }
                 }
 
                 if do_prof {
@@ -15267,11 +15689,20 @@ mod engine {
                 }
                 if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 4) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b4")?; } } }
                 // 5) Fused Gate * Sigmoid -> Q8_1 (decode/verify) or cuBLAS FP16 (prefill rows > 8)
+                // Issue #45: on the decode/verify path the gate is ink_flash_exact_kernel's epilogue (gate_fused)
+                // and the attention output projection is folded into the conv below (ao_conv_fused), so one visit
+                // runs neither of these launches.
+                let ao_conv_fused = rows <= 8 && lw.attn_output.n_out == n_embd && lw.attn_output.n_in == n_head * dim
+                    && !matches!(lw.attn_output.ty, GgmlType::F32 | GgmlType::BF16);
                 if rows <= 8 {
-                    let (mut px, mut pg, mut pq, mut ni, mut nr) =
-                        (self.scratch.d_attn_o.ptr, self.scratch.d_gate.ptr, self.scratch.d_x_q8[0].ptr, (n_head * dim) as i32, rows as i32);
-                    self.kernels.launch(&self.cu, self.kernels.ink_mul_sigmoid_q8_1, (rows as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pg), cptr(&mut pq), cptr(&mut ni), cptr(&mut nr)])?;
-                    self.launch_mmvq(&lw.attn_output, self.scratch.d_x_q8[0].ptr, self.scratch.d_delta.ptr, rows)?;
+                    if !gate_fused {
+                        let (mut px, mut pg, mut pq, mut ni, mut nr) =
+                            (self.scratch.d_attn_o.ptr, self.scratch.d_gate.ptr, self.scratch.d_x_q8[0].ptr, (n_head * dim) as i32, rows as i32);
+                        self.kernels.launch(&self.cu, self.kernels.ink_mul_sigmoid_q8_1, (rows as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pg), cptr(&mut pq), cptr(&mut ni), cptr(&mut nr)])?;
+                    }
+                    if !ao_conv_fused {
+                        self.launch_mmvq(&lw.attn_output, self.scratch.d_x_q8[0].ptr, self.scratch.d_delta.ptr, rows)?;
+                    }
                 } else {
                     let n_tot = rows * n_head * dim;
                     let (mut px, mut pg, mut pn) = (self.scratch.d_attn_o.ptr, self.scratch.d_gate.ptr, n_tot);
@@ -15290,6 +15721,14 @@ mod engine {
                         // ink_conv_rows_kernel / ink_conv_state_kernel).
                         self.kernels.launch(&self.cu, self.kernels.ink_conv_rows, (((rows * n_embd + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut psnp), cptr(&mut pw), cptr(&mut po), cptr(&mut pacc), cptr(&mut pk), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i), cptr(&mut nm_f), cptr(&mut md_i)])?;
                         self.kernels.launch(&self.cu, self.kernels.ink_conv_state, (((n_embd + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i)])?;
+                    } else if ao_conv_fused {
+                        // Issue #45: attention output projection + attention conv in ONE launch
+                        // (ink_attn_out_conv_kernel writes d_delta as launch_mmvq did, then ink_conv_update_kernel's
+                        // conv per channel, with the same state/snap/d_r expressions).
+                        self.launch_attn_out_conv(
+                            self.scratch.d_x_q8[0].ptr, &lw.attn_output, self.scratch.d_delta.ptr, po, pst, psnp,
+                            pw, pacc, pk, n_embd, taps, rows, post_norm, mode_i,
+                        )?;
                     } else {
                     self.kernels.launch(&self.cu, self.kernels.ink_conv_update, (((n_embd + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut psnp), cptr(&mut pw), cptr(&mut po), cptr(&mut pacc), cptr(&mut pk), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i), cptr(&mut nm_f), cptr(&mut md_i)])?;
                     }
@@ -17188,6 +17627,51 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut win_i), cptr(&mut ring_i), cptr(&mut fmt_i), cptr(&mut qs_f), cptr(&mut pos0_i), cptr(&mut rows_i),
                 ],
             )?;
+            // Issue #45: the gate + Q8_1 moved into the attention epilogue (ink_flash_exact_gate_kernel).  Same
+            // attention, so `out` must equal the ungated kernel's and the Q8_1 blocks must equal
+            // ink_mul_sigmoid_q8_1_kernel's run on the same output - bit for bit, tolerance 0.
+            let mut gate45_err = 0.0f32;
+            if kv_fmt == 0 {
+                let gate_h: Vec<f32> = (0..qrows * n_head * dim).map(|i| ((i as f32 * 0.017).cos()) * 1.7).collect();
+                let d_gate45 = DevBuf::alloc(&cu, gate_h.len() * 4)?; d_gate45.upload_f32(&gate_h)?;
+                let d_out45 = DevBuf::alloc(&cu, q_init.len() * 4)?;
+                let nb45 = n_head * dim / 32;
+                let d_q8g = DevBuf::alloc(&cu, qrows * nb45 * 36)?;
+                let d_q8r = DevBuf::alloc(&cu, qrows * nb45 * 36)?;
+                {
+                    let (mut pgt, mut pqq) = (d_gate45.ptr, d_q8g.ptr);
+                    k.launch(
+                        &cu,
+                        k.ink_flash_exact_gate,
+                        (n_head as u32, qrows as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        cu.st_main,
+                        &mut [
+                            cptr(&mut p_q), cptr(&mut p_r), cptr(&mut p_sk), cptr(&mut p_rb),
+                            cptr(&mut p_kc), cptr(&mut p_vc), cptr(&mut p_o),
+                            cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i), cptr(&mut ext_i),
+                            cptr(&mut win_i), cptr(&mut ring_i), cptr(&mut fmt_i), cptr(&mut qs_f), cptr(&mut pos0_i), cptr(&mut rows_i),
+                            cptr(&mut pgt), cptr(&mut pqq),
+                        ],
+                    )?;
+                }
+                {
+                    let (mut px, mut pg, mut pq, mut ni, mut nr) =
+                        (dout.ptr, d_gate45.ptr, d_q8r.ptr, (n_head * dim) as i32, qrows as i32);
+                    k.launch(&cu, k.ink_mul_sigmoid_q8_1, (qrows as u32, 1, 1), (256, 1, 1), 0, cu.st_main,
+                        &mut [cptr(&mut px), cptr(&mut pg), cptr(&mut pq), cptr(&mut ni), cptr(&mut nr)])?;
+                }
+                cu.sync()?;
+                let o2 = d_out45.download_f32(q_init.len())?;
+                let o1 = dout.download_f32(q_init.len())?;
+                for i in 0..o1.len() { if o1[i].to_bits() != o2[i].to_bits() { gate45_err = gate45_err.max((o1[i] - o2[i]).abs()); } }
+                let qa = d_q8g.download_i32(qrows * nb45 * 9)?;
+                let qb = d_q8r.download_i32(qrows * nb45 * 9)?;
+                for i in 0..qa.len() { if qa[i] != qb[i] { gate45_err = gate45_err.max(1.0); } }
+                println!("CUDA issue#45 ink_flash_exact_gate (FP16 KV, {} rows): max|fused-pair|={:.7} (out + {} Q8_1 blocks)", qrows, gate45_err, qrows * nb45);
+                if gate45_err != 0.0 { return Err(format!("issue#45 ink_flash_exact_gate differs {}", gate45_err)); }
+            }
             cu.sync()?;
 
             let q_g = dq.download_f32(q_init.len())?;
@@ -18250,6 +18734,309 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             if berr > tol { return Err(format!("BasinKV ({}/{}) mismatch {} > {}", iname, sname, berr, tol)); }
         }
         cu.free_pinned(hkc_h); cu.free_pinned(hks_h); cu.free_pinned(hvc_h); cu.free_pinned(hvs_h);
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Issue #45: one check per fused launch against the unfused kernel or pair it replaces, on rows 1..8.
+    // Every one is bit-exact (tolerance 0): a fusion here only moves work between launches.
+    // -----------------------------------------------------------------------------------------------------------
+    {
+        // 1) MixedMatDesc::x - the Q, K and V projections of one visit read three different norms, so one
+        //    mmvq_mixed launch must equal one launch a mat (what the three projection groups used to be).
+        let q45_mats: [(&str, usize); 3] =
+            [("blk.0.attn_q.weight", 3072), ("blk.0.attn_k.weight", 1024), ("blk.0.attn_v.weight", 1024)];
+        let mut q45_w: Vec<DevBuf<'_>> = Vec::new();
+        let mut q45_raw: Vec<Vec<u8>> = Vec::new();
+        let mut q45_nout: Vec<usize> = Vec::new();
+        let mut q45_ty: Vec<i32> = Vec::new();
+        for (tname, srows) in q45_mats.iter() {
+            let (ti, raw_all) = g.tensor_bytes(tname).ok_or_else(|| format!("Missing {}", tname))?;
+            let n_in = ti.dims[0];
+            if n_in != 2304 || *srows > ti.dims[1] {
+                return Err(format!("issue#45 mmvq_mixed test shape {} {}x{}", tname, n_in, ti.dims[1]));
+            }
+            let rb = ti.ty.row_bytes(n_in);
+            let raw = raw_all[..*srows * rb].to_vec();
+            let d = DevBuf::alloc(&cu, raw.len())?;
+            d.upload_bytes(&raw)?;
+            q45_w.push(d);
+            q45_raw.push(raw);
+            q45_nout.push(*srows);
+            q45_ty.push(ti.ty as i32);
+        }
+        let mut q45_x = Vec::new();
+        let mut q45_q = Vec::new();
+        for src in 0..2usize {
+            let mut h = vec![0.0f32; 2 * 2304];
+            for rr in 0..2usize {
+                for i in 0..2304usize {
+                    h[rr * 2304 + i] = if src == 0 {
+                        ((i as f32 * 0.011 + rr as f32 * 1.7).sin()) * 0.8
+                    } else {
+                        ((i as f32 * 0.023 - rr as f32 * 0.9).cos()) * 0.7
+                    };
+                }
+            }
+            let dx = DevBuf::alloc(&cu, 2 * 2304 * 4)?;
+            dx.upload_f32(&h)?;
+            let dq = DevBuf::alloc(&cu, 2 * 72 * 36)?;
+            let (mut px, mut pq, mut ni, mut nr) = (dx.ptr, dq.ptr, 2304i32, 2i32);
+            k.launch(&cu, k.quantize_q8_1, (2, 1, 1), (256, 1, 1), 0, cu.st_main,
+                &mut [cptr(&mut px), cptr(&mut pq), cptr(&mut ni), cptr(&mut nr)])?;
+            q45_x.push(dx);
+            q45_q.push(dq);
+        }
+        let q45_tot: usize = q45_nout.iter().sum();
+        let mut q45_yf: Vec<DevBuf<'_>> = Vec::new();
+        let mut q45_yr: Vec<DevBuf<'_>> = Vec::new();
+        for &no in q45_nout.iter() {
+            q45_yf.push(DevBuf::alloc(&cu, 2 * no * 4)?);
+            q45_yr.push(DevBuf::alloc(&cu, 2 * no * 4)?);
+        }
+        let mut q45_diff = 0.0f32;
+        for ncols45 in [1i32, 2i32] {
+            let mut d = cuda_src::MixedMatDesc { w: [0; 8], y: [0; 8], x: [0; 8], first: [0; 9], ty: [0; 8], count: 3, pad: 0 };
+            let mut tt = 0i32;
+            for i in 0..3 {
+                d.w[i] = q45_w[i].ptr;
+                d.y[i] = q45_yf[i].ptr;
+                d.x[i] = q45_q[if i == 1 { 1 } else { 0 }].ptr;
+                d.first[i] = tt;
+                d.ty[i] = q45_ty[i];
+                tt += q45_nout[i] as i32;
+            }
+            d.first[3] = tt;
+            if ncols45 == 1 {
+                let (mut dd, mut xp, mut ni) = (d, q45_q[0].ptr, 2304i32);
+                k.launch(&cu, k.mmvq_mixed_c1, (((tt + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut dd), cptr(&mut xp), cptr(&mut ni)])?;
+            } else {
+                let (mut dd, mut xp, mut ni, mut nc) = (d, q45_q[0].ptr, 2304i32, ncols45);
+                k.launch(&cu, k.mmvq_mixed, (((tt + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut dd), cptr(&mut xp), cptr(&mut ni), cptr(&mut nc)])?;
+            }
+            for i in 0..3 {
+                let mut d1 = cuda_src::MixedMatDesc { w: [0; 8], y: [0; 8], x: [0; 8], first: [0; 9], ty: [0; 8], count: 1, pad: 0 };
+                d1.w[0] = q45_w[i].ptr;
+                d1.y[0] = q45_yr[i].ptr;
+                d1.x[0] = q45_q[if i == 1 { 1 } else { 0 }].ptr;
+                d1.first[1] = q45_nout[i] as i32;
+                d1.ty[0] = q45_ty[i];
+                if ncols45 == 1 {
+                    let (mut dd, mut xp, mut ni) = (d1, q45_q[0].ptr, 2304i32);
+                    k.launch(&cu, k.mmvq_mixed_c1, (((q45_nout[i] + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, cu.st_main,
+                        &mut [cptr(&mut dd), cptr(&mut xp), cptr(&mut ni)])?;
+                } else {
+                    let (mut dd, mut xp, mut ni, mut nc) = (d1, q45_q[0].ptr, 2304i32, ncols45);
+                    k.launch(&cu, k.mmvq_mixed, (((q45_nout[i] + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, cu.st_main,
+                        &mut [cptr(&mut dd), cptr(&mut xp), cptr(&mut ni), cptr(&mut nc)])?;
+                }
+            }
+            cu.sync()?;
+            for i in 0..3 {
+                let a = q45_yf[i].download_f32(2 * q45_nout[i])?;
+                let b = q45_yr[i].download_f32(2 * q45_nout[i])?;
+                for z in 0..a.len() {
+                    if a[z].to_bits() != b[z].to_bits() { q45_diff = q45_diff.max((a[z] - b[z]).abs()); }
+                }
+            }
+            println!("CUDA issue#45 mmvq_mixed per-mat x (3 mats, {} outputs, ncols={}): max|fused-3x|={:.9}",
+                q45_tot, ncols45, q45_diff);
+        }
+        if q45_diff != 0.0 {
+            return Err(format!("issue#45 mmvq_mixed per-mat x differs {}", q45_diff));
+        }
+
+        // 2) ink_attn_out_conv_kernel - attention output projection + attention ShortConv in one launch, against
+        //    launch_mmvq's kernel and ink_conv_update_kernel run in sequence, at rows 1 and 3.
+        let (ti_ao, raw_ao) = g.tensor_bytes("blk.0.attn_output.weight").ok_or("Missing blk.0.attn_output.weight")?;
+        let ao_nin = ti_ao.dims[0];
+        let ao_nout = ti_ao.dims[1].min(2048);
+        let ao_rb = ti_ao.ty.row_bytes(ao_nin);
+        let raw_ao = raw_ao[..ao_nout * ao_rb].to_vec();
+        let d_ao_w = DevBuf::alloc(&cu, raw_ao.len())?;
+        d_ao_w.upload_bytes(&raw_ao)?;
+        let mut h = vec![0.0f32; 3 * ao_nin];
+        for i in 0..h.len() { h[i] = ((i as f32 * 0.007).sin()) * 0.9; }
+        let d_ao_x = DevBuf::alloc(&cu, h.len() * 4)?;
+        d_ao_x.upload_f32(&h)?;
+        let d_ao_q = DevBuf::alloc(&cu, 3 * (ao_nin / 32) * 36)?;
+        {
+            let (mut px, mut pq, mut ni, mut nr) = (d_ao_x.ptr, d_ao_q.ptr, ao_nin as i32, 3i32);
+            k.launch(&cu, k.quantize_q8_1, (3, 1, 1), (256, 1, 1), 0, cu.st_main,
+                &mut [cptr(&mut px), cptr(&mut pq), cptr(&mut ni), cptr(&mut nr)])?;
+        }
+        let taps45 = 4usize;
+        let conv_w: Vec<f32> = (0..ao_nout * taps45).map(|i| ((i as f32 * 0.019).cos()) * 0.25).collect();
+        let d_conv_w = DevBuf::alloc(&cu, conv_w.len() * 4)?;
+        d_conv_w.upload_f32(&conv_w)?;
+        let st0: Vec<f32> = (0..(taps45 - 1) * ao_nout).map(|i| ((i as f32 * 0.03).sin()) * 0.4).collect();
+        let mut q45_conv_diff = 0.0f32;
+        for rows45 in [1usize, 3usize] {
+            let n_el = rows45 * ao_nout;
+            let d_y1 = DevBuf::alloc(&cu, n_el * 4)?;
+            let d_y2 = DevBuf::alloc(&cu, n_el * 4)?;
+            let d_o1 = DevBuf::alloc(&cu, n_el * 4)?;
+            let d_o2 = DevBuf::alloc(&cu, n_el * 4)?;
+            let d_a1 = DevBuf::alloc(&cu, n_el * 4)?;
+            let d_a2 = DevBuf::alloc(&cu, n_el * 4)?;
+            let d_k1 = DevBuf::alloc(&cu, n_el * 4)?;
+            let d_k2 = DevBuf::alloc(&cu, n_el * 4)?;
+            let d_s1 = DevBuf::alloc(&cu, st0.len() * 4)?;
+            let d_s2 = DevBuf::alloc(&cu, st0.len() * 4)?;
+            d_s1.upload_f32(&st0)?;
+            d_s2.upload_f32(&st0)?;
+            let d_sn1 = DevBuf::alloc(&cu, rows45 * (taps45 - 1) * ao_nout * 4)?;
+            let d_sn2 = DevBuf::alloc(&cu, rows45 * (taps45 - 1) * ao_nout * 4)?;
+            // reference: launch_mmvq's kernel, then ink_conv_update_kernel
+            if ti_ao.ty as i32 == 8 && rows45 == 1 {
+                let (mut wp, mut xp, mut yp, mut ni, mut no) = (d_ao_w.ptr, d_ao_q.ptr, d_y1.ptr, ao_nin as i32, ao_nout as i32);
+                k.launch(&cu, k.mmvq_q8_0_c1, (((ao_nout + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut wp), cptr(&mut xp), cptr(&mut yp), cptr(&mut ni), cptr(&mut no)])?;
+            } else {
+                let (mut ty_i, mut wp, mut xp, mut yp, mut ni, mut no, mut nc) =
+                    (ti_ao.ty as i32, d_ao_w.ptr, d_ao_q.ptr, d_y1.ptr, ao_nin as i32, ao_nout as i32, rows45 as i32);
+                k.launch(&cu, k.mmvq, (((ao_nout + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut ty_i), cptr(&mut wp), cptr(&mut xp), cptr(&mut yp), cptr(&mut ni), cptr(&mut no), cptr(&mut nc)])?;
+            }
+            {
+                let (mut px, mut pst, mut psnp, mut pw, mut po, mut pacc, mut pk, mut ch_i, mut tp_i, mut r_i, mut nm_f, mut md_i) =
+                    (d_y1.ptr, d_s1.ptr, d_sn1.ptr, d_conv_w.ptr, d_o1.ptr, d_a1.ptr, d_k1.ptr,
+                     ao_nout as i32, taps45 as i32, rows45 as i32, 1.0f32 / ((taps45 + 1) as f32).sqrt(), 1i32);
+                k.launch(&cu, k.ink_conv_update, (((ao_nout + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut psnp), cptr(&mut pw), cptr(&mut po), cptr(&mut pacc),
+                          cptr(&mut pk), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i), cptr(&mut nm_f), cptr(&mut md_i)])?;
+            }
+            // fused
+            {
+                let mut a = cuda_src::AttnOutArgs {
+                    x: d_ao_q.ptr, w: d_ao_w.ptr, y: d_y2.ptr, out: d_o2.ptr, state: d_s2.ptr, snap: d_sn2.ptr,
+                    wconv: d_conv_w.ptr, acc: d_a2.ptr, keep: d_k2.ptr,
+                    n_in: ao_nin as i32, n_out: ao_nout as i32, channels: ao_nout as i32, taps: taps45 as i32,
+                    rows: rows45 as i32, ty: ti_ao.ty as i32, mode: 1, pad: 0,
+                    norm: 1.0f32 / ((taps45 + 1) as f32).sqrt(),
+                };
+                k.launch(&cu, k.ink_attn_out_conv, (((ao_nout + 3) / 4) as u32, rows45 as u32, 1), (128, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut a)])?;
+            }
+            cu.sync()?;
+            let mut pairs: Vec<(Vec<f32>, Vec<f32>, &str)> = Vec::new();
+            pairs.push((d_y1.download_f32(n_el)?, d_y2.download_f32(n_el)?, "delta"));
+            pairs.push((d_o1.download_f32(n_el)?, d_o2.download_f32(n_el)?, "out"));
+            pairs.push((d_a1.download_f32(n_el)?, d_a2.download_f32(n_el)?, "acc"));
+            pairs.push((d_k1.download_f32(n_el)?, d_k2.download_f32(n_el)?, "keep"));
+            pairs.push((d_s1.download_f32(st0.len())?, d_s2.download_f32(st0.len())?, "state"));
+            pairs.push((d_sn1.download_f32(rows45 * (taps45 - 1) * ao_nout)?,
+                        d_sn2.download_f32(rows45 * (taps45 - 1) * ao_nout)?, "snap"));
+            for (a, b, tag) in pairs.iter() {
+                for z in 0..a.len() {
+                    if a[z].to_bits() != b[z].to_bits() { q45_conv_diff = q45_conv_diff.max((a[z] - b[z]).abs()); }
+                }
+                let _ = tag;
+            }
+            println!("CUDA issue#45 ink_attn_out_conv ({}x{}, rows={}): max|fused-pair|={:.9}", ao_nout, ao_nin, rows45, q45_conv_diff);
+        }
+        if q45_conv_diff != 0.0 {
+            return Err(format!("issue#45 ink_attn_out_conv differs {}", q45_conv_diff));
+        }
+
+        // 3) ink_ctrl_gate_rms_q8_kernel - controller rank dots + gate/RMS/Q8 in one launch, against
+        //    ink_ctrl_down_kernel then ink_control3_gate_rms_q8_kernel, at rows 1 and 3.
+        let c45_rank = 8usize;
+        let c45_n = 2304usize;
+        let mut c45_diff = 0.0f32;
+        for rows45 in [1usize, 3usize] {
+            let mut cur = Vec::new();
+            let mut msg = Vec::new();
+            let mut wdown = Vec::new();
+            let mut wgain = Vec::new();
+            let mut wforg = Vec::new();
+            let mut nw = Vec::new();
+            for j in 0..3usize {
+                let mut c = vec![0.0f32; rows45 * c45_n];
+                let mut m = vec![0.0f32; rows45 * c45_n];
+                for i in 0..c.len() { c[i] = ((i as f32 * 0.013 + j as f32).sin()) * 0.7; m[i] = ((i as f32 * 0.017 - j as f32).cos()) * 0.6; }
+                let mut wd = vec![0.0f32; c45_rank * 2 * c45_n];
+                for i in 0..wd.len() { wd[i] = ((i as f32 * 0.005 + j as f32 * 0.3).sin()) * 0.1; }
+                let mut wg = vec![0.0f32; c45_rank * c45_n];
+                let mut wf = vec![0.0f32; c45_rank * c45_n];
+                for i in 0..wg.len() { wg[i] = ((i as f32 * 0.003).cos()) * 0.05; wf[i] = ((i as f32 * 0.004).sin()) * 0.05; }
+                let mut nn = vec![0.0f32; c45_n];
+                for i in 0..c45_n { nn[i] = 1.0 + ((i as f32 * 0.009).sin()) * 0.1; }
+                cur.push(c); msg.push(m); wdown.push(wd); wgain.push(wg); wforg.push(wf); nw.push(nn);
+            }
+            let mut bufs: Vec<Vec<DevBuf<'_>>> = Vec::new();
+            for j in 0..3usize {
+                bufs.push(vec![
+                    DevBuf::alloc(&cu, cur[j].len() * 4)?,
+                    DevBuf::alloc(&cu, msg[j].len() * 4)?,
+                    DevBuf::alloc(&cu, wdown[j].len() * 4)?,
+                    DevBuf::alloc(&cu, wgain[j].len() * 4)?,
+                    DevBuf::alloc(&cu, wforg[j].len() * 4)?,
+                    DevBuf::alloc(&cu, nw[j].len() * 4)?,
+                ]);
+                bufs[j][0].upload_f32(&cur[j])?;
+                bufs[j][1].upload_f32(&msg[j])?;
+                bufs[j][2].upload_f32(&wdown[j])?;
+                bufs[j][3].upload_f32(&wgain[j])?;
+                bufs[j][4].upload_f32(&wforg[j])?;
+                bufs[j][5].upload_f32(&nw[j])?;
+            }
+            let nb8 = c45_n / 32;
+            let mut outs: Vec<Vec<DevBuf<'_>>> = Vec::new();
+            for _ in 0..2usize {
+                let mut v = Vec::new();
+                for _ in 0..3usize {
+                    v.push(DevBuf::zero(&cu, rows45 * c45_rank * 4)?);       // ch
+                    v.push(DevBuf::zero(&cu, rows45 * c45_n * 4)?);          // out / norm_out
+                    v.push(DevBuf::zero(&cu, rows45 * nb8 * 36)?);           // q8_out
+                }
+                outs.push(v);
+            }
+            fn mk45<'a>(ds: &[DevBuf<'a>], bufs: &[Vec<DevBuf<'a>>], rows: usize, n: usize, rank: usize) -> cuda_src::CtrlKernelArgs {
+                cuda_src::CtrlKernelArgs {
+                    cur: [bufs[0][0].ptr, bufs[1][0].ptr, bufs[2][0].ptr],
+                    msg: [bufs[0][1].ptr, bufs[1][1].ptr, bufs[2][1].ptr],
+                    w_down: [bufs[0][2].ptr, bufs[1][2].ptr, bufs[2][2].ptr],
+                    w_gain: [bufs[0][3].ptr, bufs[1][3].ptr, bufs[2][3].ptr],
+                    w_forget: [bufs[0][4].ptr, bufs[1][4].ptr, bufs[2][4].ptr],
+                    ch: [ds[0].ptr, ds[3].ptr, ds[6].ptr],
+                    out: [ds[1].ptr, ds[4].ptr, ds[7].ptr],
+                    count: 3, n_embd: n as i32, rank: rank as i32, bf16: 0,
+                    norm_w: [bufs[0][5].ptr, bufs[1][5].ptr, bufs[2][5].ptr],
+                    norm_out: [ds[1].ptr, ds[4].ptr, ds[7].ptr],
+                    q8_out: [ds[2].ptr, ds[5].ptr, ds[8].ptr],
+                    eps: 1e-6f32, pad: rows as i32,
+                }
+            }
+            {
+                let mut c1 = mk45(&outs[0], &bufs, rows45, c45_n, c45_rank);
+                k.launch(&cu, k.ink_ctrl_down, ((3 * c45_rank) as u32, rows45 as u32, 1), (256, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut c1)])?;
+                k.launch(&cu, k.ink_control3_gate_rms_q8, (3, rows45 as u32, 1), (256, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut c1)])?;
+                let mut c2 = mk45(&outs[1], &bufs, rows45, c45_n, c45_rank);
+                k.launch(&cu, k.ink_ctrl_gate_rms_q8, (3, rows45 as u32, 1), (256, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut c2)])?;
+            }
+            cu.sync()?;
+            for j in 0..3usize {
+                let a = outs[0][j * 3].download_f32(rows45 * c45_rank)?;
+                let b = outs[1][j * 3].download_f32(rows45 * c45_rank)?;
+                for z in 0..a.len() { if a[z].to_bits() != b[z].to_bits() { c45_diff = c45_diff.max((a[z] - b[z]).abs()); } }
+                let a = outs[0][j * 3 + 1].download_f32(rows45 * c45_n)?;
+                let b = outs[1][j * 3 + 1].download_f32(rows45 * c45_n)?;
+                for z in 0..a.len() { if a[z].to_bits() != b[z].to_bits() { c45_diff = c45_diff.max((a[z] - b[z]).abs()); } }
+                let a = outs[0][j * 3 + 2].download_i32(rows45 * nb8 * 9)?;
+                let b = outs[1][j * 3 + 2].download_i32(rows45 * nb8 * 9)?;
+                for z in 0..a.len() { if a[z] != b[z] { c45_diff = c45_diff.max(1.0); } }
+            }
+            println!("CUDA issue#45 ink_ctrl_gate_rms_q8 (rank={}, rows={}): max|fused-pair|={:.9} (ch, norm_out, q8)",
+                c45_rank, rows45, c45_diff);
+        }
+        if c45_diff != 0.0 {
+            return Err(format!("issue#45 ink_ctrl_gate_rms_q8 differs {}", c45_diff));
+        }
     }
 
     println!("=== ALL CUDA SELF-TESTS PASSED ===");
