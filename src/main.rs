@@ -7280,18 +7280,26 @@ ink_attn_out_conv_kernel(AttnOutArgs a) {
     float* keepp = (float*)(uintptr_t)a.keep;
     const float* st0 = (const float*)(uintptr_t)a.state;
     const int k_keep = a.taps - 1;
-    for (int t = 0; t < a.rows; ++t) {
-        const Q81Block* xr = (const Q81Block*)(uintptr_t)a.x + (size_t)t * (a.n_in >> 5);
-        float s;
-        if (a.ty == 8 && a.rows == 1) {
-            s = q8_0_row_dot_c1(w_row, xr, a.n_in);
-        } else {
-            float acc1[1];
-            mmvq_compute_row_t<1>(a.ty, w_row, xr, a.n_in, acc1, d_iq3s_grid);
-            s = warp_sum(acc1[0]);
+    // All rows' dots for this channel in ONE pass over the weight row - the multi-column form mmvq_kernel uses.
+    // A dot a (row, channel) reads the weight row once a row: up to 8x the weight traffic in a verify round.
+    if (a.ty == 8 && a.rows == 1) {
+        float s = q8_0_row_dot_c1(w_row, (const Q81Block*)(uintptr_t)a.x, a.n_in);
+        if (lane == 0) ybase[(size_t)c] = s;
+    } else {
+        const void* xa = (const void*)(uintptr_t)a.x;
+        switch (a.rows) {
+            case 1: mmvq_finish_row_t<1>(a.ty, w_row, xa, ybase, a.n_in, a.channels, c, d_iq3s_grid); break;
+            case 2: mmvq_finish_row_t<2>(a.ty, w_row, xa, ybase, a.n_in, a.channels, c, d_iq3s_grid); break;
+            case 3: mmvq_finish_row_t<3>(a.ty, w_row, xa, ybase, a.n_in, a.channels, c, d_iq3s_grid); break;
+            case 4: mmvq_finish_row_t<4>(a.ty, w_row, xa, ybase, a.n_in, a.channels, c, d_iq3s_grid); break;
+            case 5: mmvq_finish_row_t<5>(a.ty, w_row, xa, ybase, a.n_in, a.channels, c, d_iq3s_grid); break;
+            case 6: mmvq_finish_row_t<6>(a.ty, w_row, xa, ybase, a.n_in, a.channels, c, d_iq3s_grid); break;
+            case 7: mmvq_finish_row_t<7>(a.ty, w_row, xa, ybase, a.n_in, a.channels, c, d_iq3s_grid); break;
+            default: mmvq_finish_row_t<8>(a.ty, w_row, xa, ybase, a.n_in, a.channels, c, d_iq3s_grid); break;
         }
-        if (lane != 0) continue;
-        ybase[(size_t)t * a.channels + c] = s;
+    }
+    if (lane != 0) return;
+    for (int t = 0; t < a.rows; ++t) {
         float yv = conv_val_dev(ybase, st0, (const float*)(uintptr_t)a.wconv, nullptr,
                                 a.channels, 1, a.taps, t, c, a.norm);
         outp[(size_t)t * a.channels + c] = yv;
