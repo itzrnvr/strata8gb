@@ -10445,10 +10445,11 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
     for (int j = 0; j < cnt && j < max_sel; ++j) {   // the tile's picks, exact from the staged 4-bit leaves
         const int c = sel_ids[sel_base + j];
         if (c < 0 || (long long)c * C >= fr_last) continue;   // past the block's window: the ring reads it
-        const size_t slot = (size_t)j * (size_t)C;
+        const size_t slot = ((size_t)g * tiles + tile) * (size_t)max_sel + (size_t)j;   // zha_pf_select's slot
+        const size_t row0 = slot * (size_t)C;
         for (int i = tid; i < 64 * 16; i += ZPF_WARPS * 32) {
             const int kx = i >> 4, d = 8 * (i & 15);
-            const size_t row = slot + (size_t)kx;
+            const size_t row = row0 + (size_t)kx;
             *(uint4*)&ks[kx][d] = zpf_codes8(skc, sks, row, d);
             *(uint4*)&vs[kx][d] = zpf_codes8(svc, svs, row, d);
         }
