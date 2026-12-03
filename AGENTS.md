@@ -25,6 +25,10 @@ State machine the manager runs; nothing else is a valid flow.
    branch, base commit, Allowed Regions, handoff path. Marking happens at dispatch, not at delivery.
 3. **Deliver**: worker edits ONLY its Allowed Regions, commits (author `...-worker`), pushes its branch,
    opens NOTHING (manager opens the PR), commits its REQUIRED handoff file, and reports commit hash + risks.
+   **The manager opens the PR as a DRAFT at delivery** (not at dispatch: an empty draft is noise, and the branch
+   plus the issue label already prevent duplicate work). The draft carries the diff, the handoff link and the
+   worker's expected numbers; the manager's test-round numbers go in as comments. Ready + merge only when green.
+   Stacked branches (one issue based on another's branch) go through ONE integration PR per wave, as in wave 5.
 4. **Test**: batch test rounds - the manager accumulates finished worker branches, then runs ONE round:
    Tier 0 build+self-tests per branch, Tier 1 2K bench + text-parity, only promotions reach Tier 2/3.
    Workers NEVER run hardware; a test round is a shared resource consumed in batches, one build per branch.

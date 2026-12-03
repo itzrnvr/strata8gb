@@ -69,13 +69,14 @@ the slot gap (890 against the reference's 1,080).
 - [x] wave 3: attention tiling (#22, PR 28) · residency 837→959 slots + prompt guard (#23, #24, PR 27)
 - [x] wave 4: tensor-core attention port (#34, PR 38) · prep/conv, KV write, MoE grid (#35–#37, PR 39) · planner ranking (#29, PR 31) · verify depth on the sampled path (#25, PR 32)
 - [x] wave 5: dense prefill for the full-attention layers up to 4096 positions (#40) · control down-projection on cuBLAS (#41) — PR 42
-- [ ] #43 sparse prompt path for the full-attention layers: iteration 2 measured 16K 964 tok/s, 32K 959, attention stage
-      362 ms a chunk (was 1,555) - acceptance met, merge pending; 8-10% behind the reference at long context remains
-- [ ] #44 decode residency rule + hand-off: measured 51.0 tok/s @ 84.2% (master 41.9), bell_wait 9.80 → 6.22 ms - merge pending
-- [ ] #45 decode attention launch fusion (512 → 312 launches a token): two self-test wiring bugs and one real conv race
-      fixed by the manager; round running
-- [ ] #46 CPU expert dot kernels (port of the reference AVX2): delivered, expected CPU wall 8.73 → 5.7-6.2 ms a token; round next
-- [ ] #47 decode residency: decay denominator (2x wrong), follow cadence, profile-value seeding, hit counters; slot gap last
+- [x] #43 sparse prompt path, tensor-core forms: **merged PR 48**. 16K 964 tok/s (was 686), 32K 959 (was 642),
+      attention stage 362 ms a chunk (was 1,555). 8-10% behind the reference at long context remains.
+- [x] #44 decode recency residency + hand-off: **merged PR 49**. 51.0 tok/s @ 84.2% (was 41.9 @ 79.9),
+      bell_wait 9.80 → 6.22 ms, CPU wall 11.66 → 8.73 ms.
+- [ ] #45 decode attention launch fusion: in wave 6 integration (draft PR 50); manager fixed a conv race, a per-row
+      weight re-read and three self-test wiring bugs; the fusions-off A/B decides it
+- [ ] #46 CPU expert dot kernels: in draft PR 50; expected CPU wall 8.73 → 5.7-6.2 ms a token
+- [ ] #47 decode residency decay/cadence/seeding + hit counters, slot-gap switch: in draft PR 50
 - [ ] owner target: bell_wait ≤ 0.3 ms and CPU experts < 1.8 ms a token - needs #46 + #47 + the slot gap (890 → 1,080)
 - [ ] flash attention kernel: 25% occupancy, latency-bound (ours is already faster than the reference's, low priority)
 - [ ] fused MoE kernels: 127 registers, no spill, 32% occupancy; already 2.3x faster than the reference's `i8m_kernel`
