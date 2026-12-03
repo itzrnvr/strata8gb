@@ -10184,7 +10184,13 @@ __device__ __forceinline__ void df2_mma_m16n8k32_s8(int32_t c[4], uint32_t a0, u
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-extern "C" __global__ void df2_q4_tile_kernel(const uint8_t* __restrict__ src, int8_t* __restrict__ q_out,
+// The q4_0 codes now stay in VRAM in the pack's own form: 16 code bytes + 2 fp16 scale bytes a 32-weight block (18 B),
+// against 34 B for the expanded int8 tile this replaced (issue #59).  Byte j holds value j in its low nibble and value
+// j + 16 in its high nibble, exactly as the pack holds it, and df2_gemm_tc_kernel dequantises on read the way the C++
+// reference's q4 tile kernel does (mask 0F0F0F0F, __vsub4 8, second half from the same word shifted right 4).  The plane
+// order is unchanged -- 16 rows a tile, 16 blocks a step, block-contiguous -- so every index, every MMA lane and every
+// scale keeps the value it had: same codes, same scales, same dot order.
+extern "C" __global__ void df2_q4_tile_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ q_out,
                                               uint16_t* __restrict__ d_out, int n_out, int n_in) {
     int row = (int)blockIdx.x * 16 + ((int)threadIdx.x >> 4);
     int b0 = ((int)blockIdx.y * 16) + ((int)threadIdx.x & 15);
@@ -10194,14 +10200,10 @@ extern "C" __global__ void df2_q4_tile_kernel(const uint8_t* __restrict__ src, i
     int n_here = min(16, nb - b_base);
     const uint8_t* blk = src + ((size_t)row * nb + b0) * 18;
     size_t tile_blk_base = ((size_t)(row >> 4) * nb + b_base) * 16;
-    size_t d_idx = tile_blk_base + (size_t)r_in_tile * n_here + c_in_tile;
-    d_out[d_idx] = *(const uint16_t*)blk;
-    size_t q_base = (tile_blk_base + (size_t)r_in_tile * n_here + c_in_tile) * 32;
-    for (int j = 0; j < 16; ++j) {
-        uint8_t byte = blk[2 + j];
-        q_out[q_base + j] = (int8_t)((byte & 0xF) - 8);
-        q_out[q_base + 16 + j] = (int8_t)((byte >> 4) - 8);
-    }
+    size_t blk_idx = tile_blk_base + (size_t)r_in_tile * n_here + c_in_tile;
+    d_out[blk_idx] = *(const uint16_t*)blk;
+    uint8_t* o = q_out + blk_idx * 16;
+    for (int j = 0; j < 16; ++j) o[j] = blk[2 + j];
 }
 
 extern "C" __global__ void df2_quant_rows_kernel(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int K) {
@@ -10272,7 +10274,7 @@ extern "C" __global__ void df2_swiglu_quant_kernel(const float* __restrict__ gat
 }
 
 extern "C" __global__ void __launch_bounds__(128)
-df2_gemm_tc_kernel(const int8_t* __restrict__ wq, const uint16_t* __restrict__ wd,
+df2_gemm_tc_kernel(const uint8_t* __restrict__ wq, const uint16_t* __restrict__ wd,
                    const int8_t* __restrict__ xq, const float* __restrict__ xd,
                    float* __restrict__ y, int n_in, int n_out, int ncols) {
     // One block of 4 warps = 4 output row tiles of 16 (64 rows total per blockIdx.x!)
@@ -10289,10 +10291,88 @@ df2_gemm_tc_kernel(const int8_t* __restrict__ wq, const uint16_t* __restrict__ w
         int n_here = min(16, nb - b_base);
         size_t tile_blk_base = ((size_t)row_tile * nb + b_base) * 16;
         const uint16_t* dbase = wd + tile_blk_base;
+        const uint8_t* qbase = wq + tile_blk_base * 16;
+        for (int b = 0; b < n_here; ++b) {
+            int blk_k = b_base + b;
+            // rows 0..15 share m16n8k32 across warp.  The block is 16 packed bytes: byte j carries value j (low nibble)
+            // and value j + 16 (high nibble), so the two halves of one MMA lane come from one word, shifted 0 and 4.
+            const uint8_t* qrow0 = qbase + ((size_t)group * n_here + b) * 16;
+            const uint8_t* qrow1 = qbase + ((size_t)(group + 8) * n_here + b) * 16;
+            uint32_t w0 = *(const uint32_t*)(qrow0 + tid4 * 4);
+            uint32_t w1 = *(const uint32_t*)(qrow1 + tid4 * 4);
+            uint32_t a0 = (uint32_t)df2_u4x4_to_s8x4(w0);        // rows g,   k = tid4*4 .. +3
+            uint32_t a1 = (uint32_t)df2_u4x4_to_s8x4(w1);        // rows g+8, k = tid4*4 .. +3
+            uint32_t a2 = (uint32_t)df2_u4x4_to_s8x4(w0 >> 4);   // rows g,   k = 16 + tid4*4 .. +3
+            uint32_t a3 = (uint32_t)df2_u4x4_to_s8x4(w1 >> 4);   // rows g+8, k = 16 + tid4*4 .. +3
+            const int8_t* xb = xq + ((size_t)blk_k * 8 + group) * 32;
+            uint32_t b0 = (group < ncols) ? *(const uint32_t*)(xb + tid4 * 4) : 0u;
+            uint32_t b1 = (group < ncols) ? *(const uint32_t*)(xb + 16 + tid4 * 4) : 0u;
+            int32_t c[4] = {0, 0, 0, 0};
+            df2_mma_m16n8k32_s8(c, a0, a1, a2, a3, b0, b1);
+            float w_d0 = f16_to_f32(dbase[group * n_here + b]);
+            float w_d1 = f16_to_f32(dbase[(group + 8) * n_here + b]);
+            int col0 = tid4 * 2, col1 = tid4 * 2 + 1;
+            float xd0 = (col0 < ncols) ? xd[(size_t)blk_k * 8 + col0] : 0.0f;
+            float xd1 = (col1 < ncols) ? xd[(size_t)blk_k * 8 + col1] : 0.0f;
+            acc2[0] += (float)c[0] * (w_d0 * xd0);
+            acc2[1] += (float)c[1] * (w_d0 * xd1);
+            acc2[2] += (float)c[2] * (w_d1 * xd0);
+            acc2[3] += (float)c[3] * (w_d1 * xd1);
+        }
+    }
+    int col0 = tid4 * 2, col1 = tid4 * 2 + 1;
+    if (col0 < ncols) {
+        if (r0 + group < n_out) y[(size_t)col0 * n_out + r0 + group] = acc2[0];
+        if (r0 + group + 8 < n_out) y[(size_t)col0 * n_out + r0 + group + 8] = acc2[2];
+    }
+    if (col1 < ncols) {
+        if (r0 + group < n_out) y[(size_t)col1 * n_out + r0 + group] = acc2[1];
+        if (r0 + group + 8 < n_out) y[(size_t)col1 * n_out + r0 + group + 8] = acc2[3];
+    }
+}
+
+// issue #59 iteration 2: master's expanded int8 tile and its GEMM, kept as test-only kernels so the self-test can run
+// the packed read path and the old one through the same geometry on the same weights and compare the FULL output tile,
+// every lane, bit for bit.  Nothing in the engine launches these two; they exist to be the old path.
+extern "C" __global__ void df2_q4_tile_ref_kernel(const uint8_t* __restrict__ src, int8_t* __restrict__ q_out,
+                                                  uint16_t* __restrict__ d_out, int n_out, int n_in) {
+    int row = (int)blockIdx.x * 16 + ((int)threadIdx.x >> 4);
+    int b0 = ((int)blockIdx.y * 16) + ((int)threadIdx.x & 15);
+    int nb = n_in >> 5;
+    if (b0 >= nb || row >= n_out) return;
+    int tile = b0 >> 4, b_base = tile * 16, r_in_tile = row & 15, c_in_tile = b0 & 15;
+    int n_here = min(16, nb - b_base);
+    const uint8_t* blk = src + ((size_t)row * nb + b0) * 18;
+    size_t tile_blk_base = ((size_t)(row >> 4) * nb + b_base) * 16;
+    size_t blk_idx = tile_blk_base + (size_t)r_in_tile * n_here + c_in_tile;
+    d_out[blk_idx] = *(const uint16_t*)blk;
+    int8_t* o = q_out + blk_idx * 32;
+    for (int j = 0; j < 16; ++j) {
+        uint8_t byte = blk[2 + j];
+        o[j] = (int8_t)((byte & 0xF) - 8);
+        o[16 + j] = (int8_t)((byte >> 4) - 8);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+df2_gemm_tc_ref_kernel(const int8_t* __restrict__ wq, const uint16_t* __restrict__ wd,
+                       const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                       float* __restrict__ y, int n_in, int n_out, int ncols) {
+    int row_tile = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+    int r0 = row_tile * 16;
+    if (r0 >= n_out) return;
+    int lane = (int)threadIdx.x & 31;
+    int group = lane >> 2, tid4 = lane & 3;
+    int nb = n_in >> 5, nb_tiles = (nb + 15) >> 4;
+    float acc2[4] = {0.f};
+    for (int tile = 0; tile < nb_tiles; ++tile) {
+        int b_base = tile * 16;
+        int n_here = min(16, nb - b_base);
+        size_t tile_blk_base = ((size_t)row_tile * nb + b_base) * 16;
+        const uint16_t* dbase = wd + tile_blk_base;
         const int8_t* qbase = wq + tile_blk_base * 32;
         for (int b = 0; b < n_here; ++b) {
             int blk_k = b_base + b;
-            // Wait: rows 0..15 share m16n8k32 across warp!
             const int8_t* qrow0 = qbase + ((size_t)group * n_here + b) * 32;
             const int8_t* qrow1 = qbase + ((size_t)(group + 8) * n_here + b) * 32;
             uint32_t a0 = *(const uint32_t*)(qrow0 + tid4 * 4);
@@ -11558,6 +11638,8 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
         pub df2_rms_quant: CuFunction,
         pub df2_swiglu_quant: CuFunction,
         pub df2_gemm_tc: CuFunction,
+        pub df2_q4_tile_ref: CuFunction, // issue #59 iteration 2: the old int8 tile path, test-only
+        pub df2_gemm_tc_ref: CuFunction, // issue #59 iteration 2: the old read path, test-only
         pub df2_conv_quant: CuFunction,
         pub df2_conv_rms_quant: CuFunction,
         pub df2_tap_rows: CuFunction,
@@ -11766,6 +11848,8 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 df2_rms_quant: get_fn("df2_rms_quant_kernel")?,
                 df2_swiglu_quant: get_fn("df2_swiglu_quant_kernel")?,
                 df2_gemm_tc: get_fn("df2_gemm_tc_kernel")?,
+                df2_q4_tile_ref: get_fn("df2_q4_tile_ref_kernel")?,
+                df2_gemm_tc_ref: get_fn("df2_gemm_tc_ref_kernel")?,
                 df2_conv_quant: get_fn("df2_conv_quant_kernel")?,
                 df2_conv_rms_quant: get_fn("df2_conv_rms_quant_kernel")?,
                 df2_tap_rows: get_fn("df2_tap_rows_kernel")?,
@@ -14530,8 +14614,8 @@ mod engine {
 
     // ---- DFlash2 Speculative Block-Diffusion Drafter (DF2P v1 + SM80 INT8 MMA + Q4 Codebooks) ----
     pub struct Df2TiledMat {
-        pub d_wq: GpuAlloc,
-        pub d_wd: GpuAlloc,
+        pub d_wq: GpuAlloc, // the q4_0 codes packed as the pack holds them: 16 B a 32-weight block (issue #59)
+        pub d_wd: GpuAlloc, // its fp16 scale, 2 B a block: 18 B per 32 weights, the pack's own size
         pub n_out: usize,
         pub n_in: usize,
     }
@@ -14625,6 +14709,10 @@ mod engine {
         pub d_out_prob: GpuAlloc,
 
         pub vram_bytes: usize,
+        // issue #59 iteration 2: a diagnostic reserve.  STRATA8GB_DF2_RSV=<MiB> holds that much DRAM back inside the
+        // drafter, so one round can hand the MoE master's free-VRAM level (187 => ~902 slots) while still reading the
+        // packed weights: if acceptance returns with it, the fault is the slot count, not the weight read path.
+        pub pack_rsv: Vec<GpuAlloc>,
         pub total_drafts: usize,
         pub total_accepted: usize,
         pub total_rounds: usize,
@@ -14650,7 +14738,9 @@ mod engine {
             cu.htod(stage.ptr, bytes)?;
             let nb = t.cols / 32;
             let out_pad = ((t.rows + 15) / 16) * 16;
-            let d_wq = GpuAlloc::new(cu, out_pad * nb * 32)?;
+            // 16 bytes a 32-weight block for the q4_0 codes (verbatim from the pack) + 2 for its fp16 scale: the
+            // pack's own 18 B, against the 34 B of the expanded int8 tile (issue #59, ~187 MiB of DRAM on the drafter).
+            let d_wq = GpuAlloc::new(cu, out_pad * nb * 16)?;
             let d_wd = GpuAlloc::new(cu, out_pad * nb * 2)?;
             *vram += d_wq.bytes + d_wd.bytes;
             let (mut ps, mut pq, mut pd, mut no_i, mut ni_i) =
@@ -14807,6 +14897,16 @@ mod engine {
             let d_out_tok = alloc_sz(ndraft * 4, &mut vram)?;
             let d_out_prob = alloc_sz(ndraft * 4, &mut vram)?;
 
+            // issue #59 iteration 2: the diagnostic reserve (0 unless STRATA8GB_DF2_RSV is set).  It is allocated last
+            // and kept, so it moves free VRAM and nothing else: the same code, the same weights, the same read path.
+            let mut pack_rsv: Vec<GpuAlloc> = Vec::new();
+            let rsv_mib: usize = std::env::var("STRATA8GB_DF2_RSV").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if rsv_mib > 0 {
+                pack_rsv.push(GpuAlloc::zero(cu, rsv_mib << 20)?);
+                vram += rsv_mib << 20;
+                eprintln!("[strata8gb] DF2 pack reserve: {} MiB held back inside the drafter (STRATA8GB_DF2_RSV), the slot bisect", rsv_mib);
+            }
+
             Ok(Self {
                 n_embd,
                 n_layer,
@@ -14873,6 +14973,7 @@ mod engine {
                 d_toptok,
                 d_out_tok,
                 d_out_prob,
+                pack_rsv,
                 vram_bytes: vram,
                 total_drafts: 0,
                 total_accepted: 0,
@@ -21868,8 +21969,8 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let nb = n_in / 32;
         let out_pad = ((n_out + 15) / 16) * 16;
         let d_src = DevBuf::alloc(&cu, tbytes.len())?; d_src.upload_bytes(tbytes)?;
-        let d_wq = DevBuf::alloc(&cu, out_pad * nb * 32)?;
-        let d_wd = DevBuf::alloc(&cu, out_pad * nb * 2)?;
+        let d_wq = DevBuf::zero(&cu, out_pad * nb * 16)?;
+        let d_wd = DevBuf::zero(&cu, out_pad * nb * 2)?;
         let (mut ps, mut pq, mut pd, mut no_i, mut ni_i) = (d_src.ptr, d_wq.ptr, d_wd.ptr, n_out as i32, n_in as i32);
         k.launch(&cu, k.df2_q4_tile, (((n_out + 15) / 16) as u32, ((nb + 15) / 16) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ps), cptr(&mut pq), cptr(&mut pd), cptr(&mut no_i), cptr(&mut ni_i)])?;
 
@@ -21925,6 +22026,158 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             return Err(format!("df2_gemm_tc error too high: {}", max_abs));
         }
 
+        // issue #59: the drafter now keeps the q4_0 codes in the pack's own 16-byte form instead of the expanded int8
+        // tile.  Two exact checks on this real pack tensor, no tolerance: (1) the plane the tile kernel wrote is
+        // byte-for-byte the pack's codes and scales at the same tile slots, (2) decoded the way df2_gemm_tc_kernel
+        // decodes it, it holds exactly the int8 values the old tile held, so every MMA lane's products are identical.
+        {
+            let mut q_got = vec![0u8; out_pad * nb * 16];
+            cu.dtoh(&mut q_got, d_wq.ptr)?;
+            let mut d_got = vec![0u8; out_pad * nb * 2];
+            cu.dtoh(&mut d_got, d_wd.ptr)?;
+            // the tiled slot of (row, block), as both df2_q4_tile_kernel and df2_gemm_tc_kernel compute it
+            let tidx = |row: usize, b0: usize| -> usize {
+                let b_base = (b0 >> 4) * 16;
+                let n_here = 16usize.min(nb - b_base);
+                ((row >> 4) * nb + b_base) * 16 + (row & 15) * n_here + (b0 & 15)
+            };
+            let mut q_exp = vec![0u8; q_got.len()];
+            let mut d_exp = vec![0u8; d_got.len()];
+            for row in 0..n_out {
+                for b0 in 0..nb {
+                    let src = (row * nb + b0) * 18; // the pack: fp16 d, then 16 code bytes
+                    let at = tidx(row, b0);
+                    d_exp[at * 2] = tbytes[src];
+                    d_exp[at * 2 + 1] = tbytes[src + 1];
+                    q_exp[at * 16..at * 16 + 16].copy_from_slice(&tbytes[src + 2..src + 18]);
+                }
+            }
+            let q_bad = q_got.iter().zip(&q_exp).filter(|(a, b)| a != b).count();
+            let d_bad = d_got.iter().zip(&d_exp).filter(|(a, b)| a != b).count();
+            // the old tile path: byte j = low nibble - 8, byte j + 16 = high nibble - 8.
+            // the new read: df2_u4x4_to_s8x4(w) and df2_u4x4_to_s8x4(w >> 4) on the packed word.
+            let u4x4 = |w: u32| -> [i8; 4] {
+                let m = w & 0x0f0f_0f0f;
+                [0u32, 8, 16, 24].map(|sh| (((m >> sh) & 0xff) as i32 - 8) as i8)
+            };
+            let word = |row: usize, b0: usize, tig: usize| -> u32 {
+                let at = tidx(row, b0) * 16 + tig * 4;
+                u32::from_le_bytes([q_got[at], q_got[at + 1], q_got[at + 2], q_got[at + 3]])
+            };
+            let mut xq_h = vec![0u8; nb * 8 * 32];
+            cu.dtoh(&mut xq_h, d_xq.ptr)?; // the quantised activations this test just used
+            let mut i8_bad = 0usize;
+            let mut dot_bad = 0usize;
+            for row in 0..n_out {
+                for b0 in 0..nb {
+                    let at = tidx(row, b0) * 16;
+                    let mut old = [0i8; 32];
+                    for j in 0..16 {
+                        old[j] = ((q_exp[at + j] & 0xF) as i32 - 8) as i8;
+                        old[16 + j] = ((q_exp[at + j] >> 4) as i32 - 8) as i8;
+                    }
+                    let mut new = [0i8; 32];
+                    for tig in 0..4 {
+                        let w = word(row, b0, tig);
+                        let (lo, hi) = (u4x4(w), u4x4(w >> 4));
+                        for k in 0..4 {
+                            new[tig * 4 + k] = lo[k];
+                            new[16 + tig * 4 + k] = hi[k];
+                        }
+                    }
+                    if old != new {
+                        i8_bad += 1;
+                        continue;
+                    }
+                    for col in 0..ncols_df2 { // one MMA lane's 32 products, both paths, over every block of this row
+                        let mut p_old = 0i64;
+                        let mut p_new = 0i64;
+                        for k in 0..32 {
+                            let xv = xq_h[(b0 * 8 + col) * 32 + k] as i8 as i64;
+                            p_old += old[k] as i64 * xv;
+                            p_new += new[k] as i64 * xv;
+                        }
+                        if p_old != p_new {
+                            dot_bad += 1;
+                        }
+                    }
+                }
+            }
+            println!(
+                "CUDA df2 q4_0 pack form (18 B/32w, was 34) vs int8 tile on {}x{} pack rows: code_bytes_diff={} scale_bytes_diff={} value_blocks_diff={} product_diffs={}",
+                n_out, n_in, q_bad, d_bad, i8_bad, dot_bad
+            );
+            if q_bad != 0 || d_bad != 0 || i8_bad != 0 || dot_bad != 0 {
+                return Err(format!("df2 pack form mismatch: q={} d={} i8={} dot={}", q_bad, d_bad, i8_bad, dot_bad));
+            }
+        }
+
+        // issue #59 iteration 2: the packed read path against master's int8 tile path, on the same weights and the same
+        // quantised activations, through the same GEMM geometry -- the FULL output tile, every row and every column, and
+        // so every lane and both row groups.  A k or lane mapping error anywhere shows up here; a single-lane check
+        // cannot see one.  The old path is master's own kernel text (df2_q4_tile_ref_kernel / df2_gemm_tc_ref_kernel).
+        let ab_old_path = |name: &str, ncols: usize| -> Result<(usize, f32), String> {
+            let (t, bytes) = df2.tensor_slice(name)?;
+            let (n_out, n_in) = (t.rows, t.cols);
+            let nb = n_in / 32;
+            let pad = ((n_out + 15) / 16) * 16;
+            let d_src = DevBuf::alloc(&cu, bytes.len())?; d_src.upload_bytes(bytes)?;
+            let d_pk = DevBuf::zero(&cu, pad * nb * 16)?;
+            let d_pkd = DevBuf::zero(&cu, pad * nb * 2)?;
+            let (mut ps, mut pq, mut pd, mut no_i, mut ni_i) = (d_src.ptr, d_pk.ptr, d_pkd.ptr, n_out as i32, n_in as i32);
+            k.launch(&cu, k.df2_q4_tile, (((n_out + 15) / 16) as u32, ((nb + 15) / 16) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ps), cptr(&mut pq), cptr(&mut pd), cptr(&mut no_i), cptr(&mut ni_i)])?;
+            let d_i8 = DevBuf::zero(&cu, pad * nb * 32)?;
+            let d_i8d = DevBuf::zero(&cu, pad * nb * 2)?;
+            let (mut ps2, mut pq2, mut pd2, mut no2, mut ni2) = (d_src.ptr, d_i8.ptr, d_i8d.ptr, n_out as i32, n_in as i32);
+            k.launch(&cu, k.df2_q4_tile_ref, (((n_out + 15) / 16) as u32, ((nb + 15) / 16) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ps2), cptr(&mut pq2), cptr(&mut pd2), cptr(&mut no2), cptr(&mut ni2)])?;
+            let x: Vec<f32> = (0..ncols * n_in).map(|i| ((i as f32 * 0.017).sin()) * 1.7).collect();
+            let d_x = DevBuf::alloc(&cu, x.len() * 4)?; d_x.upload_f32(&x)?;
+            let d_xq = DevBuf::alloc(&cu, nb * 8 * 32)?;
+            let d_xd = DevBuf::alloc(&cu, nb * 8 * 4)?;
+            let (mut px, mut pxq, mut pxd, mut nki) = (d_x.ptr, d_xq.ptr, d_xd.ptr, n_in as i32);
+            k.launch(&cu, k.df2_quant_rows, (ncols as u32, nb as u32, 1), (32, 1, 1), 0, cu.st_main, &mut [cptr(&mut px), cptr(&mut pxq), cptr(&mut pxd), cptr(&mut nki)])?;
+            let d_ya = DevBuf::alloc(&cu, ncols * n_out * 4)?;
+            let d_yb = DevBuf::alloc(&cu, ncols * n_out * 4)?;
+            let (mut pwq, mut pwd, mut pxq2, mut pxd2, mut py, mut ni_g, mut no_g, mut nc_g) =
+                (d_pk.ptr, d_pkd.ptr, d_xq.ptr, d_xd.ptr, d_ya.ptr, n_in as i32, n_out as i32, ncols as i32);
+            k.launch(&cu, k.df2_gemm_tc, (((n_out + 63) / 64) as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut pwq), cptr(&mut pwd), cptr(&mut pxq2), cptr(&mut pxd2), cptr(&mut py), cptr(&mut ni_g), cptr(&mut no_g), cptr(&mut nc_g)])?;
+            let (mut pwq_b, mut pwd_b, mut pxq_b, mut pxd_b, mut py_b, mut ni_b, mut no_b, mut nc_b) =
+                (d_i8.ptr, d_i8d.ptr, d_xq.ptr, d_xd.ptr, d_yb.ptr, n_in as i32, n_out as i32, ncols as i32);
+            k.launch(&cu, k.df2_gemm_tc_ref, (((n_out + 63) / 64) as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut pwq_b), cptr(&mut pwd_b), cptr(&mut pxq_b), cptr(&mut pxd_b), cptr(&mut py_b), cptr(&mut ni_b), cptr(&mut no_b), cptr(&mut nc_b)])?;
+            cu.sync()?;
+            let ya = d_ya.download_f32(ncols * n_out)?;
+            let yb = d_yb.download_f32(ncols * n_out)?;
+            let mut bit_diff = 0usize;
+            let mut max_abs = 0.0f32;
+            let mut first = usize::MAX;
+            for i in 0..ya.len() {
+                if ya[i].to_bits() != yb[i].to_bits() {
+                    bit_diff += 1;
+                    if first == usize::MAX { first = i; }
+                }
+                max_abs = max_abs.max((ya[i] - yb[i]).abs());
+            }
+            if first != usize::MAX {
+                println!("   {} first difference: column {} row {} packed={:e} int8={:e}", name, first / n_out, first % n_out, ya[first], yb[first]);
+            }
+            Ok((bit_diff, max_abs))
+        };
+        let (mut ab_bits, mut ab_max) = (0usize, 0.0f32);
+        for (nm, nc) in [
+            ("layers.0.mlp.gate_proj.weight", 7usize),
+            ("layers.0.mlp.down_proj.weight", 8),
+            ("fc.weight", 8),
+            ("layers.0.attention_conv.kernel_projection.weight", 6),
+        ] {
+            let (bits, mx) = ab_old_path(nm, nc)?;
+            println!("CUDA df2 packed vs int8 tile {} (ncols={}): bit_diffs={} max_abs={:.9}", nm, nc, bits, mx);
+            ab_bits += bits;
+            ab_max = ab_max.max(mx);
+        }
+        if ab_max > 1e-6 {
+            return Err(format!("df2 packed read path differs from the int8 tile path: {} bit diffs, max_abs {:.9}", ab_bits, ab_max));
+        }
+
         // Also verify fc.weight (2304 x 9216, ncols=8) with df2_quant_rows + df2_gemm_tc
         {
             let (fc_info, fc_bytes) = df2.tensor_slice("fc.weight")?;
@@ -21932,7 +22185,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             let fc_nb = fc_in / 32;
             let fc_pad = ((fc_out + 15) / 16) * 16;
             let fc_src = DevBuf::alloc(&cu, fc_bytes.len())?; fc_src.upload_bytes(fc_bytes)?;
-            let fc_wq = DevBuf::alloc(&cu, fc_pad * fc_nb * 32)?;
+            let fc_wq = DevBuf::alloc(&cu, fc_pad * fc_nb * 16)?;
             let fc_wd = DevBuf::alloc(&cu, fc_pad * fc_nb * 2)?;
             let (mut ps, mut pq, mut pd, mut no_i, mut ni_i) = (fc_src.ptr, fc_wq.ptr, fc_wd.ptr, fc_out as i32, fc_in as i32);
             k.launch(&cu, k.df2_q4_tile, (((fc_out + 15) / 16) as u32, ((fc_nb + 15) / 16) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ps), cptr(&mut pq), cptr(&mut pd), cptr(&mut no_i), cptr(&mut ni_i)])?;
