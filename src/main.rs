@@ -10944,6 +10944,12 @@ mod engine {
         // >0 only while prefill_prompt warms between chunks: the count lead a candidate must show
         // over the coldest slot. 0 keeps the decode rule (1 for a burst >= 64, else 2).
         pub warm_margin: i64,
+        // Decode's score per (layer, expert): the reference's `recent_` (engine.hpp:1529, engine.cpp:3194) -
+        // the picks since the last call added to a sum that is halved every kSwapHalf (128) rows written -
+        // and `seen`, the cumulative count d_uses held when it was last read, so a call's delta is exact even
+        // though the counters are never cleared (a 2K prefill leaves hundreds to thousands of counts there).
+        pub recent: Vec<f32>,
+        pub seen: Vec<i32>,
     }
 
     impl HybridMoECache {
@@ -11555,6 +11561,8 @@ mod engine {
                 bell_handle,
                 total_swaps: 0,
                 warm_margin: 0,
+                recent: Vec::new(),
+                seen: Vec::new(),
             })
         }
 
@@ -11757,31 +11765,78 @@ mod engine {
             cu.sync_swap()?;
 
             let max_slot_cap = self.slot_cap.iter().copied().max().unwrap_or(0);
-            let mut cands: Vec<(i64, usize, usize, usize)> = Vec::with_capacity(512);
+            // What a trade compares, per (layer, expert) - issue #44 stage 3.
+            //   decode: the reference's `recent_` (runtime.hpp:43-47, engine.cpp:3194, 3264-3278) - the picks
+            //     since the last call added to a sum that is halved every kSwapHalf (128) rows.  One undecayed
+            //     cumulative counter cannot carry this: a 2K prefill leaves hundreds to thousands of counts on
+            //     the experts it liked, and a resident expert that prefill liked and decode never picks then
+            //     keeps its slot for the whole run, which is how decode ends at 63 CPU jobs a token (83.6% of
+            //     picks resident) where the reference runs about 36 (90.6%, INKLING note in V3_SPEED_LOG.md
+            //     section 11).  Cumulative counts still break ties inside a score.
+            //   prefill (warm_margin > 0, or a burst of 64 and up): the cumulative count, as before.  The two
+            //     calls in generate_tokens pass 24 and 20; prefill_prompt's pass the warm bursts (>= 64).
+            let decode_rule = self.warm_margin <= 0 && max_swaps <= 32;
+            let ne_all = spec.n_layer * spec.n_expert;
+            let fresh = self.recent.len() != ne_all || self.seen.len() != ne_all;
+            if fresh {
+                self.recent = vec![0.0f32; ne_all];
+                self.seen = vec![0i32; ne_all];
+            }
+            // Every pick is counted in d_uses, the resident ones too (route_rows_ring_kernel), so the sum of the
+            // deltas says how many rows the counts came from: rows = picks / (n_used * layers).  The first read
+            // after the allocation only seeds `seen`: whatever the counters already hold (a prefill, an earlier
+            // request) is not recent use of the answer being decoded now.
+            let mut score = vec![0.0f32; ne_all];
+            let mut added = 0i64;
+            for il in 0..spec.n_layer {
+                for e in 0..spec.n_expert {
+                    let i = il * spec.n_expert + e;
+                    let cur = h_uses[il][e];
+                    let mut d = if fresh { 0 } else { cur - self.seen[i] };
+                    if d < 0 { d = cur; }   // the counters were cleared under us: all of it is new
+                    self.seen[i] = cur;
+                    if d > 0 { added += d as i64; }
+                    if decode_rule { self.recent[i] += d.max(0) as f32; }
+                }
+            }
+            if decode_rule {
+                let denom = (spec.n_used.max(1) * spec.n_layer).max(1) as i64;
+                let rows = (added / denom) as f32;
+                let keep = (-rows / 128.0f32).exp2();   // kSwapHalf
+                for i in 0..ne_all {
+                    self.recent[i] *= keep;
+                    score[i] = self.recent[i];
+                }
+            } else {
+                for il in 0..spec.n_layer {
+                    let mult = if il >= spec.loop_start && il < spec.loop_end { spec.loop_count as f32 } else { 1.0 };
+                    for e in 0..spec.n_expert { score[il * spec.n_expert + e] = h_uses[il][e] as f32 * mult; }
+                }
+            }
+
+            let mut cands: Vec<(f32, usize, usize, usize)> = Vec::with_capacity(512);
             for il in 0..spec.n_layer {
                 let need = layers[il].gu_exp_bytes + layers[il].dn_exp_bytes;
                 if need > max_slot_cap { continue; }
-                let mult = if il >= spec.loop_start && il < spec.loop_end { spec.loop_count as i64 } else { 1 };
                 for e in 0..spec.n_expert {
                     if self.resident[il][e] < 0 {
-                        let sc = h_uses[il][e] as i64 * mult;
-                        if sc >= 2 { cands.push((sc, il, e, need)); }
+                        let sc = score[il * spec.n_expert + e];
+                        if sc >= 2.0 { cands.push((sc, il, e, need)); }   // kSwapMin
                     }
                 }
             }
-            cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            cands.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
-            let (mut cold_big, mut cold_small): (Vec<(i64, usize)>, Vec<(i64, usize)>) = (Vec::new(), Vec::new());
+            let (mut cold_big, mut cold_small): (Vec<(f32, usize)>, Vec<(f32, usize)>) = (Vec::new(), Vec::new());
             for (si, m) in self.slot_meta.iter().enumerate() {
                 if m.layer >= 0 {
                     let (il, e) = (m.layer as usize, m.expert as usize);
-                    let mult = if il >= spec.loop_start && il < spec.loop_end { spec.loop_count as i64 } else { 1 };
-                    let sc = h_uses[il][e] as i64 * mult;
+                    let sc = score[il * spec.n_expert + e];
                     if self.slot_cap[si] > self.slot_stride { cold_big.push((sc, si)); } else { cold_small.push((sc, si)); }
                 }
             }
-            cold_big.sort_unstable_by_key(|x| x.0);
-            cold_small.sort_unstable_by_key(|x| x.0);
+            cold_big.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            cold_small.sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
             let (mut ib, mut is) = (0usize, 0usize);
             let mut plan: Vec<(usize, usize, usize)> = Vec::with_capacity(max_swaps);
@@ -11798,16 +11853,17 @@ mod engine {
                     }
                 };
                 let Some((cold_u, cold_slot, from_big)) = pick else { continue; };
-                // Prefill tightens the lead a candidate needs as its chunks left shrink
-                // (chunks_done / chunks_remaining); decode leaves warm_margin at 0 and is unchanged.
-                let margin = if self.warm_margin > 0 {
-                    self.warm_margin
-                } else if max_swaps >= 64 {
-                    1
+                // The lead a candidate must show over the coldest slot it would take.  Decode: twice that
+                // slot's recent uses plus kSwapMin (engine.cpp:3278), which a hot miss clears on its second
+                // pick while a resident expert that decode does not use now reads out at about zero and
+                // cannot hold the slot against it.  Prefill keeps the count lead it had, tightening as its
+                // chunks left shrink (chunks_done / chunks_remaining).
+                let lead = if decode_rule {
+                    2.0 * cold_u + 2.0
                 } else {
-                    2
+                    cold_u + if self.warm_margin > 0 { self.warm_margin as f32 } else if max_swaps >= 64 { 1.0 } else { 2.0 }
                 };
-                if best_u < cold_u + margin {
+                if best_u < lead {
                     if need <= self.slot_stride { break; }
                     continue;
                 }
@@ -16719,13 +16775,10 @@ mod engine {
                         if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1600 && (step_idx & 1) == 1) || (step_idx & 7) == 7) {
                             let tsw = Instant::now();
                             let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 24);
-                            if (step_idx & 7) == 7 {
-                                let mut ne_i = self.spec.n_expert as i32;
-                                for il in 0..self.spec.n_layer {
-                                    let mut pu = self.moe.d_uses[il].ptr;
-                                    let _ = self.kernels.launch(&self.cu, self.kernels.decay_uses, (1, 1, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pu), cptr(&mut ne_i)]);
-                                }
-                            }
+                            // The half-every-eight-steps decay of d_uses is gone (issue #44 stage 3): the
+                            // swap rule now decays its own recent-use score over the rows the counters cover
+                            // (HybridMoECache::maybe_swap_hot), and a halved counter would read as a negative
+                            // delta there.
                             if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                         }
                         step_idx += 1;
@@ -16761,13 +16814,7 @@ mod engine {
                 if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1600 && (step_idx & 3) == 3) || (step_idx & 15) == 15) {
                     let tsw = Instant::now();
                     let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 20);
-                    if (step_idx & 31) == 31 {
-                        let mut ne_i = self.spec.n_expert as i32;
-                        for il in 0..self.spec.n_layer {
-                            let mut pu = self.moe.d_uses[il].ptr;
-                            let _ = self.kernels.launch(&self.cu, self.kernels.decay_uses, (1, 1, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut pu), cptr(&mut ne_i)]);
-                        }
-                    }
+                    // As in the window's path above: the decay lives in the swap rule's own score now.
                     if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                 }
                 step_idx += 1;
