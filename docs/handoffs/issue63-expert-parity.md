@@ -30,7 +30,7 @@
 - **Found, not fixed (staging, out of scope): STRATA8GB_VRAM_LEAN=1/2 corrupts prefill.** With >4 windows a visit, stage_dma
   queues window k+4's DMA behind `pf_ev_cmp[bank]` before window k's compute has recorded it, so the bank is overwritten
   first: layer 0 experts 8..95 correlate 0.02 with LEAN=0. LEAN=0 has at most 4 windows a visit and is safe. Needs its own issue.
-- Self-test covers layer 0 only; every layer took the path in the runs above. Prefill SiTU (tensor cores) still differs from
+- Self-test 3c now covers all 24 layers (steps a-e per layer, f on layer 0; PASS 4 Dec on 8f31a79). Prefill SiTU (tensor cores) still differs from
   decode SiTU: a prefill-vs-decode difference, not a residency one.
 
 ## Next step
@@ -39,3 +39,8 @@ waits 12.7). Next experiment on this PC: more resident slots (#58, #59, #62 are 
 host kernels' throughput; then the card kernels' ~1.1 ms/token (`moe_iq3s_rows4`, `moe_dn_rows4`; the integer sums are
 order-free, so the lane split can change without moving a rounding). The PC's `D:\strata8gb-tools\test_round.ps1` still
 passes `--tail-skip 5`; the manager should drop it so the round measures the default. A saved Studio config may also hold 5.
+
+## One-pick kernel: one row a warp was tried and dropped (4 Dec)
+moe_ids_expert_kernel with one weight row per warp (branch wt/issue63-ids-kernel, 83bbb67) passed the self-test but was slower:
+moe_gpu 8.18/8.39 vs 6.74/6.72 ms/token (no drafter, 256 tokens, LEAN 0). Decode wall was equal (60-62 ms/token):
+without the drafter the host Bell (17.4 ms/token, bell_wait 14.7) is the critical path, so the card kernel is not what limits tok/s.
