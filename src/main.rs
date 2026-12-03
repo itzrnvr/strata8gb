@@ -18930,10 +18930,12 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             pairs.push((d_sn1.download_f32(rows45 * (taps45 - 1) * ao_nout)?,
                         d_sn2.download_f32(rows45 * (taps45 - 1) * ao_nout)?, "snap"));
             for (a, b, tag) in pairs.iter() {
+                let mut td = 0.0f32;
                 for z in 0..a.len() {
-                    if a[z].to_bits() != b[z].to_bits() { q45_conv_diff = q45_conv_diff.max((a[z] - b[z]).abs()); }
+                    if a[z].to_bits() != b[z].to_bits() { td = td.max((a[z] - b[z]).abs()); }
                 }
-                let _ = tag;
+                q45_conv_diff = q45_conv_diff.max(td);
+                println!("  issue#45 conv {} rows={}: {} max|fused-pair|={:.9}", tag, rows45, a.len(), td);
             }
             println!("CUDA issue#45 ink_attn_out_conv ({}x{}, rows={}): max|fused-pair|={:.9}", ao_nout, ao_nin, rows45, q45_conv_diff);
         }
