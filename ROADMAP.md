@@ -16,6 +16,22 @@ Against skip 5 on the same tree: decode 56.10 -> 46.64 (-17%), CPU 7.50 -> 12.18
 master at the same default. Merge blocked on separating the path effect (54.0 vs 88.4% acceptance) from the kernel
 cost (~1.1 ms/token, recoverable by the lane split). Review comment posted on PR 66.
 
+## Issue 62 round (agent-main measured, PR 67): correctness proven, performance regressed
+
+Prefill [pfhash] SHA256 **identical** at LEAN=0 (501.19 MiB staging) and LEAN=2 (125.30 MiB, reserve 456 to match
+slots): 3847bd5e... both. agent-prem's in-order issue + pin-fence fixes DO fix the bank-overwrite race.
+But: LEAN=0 2K prefill 2,363 ms (866.7 tok/s) vs master 2,191 (934.9); decode 28.55 @ 48.1% vs 46.64 @ 88.4%;
+CPU wall 15.02 vs 12.18. LEAN=2 reserve 96: 2K 4,196 ms (488 tok/s), TEXT GATE FAIL alpha 0.37.
+Cause: one cuMemcpyHtoDAsync per expert = thousands of small WDDM copies a chunk. Fix direction given: one copy per
+contiguous run of ready slots, keeping the in-order issue; or cherry-pick the ordering fixes onto window staging.
+NOT merged; handed back to agent-prem (claim holder).
+
+## Issue 47 CLOSED on the lead sweep (PR 68 merged the instruments)
+
+At tail_skip 0, 898 slots: LEAD 2.0/1.5/1.2/1.0 -> hit 77.5-77.7%, 94-97 misses, CPU 12.7-13.3 ms, 44.9-46.5 tok/s.
+Master S3 off: 79.39%, 87.9, 12.18, 46.64. No lead beats master. The reference's 2x+2 rule is self-terminating at
+convergence; at this arena size the lever is SLOTS, not the rule.
+
 ## Owner decision, 3 Dec 2026: intelligence first, no tail-skip by default
 
 `tail_skip` default changed 5 -> 0 (all 8 picks computed), commit 45a8d72. Issue 63 proved parity is impossible at
