@@ -91,9 +91,17 @@ the slot gap (890 against the reference's 1,080).
 - [ ] #58 dn buffer halves (+21 slots) and #59 drafter pack form (+52 slots, DF2 439.6 → 252.7 MiB): delivered,
       CPU checks green, combined round running on wt/test-58-59. Expected about 971 slots at ctx 4096.
 - [ ] #60 gu IQ3_S interleave: dispatched (17.2 GB/s at 12 threads against 24-30; gu is 5.03 of the 7.30 ms CPU wall).
-- [ ] residency policy bisect: the three #47 stages are individually switchable in master; next experiment is one
-      stage at a time (S2=1, S3=1, S4=1) to find which hurts. We get 82.4% hit at 898 slots, the reference 90.6% at
-      1,080; part is slots, part is policy.
+- [ ] residency policy bisect: **DONE, S3 is the culprit.** On master, one stage at a time, 512 tokens: all off
+      hit 82.43% / 47.0 misses / 1012 swaps / CPU 7.30 ms / 56.74 tok/s; S2=1 81.92 / 49.1 / 1028 / 7.66 / 55.28;
+      **S3=1 69.42 / 82.4 / 511 swaps / 11.61 / 48.15**; S4=1 82.62 / 48.1 / 1082 / 7.43 / 54.88. S3 halves the
+      swaps while doubling the misses, so residents are not being updated: the histogram read or the install, not
+      the budget. Iteration 3 dispatched on S3 only, with a SWAPT diagnostic print. S2 and S4 stay off.
+- **Measurement caveat found 3 Dec:** GPU and CPU expert paths round differently, so a change in slot count changes
+      which experts run where, which changes the greedy path and therefore acceptance and misses per token.
+      Acceptance and misses are NOT comparable across slot counts; prefill time and CPU ms per miss are. The
+      acceptance-parity gate flags such a change and the manager must then separate a numeric bug from a path change
+      (issue 59's DF2_RSV A/B does exactly that). Making the two expert paths bit-identical would remove the whole
+      class; filed as a candidate, not yet dispatched.
 - [ ] #21 staging: **the fill was the ceiling, not the DMA** (barrier fill 3.6 GB/s against ticket fill 13.6-14;
       the DMA already ran at 13.5 GB/s). Ticket fill + per-chunk DMA delivered, CPU check green, GPU round next
       with STRATA8GB_VRAM_LEAN=2 and STRATA8GB_STAGET=1.
