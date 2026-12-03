@@ -19,7 +19,7 @@ param(
     [switch]$NoBuild,
     [switch]$Long,
     [string]$EnvVars = '',
-    [int]$AcceptBase = 46,
+    [int]$AcceptBase = 48   # master b6afc05 at tail_skip 0: 48/81 on the 2K fixture, 64 tokens,
     [string]$Owner = 'agent-main',
     [int]$LockMinutes = 25
 )
