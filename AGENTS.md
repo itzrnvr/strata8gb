@@ -102,6 +102,29 @@ Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED 
 - **Tier 3 (long)**: 32K, paced 128K/500K/1M. Only after Tiers 0+1+2 are all green on the same binary, and only when the change targets long-context behavior. Never as exploration.
 - Hard rules: no repeated/parallel benchmark runs on the same binary (one cold run is the number); never launch a long run to "see what happens"; if a test exceeds its tier budget, kill it and shrink the test first.
 
+### Hardware rules for the manager (each one cost a test round)
+- **One script per round**: `scripts/test_round.ps1 -Branch wt/issue<N>-<slug>` does Tier 0, Tier 1, the 512-token
+  decode and the temperature checks, and it stops the live Studio engine first (it shares the GPU).
+- **Nothing is measured from an uncommitted file** (3 Dec: a fix was built but never committed; master did not compile
+  for a few minutes). Commit and push first, then `git checkout -f -B <branch> origin/<branch>` on the PC, then build.
+- **The profiler locks the GPU clock.** `ncu` pins the card at its 510 MHz base clock while profiling and restores it
+  on a clean exit. If ncu is killed (a hang), the lock STAYS: every later run takes about 1.8x longer (2K prefill
+  3.98 s instead of 2.2 s) and looks like a real regression. `nvidia-smi -rgc` does NOT release it (it resets a
+  different interface). The undo is `ncu --clock-control reset` (prints "Resetting GPU clocks on device 0"), then
+  prove it with a 2K prefill. Always profile through `scripts/ncu_timed.ps1`, which kills the whole process tree
+  on a timeout and runs the reset. Symptom to recognise: `nvidia-smi` shows 510 MHz under load (normal: 1,400-1,530).
+- **Clock canary**: a 2K prefill above 3,000 ms on code that should be near 2.2 s means a locked clock, not slow code.
+  `test_round.ps1` prints `CLOCK CANARY` for it.
+- **Temperatures**: `D:\FanControl\status.json` is NOT live (last written 2 Dec 2026 12:32; the fan stack moved to
+  `D:\FanControl\v2`). Read CPU with the Windows thermal zone and GPU with nvidia-smi: `scripts/pc_temps.ps1`
+  (the `_tz.thrm` zone). Stops: CPU 88 C, GPU 83 C; cool to 72 C between runs.
+- **cmd `set` keeps trailing spaces**: `set X=attend && app` stores `"attend "`. Write `set "X=attend" && app` or
+  `set X=attend&& app`, and prove the switch worked (3 Dec: an ablation silently skipped nothing four times).
+- **Kernels that walk host-mapped memory cannot be profiled** with ncu here (the profiler hangs at the first
+  launch). Attribute time by ablation instead: an env switch that skips one launch, run on the 16K prompt.
+- **A reference number is its best configuration**, with the flags written next to it; decode speed and acceptance
+  are compared at 512 tokens on the same fixture.
+
 ## Standing worker rules
 - One issue = one worktree = one branch = one PR. Branch naming: `wt/issue<N>-<slug>`.
 - Commit message ends with `(issue #N)`. All anchors/claims must be verified against the actual tree
