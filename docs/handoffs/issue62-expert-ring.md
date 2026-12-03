@@ -50,5 +50,9 @@
 - Lookahead is 4 windows at both widths: 501 MiB at `LEAN=0`, 125 MiB at `LEAN=2`. If 125 MiB is not enough in *time* the narrow run shows it as
   `miss span` growth, and `STRATA8GB_STG_RING=8` (251 MiB) is the one-run answer.
 
+## agent-prem, after 4c0c507
+- 4c0c507 recheck: 2K `[pfhash]` a04b2c5b... in all four KICK/FENCE combinations and at LEAN=2; test_round with both on: 48/81, 89.9% acceptance. 188fd1f makes `STG_KICK=top` and `STG_FENCE=exact` the defaults (`=moe` / `=prev` restore the old points) and the load line prints `kick= fence= coalesce=`.
+- The exact fence did not move the LEAN=2 host fence (~1.1 s a 2K chunk) because it synced `pf_ev_dma[w % ring_depth]`: with 4 slots, an old window's slot already holds a newer window's record, so every fence waited for the newest copies. The fence now syncs its own event ring (`pf_ev_fence`, 256 deep, recorded per window). Falsifier: LEAN=2 host fence still ~1.1 s a chunk with `fence=exact` in the load line.
+
 ## Next step
 - Manager: `STRATA8GB_STAGET=1` at `LEAN=2` for 16K and 2K, then `LEAN=0` for the no-regression check, then `STRATA8GB_STG_RING=8` if `miss span` shows the ring starving. The print names fill (wall, aggregate, threads busy, per thread), the DMA and its span, the miss span that holds the bank waits, and the host fence, so the stage that grew is named rather than inferred.

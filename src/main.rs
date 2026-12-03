@@ -15204,6 +15204,11 @@ mod engine {
         pub pinned_pool: Option<PinnedAlloc>,
         pub pinned_stride: Vec<usize>,
         pub pf_ev_dma: Vec<usize>,
+        // agent-prem: the host pin fence's own copy-done events, one a window in a ring of PF_EV_FENCE_N (deep enough
+        // that a fence target a few visits back still owns its slot).  pf_ev_dma is only ring_depth deep, so its slot
+        // for an old window already holds a NEWER window's record, and syncing it waited for the newest copies: the
+        // exact fence then cost the same as the old one (LEAN=2: ~1.1 s a 2K chunk either way).
+        pub pf_ev_fence: Vec<usize>,
         pub pf_ev_cmp: Vec<usize>,
         pub pf_win_seq: usize,
         pub stream_bank_exps: usize,
@@ -15255,6 +15260,7 @@ mod engine {
 
     // manager probe (scratch branch): host waits in the stager, in ns
     pub static STG_FENCE_NS: AtomicU64 = AtomicU64::new(0);
+    pub const PF_EV_FENCE_N: usize = 256;
     pub static STG_FILLWAIT_NS: AtomicU64 = AtomicU64::new(0);
     pub static STG_BYTES: AtomicU64 = AtomicU64::new(0);
     pub static STG_DMA_BYTES: AtomicU64 = AtomicU64::new(0);   // issue #62: bytes the copy stream moved
@@ -15659,7 +15665,9 @@ mod engine {
                     n_slots, stream_bank_exps, ring_depth, n_pin);
             }
             let mut _pf_ev_cmp: Vec<*mut c_void> = vec![ptr::null_mut(); ring_depth];
+            let mut _pf_ev_fence: Vec<*mut c_void> = vec![ptr::null_mut(); PF_EV_FENCE_N];
             unsafe {
+                for eev in _pf_ev_fence.iter_mut() { cu.api.ck((cu.api.cu_event_create)(eev, crate::cu::CU_EVENT_DISABLE_TIMING), "pf_pf")?; }
                 for eev in _pf_ev_dma.iter_mut() { cu.api.ck((cu.api.cu_event_create)(eev, crate::cu::CU_EVENT_DISABLE_TIMING), "pf_pd")?; }
                 for eev in _pf_ev_cmp.iter_mut() { cu.api.ck((cu.api.cu_event_create)(eev, crate::cu::CU_EVENT_DISABLE_TIMING), "pf_pc")?; }
             }
@@ -15867,6 +15875,7 @@ mod engine {
                 pinned_pool,
                 pinned_stride,
                 pf_ev_dma: _pf_ev_dma.iter().map(|&e| e as usize).collect(),
+                pf_ev_fence: _pf_ev_fence.iter().map(|&e| e as usize).collect(),
                 pf_ev_cmp: _pf_ev_cmp.iter().map(|&e| e as usize).collect(),
                 pf_win_seq: 0,
                 stream_bank_exps,
@@ -16860,14 +16869,21 @@ mod engine {
                     let c_new: usize = win_exps_k.iter().map(|w| w.len()).sum();
                     let n_pin_k = scratch.n_pin.max(1);
                     let s_new = scratch.pf_exp_seq;
+                    // wait for the copy of window w: its own fence event once it is issued (an overwritten slot holds a
+                    // newer window, which only waits longer); before that, the old ring-depth event.
+                    let issued_k = scratch.pf_issued;
+                    let sync_win = |w: usize| unsafe {
+                        let ev = if w < issued_k { scratch.pf_ev_fence[w % PF_EV_FENCE_N] } else { scratch.pf_ev_dma[w % d_k] };
+                        let _e = (cu.api.cu_event_sync)(ev as *mut c_void);
+                    };
                     if !stg_fence_exact() {
-                        if fb >= 1 { unsafe { let _e = (cu.api.cu_event_sync)(scratch.pf_ev_dma[(fb - 1) % d_k] as *mut c_void); } }
+                        if fb >= 1 { sync_win(fb - 1); }
                     } else if s_new + c_new > n_pin_k {
                         let limit = s_new + c_new - n_pin_k;
                         let tgt = scratch.pf_seq_hist.iter().filter(|h| h.0 < limit).max_by_key(|h| h.0).map(|h| h.2);
                         match tgt {
-                            Some(w) => unsafe { let _e = (cu.api.cu_event_sync)(scratch.pf_ev_dma[w % d_k] as *mut c_void); },
-                            _ => if fb >= 1 { unsafe { let _e = (cu.api.cu_event_sync)(scratch.pf_ev_dma[(fb - 1) % d_k] as *mut c_void); } },
+                            Some(w) => sync_win(w),
+                            _ => if fb >= 1 { sync_win(fb - 1); },
                         }
                     }
                     STG_FENCE_NS.fetch_add(t_fence.elapsed().as_nanos() as u64, AtomicOrd::Relaxed);
@@ -17020,6 +17036,7 @@ mod engine {
                         }
                     }
                     cu.api.ck((cu.api.cu_event_record)(scratch.pf_ev_dma[g % d] as *mut c_void, cu.st_swap), "ev_pd_n")?;
+                    cu.api.ck((cu.api.cu_event_record)(scratch.pf_ev_fence[g % PF_EV_FENCE_N] as *mut c_void, cu.st_swap), "ev_pf_n")?;
                     if let Some(i) = ev_i { let _ = (cu.api.cu_event_record)(scratch.stg_ev[i + 1] as *mut c_void, cu.st_swap); }
                     let _ = (cu.api.cu_stream_query)(cu.st_swap);
                 }
