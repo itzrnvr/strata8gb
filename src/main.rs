@@ -12412,15 +12412,10 @@ mod engine {
                 draft_conf: 0.0,
                 max_draft: 7,
                 profile: false,
-<<<<<<< HEAD
                 // issue #63 (owner, 3 Dec 2026): no expert is skipped by default - 0 means every pick of every token
                 // is computed, on the card or on the host, so the output does not depend on residency. A value in
                 // 1..n_used is an opt-in and NOT recommended: picks of rank >= N are then computed only when resident.
                 tail_skip: 0,
-=======
-                tail_skip: 0,   // owner 3 Dec 2026: intelligence first, no tail skipping by default (0 = all n_used picks).
-                // Issue 63 proved parity is impossible at 5: a rank>=skip_from pick is computed only when resident.
->>>>>>> origin/master
                 freeze_experts: false,
                 prefill_batch: 512,
                 pinned_experts_mib: 0,
