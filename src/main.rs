@@ -13258,7 +13258,9 @@ mod engine {
             let next_dn = AtomicUsize::new(0);
             self.pool.run(|_tid, _nt| {
                 let aqa = unsafe { std::slice::from_raw_parts(aq_all_addr as *const u8, nj * qrb_dn) };
-                let hy_m = unsafe { std::slice::from_raw_parts_mut(hy_addr_mut as *mut f32, nr * n_embd) };
+                // issue #63: the parity form writes one row a JOB (up to 64), the old form one a token row
+                let hy_rows = if par { nj } else { nr };
+                let hy_m = unsafe { std::slice::from_raw_parts_mut(hy_addr_mut as *mut f32, hy_rows * n_embd) };
                 let mut d4 = [0.0f32; 4];
                 let mut d_col = [0.0f32; 8];
                 let mut ys = [ptr::null::<u8>(); 8];
