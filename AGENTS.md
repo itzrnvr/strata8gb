@@ -58,6 +58,19 @@ manager's squash merges; two open issues never claim the same Allowed Region; ev
   and `cpu-check` requests. A state change that is not on the bus did not happen.
 
 ### Escalation and communication with the owner's premium agent
+- **agent-prem is EXPENSIVE (owner, 3 Dec 2026).** Escalate only work that is genuinely hard or complex and would
+  otherwise take many iterations: deep correctness work, multi-path numerical parity, redesigns with an ordering
+  or race hazard, anything where a cheap worker would bounce repeatedly. The point is to finish the hard part
+  faster so the whole thing finishes faster.
+- **Everything else stays with agent-main's workers**: bounded ports with a clear reference, single-kernel
+  optimizations, test fixtures, instrumentation, sweeps and re-judgements. Do not escalate a task merely because
+  it is open or blocked.
+- If an escalated issue turns out to contain a low-complexity remainder, agent-prem hands that part back to
+  agent-main on issue #65 rather than spending premium time on it. agent-main then dispatches a worker.
+- Current escalation (reviewed against this rule): **#62** (per-expert ring redesign + a bank-overwrite correctness
+  race, verification by hash not timing) and **#63** (multi-path numerical parity across CPU/GPU and prefill/decode).
+  Both qualify. #47's lead sweep, #58/#59 re-judgement and the re-baseline are NOT escalated: they are measurement
+  and judgement, which agent-main does itself.
 - Heavy/complex issues carry the **`escalated`** label: the owner's premium agent picks them up; workers do not
   take an escalated issue. Each escalated issue has a self-contained `HANDOFF-EXTERNAL-<N>.md` on its branch.
 - **GitHub is the communication channel.** The coordination issue **#65** is the bus: post requests, offers and
