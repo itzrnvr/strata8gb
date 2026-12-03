@@ -6561,8 +6561,80 @@ __device__ __forceinline__ void hsum8_store(const float (&acc)[NCOLS], float* __
     }
 }
 
+// One weight row a WARP, for the one-pick kernel (issue #63 follow-up: the 8-lanes-a-row layout left a lane 72 serial
+// dp4a steps a row and cost ~0.95 ms/token).  lane = 8 q + j: j is the residue lane of the fixed order (values
+// 4j..4j+3 of every 32-value group), q (0..3) splits the work.  Every float step is the one moe_iq3s_rows4<1> /
+// moe_dn_rows4<1> take, in the same order; only INTEGER partial sums are combined across q (exact), and the down
+// pass's serial fma chain is fed through shuffles in block order.  All 32 lanes return the same value.
+__device__ __forceinline__ float moe_iq3s_row_w32(const uint8_t* __restrict__ w_row, const Q8KBlock* __restrict__ xq,
+                                                  int n_in, const uint32_t* __restrict__ tbl) {
+    const int lane = (int)threadIdx.x & 31;
+    const int j = lane & 7, q = lane >> 3;
+    const int nb = n_in >> 8;
+    float acc = 0.0f;
+    for (int kb = 0; kb < nb; ++kb) {
+        const uint8_t* b = w_row + (size_t)kb * 110;
+        const uint32_t sc4 = (uint32_t)ld_i32_b2(b + 106, 0);            // the 8 scale nibbles
+        const uint32_t qhw = (uint32_t)ld_i32_b2(b + 66 + 4 * (q >> 1), 0); // high code bits of sub-blocks 2q, 2q+1
+        int s = 0;
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int ib = 2 * q + t;
+            const int qh = (int)((qhw >> (8 * (ib & 3))) & 0xFFu);
+            const uint32_t g = tbl[b[2 + 8 * ib + j] | ((qh << (8 - j)) & 0x100)];
+            const int n = (int)((b[74 + 4 * ib + (j >> 1)] >> ((j & 1) * 4)) & 0xFu);
+            const int m = __vcmpne4(((n & 0x03u) << 7) | ((n & 0x0cu) << 21), 0u);
+            const int gd = __vsub4((int)g ^ m, m);
+            const int ls = (int)((sc4 >> (4 * ib)) & 0xFu);
+            s += (2 * ls + 1) * __dp4a(gd, *(const int*)(xq[kb].qs + 32 * ib + 4 * j), 0);
+        }
+        s += __shfl_xor_sync(0xffffffffu, s, 8);    // integer: the 8 sub-blocks' sum for lane j, exact
+        s += __shfl_xor_sync(0xffffffffu, s, 16);
+        const float dw = f16_to_f32(*(const uint16_t*)b);
+        acc = __fmaf_rn(__fmul_rn(dw, xq[kb].d), __int2float_rn(s), acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float moe_dn_row_w32(int ty, const uint8_t* __restrict__ w_row, const Q80Block* __restrict__ xq,
+                                                int n_in) {
+    const int lane = (int)threadIdx.x & 31;
+    const int j = lane & 7, q = lane >> 3;
+    const int nb = n_in >> 5;
+    const int bsz = (ty == 20) ? 18 : 22;
+    float acc = 0.0f;
+    for (int k0 = 0; k0 < nb; k0 += 4) {
+        const int kb = k0 + q;          // lane group q decodes block k0 + q ...
+        float sc = 0.0f;
+        int si = 0;
+        if (kb < nb) {
+            const uint8_t* b = w_row + (size_t)kb * bsz;
+            const int v = ld_i32_b2(b + ((ty == 20) ? 2 : 6) + 4 * (j & 3), 0);
+            int w4;
+            if (ty == 20) {
+                const int2 tt = table16_lookup(c_kvalues_iq4nl, v);
+                w4 = (j < 4) ? tt.x : tt.y;
+            } else {
+                const uint32_t vh = (uint32_t)ld_i32_b2(b + 2, 0) >> (4 * j);
+                const int hi = (int)(((vh << 4) & 0x10u) | ((vh << 11) & 0x1000u) | ((vh << 18) & 0x100000u) | ((vh << 25) & 0x10000000u));
+                w4 = __vsub4((j < 4 ? (v & 0x0f0f0f0f) : ((v >> 4) & 0x0f0f0f0f)) | hi, 0x10101010);
+            }
+            sc = __fmul_rn(f16_to_f32(*(const uint16_t*)b), f16_to_f32(xq[kb].d));
+            si = __dp4a(w4, ld_i32_b2(xq[kb].qs + 4 * j, 0), 0);
+        }
+        // ... and every lane runs lane j's fma chain over k0 .. k0+3 in block order
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const float c = __shfl_sync(0xffffffffu, sc, j + 8 * t);
+            const int ii = __shfl_sync(0xffffffffu, si, j + 8 * t);
+            if (k0 + t < nb) acc = __fmaf_rn(c, __int2float_rn(ii), acc);
+        }
+    }
+    return acc;
+}
+
 // moe_ids_mmvq_kernel's layout - one pick a blockIdx.y, a miss written as 0 when zero_miss, the gate/up pick s
-// reading activation row s / x_every and a down pick its own row (x_every 1) - with 16 rows a block.
+// reading activation row s / x_every and a down pick its own row (x_every 1) - with one row a warp, 4 rows a block.
 extern "C" __global__ void __launch_bounds__(128)
 moe_ids_expert_kernel(int ty, const uint64_t* __restrict__ slots, const int32_t* __restrict__ ids,
                       const void* __restrict__ x_act, float* __restrict__ y,
@@ -6577,24 +6649,22 @@ moe_ids_expert_kernel(int ty, const uint64_t* __restrict__ slots, const int32_t*
     const int eid = ids[s];
     const void* wp = (eid >= 0 && eid < n_expert) ? (const void*)(uintptr_t)slots[eid] : nullptr;
     const int lane = (int)threadIdx.x & 31;
-    const int row = (int)blockIdx.x * 16 + (((int)threadIdx.x >> 5) << 2) + (lane >> 3);
+    const int row = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);   // warp-uniform
+    if (row >= n_out) return;
     if (!wp) {
-        if (zero_miss && row < n_out && (lane & 7) == 0) y[(size_t)s * n_out + row] = 0.0f;
+        if (zero_miss && lane == 0) y[(size_t)s * n_out + row] = 0.0f;
         return;
     }
-    const int rowc = min(row, n_out - 1);
-    const uint8_t* w_row = (const uint8_t*)wp + (size_t)rowc * type_row_bytes_dev(ty, n_in);
+    const uint8_t* w_row = (const uint8_t*)wp + (size_t)row * type_row_bytes_dev(ty, n_in);
     const int xr = s / x_every;
-    float acc[1];
-    if (ty == 21) {
-        const Q8KBlock* xq[1] = { (const Q8KBlock*)x_act + (size_t)xr * (n_in >> 8) };
-        moe_iq3s_rows4<1>(w_row, xq, n_in, s_iq3s, acc);
-    } else {
-        const Q80Block* xq[1] = { (const Q80Block*)x_act + (size_t)xr * (n_in >> 5) };
-        moe_dn_rows4<1>(ty, w_row, xq, n_in, acc);
-    }
-    const int32_t yi[1] = { s };
-    hsum8_store<1>(acc, y, n_out, row, yi);
+    float v;
+    if (ty == 21) v = moe_iq3s_row_w32(w_row, (const Q8KBlock*)x_act + (size_t)xr * (n_in >> 8), n_in, s_iq3s);
+    else v = moe_dn_row_w32(ty, w_row, (const Q80Block*)x_act + (size_t)xr * (n_in >> 5), n_in);
+    // hsum8_store's order: c_j + c_(j^4), then + c_(j^1), then + c_(j^2)
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    if (lane == 0) y[(size_t)s * n_out + row] = v;
 }
 
 // moe_grouped_mmvq_kernel's layout: one expert group a blockIdx.y, the weight row read once for the group's
@@ -18982,7 +19052,7 @@ mod engine {
                         } else {
                             let (mut t_gu, mut p_gs, mut p_id2, mut p_x2, mut p_gy, mut xe_1, mut cnt_1, mut nin_gu, mut nout_gu, mut nex_i, mut zm_0) =
                                 (lw.gu_ty as i32, self.moe.d_gu_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.scratch.d_dec_x_q8k, self.scratch.d_moe_gu_y.ptr, self.spec.n_used as i32, count_i, n_embd as i32, (2 * n_ff) as i32, self.spec.n_expert as i32, 0i32);
-                            self.kernels.launch(&self.cu, self.kernels.moe_ids_expert, (((2 * n_ff + 15) / 16) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id2), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut xe_1), cptr(&mut cnt_1), cptr(&mut nin_gu), cptr(&mut nout_gu), cptr(&mut nex_i), cptr(&mut zm_0)])?;
+                            self.kernels.launch(&self.cu, self.kernels.moe_ids_expert, (((2 * n_ff + 3) / 4) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id2), cptr(&mut p_x2), cptr(&mut p_gy), cptr(&mut xe_1), cptr(&mut cnt_1), cptr(&mut nin_gu), cptr(&mut nout_gu), cptr(&mut nex_i), cptr(&mut zm_0)])?;
                         }
                         // (3) SiTU, the same operations the host's quant::situ performs, quantised to Q8_0 as the
                         // host's quantize_row_q8_0 does
@@ -18998,7 +19068,7 @@ mod engine {
                         } else {
                             let (mut t_dn, mut p_ds, mut p_id3, mut p_sq8_2, mut p_dy, mut xe_2, mut cnt_3, mut nin_dn, mut nout_dn, mut nex_2, mut zm_1) =
                                 (lw.dn_ty as i32, self.moe.d_dn_slots[il].ptr, self.scratch.d_moe_ids.ptr, self.scratch.d_dec_situ_q80, self.scratch.d_moe_dn_y.ptr, 1i32, count_i, n_ff as i32, n_embd as i32, self.spec.n_expert as i32, 1i32);
-                            self.kernels.launch(&self.cu, self.kernels.moe_ids_expert, (((n_embd + 15) / 16) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq8_2), cptr(&mut p_dy), cptr(&mut xe_2), cptr(&mut cnt_3), cptr(&mut nin_dn), cptr(&mut nout_dn), cptr(&mut nex_2), cptr(&mut zm_1)])?;
+                            self.kernels.launch(&self.cu, self.kernels.moe_ids_expert, (((n_embd + 3) / 4) as u32, count_i as u32, 1), (128, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq8_2), cptr(&mut p_dy), cptr(&mut xe_2), cptr(&mut cnt_3), cptr(&mut nin_dn), cptr(&mut nout_dn), cptr(&mut nex_2), cptr(&mut zm_1)])?;
                         }
                     } else if has_gpu_exps {
                         if rows > 1 {
@@ -20932,7 +21002,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         {
             let (mut t_gu, mut p_gs, mut p_id, mut p_xq, mut p_y, mut xe, mut cnt, mut nig, mut nog, mut nex, mut zm) =
                 (ti_gu.ty as i32, d_gslots.ptr, d_ids.ptr, d_xq8k.ptr, d_gu_y.ptr, ne as i32, count as i32, n_in_gu as i32, n_out_gu as i32, n_expert as i32, 0i32);
-            k.launch(&cu, k.moe_ids_expert, (((n_out_gu + 15) / 16) as u32, count as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id), cptr(&mut p_xq), cptr(&mut p_y), cptr(&mut xe), cptr(&mut cnt), cptr(&mut nig), cptr(&mut nog), cptr(&mut nex), cptr(&mut zm)])?;
+            k.launch(&cu, k.moe_ids_expert, (((n_out_gu + 3) / 4) as u32, count as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id), cptr(&mut p_xq), cptr(&mut p_y), cptr(&mut xe), cptr(&mut cnt), cptr(&mut nig), cptr(&mut nog), cptr(&mut nex), cptr(&mut zm)])?;
             cu.sync()?;
         }
         let gu_gpu = d_gu_y.download_f32(count * n_out_gu)?;
@@ -21127,7 +21197,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 let d_dn_y = DevBuf::alloc(&cu, 8 * n_embd * 4)?;
                 let (mut t_dn, mut p_ds, mut p_id3, mut p_sq, mut p_dy, mut xe2, mut cnt3, mut nid, mut nod, mut nex2, mut zm1) =
                     (ty_i, d_dslots.ptr, d_ids.ptr, d_sq_b.ptr, d_dn_y.ptr, 1i32, 8i32, n_ff as i32, n_embd as i32, n_expert as i32, 1i32);
-                k.launch(&cu, k.moe_ids_expert, (((n_embd + 15) / 16) as u32, 8, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut xe2), cptr(&mut cnt3), cptr(&mut nid), cptr(&mut nod), cptr(&mut nex2), cptr(&mut zm1)])?;
+                k.launch(&cu, k.moe_ids_expert, (((n_embd + 3) / 4) as u32, 8, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut xe2), cptr(&mut cnt3), cptr(&mut nid), cptr(&mut nod), cptr(&mut nex2), cptr(&mut zm1)])?;
                 cu.sync()?;
                 let dn_gpu = d_dn_y.download_f32(8 * n_embd)?;
                 let ei = experts.iter().position(|&x| x == e).unwrap();
