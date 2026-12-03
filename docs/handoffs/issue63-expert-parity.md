@@ -23,7 +23,8 @@
   visits having a different resident set (diagnostic in 2 commits before 290895d).
 - Round on 290895d: Tier 0 green, prose PASS, 2K prefill 2,180 ms, decode 47.5 tok/s @ 70.1%, moe_gpu 4.78 ms/token
   (7.14 before the load fixes), bell_wait 5.88, CPU Bell wall 7.94.
-- Same-text speed vs master (no drafter, 256 tokens, tail-skip 5): card expert time 6.00 (master) -> 7.12 ms/token; host equal.
+- Speed vs master, no drafter (256 tokens; the texts differ after ~100 chars): card expert time 5.90 -> 6.85 ms/token at tail_skip 0.
+  With the drafter both cost 24.4-24.6 ms per verify row; the tok/s gap is master's text looping (issue 65, 3 Dec 16:57Z).
 
 ## Untested risks
 - **Found, not fixed (staging, out of scope): STRATA8GB_VRAM_LEAN=1/2 corrupts prefill.** With >4 windows a visit, stage_dma
