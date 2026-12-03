@@ -192,6 +192,57 @@ experts). `bell_sum_add` and `moe_sum_rows` are fixed k order. **Verify, do not 
 4. Keep the old kernels reachable for an A/B if you change one (issue #46's pattern: the CPU self-test prints
    `old X GB/s, new Y GB/s, max|old-new| = Z`, and Z must be 0).
 
+## 7a. The reading already done (worker commit `af170a9`, `docs/handoffs/issue63-expert-parity.md`)
+
+A worker read both paths end to end before being pulled off. **Six differences, with line numbers on master.**
+Start here, do not redo the reading.
+
+1. **`(2*ls+1)` applied in float on the GPU, in the int on the CPU.** GPU `main.rs:5720, 6057, 6263` compute
+   `dw_ls = f16(d) * (1+2*ls)` then multiply the float dot. CPU `:2949, :2954` use `madd_epi16(p, scv)`, i.e. the
+   scale is applied to the integer products. Differs for every IQ3_S sub-block with `ls != 0` — that is the gu
+   kernel, so every layer. **This is the first edit to make.**
+2. **Reduction tree.** GPU `warp_sum` xor butterfly 16,8,4,2,1 (`:5059-5063`) over 32 lane partials; CPU
+   `hsum256_ps` (`:2356-2365`). The port's hsum also differs from the reference's `hsum_float_8`
+   (`x86_helpers.inc:24-29`) by one shuffle: `movehdup` before `movehl` instead of after, giving
+   `((0+4)+(1+5))+((2+6)+(3+7))` instead of `((0+4)+(2+6))+((1+5)+(3+7))`.
+3. **Float-term granularity, four different ones.** CPU gu: one fma per 256-value block (9 terms/row). CPU dn:
+   one per 32-block (72). GPU IQ3_S: one per 32-sub-block in one lane, strided (72). GPU Q5_0/IQ4_NL: each
+   32-block split across two lanes, 16 values each (144). Fused TC: serial over 72 half-stages.
+4. **THE PARTITION SUM — a second, independent cause, and the one that makes bit-exact dots insufficient.**
+   The row delta is literally `(Σ GPU picks) + (Σ CPU picks)`: CPU `hy += wgt*d` in expert-first-appearance order
+   (`:13163, :13176`), GPU decode `bell_sum_add` in router k order **FMA-contracted** (`:8236`) then `t + hy`
+   (`:8238`), GPU prefill `moe_sum_rows` explicitly non-fused (`:5490-5492`). So changing residency changes both
+   the partition and the order **even if every expert dot were bit-identical**.
+   **Required design:** the CPU must write its results **per pick** into the same per-pick buffer the GPU uses
+   (at each pick's k position), and ONE sum kernel must sum all k in fixed order regardless of where each pick
+   was computed. Today the CPU pre-sums into `hy`; that has to change. Without this, item 1-3 parity buys nothing.
+5. **The activation quantizer differs upstream of every dot.** GPU `round(x/d)` by float division (`:5117-5120`);
+   CPU `round(x*(1/d))` (`:2060-2065`). Different int8 codes, so dot parity cannot hold until this is unified.
+   **Prerequisite, not a later step.**
+6. **TC SiTU block sum** uses a 4-step shuffle (`:6486-6489`) versus `situ_rows`' own: a prefill/decode mismatch,
+   not a residency one. Fix it too or state it as residual.
+
+**Established:** prefill is already path-invariant (resident and miss both run the fused TC pair, `:17896-17936`,
+one `moe_sum_rows` over `inv` in k order). So the acceptance gate is **decode-only**; a green 2K run does not prove
+the TC path agrees. **Load-bearing assumption:** that rests on `fx_ok` staying true for IQ3_S gu and Q5_0/IQ4_NL dn
+at these dimensions (`:17896-17897`); if a layer falls out of `fx_ok`, prefill diverges too and the gate stops
+being decode-only. Check it.
+
+**Chosen order (the worker's recommendation, argued):** the **reference's CPU order** — 8 residue accumulators
+(`b mod 8`, ascending), one fma per block, the reference hsum tree — reached on the GPU by changing the residue
+stride 32→8 (4 rows per warp, same dp4a count). The literal "GPU order" on the CPU was rejected: it needs 32
+scalar accumulators per row plus a per-block int hsum, i.e. a rewrite of every gu/dn kernel.
+
+**The exact next edit the worker would have made:** in `moe_grouped_finish_t` (`:6057, :6075-6077`),
+`mmvq_compute_row_t` (`:5720`) and `fx_unpack` (`:6263`), replace `dw_ls = f16(d)*(1+2*ls)` with `dw = f16(d)` and
+multiply the int by `1+2*ls` before the dp4a result is converted (`sumi * (1 + 2*ls)`, safe by the |sum| < 2^22
+bound at `:6173-6174`). Prove it with a tolerance-0 IQ3_S gu test on one real expert and one quantised activation
+against `dot_iq3_s_q8_K_1row_words` — **before touching any reduction tree.**
+
+**Suggested order of work:** (5) quantizer → (1) int scale → (4) per-pick CPU results + one fixed-order sum →
+(2,3) reduction tree and granularity → (6) SiTU. Items 5 and 4 are prerequisites; 1-3 without them will not move
+the acceptance needle.
+
 ## 8. Running the engine yourself (only if the manager grants GPU time)
 
 Standard flags for the 2K fixture:
