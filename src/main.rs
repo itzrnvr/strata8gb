@@ -7784,7 +7784,19 @@ extern "C" __global__ void route_rows_ring_kernel(
         bell->row[tid] = sr[tid];
     }
     int total = rows * n_embd;
-    for (int i = tid; i < total; i += (int)blockDim.x) hx[i] = x[i];
+    // The host's copy of the layer's activation rows (reference: bell_ring_kernel, kernels.cu, one float a store
+    // and 256 threads).  Sixteen bytes a store instead: n_embd is a multiple of 4 here, so a row is a whole number
+    // of float4s, and both sides are 16-byte aligned (x is the card's x_norm, hx is pinned and mapped).  This write
+    // sits between the router launch and the host's first tile of work, so its latency is spent on the critical
+    // path of the CPU experts, not behind the card's own work.
+    if ((n_embd & 3) == 0 && (((size_t) hx | (size_t) x) & 15) == 0) {
+        const int n4 = total >> 2;
+        const float4* x4 = (const float4*) x;
+        float4* h4 = (float4*) hx;
+        for (int i = tid; i < n4; i += (int)blockDim.x) h4[i] = x4[i];
+    } else {
+        for (int i = tid; i < total; i += (int)blockDim.x) hx[i] = x[i];
+    }
     __threadfence_system();
     __syncthreads();
     if (tid == 0) {
@@ -15868,7 +15880,11 @@ mod engine {
                             ],
                         )?;
                     }
-                    if v_idx == 0 || (v_idx & 3) == 3 { self.cu.kick(); }
+                    // The ring is the CPU's start signal.  cuStreamQuery is what hands WDDM the launch buffer, and
+                    // this used to happen only every fourth visit: a ring could sit in a buffer the card had not
+                    // been given yet while the CPU, which this layer is waiting on, had nothing to do.  One query
+                    // is 0.23 us (V3_SPEED_LOG.md section 3), so it is made every layer of the decode arm.
+                    self.cu.kick();
                     if do_prof {
                         let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6 + 3];
                         self.cu.record_event(ev)?;
@@ -15911,7 +15927,11 @@ mod engine {
                         self.scratch.d_moe_w.ptr, self.scratch.d_delta.ptr, n_embd as i32, self.spec.n_used as i32, rows as i32,
                         self.moe.bell_pin.dev, self.moe.d_seq.ptr, self.moe.hy_pin.dev,
                     );
-                    self.kernels.launch(&self.cu, self.kernels.bell_sum_add, (1, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
+                    // 768 threads, as the reference's bell_sum_add_kernel is launched (kernels.cu): the block's
+                    // first thread waits for the host and the rest then sum rows*n outputs of n_used terms each,
+                    // reading the host's answers out of pinned memory - at 256 threads that tail was 72 outputs a
+                    // thread, and this kernel's whole span is the profile's bell_wait bucket.
+                    self.kernels.launch(&self.cu, self.kernels.bell_sum_add, (1, 1, 1), (768, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut p_dy2), cptr(&mut p_rw2), cptr(&mut p_acc), cptr(&mut ne_a), cptr(&mut nu_a), cptr(&mut nr_a), cptr(&mut p_bl2), cptr(&mut p_sq2), cptr(&mut p_hy2)])?;
                     if do_prof {
                         let ev = self.prof_events.as_ref().unwrap().evs[v_idx * 6 + 5];
                         self.cu.record_event(ev)?;
