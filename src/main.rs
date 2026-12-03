@@ -262,6 +262,10 @@ mod cu {
     pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
     pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
     pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
+    // issue #37: the fused MoE kernels' compiled resource use (cuda.h CUfunction_attribute order)
+    pub const CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
+    pub const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
+    pub const CU_FUNC_ATTRIBUTE_NUM_REGS: c_int = 4;
 
     // cuBLAS constants
     pub const CUBLAS_OP_N: c_int = 0;
@@ -312,6 +316,7 @@ mod cu {
         pub cu_module_get_function: extern "system" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
         pub cu_module_get_global: extern "system" fn(*mut CuDevPtr, *mut usize, CuModule, *const c_char) -> CuResult,
         pub cu_func_set_attribute: extern "system" fn(CuFunction, c_int, c_int) -> CuResult,
+        pub cu_func_get_attribute: extern "system" fn(*mut c_int, c_int, CuFunction) -> CuResult,
         pub cu_launch_kernel: extern "system" fn(
             CuFunction,
             c_uint,
@@ -471,6 +476,7 @@ mod cu {
                     cu_module_get_function: std::mem::transmute(win::load_sym(nvcuda, "cuModuleGetFunction")?),
                     cu_module_get_global: std::mem::transmute(win::load_sym(nvcuda, "cuModuleGetGlobal_v2")?),
                     cu_func_set_attribute: std::mem::transmute(win::load_sym(nvcuda, "cuFuncSetAttribute")?),
+                    cu_func_get_attribute: std::mem::transmute(win::load_sym(nvcuda, "cuFuncGetAttribute")?),
                     cu_launch_kernel: std::mem::transmute(win::load_sym(nvcuda, "cuLaunchKernel")?),
                     nvrtc_create: std::mem::transmute(win::load_sym(nvrtc, "nvrtcCreateProgram")?),
                     nvrtc_compile: std::mem::transmute(win::load_sym(nvrtc, "nvrtcCompileProgram")?),
@@ -5822,53 +5828,82 @@ __device__ __forceinline__ void fx_ldsm4(uint32_t (&r)[4], const void* p) {
 
 __device__ __forceinline__ void fx_pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
 
-// one 32-value sub-block of one weight row -> 8 int8x4 words in natural order (word k = values 4k..4k+3) and its
+// One 32-value sub-block of one weight row -> 8 int8x4 words in natural order (word k = values 4k..4k+3) and its
 // d_w.  The per-format unpack is this engine's own (mmvq_compute_row_t ty == 6 / 20 / 21 above); the sub-block
 // addressing is moe_fused_iq.cu:1095-1101 (unit/sub): 32-value blocks take two sub-blocks a stage, IQ3_S's
 // 256-value blocks 16 a block.
-__device__ __forceinline__ void fx_decode(int ty, const uint8_t* __restrict__ wrow, int sb,
-                                          const uint32_t* __restrict__ tbl, uint32_t (&q)[8], float& dw) {
+//
+// Split in two (issue #37): fx_fetch reads the sub-block's raw bytes, fx_unpack turns them into codes.  The
+// reference loads a stage's blocks one stage ahead of put() (moe_fused_iq.cu:1119-1147, 1152-1298) because these
+// reads are an uncoalesced gather - a stage's 16 rows sit 16 row-strides apart, i.e. 16 sectors per warp load - so
+// fetching them in the stage that consumes them stalls every warp at the barrier.  Fetched one stage early, the
+// bytes land during the previous stage's products.
+struct FxRaw {
+    int v[6];
+};
+
+__device__ __forceinline__ FxRaw fx_fetch(int ty, const uint8_t* __restrict__ wrow, int sb) {
+    FxRaw r;
     if (ty == 21) {                                    // IQ3_S: 110 bytes per 256 values, 8 sub-blocks of 32
         const int ib = sb & 7;
         const uint8_t* b = wrow + (size_t)(sb >> 3) * 110;
-        int2 qp;
-        qp.x = ld_i32_b2(b + 2, 2 * ib);
-        qp.y = ld_i32_b2(b + 2, 2 * ib + 1);
-        const uint8_t* qs = (const uint8_t*)&qp;
-        const int qh = b[66 + ib];
-        const int sg32 = ld_i32_b2(b + 74, ib);
-        const uint8_t* sg = (const uint8_t*)&sg32;
-        const int ls = (b[106 + (ib >> 1)] >> ((ib & 1) * 4)) & 0xF;
-        dw = f16_to_f32(*(const uint16_t*)b) * (float)(1 + 2 * ls);
-#pragma unroll
-        for (int l0 = 0; l0 < 8; l0 += 2) {
-            const uint32_t g0 = tbl[(int)qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
-            const uint32_t g1 = tbl[(int)qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
-            const uint8_t sbb = sg[l0 >> 1];
-            const int s0 = __vcmpne4(((sbb & 0x03u) << 7) | ((sbb & 0x0Cu) << 21), 0u);
-            const int s1 = __vcmpne4(((sbb & 0x30u) << 3) | ((sbb & 0xC0u) << 17), 0u);
-            q[l0 + 0] = (uint32_t)__vsub4((int)g0 ^ s0, s0);
-            q[l0 + 1] = (uint32_t)__vsub4((int)g1 ^ s1, s1);
-        }
+        r.v[0] = (int)*(const uint16_t*)b;             // d_w (f16 bits)
+        r.v[1] = ld_i32_b2(b + 2, 2 * ib);             // 8 codebook indices
+        r.v[2] = ld_i32_b2(b + 2, 2 * ib + 1);
+        r.v[3] = (int)b[66 + ib];                      // one high codebook bit per index
+        r.v[4] = ld_i32_b2(b + 74, ib);                // one sign bit per value
+        r.v[5] = (b[106 + (ib >> 1)] >> ((ib & 1) * 4)) & 0xF;   // this sub-block's 4-bit scale
     } else if (ty == 6) {                              // Q5_0: 22 bytes per 32 values, w = d (q - 16)
         const uint8_t* b = wrow + (size_t)sb * 22;
-        const int qh_raw = ld_i32_b2(b + 2, 0);
-        dw = f16_to_f32(*(const uint16_t*)b);
+        r.v[0] = (int)*(const uint16_t*)b;
+        r.v[1] = ld_i32_b2(b + 2, 0);                  // the 5th bit of all 32 values
+#pragma unroll
+        for (int i32 = 0; i32 < 4; ++i32) r.v[2 + i32] = ld_i32_b2(b + 6, i32);
+    } else {                                           // IQ4_NL: 18 bytes per 32 values, signed codebook
+        const uint8_t* b = wrow + (size_t)sb * 18;
+        r.v[0] = (int)*(const uint16_t*)b;
+#pragma unroll
+        for (int i32 = 0; i32 < 4; ++i32) r.v[1 + i32] = ld_i32_b2(b + 2, i32);
+        r.v[5] = 0;
+    }
+    return r;
+}
+
+__device__ __forceinline__ void fx_unpack(int ty, FxRaw r, const uint32_t* __restrict__ tbl, uint32_t (&q)[8],
+                                          float& dw) {
+    if (ty == 21) {
+        const int qh = r.v[3];
+        const uint32_t sg32 = (uint32_t)r.v[4];
+        dw = f16_to_f32((uint16_t)r.v[0]) * (float)(1 + 2 * r.v[5]);
+#pragma unroll
+        for (int w2 = 0; w2 < 4; ++w2) {               // four 4-byte words of 8 indices, two values a byte
+            const uint32_t wq = w2 < 2 ? (uint32_t)r.v[1] : (uint32_t)r.v[2];
+            const int sh = (w2 & 1) * 16;
+            const uint32_t g0 = tbl[(int)((wq >> sh) & 0xFFu) | ((uint32_t)(qh << (8 - 2 * w2)) & 0x100u)];
+            const uint32_t g1 = tbl[(int)((wq >> (sh + 8)) & 0xFFu) | ((uint32_t)(qh << (7 - 2 * w2)) & 0x100u)];
+            const uint32_t sbb = (sg32 >> (8 * w2)) & 0xFFu;
+            const int s0 = __vcmpne4(((sbb & 0x03u) << 7) | ((sbb & 0x0Cu) << 21), 0u);
+            const int s1 = __vcmpne4(((sbb & 0x30u) << 3) | ((sbb & 0xC0u) << 17), 0u);
+            q[2 * w2] = (uint32_t)__vsub4((int)g0 ^ s0, s0);
+            q[2 * w2 + 1] = (uint32_t)__vsub4((int)g1 ^ s1, s1);
+        }
+    } else if (ty == 6) {
+        const int qh_raw = r.v[1];
+        dw = f16_to_f32((uint16_t)r.v[0]);
 #pragma unroll
         for (int i32 = 0; i32 < 4; ++i32) {
-            const int vl = ld_i32_b2(b + 6, i32);
+            const int vl = r.v[2 + i32];
             const int vh = qh_raw >> (4 * i32);
             q[i32] = (uint32_t)__vsub4((vl & 0x0f0f0f0f) | ((vh << 4) & 0x10) | ((vh << 11) & 0x1000)
                                            | ((vh << 18) & 0x100000) | ((vh << 25) & 0x10000000), 0x10101010);
             q[i32 + 4] = (uint32_t)__vsub4(((vl >> 4) & 0x0f0f0f0f) | ((vh >> 12) & 0x10) | ((vh >> 5) & 0x1000)
                                                | ((vh << 2) & 0x100000) | ((vh << 9) & 0x10000000), 0x10101010);
         }
-    } else {                                           // IQ4_NL: 18 bytes per 32 values, signed codebook
-        const uint8_t* b = wrow + (size_t)sb * 18;
-        dw = f16_to_f32(*(const uint16_t*)b);
+    } else {
+        dw = f16_to_f32((uint16_t)r.v[0]);
 #pragma unroll
         for (int i32 = 0; i32 < 4; ++i32) {
-            const int2 v = table16_lookup(c_kvalues_iq4nl, ld_i32_b2(b + 2, i32));
+            const int2 v = table16_lookup(c_kvalues_iq4nl, r.v[1 + i32]);
             q[i32] = (uint32_t)v.x;
             q[i32 + 4] = (uint32_t)v.y;
         }
@@ -5888,8 +5923,11 @@ __device__ __forceinline__ int fx_wrow_index(int bx, int ur, int n_out) {
 }
 
 // the fused tile: one expert (table row y), one tile of FX_ROWS weight rows, up to FX_PICKS picks of that expert.
-// grid = (row tiles, expert table, 64-pick chunks).  GU: gate/up + SiTU + the int8 requant of the row.  Else: the
-// down projection + the weighted scatter into d_delta.
+// grid = (row tiles, 64-pick chunks, expert table): the chunk is the block index that varies second, so all chunks
+// of one expert are dispatched in one streak and its encoded weights are read from VRAM once per visit and then
+// again from L2 instead of being re-read from VRAM per chunk (issue #37; the chunk was on z, which re-read them).
+// GU: gate/up + SiTU + the int8 requant of the row.  Else: the down projection + the weighted scatter into
+// d_delta.
 template <int GU>
 __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, const int32_t* __restrict__ eid_tab,
                                         const int32_t* __restrict__ cnt_tab, const int32_t* __restrict__ off_tab,
@@ -5897,10 +5935,10 @@ __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, cons
                                         uint8_t* __restrict__ hq8, const int32_t* __restrict__ rowmap,
                                         const float* __restrict__ wts, int ty, int n_in, int n_out, float beta,
                                         float lb) {
-    const int y = (int)blockIdx.y;
+    const int y = (int)blockIdx.z;
     const int e = eid_tab ? (int)eid_tab[y] : y;
     const int cnt = (int)cnt_tab[e];
-    const int p0 = (int)blockIdx.z * FX_PICKS;
+    const int p0 = (int)blockIdx.y * FX_PICKS;
     const int np = (cnt - p0) < FX_PICKS ? (cnt - p0) : FX_PICKS;
     if (np <= 0) return;
     const uint64_t slot = slots[y];
@@ -5937,17 +5975,21 @@ __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, cons
 #pragma unroll
             for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
 
-    // the first stage's weights, then per stage: this stage's products, the next stage's decode, one barrier
+    // the first stage's weights, then per stage: this stage's products, the next stage's unpack, one barrier.
+    // `rnext` holds the raw bytes of the sub-block that the *next* stage's unpack will use, so a stage's weight
+    // loads are already in flight while the current stage computes (issue #37).
+    FxRaw rnext;
     {
         uint32_t q[8];
         float dw;
-        fx_decode(ty, wrow, uj, tbl, q, dw);
+        fx_unpack(ty, fx_fetch(ty, wrow, uj), tbl, q, dw);
         uint4* d = (uint4*)(wt + (size_t)ur * FX_WLD + 32 * uj);
         d[0] = make_uint4(q[0], q[1], q[2], q[3]);
         d[1] = make_uint4(q[4], q[5], q[6], q[7]);
         ws[ur * 2 + uj] = dw;
     }
     __syncthreads();
+    if (ns > 1) rnext = fx_fetch(ty, wrow, 2 + uj);     // stage 1's sub-block, in flight during stage 0
 
     const int on0 = nb0 < np, on1 = nb0 + 8 < np;
     const size_t xrb = (size_t)(n_in >> 5) * 36;               // a pick's row of Q81Blocks
@@ -6013,15 +6055,16 @@ __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, cons
         if (s + 1 < ns) {
             uint32_t q[8];
             float dw;
-            fx_decode(ty, wrow, 2 * (s + 1) + uj, tbl, q, dw);
+            fx_unpack(ty, rnext, tbl, q, dw);
             uint4* d = (uint4*)(wt + (size_t)((s + 1) & 1) * FX_WT_BYTES + (size_t)ur * FX_WLD + 32 * uj);
             d[0] = make_uint4(q[0], q[1], q[2], q[3]);
             d[1] = make_uint4(q[4], q[5], q[6], q[7]);
             ws[((s + 1) & 1) * (2 * FX_ROWS) + ur * 2 + uj] = dw;
-            if (s + 2 < ns) {   // the stage after next into L2: the decode's loads are plain, one stage ahead
-                const int sb2 = 2 * (s + 2) + uj;
-                if (ty == 21) fx_pf_l2(wrow + (size_t)(sb2 >> 3) * 110);
-                else fx_pf_l2(wrow + (size_t)sb2 * (ty == 6 ? 22 : 18));
+            if (s + 2 < ns) rnext = fx_fetch(ty, wrow, 2 * (s + 2) + uj);   // the next stage's raw bytes
+            if (s + 3 < ns) {   // and the stage after that into L2: two stages of lookahead on the gather
+                const int sb3 = 2 * (s + 3) + uj;
+                if (ty == 21) fx_pf_l2(wrow + (size_t)(sb3 >> 3) * 110);
+                else fx_pf_l2(wrow + (size_t)sb3 * (ty == 6 ? 22 : 18));
             }
             __syncthreads();
         }
@@ -6395,6 +6438,116 @@ extern "C" __global__ void ink_ctrl_down_kernel(CtrlKernelArgs c) {
     }
 }
 
+// Prefill (rows > 8): ink_ctrl_down_kernel's product with 4 outputs of one controller and 4 tokens a block, so one
+// read of the two token rows serves the 4 outputs and one read of the 4 down rows serves the 4 tokens.  The
+// one-output-a-block form the decode path needs reads 192 x 18 KB of token rows and 192 x 9 KB of down rows for
+// every token; at 2048 rows that is 10.6 GB a visit, which is why this stage cost milliseconds.  Each output's sum
+// is that kernel's, term for term and in its order (a thread's strided terms over i, the warp's tree, then the 8
+// warp sums in order), so the bits are equal - the same trade the reference makes for 2..8 rows
+// (reference/polystrata-v3speed engine/src/poly/inkling2.cu:670-678).  c.pad carries rows.
+extern "C" __global__ void __launch_bounds__(256)
+ink_ctrl_down_rows_kernel(CtrlKernelArgs c) {
+    const int nog = (c.rank + 3) >> 2;
+    const int j = (int)blockIdx.x / nog;
+    const int o0 = ((int)blockIdx.x - j * nog) << 2;
+    const int r0 = (int)blockIdx.y << 2;
+    const int rows = c.pad;
+    const int tid = (int)threadIdx.x;
+    if (j >= c.count) return;
+    const float* __restrict__ cur = (const float*)(uintptr_t)c.cur[j];
+    const float* __restrict__ msg = (const float*)(uintptr_t)c.msg[j];
+    const uint8_t* __restrict__ wb = (const uint8_t*)(uintptr_t)c.w_down[j];
+    const size_t wrow = (size_t)2 * (size_t)c.n_embd * (size_t)(c.bf16 ? 2 : 4);
+    float dl[4][4], dr[4][4], cc[4], mm[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        cc[r] = 0.0f;
+        mm[r] = 0.0f;
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            dl[t][r] = 0.0f;
+            dr[t][r] = 0.0f;
+        }
+    }
+    for (int i = tid; i < c.n_embd; i += (int)blockDim.x) {
+        float cv[4], mv[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            bool on = (r0 + r) < rows;
+            size_t at = (size_t)(r0 + r) * (size_t)c.n_embd + (size_t)i;
+            cv[r] = on ? cur[at] : 0.0f;
+            mv[r] = on ? msg[at] : 0.0f;
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (o0 + t < c.rank) {
+                const uint8_t* wr = wb + (size_t)(o0 + t) * wrow;
+                float wl = ctrl_wval(wr, (size_t)i, c.bf16);
+                float wm = ctrl_wval(wr, (size_t)c.n_embd + (size_t)i, c.bf16);
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    dl[t][r] += wl * cv[r];
+                    dr[t][r] += wm * mv[r];
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            cc[r] += cv[r] * cv[r];
+            mm[r] += mv[r] * mv[r];
+        }
+    }
+    __shared__ float red[8][8], sq[8][2];
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int r = 0; r < 4; ++r) {
+        if ((r0 + r) >= rows) break;
+        float a[4], b[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            a[t] = warp_sum(o0 + t < c.rank ? dl[t][r] : 0.0f);
+            b[t] = warp_sum(o0 + t < c.rank ? dr[t][r] : 0.0f);
+        }
+        float x = warp_sum(cc[r]), y = warp_sum(mm[r]);
+        if (lane == 0) {
+            sq[warp][0] = x;
+            sq[warp][1] = y;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                red[warp][2 * t] = a[t];
+                red[warp][2 * t + 1] = b[t];
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float v[4], u[4], ccs = 0.0f, mms = 0.0f;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                v[t] = 0.0f;
+                u[t] = 0.0f;
+            }
+            for (int w2 = 0; w2 < (int)blockDim.x / 32; ++w2) {
+                ccs += sq[w2][0];
+                mms += sq[w2][1];
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    v[t] += red[w2][2 * t];
+                    u[t] += red[w2][2 * t + 1];
+                }
+            }
+            float ia = rsqrtf(ccs / (float)c.n_embd + 1e-6f);
+            float ib = rsqrtf(mms / (float)c.n_embd + 1e-6f);
+            float* ch = (float*)(uintptr_t)c.ch[j] + (size_t)(r0 + r) * c.rank;
+#pragma unroll
+            for (int t = 0; t < 4; ++t)
+                if (o0 + t < c.rank) ch[o0 + t] = v[t] * ia + u[t] * ib;
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" __global__ void ink_control3_gate_kernel(CtrlKernelArgs c) {
     int i = (int)blockIdx.x * blockDim.x + threadIdx.x;
     int r = (int)blockIdx.y;
@@ -6478,6 +6631,80 @@ ink_control3_gate_rms_q8_kernel(CtrlKernelArgs c) {
         for (int i = tid; i < c.n_embd; i += 256) {
             float y = tmp_out[i] * sc * (nw ? nw[i] : 1.0f);
             if (nout) nout[row + i] = y;
+            if (q8) q8_1_put_warp(q8, i, y);
+        }
+    }
+}
+
+// Prefill (rows > 8, n_embd == 2304): ink_control3_gate_rms_q8_kernel's arithmetic with 8 tokens a block, so one
+// read of the gain and forget rows (2 x rank x 2304 x 2 B = 590 KB a controller) serves 8 tokens.  The one-token
+// form reads that whole matrix for every token - 3.6 GB a visit at 2048 rows, one 2-byte weight a multiply, which
+// is a load-throughput wall, not a maths one.  Every token's gate sums run over k in the same order and the RMS and
+// Q8 passes are the same thread mapping and the same block_sum() tree, so the bits are equal; c.pad carries rows.
+extern "C" __global__ void __launch_bounds__(256)
+ink_control3_gate_rms_q8_rows_kernel(CtrlKernelArgs c) {
+    __shared__ float s_ch[8][64], part[8];
+    const int j = (int)blockIdx.x;
+    const int r0 = (int)blockIdx.y << 3;
+    const int tid = (int)threadIdx.x;
+    const int rows = c.pad;
+    if (j >= c.count || c.n_embd != 2304) return;
+    float ss[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) ss[r] = 0.0f;
+    if (tid < c.rank) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+            if (r0 + r < rows) s_ch[r][tid] = ((const float*)(uintptr_t)c.ch[j])[(size_t)(r0 + r) * c.rank + tid];
+    }
+    __syncthreads();
+    const float* __restrict__ cur_p = (const float*)(uintptr_t)c.cur[j];
+    const float* __restrict__ msg_p = (const float*)(uintptr_t)c.msg[j];
+    const uint8_t* __restrict__ gw = (const uint8_t*)(uintptr_t)c.w_gain[j];
+    const uint8_t* __restrict__ fw = (const uint8_t*)(uintptr_t)c.w_forget[j];
+    const float* __restrict__ nw = (const float*)(uintptr_t)c.norm_w[j];
+    float* __restrict__ nout = (float*)(uintptr_t)c.norm_out[j];
+    float* __restrict__ tmp_out = (float*)(uintptr_t)c.out[j];
+    for (int e = 0; e < 9; ++e) {
+        const int i = e * 256 + tid;
+        float cv[8], mv[8], gsum[8], fsum[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            bool on = (r0 + r) < rows;
+            size_t at = (size_t)(r0 + r) * 2304 + (size_t)i;
+            cv[r] = on ? cur_p[at] : 0.0f;
+            mv[r] = on ? msg_p[at] : 0.0f;
+            gsum[r] = 0.0f;
+            fsum[r] = 0.0f;
+        }
+        for (int k = 0; k < c.rank; ++k) {
+            size_t idx = (size_t)k * 2304 + (size_t)i;
+            float g = ctrl_wval(gw, idx, c.bf16);
+            float f = ctrl_wval(fw, idx, c.bf16);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                gsum[r] += g * s_ch[r][k];
+                fsum[r] += f * s_ch[r][k];
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if ((r0 + r) >= rows) continue;
+            float v = cv[r] - tanhf(fsum[r]) * cv[r] + tanhf(gsum[r]) * mv[r];
+            tmp_out[(size_t)(r0 + r) * 2304 + (size_t)i] = v;
+            ss[r] += v * v;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if ((r0 + r) >= rows) break;
+        const size_t row = (size_t)(r0 + r) * 2304;
+        float sc = rsqrtf(block_sum(ss[r], part) / 2304.0f + c.eps);
+        Q81Block* q8 = c.q8_out[j] ? ((Q81Block*)(uintptr_t)c.q8_out[j] + (size_t)(r0 + r) * 72) : nullptr;
+        for (int e = 0; e < 9; ++e) {
+            const int i = e * 256 + tid;
+            float y = tmp_out[row + (size_t)i] * sc * (nw ? nw[i] : 1.0f);
+            if (nout) nout[row + (size_t)i] = y;
             if (q8) q8_1_put_warp(q8, i, y);
         }
     }
@@ -6635,6 +6862,110 @@ extern "C" __global__ void ink_qkv_win_kernel(
     clip_head_dev(r + ((size_t)row * n_head + head) * n_rel, rs, rel_thr, n_rel, alpha, floor_, pos0 + row, part);
 }
 
+// ---- Issue #36: the prefill (rows > 8) KV write, row-parallel. ----
+// ink_qkv_win_kernel above is decode-shaped: its K/V arm is 2*n_kv blocks that walk every row in a serial loop with two
+// __syncthreads() per row, on a grid sized for rows <= 8 (2*rows*n_head + 2*n_kv blocks). At 2048 rows only n_kv*2 = 16
+// blocks do all the Conv+clip+store work, each 4 warps, so 30 of 46 SMs sit idle and the stage is one long latency chain
+// (5.3 ms measured per visit, issue #36). A prefill chunk's rows are independent -- the ShortConv re-reads x from global
+// for every t >= taps, and the ring state is read only by t < taps -- so the same work runs with one block per (row, head).
+// Block size 128 with one element per thread is load-bearing: it keeps block_sum/block_max (blockDim.x/32 = 4 warps,
+// part[0..3] summed in order) and store_kv_head's warp_max on exactly the arithmetic tree they had, so every stored value
+// is bit-identical to the serial loop's. Reference for the shape: store_q8_at_kernel / store_f16_at_kernel in the C++
+// engine (reference/polystrata engine/src/poly/kernels.cu:940 and :820) parallelise the store over rows and 32-value
+// blocks the same way; store_q8_at_kernel<<<grid(all, 256), 256>>> at kernels.cu:3802.
+extern "C" __global__ void ink_qkv_win_big_kernel(
+    float* __restrict__ q, float* __restrict__ r,
+    const float* __restrict__ q_scale, const float* __restrict__ r_scale,
+    int n_head, int dim, int n_rel, float qk_thr, float rel_thr, float alpha, float floor_,
+    long long pos0, int rows) {
+    __shared__ float part[8];
+    int head = (int)blockIdx.x, row = (int)blockIdx.y;
+    if (head >= n_head || row >= rows) return;
+    if (blockIdx.z == 0) {
+        const float* qs = q_scale ? (q_scale + (size_t)head * dim) : nullptr;
+        clip_head_dev(q + ((size_t)row * n_head + head) * dim, qs, qk_thr, dim, alpha, floor_, pos0 + row, part);
+    } else {
+        const float* rs = r_scale ? (r_scale + (size_t)head * n_rel) : nullptr;
+        clip_head_dev(r + ((size_t)row * n_head + head) * n_rel, rs, rel_thr, n_rel, alpha, floor_, pos0 + row, part);
+    }
+}
+
+// One block per (row, kv head, k|v): the body of ink_qkv_win_kernel's serial row loop, for a single t. Same helpers, same
+// order of writes, same one-element-per-thread mapping, so the values it produces are identical.
+extern "C" __global__ void ink_qkv_kv_big_kernel(
+    const float* __restrict__ kraw, const float* __restrict__ vraw,
+    float* __restrict__ k, float* __restrict__ v,
+    float* __restrict__ kstate, float* __restrict__ vstate,
+    const float* __restrict__ kw, const float* __restrict__ vw,
+    const float* __restrict__ kdyn, const float* __restrict__ vdyn,
+    void* __restrict__ keys_cache, void* __restrict__ vals_cache,
+    int n_kv, int dim, int taps, float qk_thr, float eps, float k_norm, float v_norm,
+    long long pos0, int rows, int ring, int kv_fmt) {
+    __shared__ float part[8];
+    int b = (int)blockIdx.x;
+    if (b >= 2 * n_kv) return;
+    int is_v = b >= n_kv;
+    int h = is_v ? (b - n_kv) : b;
+    int t = (int)blockIdx.y;
+    if (t >= rows) return;
+    int i = (int)threadIdx.x;
+    int channels = n_kv * dim;
+    const float* x = is_v ? vraw : kraw;
+    float* st = is_v ? vstate : kstate;
+    const float* cw = is_v ? vw : kw;
+    const float* dyn = is_v ? vdyn : kdyn;
+    float* out = is_v ? v : k;
+    float cn = is_v ? v_norm : k_norm;
+    void* cache = is_v ? vals_cache : keys_cache;
+    if (i < dim) {
+        int c = h * dim + i;
+        out[(size_t)t * channels + c] = conv_val_dev(x, st, cw, dyn, channels, n_kv, taps, t, c, cn);
+    }
+    __syncthreads();
+    float* head = out + ((size_t)t * n_kv + h) * dim;
+    if (is_v) rms_head_dev(head, dim, eps, part);
+    else clip_head_dev(head, nullptr, qk_thr, dim, 0.0f, 1.0f, pos0 + t, part);
+    long long cell = (ring > 0) ? ((pos0 + t) % ring) : (pos0 + t);
+    store_kv_head(head, cache, kv_fmt, cell, n_kv, dim, h, is_v, part);
+    __syncthreads();
+}
+
+// The tail of ink_qkv_win_kernel's K/V arm, verbatim, for the same 2*n_kv blocks: the ShortConv ring state and the optional
+// snapshot. Its own launch, AFTER the row blocks, because the rows with t < taps read the old state and the tail overwrites
+// it -- the serial loop got that order for free from being one block, a parallel grid needs the launch boundary.
+extern "C" __global__ void ink_qkv_kvstate_kernel(
+    const float* __restrict__ kraw, const float* __restrict__ vraw,
+    float* __restrict__ kstate, float* __restrict__ vstate,
+    float* __restrict__ ksnap, float* __restrict__ vsnap,
+    int n_kv, int dim, int taps, int rows) {
+    int b = (int)blockIdx.x;
+    if (b >= 2 * n_kv) return;
+    int is_v = b >= n_kv;
+    int h = is_v ? (b - n_kv) : b;
+    int i = (int)threadIdx.x;
+    int channels = n_kv * dim;
+    const float* x = is_v ? vraw : kraw;
+    float* st = is_v ? vstate : kstate;
+    float* snp = is_v ? vsnap : ksnap;
+    if (i < dim) {
+        int c = h * dim + i;
+        int keep = taps - 1;
+        if (snp) {
+            for (int t = 0; t < rows; ++t) {
+                float* dst = snp + (size_t)t * keep * channels;
+                for (int kk = 0; kk < keep; ++kk) {
+                    int u = t + 1 - keep + kk;
+                    dst[(size_t)kk * channels + c] = (u >= 0) ? x[(size_t)u * channels + c] : st[(size_t)(keep + u) * channels + c];
+                }
+            }
+        }
+        for (int kk = 0; kk < keep; ++kk) {
+            int u = rows - keep + kk;
+            st[(size_t)kk * channels + c] = (u >= 0) ? x[(size_t)u * channels + c] : st[(size_t)(keep + u) * channels + c];
+        }
+    }
+}
+
 extern "C" __global__ void ink_mul_sigmoid_kernel(float* __restrict__ x, const float* __restrict__ gate, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= 1.0f / (1.0f + expf(-gate[i]));
@@ -6686,6 +7017,55 @@ extern "C" __global__ void ink_conv_update_kernel(const float* __restrict__ x, f
             }
         }
     }
+    for (int kk = 0; kk < k_keep; ++kk) {
+        int u = rows - k_keep + kk;
+        state[(size_t)kk * channels + c] = (u >= 0) ? x[(size_t)u * channels + c] : state[(size_t)(k_keep + u) * channels + c];
+    }
+}
+
+// Prefill (rows > 8): ink_conv_update_kernel's product, a thread an output element.  That kernel has one grid block
+// for every 256 channels and walks the call's rows one after the next inside the block, so 2048 rows run on 9
+// blocks (2304 threads) and each row's 9 KB is touched by a single serial step - the shape the C++ engine uses for
+// many rows (reference/polystrata-v3speed engine/src/poly/inkling2.cu:885-890, launched flat at :3664-3678).
+// A thread here owns one (t, c) and makes exactly conv_val_dev()'s calls in its order, so the bits are equal.
+extern "C" __global__ void ink_conv_rows_kernel(const float* __restrict__ x, float* __restrict__ state,
+                                                float* __restrict__ snap,
+                                                const float* __restrict__ w, float* __restrict__ out,
+                                                float* __restrict__ acc, float* __restrict__ keep,
+                                                int channels, int taps, int rows, float norm, int mode) {
+    // mode 0: acc += y; mode 1: keep = old_acc, acc = y; mode 2: acc = y
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)rows * (size_t)channels) return;
+    int t = (int)(idx / (size_t)channels);
+    int c = (int)(idx - (size_t)t * (size_t)channels);
+    float y = conv_val_dev(x, state, w, nullptr, channels, 1, taps, t, c, norm);
+    out[idx] = y;
+    if (acc) {
+        float old_r = acc[idx];
+        if (mode == 0) acc[idx] = old_r + y;
+        else {
+            if (mode == 1 && keep) keep[idx] = old_r;
+            acc[idx] = y;
+        }
+    }
+    int k_keep = taps - 1;
+    if (snap) {
+        float* dst = snap + (size_t)t * k_keep * channels + c;
+        for (int kk = 0; kk < k_keep; ++kk) {
+            int u = t + 1 - k_keep + kk;
+            dst[(size_t)kk * channels] = (u >= 0) ? x[(size_t)u * channels + c] : state[(size_t)(k_keep + u) * channels + c];
+        }
+    }
+}
+
+// Prefill (rows > 8): ink_conv_update_kernel's state write, ink_conv_state_kernel of the reference
+// (reference/polystrata-v3speed engine/src/poly/inkling2.cu:941-948), a thread a channel.  It must run after
+// ink_conv_rows_kernel: the product reads the state the call began with.
+extern "C" __global__ void ink_conv_state_kernel(const float* __restrict__ x, float* __restrict__ state,
+                                                 int channels, int taps, int rows) {
+    int c = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    int k_keep = taps - 1;
     for (int kk = 0; kk < k_keep; ++kk) {
         int u = rows - k_keep + kk;
         state[(size_t)kk * channels + c] = (u >= 0) ? x[(size_t)u * channels + c] : state[(size_t)(k_keep + u) * channels + c];
@@ -9285,12 +9665,19 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub embed_lookup: CuFunction,
         pub ink_mix: CuFunction,
         pub ink_ctrl_down: CuFunction,
+        pub ink_ctrl_down_rows: CuFunction,
         pub ink_control3_gate: CuFunction,
         pub ink_control3_gate_rms_q8: CuFunction,
+        pub ink_control3_gate_rms_q8_rows: CuFunction,
         pub ink_qkv_win: CuFunction,
+        pub ink_qkv_win_big: CuFunction,
+        pub ink_qkv_kv_big: CuFunction,
+        pub ink_qkv_kvstate: CuFunction,
         pub ink_mul_sigmoid: CuFunction,
         pub ink_mul_sigmoid_q8_1: CuFunction,
         pub ink_conv_update: CuFunction,
+        pub ink_conv_rows: CuFunction,
+        pub ink_conv_state: CuFunction,
         pub ink_flash_exact: CuFunction,
         pub ink_flash_gqa3: CuFunction,
         pub ink_flash_gqa3_tile: CuFunction,
@@ -9402,12 +9789,19 @@ extern "C" __global__ void df2_select_q4_kernel(
                 embed_lookup: get_fn("embed_lookup_kernel")?,
                 ink_mix: get_fn("ink_mix_kernel")?,
                 ink_ctrl_down: get_fn("ink_ctrl_down_kernel")?,
+                ink_ctrl_down_rows: get_fn("ink_ctrl_down_rows_kernel")?,
                 ink_control3_gate: get_fn("ink_control3_gate_kernel")?,
                 ink_control3_gate_rms_q8: get_fn("ink_control3_gate_rms_q8_kernel")?,
+                ink_control3_gate_rms_q8_rows: get_fn("ink_control3_gate_rms_q8_rows_kernel")?,
                 ink_qkv_win: get_fn("ink_qkv_win_kernel")?,
+                ink_qkv_win_big: get_fn("ink_qkv_win_big_kernel")?,
+                ink_qkv_kv_big: get_fn("ink_qkv_kv_big_kernel")?,
+                ink_qkv_kvstate: get_fn("ink_qkv_kvstate_kernel")?,
                 ink_mul_sigmoid: get_fn("ink_mul_sigmoid_kernel")?,
                 ink_mul_sigmoid_q8_1: get_fn("ink_mul_sigmoid_q8_1_kernel")?,
                 ink_conv_update: get_fn("ink_conv_update_kernel")?,
+                ink_conv_rows: get_fn("ink_conv_rows_kernel")?,
+                ink_conv_state: get_fn("ink_conv_state_kernel")?,
                 ink_flash_exact: get_fn("ink_flash_exact_kernel")?,
                 ink_flash_gqa3: get_fn("ink_flash_gqa3_kernel")?,
                 ink_flash_gqa3_tile: get_fn("ink_flash_gqa3_tile_kernel")?,
@@ -9480,6 +9874,40 @@ extern "C" __global__ void df2_select_q4_kernel(
                 df2_topk_merge: get_fn("df2_topk_merge_kernel")?,
                 df2_select_q4: get_fn("df2_select_q4_kernel")?,
             })
+        }
+
+        // Issue #37: the fused MoE kernels' compiled resource use, printed once per process under --profile.
+        // `local` is the one number the port could not give: 0 B means the 128-row x 64-pick tile keeps all of its
+        // accumulators (acc[4][2][4] plus the stage's fragments) in registers, >0 B names the spill, and `smem`
+        // says whether __launch_bounds__(256, 2) gets its 2 blocks per SM out of the 24 KiB static tile (48 KiB of
+        // 100 KiB) or the launch is cut to 1.
+        pub fn report_fused_moe_resources(&self, cu: &CuContextState) {
+            let get = |f: CuFunction, attr: c_int| -> i32 {
+                let mut v: c_int = -1;
+                unsafe {
+                    let _ = (cu.api.cu_func_get_attribute)(&mut v, attr, f);
+                }
+                v
+            };
+            let (gu_r, gu_l) = (
+                get(self.moe_fused_gu_tc, CU_FUNC_ATTRIBUTE_NUM_REGS),
+                get(self.moe_fused_gu_tc, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
+            );
+            let (dn_r, dn_l) = (
+                get(self.moe_fused_dn_tc, CU_FUNC_ATTRIBUTE_NUM_REGS),
+                get(self.moe_fused_dn_tc, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
+            );
+            eprintln!(
+                "[strata8gb] fused MoE kernels: gu regs={} local={}B, dn regs={} local={}B",
+                gu_r, gu_l, dn_r, dn_l
+            );
+            eprintln!(
+                "[strata8gb] fused MoE kernels: gu smem={}B max_threads={}, dn smem={}B max_threads={} (launch_bounds 256 x 2)",
+                get(self.moe_fused_gu_tc, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
+                get(self.moe_fused_gu_tc, 0),
+                get(self.moe_fused_dn_tc, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
+                get(self.moe_fused_dn_tc, 0),
+            );
         }
 
         #[inline]
@@ -13260,6 +13688,9 @@ mod engine {
                 cu.free_vram() as f64 / (1u64 << 20) as f64
             );
 
+            if opts.profile {
+                kernels.report_fused_moe_resources(&cu);
+            }
             let prof_events = if opts.profile {
                 let mut qt = String::new();
                 for (i, lw) in layers.iter().enumerate() {
@@ -14134,10 +14565,18 @@ mod engine {
                             norm_w: [qn, kn, vn],
                             norm_out: [self.scratch.d_x_norm[0].ptr, self.scratch.d_x_norm[1].ptr, self.scratch.d_x_norm[2].ptr],
                             q8_out: [self.scratch.d_x_q8[0].ptr, self.scratch.d_x_q8[1].ptr, self.scratch.d_x_q8[2].ptr],
-                            eps: self.spec.eps, pad: 0,
+                            eps: self.spec.eps, pad: rows as i32,
                         };
+                        if rows > 8 && n_embd == 2304 {
+                            // Prefill: 4 tokens and 4 outputs a block for the product, 8 tokens a block for the gates
+                            // (see ink_ctrl_down_rows_kernel / ink_control3_gate_rms_q8_rows_kernel).
+                            let cg = ((self.spec.gate_rank + 3) / 4) as u32;
+                            self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                            self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        } else {
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8, (3, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        }
                     }
                 } else {
                     let arq = lw.attn_res_query.as_ref().unwrap();
@@ -14164,10 +14603,18 @@ mod engine {
                             norm_w: [aw, aw, aw],
                             norm_out: [self.scratch.d_x_norm[0].ptr, self.scratch.d_x_norm[1].ptr, self.scratch.d_x_norm[2].ptr],
                             q8_out: [self.scratch.d_x_q8[0].ptr, self.scratch.d_x_q8[1].ptr, self.scratch.d_x_q8[2].ptr],
-                            eps: self.spec.eps, pad: 0,
+                            eps: self.spec.eps, pad: rows as i32,
                         };
+                        if rows > 8 && n_embd == 2304 {
+                            // Prefill: 4 tokens and 4 outputs a block for the product, 8 tokens a block for the gates
+                            // (see ink_ctrl_down_rows_kernel / ink_control3_gate_rms_q8_rows_kernel).
+                            let cg = ((self.spec.gate_rank + 3) / 4) as u32;
+                            self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                            self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        } else {
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8, (3, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        }
                     }
                 }
 
@@ -14254,21 +14701,70 @@ mod engine {
                     let (mut qt, mut rt, mut al, mut fl, mut ep, mut kn, mut vn) =
                         (self.spec.qk_clip, self.spec.rel_clip, alpha_f, floor_f, self.spec.eps, kv_norm, kv_norm);
                     let (mut pos0_i, mut rows_i, mut r_i, mut fmt_i) = (pos0 as i64, rows as i32, ring_i as i32, kv_fmt_i);
-                    self.kernels.launch(
-                        &self.cu,
-                        self.kernels.ink_qkv_win,
-                        ((2 * rows * n_head + 2 * n_kv) as u32, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        self.cu.st_main,
-                        &mut [
-                            cptr(&mut pq), cptr(&mut pr), cptr(&mut pqs), cptr(&mut prs), cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pk), cptr(&mut pv),
-                            cptr(&mut pks), cptr(&mut pvs), cptr(&mut pksp), cptr(&mut pvsp), cptr(&mut pkw), cptr(&mut pvw), cptr(&mut pkd), cptr(&mut pvd),
-                            cptr(&mut pkc), cptr(&mut pvc), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i),
-                            cptr(&mut tp_i), cptr(&mut qt), cptr(&mut rt), cptr(&mut al), cptr(&mut fl), cptr(&mut ep),
-                            cptr(&mut kn), cptr(&mut vn), cptr(&mut pos0_i), cptr(&mut rows_i), cptr(&mut r_i), cptr(&mut fmt_i),
-                        ],
-                    )?;
+                    // Issue #36: a prefill chunk's rows are independent (see ink_qkv_*_big_kernel), so rows > 8 runs one
+                    // block per (row, head) in three launches instead of 2*n_kv blocks walking every row serially. dim is
+                    // <= 128 in this model (head_dim 128) and the 128-thread mapping is what keeps the reductions identical;
+                    // anything outside that, and the decode path (rows <= 8), keeps the original kernel untouched.
+                    if rows > 8 && dim <= 128 {
+                        self.kernels.launch(
+                            &self.cu,
+                            self.kernels.ink_qkv_win_big,
+                            (n_head as u32, rows as u32, 2),
+                            (128, 1, 1),
+                            0,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pq), cptr(&mut pr), cptr(&mut pqs), cptr(&mut prs),
+                                cptr(&mut nh_i), cptr(&mut dim_i), cptr(&mut nr_i), cptr(&mut qt), cptr(&mut rt),
+                                cptr(&mut al), cptr(&mut fl), cptr(&mut pos0_i), cptr(&mut rows_i),
+                            ],
+                        )?;
+                        self.kernels.launch(
+                            &self.cu,
+                            self.kernels.ink_qkv_kv_big,
+                            ((2 * n_kv) as u32, rows as u32, 1),
+                            (128, 1, 1),
+                            0,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pk), cptr(&mut pv),
+                                cptr(&mut pks), cptr(&mut pvs), cptr(&mut pkw), cptr(&mut pvw),
+                                cptr(&mut pkd), cptr(&mut pvd), cptr(&mut pkc), cptr(&mut pvc),
+                                cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut tp_i), cptr(&mut qt), cptr(&mut ep),
+                                cptr(&mut kn), cptr(&mut vn), cptr(&mut pos0_i), cptr(&mut rows_i),
+                                cptr(&mut r_i), cptr(&mut fmt_i),
+                            ],
+                        )?;
+                        self.kernels.launch(
+                            &self.cu,
+                            self.kernels.ink_qkv_kvstate,
+                            ((2 * n_kv) as u32, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pks), cptr(&mut pvs),
+                                cptr(&mut pksp), cptr(&mut pvsp), cptr(&mut nkv_i), cptr(&mut dim_i),
+                                cptr(&mut tp_i), cptr(&mut rows_i),
+                            ],
+                        )?;
+                    } else {
+                        self.kernels.launch(
+                            &self.cu,
+                            self.kernels.ink_qkv_win,
+                            ((2 * rows * n_head + 2 * n_kv) as u32, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pq), cptr(&mut pr), cptr(&mut pqs), cptr(&mut prs), cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pk), cptr(&mut pv),
+                                cptr(&mut pks), cptr(&mut pvs), cptr(&mut pksp), cptr(&mut pvsp), cptr(&mut pkw), cptr(&mut pvw), cptr(&mut pkd), cptr(&mut pvd),
+                                cptr(&mut pkc), cptr(&mut pvc), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i),
+                                cptr(&mut tp_i), cptr(&mut qt), cptr(&mut rt), cptr(&mut al), cptr(&mut fl), cptr(&mut ep),
+                                cptr(&mut kn), cptr(&mut vn), cptr(&mut pos0_i), cptr(&mut rows_i), cptr(&mut r_i), cptr(&mut fmt_i),
+                            ],
+                        )?;
+                    }
                 }
 
                 if do_prof {
@@ -14628,7 +15124,14 @@ mod engine {
                     let post_norm = 1.0f32 / ((taps + 1) as f32).sqrt();
                     let (mut px, mut pst, mut psnp, mut pw, mut po, mut pacc, mut pk, mut ch_i, mut tp_i, mut r_i, mut nm_f, mut md_i) =
                         (self.scratch.d_delta.ptr, as_ptr, asnp, lw.attn_post_conv.gpu.ptr, self.scratch.d_cur_buf[0].ptr, self.scratch.d_r.ptr, keep_ptr, n_embd as i32, taps as i32, rows as i32, post_norm, mode_i);
+                    if rows > 8 {
+                        // Prefill: a thread an output element and the state write in its own launch (see
+                        // ink_conv_rows_kernel / ink_conv_state_kernel).
+                        self.kernels.launch(&self.cu, self.kernels.ink_conv_rows, (((rows * n_embd + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut psnp), cptr(&mut pw), cptr(&mut po), cptr(&mut pacc), cptr(&mut pk), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i), cptr(&mut nm_f), cptr(&mut md_i)])?;
+                        self.kernels.launch(&self.cu, self.kernels.ink_conv_state, (((n_embd + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i)])?;
+                    } else {
                     self.kernels.launch(&self.cu, self.kernels.ink_conv_update, (((n_embd + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut psnp), cptr(&mut pw), cptr(&mut po), cptr(&mut pacc), cptr(&mut pk), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i), cptr(&mut nm_f), cptr(&mut md_i)])?;
+                    }
                 }
 
                 // 6) Active AttnRes states before FFN (now block start il%6==0 just pushed bl_[il/6]!)
@@ -14658,10 +15161,18 @@ mod engine {
                         norm_w: [lw.ffn_norm.gpu.ptr, 0, 0],
                         norm_out: [self.scratch.d_x_norm[0].ptr, 0, 0],
                         q8_out: [self.scratch.d_x_q8[0].ptr, 0, 0],
-                        eps: self.spec.eps, pad: 0,
+                        eps: self.spec.eps, pad: rows as i32,
                     };
+                    if rows > 8 && n_embd == 2304 {
+                        // Prefill: 4 tokens and 4 outputs a block for the product, 8 tokens a block for the gate
+                        // (see ink_ctrl_down_rows_kernel / ink_control3_gate_rms_q8_rows_kernel).
+                        let cg = ((self.spec.gate_rank + 3) / 4) as u32;
+                        self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                    } else {
                     self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, (self.spec.gate_rank as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                     self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8, (1, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                    }
                 }
 
                 if ph_on { if let Some(&e) = self.scratch.ph_evs.get(1 + 8 * v_idx + 5) { unsafe { self.cu.api.ck((self.cu.api.cu_event_record)(e as *mut c_void, self.cu.st_main), "ph_rec_b5")?; } } }
@@ -15026,8 +15537,8 @@ mod engine {
                     }
                     let t_res = if pf_prof { Some(Instant::now()) } else { None };
                     if fx_ok {
-                        // one launch pair for the whole resident segment: grid.y walks the expert table,
-                        // grid.z the 64-pick chunks of each expert (an expert past its last chunk exits at once)
+                        // one launch pair for the whole resident segment: grid.z walks the expert table,
+                        // grid.y the 64-pick chunks of each expert (an expert past its last chunk exits at once)
                         if res_u > 0 {
                             let mut c_max = 0usize;
                             for e in 0..self.spec.n_expert {
@@ -15043,7 +15554,7 @@ mod engine {
                                 n_embd as i32, n_ff as i32, beta_s, lb_s,
                             );
                             self.kernels.launch(
-                                &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut p_sl), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_xq), cptr(&mut p_hq), cptr(&mut ty_g), cptr(&mut nin_g), cptr(&mut nout_g), cptr(&mut bt), cptr(&mut lbt)],
                             )?;
                             let (mut p_sd, mut p_dl, mut p_rm, mut p_wt, mut ty_d, mut nin_d, mut nout_d) = (
@@ -15051,7 +15562,7 @@ mod engine {
                                 self.scratch.d_pf_wts.ptr, dn_ty_i, n_ff as i32, n_embd as i32,
                             );
                             self.kernels.launch(
-                                &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_hq), cptr(&mut p_dl), cptr(&mut p_rm), cptr(&mut p_wt), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d)],
                             )?;
                             self.cu.kick();
@@ -15105,7 +15616,7 @@ mod engine {
                         self.cu.htod_async(self.scratch.d_bank_gu.ptr, unsafe { std::slice::from_raw_parts(hg.as_ptr() as *const u8, nb * 8) }, self.cu.st_main)?;
                         self.cu.htod_async(self.scratch.d_bank_dn.ptr, unsafe { std::slice::from_raw_parts(hd.as_ptr() as *const u8, nb * 8) }, self.cu.st_main)?;
                         if fx_ok {
-                            // one launch pair for the window: grid.y is the window's expert slot (its blob
+                            // one launch pair for the window: grid.z is the window's expert slot (its blob
                             // pointer from d_bank_gu/d_bank_dn), eid_tab the global expert of each slot, so the
                             // kernel reads the pack's own count/offset tables and no pick slicing is needed
                             self.cu.htod_async(self.scratch.d_eid_ids.ptr, unsafe { std::slice::from_raw_parts(win_exps[bi].as_ptr() as *const u8, nb * 4) }, self.cu.st_main)?;
@@ -15123,7 +15634,7 @@ mod engine {
                                 n_embd as i32, n_ff as i32, beta_s, lb_s,
                             );
                             self.kernels.launch(
-                                &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut p_sl), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_xq), cptr(&mut p_hq), cptr(&mut ty_g), cptr(&mut nin_g), cptr(&mut nout_g), cptr(&mut bt), cptr(&mut lbt)],
                             )?;
                             let (mut p_sd, mut p_dl, mut p_rm, mut p_wt, mut ty_d, mut nin_d, mut nout_d) = (
@@ -15131,7 +15642,7 @@ mod engine {
                                 self.scratch.d_pf_wts.ptr, dn_ty_i, n_ff as i32, n_embd as i32,
                             );
                             self.kernels.launch(
-                                &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_hq), cptr(&mut p_dl), cptr(&mut p_rm), cptr(&mut p_wt), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d)],
                             )?;
                         } else {
@@ -15249,7 +15760,14 @@ mod engine {
                     let post_norm = 1.0f32 / ((taps + 1) as f32).sqrt();
                     let (mut px, mut pst, mut psnp, mut pw, mut po, mut pacc, mut pk, mut ch_i, mut tp_i, mut r_i, mut nm_f, mut md_i) =
                         (self.scratch.d_delta.ptr, fs_ptr, fsnp, lw.ffn_post_conv.gpu.ptr, self.scratch.d_cur_buf[0].ptr, self.scratch.d_r.ptr, 0u64, n_embd as i32, taps as i32, rows as i32, post_norm, 0i32);
+                    if rows > 8 {
+                        // Prefill: a thread an output element and the state write in its own launch (see
+                        // ink_conv_rows_kernel / ink_conv_state_kernel).
+                        self.kernels.launch(&self.cu, self.kernels.ink_conv_rows, (((rows * n_embd + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut psnp), cptr(&mut pw), cptr(&mut po), cptr(&mut pacc), cptr(&mut pk), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i), cptr(&mut nm_f), cptr(&mut md_i)])?;
+                        self.kernels.launch(&self.cu, self.kernels.ink_conv_state, (((n_embd + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i)])?;
+                    } else {
                     self.kernels.launch(&self.cu, self.kernels.ink_conv_update, (((n_embd + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut px), cptr(&mut pst), cptr(&mut psnp), cptr(&mut pw), cptr(&mut po), cptr(&mut pacc), cptr(&mut pk), cptr(&mut ch_i), cptr(&mut tp_i), cptr(&mut r_i), cptr(&mut nm_f), cptr(&mut md_i)])?;
+                    }
                 }
                 if let Some(ref tt) = self.scratch.d_taps_tmp {
                     // PolyStrata copies these three taps at the START of the visit, before layer il runs: head_part
