@@ -9829,6 +9829,14 @@ basin_build_index_kernel(
 }
 
 // Score ALL evicted blocks (up to 16,384 = 1M context!) across rows (1..8) & GQA heads, pick top-K + 1-hop b+1 co-fetch!
+// Issue #74 C1: `alpha` is BasinKV's scoring radius weight (launch page piece 1, "partial-RoPE radius weight",
+// alpha = 0.25), carried by --basin-alpha.  SphereIndex scores in its WHT space as
+//     dot(q, centroid) + alpha * (|q|_lo * r_lo + |q|_hi * r_hi)
+// and the Quest branch shrinks its box half-width to (1 - alpha) * (hi - lo) / 2 (its ported formula).  r_lo and
+// r_hi are the two FP16 radii of the WHT output halves (dims 0..63 / 64..127).  This engine's Inkling attention
+// applies no rotary transform (clip + relative bias only, clip_head_dev in ink_qkv_win), so every dimension counts
+// as non-rotary and alpha weights both radii; with a partial-RoPE model the same knob would weight only the
+// non-rotary half.
 extern "C" __global__ void __launch_bounds__(256)
 basin_score_blocks_kernel(
     const float* __restrict__ q, const uint8_t* __restrict__ d_idx,
@@ -9864,10 +9872,10 @@ basin_score_blocks_kernel(
                 float qss = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3];
                 float n_lo = sqrtf(warp_sum(lane < 16 ? qss : 0.0f));
                 float n_hi = sqrtf(warp_sum(lane >= 16 ? qss : 0.0f));
-                best = fmaxf(best, dot + 0.15f * (n_lo * r_lo + n_hi * r_hi));
+                best = fmaxf(best, dot + alpha * (n_lo * r_lo + n_hi * r_hi));
             }
         }
-    } else { // Quest Shrunk-Box INT8 (alpha = 0.25)
+    } else { // Quest Shrunk-Box INT8: half-width = (1 - alpha) * (hi - lo) / 2, alpha from --basin-alpha
         const uint8_t* p = d_idx + ((size_t)g * max_blks + blk) * 260;
         float sd = *(const float*)(p + 256);
         uint32_t umin = *(const uint32_t*)(p + lane * 4);
@@ -12417,6 +12425,10 @@ mod engine {
         pub basin_resident: usize,
         pub basin_host_mib: usize,
         pub basin_index: i32, // -1=auto (quest<=256K, sphere>256K), 0=sphere, 1=quest
+        /// Issue #74 C1: the BasinKV scoring radius weight (launch page piece 1, alpha=0.25). One value for both
+        /// index modes: SphereIndex adds alpha*(|q|_lo*r_lo + |q|_hi*r_hi) to the centroid dot, Quest shrinks its
+        /// box half-width by (1-alpha). Default 0.25 = the paper's tuned value.
+        pub basin_alpha: f32,
         pub basin_nvme: Option<PathBuf>,
     }
 
@@ -12454,6 +12466,7 @@ mod engine {
                 basin_resident: 2048,
                 basin_host_mib: 12288,
                 basin_index: -1,
+                basin_alpha: 0.25,
                 basin_nvme: None,
             }
         }
@@ -13030,6 +13043,8 @@ mod engine {
         pub w_blocks: usize,
         pub top_k: usize,
         pub index_mode: i32, // 0 = SphereIndex (72B/blk), 1 = Quest Shrunk-Box INT8 (260B/blk)
+        /// Issue #74 C1: radius weight handed to basin_score_blocks_kernel (`--basin-alpha`, default 0.25).
+        pub alpha: f32,
         pub slab_fmt: i32,   // 4 = Q4_0 (72B/vec), 3 = K8V4, 2 = Q8_0 (136B/vec)
         pub ring_fmt: i32,
         pub recent_ring: usize,
@@ -16313,7 +16328,7 @@ mod engine {
                     let d_recent_k = GpuAlloc::zero(&cu, recent_ring * ring_fmt_enum.k_row_bytes(spec.n_kv, spec.head_dim))?;
                     let d_recent_v = GpuAlloc::zero(&cu, recent_ring * ring_fmt_enum.v_row_bytes(spec.n_kv, spec.head_dim))?;
                     let mut bc = BasinLayerCache {
-                        blk_size, max_blocks, w_blocks, top_k, index_mode, slab_fmt,
+                        blk_size, max_blocks, w_blocks, top_k, index_mode, alpha: opts.basin_alpha, slab_fmt,
                         ring_fmt: ring_fmt_enum as i32, recent_ring, host_cap_toks, built_blocks: 0,
                         host_short: false,
                         h_kc, h_ks, h_vc, h_vs, nvme, d_idx, d_slab_k, d_slab_v, d_cmap, d_owner, d_hand,
@@ -18307,7 +18322,7 @@ mod engine {
                         } else {
                             let (mut pq, mut pidx, mut pcm) = (q_b, b.d_idx.ptr, b.d_cmap.ptr);
                             let (mut nh_i, mut nkv_i, mut nr_i, mut nb_i, mut mb_i, mut im_i, mut qs_f, mut al_f, mut st_f, mut psc_o) =
-                                (n_head as i32, n_kv as i32, chunk_r as i32, n_blks_far as i32, b.max_blocks as i32, b.index_mode, qscale, 0.25f32, 1.0f32, p_bsc);
+                                (n_head as i32, n_kv as i32, chunk_r as i32, n_blks_far as i32, b.max_blocks as i32, b.index_mode, qscale, b.alpha, 1.0f32, p_bsc);
                             self.kernels.launch(
                                 &self.cu, self.kernels.basin_score_blocks, (((n_blks_far + 7) / 8) as u32, n_kv as u32, 1), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut pq), cptr(&mut pidx), cptr(&mut pcm), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut nb_i), cptr(&mut mb_i), cptr(&mut im_i), cptr(&mut qs_f), cptr(&mut al_f), cptr(&mut st_f), cptr(&mut psc_o)],
@@ -23170,6 +23185,7 @@ mod server {
              \x20 --basin-resident <N>        Fixed GPU resident KV tokens per full-attn head (default 2048)\n\
              \x20 --basin-host-mib <N>        Pinned host RAM budget MiB for BasinKV WHT-INT4 (default 12288)\n\
              \x20 --basin-index <quest|sphere> BasinKV GPU block index mode (default auto: quest<=256K, sphere>256K)\n\
+             \x20 --basin-alpha <F>          BasinKV scoring radius weight alpha, 0..1 (default 0.25, issue #74 C1)\n\
              \x20 --basin-nvme <PATH>         Optional NVMe spill file prefix for blocks past --basin-host-mib\n\
              \x20 --kv <fp16|fp8|q8_0|k8v4|q4_0>  KV cache format (default q8_0)\n\
 Part (B1) — BasinKV 1M-Context Host/NVMe Offload: CUDA Megakernels + Win32 NVMe Backing File
@@ -23295,6 +23311,13 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                         "auto" => -1,
                         _ => return Err(format!("Bad --basin-index '{}' (expected quest|sphere|auto)", v)),
                     };
+                }
+                "--basin-alpha" => {
+                    let v: f32 = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --basin-alpha")?;
+                    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                        return Err(format!("Bad --basin-alpha '{}' (expected 0.0..=1.0, default 0.25)", v));
+                    }
+                    cfg.run_opts.basin_alpha = v;
                 }
                 "--basin-nvme" => cfg.run_opts.basin_nvme = Some(PathBuf::from(next_val(args, &mut i, a)?)),
                 "--kv" => cfg.run_opts.kv_fmt = engine::KvFmt::parse(&next_val(args, &mut i, a)?)?,
