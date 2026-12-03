@@ -15058,6 +15058,10 @@ mod engine {
         pub stg_ev: Vec<usize>,
         pub pin_stride: usize,
         pub pf_exp_seq: usize,
+        // issue #62: the global window index up to which copies have been issued, so a window is issued once and
+        // once only - a visit with no window of its own (every expert resident) must not leave the next visit's
+        // windows unissued, and issuing a window twice would wait on its own compute event
+        pub pf_issued: usize,
         pub h_fill_flags: PinnedAlloc,
         pub stager_rec: [StagerRec; 2],
         pub stager_last_seq: u64,
@@ -15715,6 +15719,7 @@ mod engine {
                 stg_ev,
                 pin_stride: max_exp_bytes,
                 pf_exp_seq: 0,
+                pf_issued: 0,
                 h_fill_flags: PinnedAlloc::new(&cu, n_pin * 8)?,
                 stager_rec: [StagerRec::new(), StagerRec::new()],
                 stager_last_seq: 0,
@@ -17830,6 +17835,8 @@ mod engine {
                         let n_pin = scratch.n_pin.max(1);
                         let pstride = scratch.pin_stride;
                         let g = win_base + wl;
+                        if g < scratch.pf_issued { return Ok(()); }
+                        scratch.pf_issued = g + 1;
                         let ring = scratch.d_exp_ring.ptr;
                         let pin_base = scratch.h_pin_ring.host as usize;
                         let flags_h = scratch.h_fill_flags.host as *const AtomicU64;
@@ -18065,6 +18072,12 @@ mod engine {
 
                     // ---- Miss experts: compute only. Staging was queued pre-sync behind GPU-gated
                     // fill flags, so this loop enqueues work and never touches a host wait.
+                    // issue #62: make sure this visit's first ring_depth windows are queued before its compute,
+                    // even when the visit before it had no window of its own to chain from (all experts resident).
+                    // issue_win is idempotent through pf_issued, so this is a no-op when they already went out.
+                    for wl in 0..ring_d.min(n_windows) {
+                        issue_win(&mut self.scratch, &self.cu, &self.kernels, v_idx & 1, wl)?;
+                    }
                     let t_miss = if pf_prof { Some(Instant::now()) } else { None };
                     let mut copy_ms_local = 0.0f64;
                     if self.scratch.stg_on {
