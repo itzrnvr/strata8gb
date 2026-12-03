@@ -6548,6 +6548,48 @@ ink_ctrl_down_rows_kernel(CtrlKernelArgs c) {
     }
 }
 
+// Prefill (rows > 8) controller down-projection, activation side (issue #41): one block a token, writing the row the
+// cuBLAS f16 GEMM then contracts, 2 * n_embd wide - cur scaled by its norm, then msg scaled by its own:
+//   x16[r][i] = cur[r][i] * ia,  x16[r][n_embd + i] = msg[r][i] * ib,
+//   ia = rsqrtf(mean(cur[r]^2) + 1e-6), ib = rsqrtf(mean(msg[r]^2) + 1e-6),
+// so down row o . x16[r] = (down_l . cur[r]) * ia + (down_r . msg[r]) * ib - ink_ctrl_down_kernel's product in the
+// reference (reference/polystrata-v3speed engine/src/poly/inkling2.cu:657-661, where x is scaled inside the sum) and
+// this file's, term for term.  The two norms take that kernel's order exactly - the thread-strided i loop over 256
+// threads, warp_sum, then the 8 warp sums in their order - so ia and ib are its bits.  t0 is the tile's first row in
+// the source; the destination row is the tile's own, because the GEMM reads the tile from its start.
+extern "C" __global__ void __launch_bounds__(256)
+ink_ctrl_down_prep_kernel(const float* __restrict__ cur, const float* __restrict__ msg,
+                          uint16_t* __restrict__ x16, int n_embd, int t0, int rows) {
+    const int r = t0 + (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (r >= rows) return;
+    __shared__ float part[8][2];
+    float cc = 0.0f, mm = 0.0f;
+    for (int i = tid; i < n_embd; i += (int)blockDim.x) {
+        float cv = cur[(size_t)r * n_embd + i];
+        float mv = msg[(size_t)r * n_embd + i];
+        cc += cv * cv;
+        mm += mv * mv;
+    }
+    cc = warp_sum(cc);
+    mm = warp_sum(mm);
+    if ((tid & 31) == 0) { part[tid >> 5][0] = cc; part[tid >> 5][1] = mm; }
+    __syncthreads();
+    if (tid == 0) {
+        float a = 0.0f, b = 0.0f;
+        for (int w = 0; w < (int)blockDim.x / 32; ++w) { a += part[w][0]; b += part[w][1]; }
+        part[0][0] = rsqrtf(a / (float)n_embd + 1e-6f);
+        part[0][1] = rsqrtf(b / (float)n_embd + 1e-6f);
+    }
+    __syncthreads();
+    const float ia = part[0][0], ib = part[0][1];
+    uint16_t* dst = x16 + (size_t)blockIdx.x * (size_t)2 * (size_t)n_embd;
+    for (int i = tid; i < n_embd; i += (int)blockDim.x) {
+        dst[i] = f32_to_f16(cur[(size_t)r * n_embd + i] * ia);
+        dst[n_embd + i] = f32_to_f16(msg[(size_t)r * n_embd + i] * ib);
+    }
+}
+
 extern "C" __global__ void ink_control3_gate_kernel(CtrlKernelArgs c) {
     int i = (int)blockIdx.x * blockDim.x + threadIdx.x;
     int r = (int)blockIdx.y;
@@ -9666,6 +9708,7 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub ink_mix: CuFunction,
         pub ink_ctrl_down: CuFunction,
         pub ink_ctrl_down_rows: CuFunction,
+        pub ink_ctrl_down_prep: CuFunction,
         pub ink_control3_gate: CuFunction,
         pub ink_control3_gate_rms_q8: CuFunction,
         pub ink_control3_gate_rms_q8_rows: CuFunction,
@@ -9790,6 +9833,7 @@ extern "C" __global__ void df2_select_q4_kernel(
                 ink_mix: get_fn("ink_mix_kernel")?,
                 ink_ctrl_down: get_fn("ink_ctrl_down_kernel")?,
                 ink_ctrl_down_rows: get_fn("ink_ctrl_down_rows_kernel")?,
+                ink_ctrl_down_prep: get_fn("ink_ctrl_down_prep_kernel")?,
                 ink_control3_gate: get_fn("ink_control3_gate_kernel")?,
                 ink_control3_gate_rms_q8: get_fn("ink_control3_gate_rms_q8_kernel")?,
                 ink_control3_gate_rms_q8_rows: get_fn("ink_control3_gate_rms_q8_rows_kernel")?,
@@ -10799,6 +10843,11 @@ mod engine {
             nvme.write_block(blk - host_cap_blks, &packed)
         }
     }
+
+    /// Issue #40: the rows a full-attention layer's Q8_0 ring keeps for the dense prefill kernel, per visit.
+    /// 8 full visits x 4096 rows x 2176 B (Q8_0 K+V, 8 KV heads, head_dim 128) = 71 MiB; a prefill chunk that
+    /// reaches past the ring keeps the sparse ZHA tiles, so a long context never grows this reservation.
+    pub const ZHA_DENSE_RING: usize = 4096;
 
     pub enum VisitKv {
         Swa {
@@ -13343,7 +13392,14 @@ mod engine {
                     let max_chunks = ((opts.max_context + csz - 1) / csz).clamp(1, 8192);
                     let pool_chunks = opts.zha_pool.min(max_chunks.max(16)).max(16).min(384);
                     let max_sel = opts.zha_max_sel.min(pool_chunks).max(1);
-                    let recent_ring = 256 + csz + opts.prefill_batch.clamp(8, 512) + 16;
+                    // Issue #40: prefill takes a full layer's attention from the dense tensor-core kernel, the
+                    // same one the sliding-window visits run, so this ring has to hold every key of a chunk and
+                    // not just decode's recent 256.  The KV store writes row pos % ring, so ring >= the context
+                    // never overwrites a row, and decode's recent 256 still sit at pos % ring.  Capped on purpose:
+                    // 8 full visits x 4096 rows x 2176 B = 71 MiB at the default max-context, and a chunk that
+                    // reaches past the ring keeps the sparse tiles, so the card's expert cache keeps the rest.
+                    let recent_ring = (256 + csz + opts.prefill_batch.clamp(8, 512) + 16)
+                        .max(opts.max_context.min(ZHA_DENSE_RING));
                     let k_q8_rb = KvFmt::Q8_0.k_row_bytes(spec.n_kv, spec.head_dim);
                     let v_q8_rb = KvFmt::Q8_0.v_row_bytes(spec.n_kv, spec.head_dim);
                     let d_refs = GpuAlloc::from_bytes(&cu, unsafe {
@@ -14421,6 +14477,51 @@ mod engine {
             Ok(())
         }
 
+        // Prefill (rows > 8): the controller down-projection on the tensor cores (issue #41), same math as
+        // ink_ctrl_down_rows_kernel, per element
+        //   ch[j][r][o] = (sum_i W_down[j][o][i] * cur[j][r][i]) * ia + (sum_i W_down[j][o][n_embd+i] * msg[j][r][i]) * ib
+        //   ia = rsqrt(mean_i cur[j][r][i]^2 + 1e-6), ib = rsqrt(mean_i msg[j][r][i]^2 + 1e-6),
+        // as one 2*n_embd-long dot a rank: the two norms by ink_ctrl_down_prep_kernel (that kernel's bits), the dot by
+        // cublasGemmEx f16 -> f32, a tile of tokens at a time - d_x_f16 holds the tile's [cur*ia | msg*ib], d_w_f16 the
+        // dequantized bf16/f32 down rows (both buffers already exist, so nothing is allocated).  Returns Ok(false) -
+        // and the caller runs the kernel - when cuBLAS is absent or the batch outgrows those two buffers.
+        fn launch_ctrl_down_gemm(&self, c: &CtrlKernelArgs, rows: usize, n_embd: usize) -> Result<bool, String> {
+            let rank = c.rank.max(0) as usize;
+            let cnt = c.count.max(0) as usize;
+            let n_in = 2 * n_embd;
+            if self.cu.cublas.is_null() || rank == 0 || cnt == 0 || cnt > 3 || n_in == 0 || rows == 0 {
+                return Ok(false);
+            }
+            let w_el = 3072 * 2304;                  // d_w_f16, f16 elements
+            let x_el = self.scratch.max_rows * 3072; // d_x_f16, f16 elements
+            if cnt * rank * n_in > w_el {
+                return Ok(false);
+            }
+            let tile = (x_el / n_in).min(rows);
+            if tile == 0 {
+                return Ok(false);
+            }
+            let ty = if c.bf16 != 0 { GgmlType::BF16 as i32 } else { GgmlType::F32 as i32 };
+            for j in 0..cnt {
+                let (mut win, mut wout) = (c.w_down[j], self.scratch.d_w_f16.ptr + (j * rank * n_in * 2) as u64);
+                let (mut ty_i, mut ni, mut no) = (ty, n_in as i32, rank as i32);
+                self.kernels.launch(&self.cu, self.kernels.dequant_to_f16, (rank as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut win), cptr(&mut wout), cptr(&mut ty_i), cptr(&mut ni), cptr(&mut no)])?;
+            }
+            let mut t0 = 0usize;
+            while t0 < rows {
+                let t = tile.min(rows - t0);
+                for j in 0..cnt {
+                    let (mut cur, mut msg, mut x16) = (c.cur[j], c.msg[j], self.scratch.d_x_f16.ptr);
+                    let (mut ni, mut t0i, mut ri) = (n_embd as i32, t0 as i32, rows as i32);
+                    self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_prep, (t as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cur), cptr(&mut msg), cptr(&mut x16), cptr(&mut ni), cptr(&mut t0i), cptr(&mut ri)])?;
+                    let w16 = self.scratch.d_w_f16.ptr + (j * rank * n_in * 2) as u64;
+                    self.cu.gemm_f16_f32(rank as i32, t as i32, n_in as i32, w16, self.scratch.d_x_f16.ptr, c.ch[j] + (t0 * rank * 4) as u64)?;
+                }
+                t0 += t;
+            }
+            Ok(true)
+        }
+
         fn launch_rms_norm(&self, x: CuDevPtr, w: CuDevPtr, y: CuDevPtr, q8: CuDevPtr, n: usize, rows: usize) -> Result<(), String> {
             let (mut xp, mut wp, mut yp, mut qp, mut ni, mut ri, mut ep) = (x, w, y, q8, n as i32, rows as i32, self.spec.eps);
             self.kernels.launch(
@@ -14568,10 +14669,12 @@ mod engine {
                             eps: self.spec.eps, pad: rows as i32,
                         };
                         if rows > 8 && n_embd == 2304 {
-                            // Prefill: 4 tokens and 4 outputs a block for the product, 8 tokens a block for the gates
-                            // (see ink_ctrl_down_rows_kernel / ink_control3_gate_rms_q8_rows_kernel).
-                            let cg = ((self.spec.gate_rank + 3) / 4) as u32;
-                            self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                            // Prefill: the product on the tensor cores (issue #41), 8 tokens a block for the gates
+                            // (see launch_ctrl_down_gemm; ink_ctrl_down_rows is the fallback, ink_control3_gate_rms_q8_rows the gates).
+                            if !self.launch_ctrl_down_gemm(&cargs, rows, n_embd)? {
+                                let cg = ((self.spec.gate_rank + 3) / 4) as u32;
+                                self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                            }
                             self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         } else {
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
@@ -14606,10 +14709,12 @@ mod engine {
                             eps: self.spec.eps, pad: rows as i32,
                         };
                         if rows > 8 && n_embd == 2304 {
-                            // Prefill: 4 tokens and 4 outputs a block for the product, 8 tokens a block for the gates
-                            // (see ink_ctrl_down_rows_kernel / ink_control3_gate_rms_q8_rows_kernel).
-                            let cg = ((self.spec.gate_rank + 3) / 4) as u32;
-                            self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                            // Prefill: the product on the tensor cores (issue #41), 8 tokens a block for the gates
+                            // (see launch_ctrl_down_gemm; ink_ctrl_down_rows is the fallback, ink_control3_gate_rms_q8_rows the gates).
+                            if !self.launch_ctrl_down_gemm(&cargs, rows, n_embd)? {
+                                let cg = ((self.spec.gate_rank + 3) / 4) as u32;
+                                self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                            }
                             self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         } else {
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
@@ -14877,7 +14982,13 @@ mod engine {
                         t0 += chunk_r;
                     }
                 } else if let VisitKv::Zha(ref mut z) = self.kvs[v_idx] {
-                    // Store pinned Q4 leaves
+                    // A full layer under the index.  Prefill keeps ONLY the index work decode reads later - the
+                    // 4-bit leaves of every position and the chunk summaries, the reference's zha_attention's
+                    // store_q4 and zha_build (poly/inkling2.cpp:3402,3448) - and takes its attention densely from
+                    // the tensor-core kernel (issue #40).  The tiles below are the reference's answer-token path,
+                    // which its own code guards with rows == 1 (poly/inkling2_zha.cu:2434); they run for rows <= 8
+                    // and for a prefill chunk past the ring.
+                    // 1) Store pinned Q4 leaves: the index's every-position keys and values
                     {
                         let (mut pk, mut pv, mut plkc, mut plks, mut plvc, mut plvs) =
                             (self.scratch.d_k.ptr, self.scratch.d_v.ptr, z.h_lkc.dev, z.h_lks.dev, z.h_lvc.dev, z.h_lvs.dev);
@@ -14916,12 +15027,62 @@ mod engine {
                         zha_built_needed = true;
                     }
                     let _ = zha_built_needed;
-                    // Multi-row 500K cached ZHA pipeline (1..8 rows in one pass; tiled by 8 during 64-row prefill)
+                    // 3) Attention.  Issue #40: a prompt's rows are computed DENSELY, over every key, by the same
+                    // kernel the 40 sliding-window visits run - the reference's answer-token kernels below are the
+                    // index's decode-time selection (poly/inkling2_zha.cu:2434 `cached = ... rows == 1`), and the
+                    // port used to run them for prefill too: 5 launches an 8-row tile, 864 launches of
+                    // zha_score_dec_multi_kernel and 864 of zha_exact_dec_multi_kernel for one 2K prompt.
+                    // Dense is the exact computation (the ZHA tiles pick chunks per row and approximate the rest
+                    // from the unselected chunks' summaries), and it is what a full layer does when the index is
+                    // off (VisitKv::FullDense).  Same KV ring, same rel bias, window 0 = every key up to the row.
+                    let zha_dense = rows > 8 && pos0 + rows <= z.recent_ring;
+                    if zha_dense {
+                        let zha_simt = std::env::var("STRATA8GB_ATTN_SIMT").map(|v| v == "1").unwrap_or(false);
+                        let zha_tc = n_head == n_kv * 3 && dim == 128 && n_rel == 16 && !zha_simt
+                            && self.cu.sm_major >= 8;
+                        if zha_tc {
+                            static ZHA_TC_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !ZHA_TC_ON.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                eprintln!("[strata8gb] full-attention prefill: ink_flash_tc_kernel dense over the ZHA ring (issue #40); STRATA8GB_ATTN_SIMT=1 for the SIMT tiled kernel");
+                            }
+                        }
+                        let (mut pq, mut pr, mut psk, mut prb, mut pkc, mut pvc, mut po) = (
+                            self.scratch.d_q.ptr, self.scratch.d_rel.ptr, self.scratch.d_sink.ptr,
+                            lw.attn_rel_bias.gpu.ptr, z.d_recent_k.ptr, z.d_recent_v.ptr, self.scratch.d_attn_o.ptr);
+                        let (mut nh_i, mut nkv_i, mut dim_i, mut nr_i, mut ext_i, mut win_i, mut ri, mut fmt_i, mut qs_f, mut p0_i, mut nrw_i) =
+                            (n_head as i32, n_kv as i32, dim as i32, n_rel as i32, extent as i32, 0i32,
+                             z.recent_ring as i32, KvFmt::Q8_0 as i32, qscale, pos0 as i64, rows as i32);
+                        let (zha_fn, zha_grid, zha_blk, zha_smem) = if zha_tc {
+                            (self.kernels.ink_flash_tc, (((rows as u32) + 63) / 64, n_kv as u32, 1), (384, 1, 1), crate::cuda_src::INK_TC_SMEM_BYTES)
+                        } else if n_head == n_kv * 3 && dim == 128 {
+                            let wrows = 16u32;
+                            (self.kernels.ink_flash_gqa3_tile, (((rows as u32) + wrows - 1) / wrows, n_kv as u32, 1), (wrows * 32, 1, 1), 0u32)
+                        } else if n_head == n_kv * 3 {
+                            (self.kernels.ink_flash_gqa3, (n_kv as u32, rows as u32, 1), (128, 1, 1), 0u32)
+                        } else {
+                            (self.kernels.ink_flash_exact, (n_head as u32, rows as u32, 1), (128, 1, 1), 0u32)
+                        };
+                        self.kernels.launch(
+                            &self.cu,
+                            zha_fn,
+                            zha_grid,
+                            zha_blk,
+                            zha_smem,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
+                                cptr(&mut pkc), cptr(&mut pvc), cptr(&mut po),
+                                cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i), cptr(&mut ext_i),
+                                cptr(&mut win_i), cptr(&mut ri), cptr(&mut fmt_i), cptr(&mut qs_f), cptr(&mut p0_i), cptr(&mut nrw_i),
+                            ],
+                        )?;
+                    }
+                    // The decode tiles (the reference's answer-token path) and the sparse fallback.
                     let p_zsc = self.scratch.d_zha_score.as_ref().unwrap().ptr;
                     let p_zrs = self.scratch.d_zha_rstar.as_ref().unwrap().ptr;
                     let p_zsm = self.scratch.d_zha_sel_mask.as_ref().unwrap().ptr;
                     let p_ztp = self.scratch.d_zha_tail_part.as_ref().unwrap().ptr;
-                    let mut t0 = 0usize;
+                    let mut t0 = if zha_dense { rows } else { 0usize };
                     while t0 < rows {
                         let chunk_r = (rows - t0).min(8);
                         let p_start = pos0 + t0;
@@ -15164,10 +15325,12 @@ mod engine {
                         eps: self.spec.eps, pad: rows as i32,
                     };
                     if rows > 8 && n_embd == 2304 {
-                        // Prefill: 4 tokens and 4 outputs a block for the product, 8 tokens a block for the gate
-                        // (see ink_ctrl_down_rows_kernel / ink_control3_gate_rms_q8_rows_kernel).
-                        let cg = ((self.spec.gate_rank + 3) / 4) as u32;
-                        self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        // Prefill: the product on the tensor cores (issue #41), 8 tokens a block for the gates
+                        // (see launch_ctrl_down_gemm; ink_ctrl_down_rows is the fallback, ink_control3_gate_rms_q8_rows the gates).
+                        if !self.launch_ctrl_down_gemm(&cargs, rows, n_embd)? {
+                            let cg = ((self.spec.gate_rank + 3) / 4) as u32;
+                            self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        }
                         self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                     } else {
                     self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, (self.spec.gate_rank as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
