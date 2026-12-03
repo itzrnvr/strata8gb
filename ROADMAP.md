@@ -16,6 +16,19 @@ Against skip 5 on the same tree: decode 56.10 -> 46.64 (-17%), CPU 7.50 -> 12.18
 master at the same default. Merge blocked on separating the path effect (54.0 vs 88.4% acceptance) from the kernel
 cost (~1.1 ms/token, recoverable by the lane split). Review comment posted on PR 66.
 
+## FINAL measured state (master b35d6ad: parity #66 + drafter pack #71 + tail_skip 0)
+
+2K prefill 864 tok/s (2,371 ms); decode 512 **48.46 tok/s @ 94.3%**, CPU Bell wall **11.81 ms**, bell_wait **9.15 ms**,
+hit 81.28%, **75.5 misses/token**, slots **954** (ctx 4096) / 904 (ctx 32768); 16K **17.34 s (945 tok/s)**;
+32K **34.96 s (937 tok/s)**. DF2 252.8 MiB. Parity self-test at tolerance 0 PASS.
+**Thermal caveat: CPU 80-85 C during these runs vs 66-75 C for the earlier ones.** On this one-fan laptop that
+alone moves numbers 10-20%, so cross-run comparisons at different temperatures are not valid. The prefill_ab.ps1
+script (cools before every run, prints temps) is the trustworthy comparison tool.
+**Fixture caveat: the 2K id fixture's master text LOOPS after char 76**, so acceptance/tok/s on it measure which
+side of a loop the text fell on. Per-verify-row cost is the loop-independent metric (agent-prem: 24.4-24.6 ms both).
+Against the C++ reference (632 / 50.5 / 1,050 / 1,069): 2K prefill ahead, decode about level, 16K/32K ~10% behind.
+Remaining: issue 62 (agent-prem, ring granularity). Optional: the 128K/500K/1M ladder.
+
 ## Issue 62 round (agent-main measured, PR 67): correctness proven, performance regressed
 
 Prefill [pfhash] SHA256 **identical** at LEAN=0 (501.19 MiB staging) and LEAN=2 (125.30 MiB, reserve 456 to match
