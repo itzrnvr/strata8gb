@@ -79,9 +79,14 @@ the slot gap (890 against the reference's 1,080).
       the real cost per kernel before fusing.
 - [ ] #46 CPU expert dot kernels: **measured faster and bit-exact** (gu 12.3 → 17.4 GB/s, dn 24.7 → 33.6 at 12 threads,
       max|old-new| = 0). Isolated round on master + #46 running; merge if decode improves.
-- [ ] #47 residency rework: **REGRESSION, iteration 2 dispatched.** Hit rate 72.0%, 88.1 misses a token against #44's
-      47.3 jobs, same 937 slots; swaps fell (557 vs 947) while misses rose. First suspect: the deferred install never
-      installs, so residents decay. Per-stage env switches being added for the A/B.
+- [ ] #47 residency rework: **bisected on one binary with the stage switches.** Stages ON: hit 71.45%, 91.3 misses a
+      token, CPU 12.15 ms, bell_wait 9.15, 40.6 tok/s. Stages OFF (counters kept): hit **83.10%**, **44.7 misses**,
+      CPU **6.89 ms**, bell_wait **4.65 ms**, **58.1 tok/s @ 89.4%** - against the reference's 50.5. So S2/S3/S4 are
+      now opt-in (=1), default OFF, and the counters stay. The stages need their own fix before they can be turned on.
+- [ ] decode target arithmetic: CPU 1.8 ms a token at our measured 24.5 GB/s per miss needs about 12-19 misses a
+      token (hit 93-95%), against 44.7 today at 937 slots. The reference's cpu_ms is the same measure (engine.cpp:6043,
+      :6118), so the target is real. The path is slots: #51's LEAN=2 gives +105, #21's DMA fix makes it free, and the
+      drafter weight layout is another +187 MiB (~50 slots).
 - [ ] owner target: bell_wait ≤ 0.3 ms and CPU experts < 1.8 ms a token - needs #46 + #47 + the slot gap (890 → 1,080)
 - [ ] flash attention kernel: 25% occupancy, latency-bound (ours is already faster than the reference's, low priority)
 - [ ] fused MoE kernels: 127 registers, no spill, 32% occupancy; already 2.3x faster than the reference's `i8m_kernel`
