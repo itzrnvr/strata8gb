@@ -6506,7 +6506,7 @@ __device__ __forceinline__ void moe_iq3s_rows4(
             const int ls = (int)((sc4 >> (4 * ib)) & 0xFu);
 #pragma unroll
             for (int c = 0; c < NCOLS; ++c)
-                s[c] += (2 * ls + 1) * __dp4a(gd, ld_i32_b1(xq[c][kb].qs + 32 * ib + 4 * j, 0), 0);
+                s[c] += (2 * ls + 1) * __dp4a(gd, *(const int*)(xq[c][kb].qs + 32 * ib + 4 * j), 0);   // a Q8_K block is 292 bytes and its codes start at byte 4: aligned
         }
         const float dw = f16_to_f32(*(const uint16_t*)b);
 #pragma unroll
@@ -6528,7 +6528,7 @@ __device__ __forceinline__ void moe_dn_rows4(
     for (int c = 0; c < NCOLS; ++c) acc[c] = 0.0f;
     for (int kb = 0; kb < nb; ++kb) {
         const uint8_t* b = w_row + (size_t)kb * bsz;
-        const int v = ld_i32_b1(b + ((ty == 20) ? 2 : 6) + 4 * (j & 3), 0);   // values 4 (j & 3) .. +3: low or high nibble
+        const int v = ld_i32_b2(b + ((ty == 20) ? 2 : 6) + 4 * (j & 3), 0);   // 18/22-byte blocks: even addresses   // values 4 (j & 3) .. +3: low or high nibble
         int w4;
         if (ty == 20) {
             const int2 t = table16_lookup(c_kvalues_iq4nl, v);
@@ -6542,7 +6542,7 @@ __device__ __forceinline__ void moe_dn_rows4(
 #pragma unroll
         for (int c = 0; c < NCOLS; ++c)
             acc[c] = __fmaf_rn(__fmul_rn(dw, f16_to_f32(xq[c][kb].d)),
-                               __int2float_rn(__dp4a(w4, ld_i32_b1(xq[c][kb].qs + 4 * j, 0), 0)), acc[c]);
+                               __int2float_rn(__dp4a(w4, ld_i32_b2(xq[c][kb].qs + 4 * j, 0), 0)), acc[c]);   // 34-byte blocks: even addresses
     }
 }
 
