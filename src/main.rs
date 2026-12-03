@@ -11653,6 +11653,13 @@ mod engine {
     static SW_S3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static SW_S4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
+    // issue #62 (agent-prem): the prefill hash probe, read once (see the [pfhash] print in the staged MoE visit).
+    static PF_HASH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[inline]
+    pub fn pf_hash_on() -> bool {
+        *PF_HASH.get_or_init(|| std::env::var("STRATA8GB_PF_HASH").map(|v| v == "1").unwrap_or(false))
+    }
+
     #[inline]
     pub fn sw_on(stage: usize) -> bool {
         let (cell, name) = match stage {
@@ -15062,6 +15069,10 @@ mod engine {
         // once only - a visit with no window of its own (every expert resident) must not leave the next visit's
         // windows unissued, and issuing a window twice would wait on its own compute event
         pub pf_issued: usize,
+        // issue #62 (agent-prem): win_base of the visit staged last.  The fill of visit k overwrites pins that only
+        // visits <= k-2 read, so its host fence waits for the copy of the window just before visit k-1, which is
+        // always issued by then (unlike the last window of visit k-1, which may still be ahead of the issue point).
+        pub pf_fence_base: usize,
         pub h_fill_flags: PinnedAlloc,
         pub stager_rec: [StagerRec; 2],
         pub stager_last_seq: u64,
@@ -15721,6 +15732,7 @@ mod engine {
                 pin_stride: max_exp_bytes,
                 pf_exp_seq: 0,
                 pf_issued: 0,
+                pf_fence_base: 0,
                 h_fill_flags: PinnedAlloc::new(&cu, n_pin * 8)?,
                 stager_rec: [StagerRec::new(), StagerRec::new()],
                 stager_last_seq: 0,
@@ -17768,8 +17780,14 @@ mod engine {
                             // wait: the fill of a visit runs while the previous visit's copies read their pins.
                             let t_fence = Instant::now();
                             let d_k = scratch.ring_depth.max(1);
-                            if win_base_k >= d_k {
-                                unsafe { let _e = (cu.api.cu_event_sync)(scratch.pf_ev_dma[(win_base_k + d_k - 1) % d_k] as *mut c_void); }
+                            // agent-prem: fence on the last window BEFORE the previous visit (see pf_fence_base).
+                            // That window is issued (its visit is computed), so the newest record in its event slot
+                            // is that copy or a later one, and copies leave st_swap in order.  The old slot, the
+                            // previous visit's last window, can still be unissued when that visit has more windows
+                            // than the issue point is ahead, and then the slot's newest record is an OLDER window.
+                            let fb = scratch.pf_fence_base;
+                            if fb >= 1 {
+                                unsafe { let _e = (cu.api.cu_event_sync)(scratch.pf_ev_dma[(fb - 1) % d_k] as *mut c_void); }
                             }
                             STG_FENCE_NS.fetch_add(t_fence.elapsed().as_nanos() as u64, AtomicOrd::Relaxed);
                             STAGER_REC_ADDR.store(&scratch.stager_rec[slot] as *const StagerRec as usize, AtomicOrd::Release);
@@ -17813,6 +17831,7 @@ mod engine {
                         }
                         if n_windows_k > 0 { STG_VISITS.fetch_add(1, AtomicOrd::Relaxed); }
                         scratch.pf_win_seq = win_base_k + n_windows_k;
+                        scratch.pf_fence_base = win_base_k;
                         if n_windows_k > 0 { scratch.pf_exp_seq += win_exps_k.iter().map(|w| w.len()).sum::<usize>(); }
                         Ok(())
                     };
@@ -17836,7 +17855,12 @@ mod engine {
                         let n_pin = scratch.n_pin.max(1);
                         let pstride = scratch.pin_stride;
                         let g = win_base + wl;
-                        if g < scratch.pf_issued { return Ok(()); }
+                        // agent-prem: windows go out strictly in order, through issue_until only.  The old watermark
+                        // (`if g < pf_issued return; pf_issued = g + 1`) let a visit with fewer than ring_depth
+                        // windows issue the NEXT visit's window d - n first, which jumped pf_issued over that visit's
+                        // windows 0..d-n-1: they were never copied, and their compute waited on a stale pf_ev_dma
+                        // record and read whatever the slot held.
+                        if g != scratch.pf_issued { return Ok(()); }
                         scratch.pf_issued = g + 1;
                         let ring = scratch.d_exp_ring.ptr;
                         let pin_base = scratch.h_pin_ring.host as usize;
@@ -17886,6 +17910,27 @@ mod engine {
                         Ok(())
                     };
 
+                    // agent-prem: the reference's issue_until(n) proper - issue EVERY window from pf_issued up to the
+                    // global window `upto`, in order, from whichever staged visit (this one or the next) holds it,
+                    // and stop at the first window not staged yet (it goes out once its visit is staged).  Every
+                    // caller passes an `upto` whose window - ring_depth has already had its compute recorded, which
+                    // is what makes the cuStreamWaitEvent(pf_ev_cmp) inside issue_win wait on the right record.
+                    let issue_until = |scratch: &mut EngineScratch, cu: &CuContextState, kernels: &CudaKernels, upto: usize| -> Result<(), String> {
+                        while scratch.pf_issued <= upto {
+                            let g = scratch.pf_issued;
+                            let mut hit: Option<(usize, usize)> = None;
+                            for s in 0..2 {
+                                let r = &scratch.stager_rec[s];
+                                if r.n_windows > 0 && g >= r.win_base && g < r.win_base + r.n_windows { hit = Some((s, g - r.win_base)); break; }
+                            }
+                            match hit {
+                                Some((s, wl)) => issue_win(scratch, cu, kernels, s, wl)?,
+                                None => break,
+                            }
+                        }
+                        Ok(())
+                    };
+
                     // kick order: visit 0 stages itself and visit 1; every later visit stages its successor
                     let direct_all = self.scratch.pinned_pool.is_some();
                     let ring_d = self.scratch.ring_depth.max(1);
@@ -17894,10 +17939,11 @@ mod engine {
                         // need first; every later visit is filled one visit ahead and its copies are issued
                         // ring_depth windows before their compute, from inside the compute loop below
                         stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 0)?;
-                        let n0 = self.scratch.stager_rec[0].n_windows;
-                        for wl in 0..ring_d.min(n0) {
-                            issue_win(&mut self.scratch, &self.cu, &self.kernels, 0, wl)?;
-                        }
+                        let (n0, b0) = (self.scratch.stager_rec[0].n_windows, self.scratch.stager_rec[0].win_base);
+                        // a chunk starts clean: every window before it belongs to a computed chunk (an aborted one
+                        // could only leave windows that will never be read), so the issue point cannot lag behind it
+                        if self.scratch.pf_issued < b0 { self.scratch.pf_issued = b0; }
+                        if n0 > 0 { issue_until(&mut self.scratch, &self.cu, &self.kernels, b0 + ring_d.min(n0) - 1)?; }
                         if 1 < nv_visits { stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, 1)?; }
                     } else if v_idx + 1 < nv_visits {
                         stage_visit(&self.layers, &self.visits, &self.spec, &self.moe, &mut self.scratch, &self.cu, &self.kernels, v_idx + 1)?;
@@ -18076,9 +18122,7 @@ mod engine {
                     // issue #62: make sure this visit's first ring_depth windows are queued before its compute,
                     // even when the visit before it had no window of its own to chain from (all experts resident).
                     // issue_win is idempotent through pf_issued, so this is a no-op when they already went out.
-                    for wl in 0..ring_d.min(n_windows) {
-                        issue_win(&mut self.scratch, &self.cu, &self.kernels, v_idx & 1, wl)?;
-                    }
+                    if n_windows > 0 { issue_until(&mut self.scratch, &self.cu, &self.kernels, win_base + ring_d.min(n_windows) - 1)?; }
                     let t_miss = if pf_prof { Some(Instant::now()) } else { None };
                     let mut copy_ms_local = 0.0f64;
                     if self.scratch.stg_on {
@@ -18101,6 +18145,10 @@ mod engine {
                         let nb = win_exps[bi].len();
                         // This window's copies were issued ring_depth windows ago; the compute waits one event
                         // for them (issue order on the copy stream makes it cover every expert of the window).
+                        // agent-prem: a no-op unless something upstream left it unissued, in which case the wait
+                        // below would otherwise bind to an older window's record.
+                        issue_until(&mut self.scratch, &self.cu, &self.kernels, g)?;
+                        debug_assert!(self.scratch.pf_issued > g);
                         unsafe { let _e = (self.cu.api.cu_stream_wait_event)(self.cu.st_main, self.scratch.pf_ev_dma[g % ring_d] as *mut c_void, 0); }
                         let ring_ptr = self.scratch.d_exp_ring.ptr;
                         let slot_stride = self.scratch.pin_stride;
@@ -18175,12 +18223,9 @@ mod engine {
                         }
                         // the reference's issue_until: the copies for window g + ring_depth go out as soon as
                         // this window's compute is recorded, which is what frees their ring slots
-                        let gl = bi + ring_d;
-                        if gl < n_windows {
-                            issue_win(&mut self.scratch, &self.cu, &self.kernels, v_idx & 1, gl)?;
-                        } else if v_idx + 1 < nv_visits {
-                            issue_win(&mut self.scratch, &self.cu, &self.kernels, (v_idx + 1) & 1, gl - n_windows)?;
-                        }
+                        // agent-prem: issue_until catches up every window in between, so a short visit no longer
+                        // skips the next visit's first windows (see issue_win).
+                        issue_until(&mut self.scratch, &self.cu, &self.kernels, g + ring_d)?;
                     }
                     // The visit's MoE sum, once, in FIXED order (issue #52): every resident and miss pick's down
                     // projection is in d_moe_dn_y at its packed slot by now, so one launch over rows x n_embd turns
@@ -18195,6 +18240,20 @@ mod engine {
                             &self.cu, self.kernels.moe_sum_rows, ((((rows * n_embd) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main,
                             &mut [cptr(&mut p_dn_s), cptr(&mut p_w_s), cptr(&mut p_inv_s), cptr(&mut p_del_s), cptr(&mut ne_s2), cptr(&mut nu_s2), cptr(&mut nr_s2)],
                         )?;
+                    }
+                    // issue #62 (agent-prem): STRATA8GB_PF_HASH=1 prints a hash of this visit's MoE delta (every
+                    // resident and staged expert's contribution, summed in fixed order) so two runs can be diffed
+                    // line by line: LEAN=2 against LEAN=0 proves the ring never hands the compute a slot that was
+                    // overwritten or never filled.  It syncs st_main once a visit, so it is a correctness probe,
+                    // not a timing run.  FNV-1a over the raw f32 bits, plus the L1 norm for a quick eyeball.
+                    if pf_hash_on() {
+                        let n = rows * n_embd;
+                        let mut hb = vec![0u8; n * 4];
+                        self.cu.dtoh(&mut hb, self.scratch.d_delta.ptr)?;
+                        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                        for &b in hb.iter() { h ^= b as u64; h = h.wrapping_mul(0x0000_0100_0000_01b3); }
+                        let l1: f64 = hb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs() as f64).sum();
+                        eprintln!("[pfhash] pos0={} L{:02} rows={} h={:016x} l1={:.9e}", pos0, il, rows, h, l1);
                     }
                     // issue #62: nothing to enqueue here any more.  The copies for the next visit's windows went
                     // out ring_depth windows before their compute, from inside the loop above (issue_until).

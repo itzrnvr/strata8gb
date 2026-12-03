@@ -1,4 +1,4 @@
-# Issue #62 — the staging ring at per-expert granularity (worker: stager-worker)
+# Issue #62 — the staging ring at per-expert granularity (worker: stager-worker; correctness pass: agent-prem)
 
 ## Decisions
 - **The unit was wrong, not the depth.** The ring was 4 device banks of `stream_bank_exps` experts and the *window* was both the fill unit and the
@@ -16,8 +16,14 @@
   `st_swap` in order, so the previous visit's last window's event covers every pin still in flight.
 - **Copy**: one `cuMemcpyHtoDAsync` an expert gated by its own flag (a host read first, so the GPU wait kernel only runs when the fill is behind);
   one event a window for the compute; a slot is refilled only after the compute of the window that read it; and window `w + ring_depth` is issued
-  **right after window w's kernels**, which is `issue_until` and what keeps the engine fed from a ring this small. A watermark issues each window
-  once, and each visit primes its first `ring_depth` windows so an all-resident visit cannot starve the next one.
+  **right after window w's kernels**, which is `issue_until` and what keeps the engine fed from a ring this small.
+- **agent-prem: windows go out strictly in order through `issue_until(upto)`** (catch-up loop over both staged visits). The old watermark let a visit
+  with fewer than `ring_depth` windows issue the next visit's window `d-n` first, jumping `pf_issued` past windows `0..d-n-1`: never copied, and their
+  compute waited on a stale `pf_ev_dma` record (common at LEAN=0, where visits have 1-4 windows). Every `upto` is <= the last recorded compute + d,
+  so each `cuStreamWaitEvent(pf_ev_cmp)` binds to the compute that actually read the slot — the issue-63 bank-overwrite race cannot recur.
+- **agent-prem: pin fence** waits on the window before the *previous* visit (`pf_fence_base`): that is the newest window whose pins a fill can
+  overwrite (n_pin = 2 x n_expert) and it is always issued; the old slot (previous visit's last window) could be unissued, binding an older record.
+- **agent-prem: `STRATA8GB_PF_HASH=1`** prints `[pfhash] pos0 L rows h l1` per staged visit (FNV-1a of `d_delta` after the fixed-order sum). Diff LEAN=2 against LEAN=0.
 - **Compute untouched**: same kernels, group tables and blob offsets inside a slot; only which slot holds an expert and when it is ready moved
   (`hg`/`hd` from the ring slot instead of `bank.ptr + ei*stride`). HybridMoECache, planner, dn buffer, drafter, attention, ZHA untouched.
 
@@ -30,11 +36,10 @@
   narrow run should land on the wide one's figure. Falsifier: 16K over 16.5 s at `LEAN=2`, or `miss span` growing while `DMA ms` does not.
 
 ## Untested risks
-- Nothing compiled here; `cargo check` requested on both commits. Tier 0, the 2K/16K pair and the 46/86 parity are its first check.
+- `cargo check` green in agent-prem's container. Tier 0, the LEAN=0/LEAN=2 `[pfhash]` diff, the 2K/16K pair and the 46/86 parity are its first check.
+- If the hash differs only where slot counts differ, rerun LEAN=2 with `--vram-reserve-mib` raised by the freed MiB so both runs have equal slots.
 - Lookahead is 4 windows at both widths: 501 MiB at `LEAN=0`, 125 MiB at `LEAN=2`. If 125 MiB is not enough in *time* the narrow run shows it as
   `miss span` growth, and `STRATA8GB_STG_RING=8` (251 MiB) is the one-run answer.
-- `issue_win` is a closure over `&mut EngineScratch` with no captures, called from the kick block and from inside the compute loop; the watermark
-  is what keeps those two sites from issuing a window twice (a second issue would wait on its own compute event).
 
 ## Next step
 - Manager: `STRATA8GB_STAGET=1` at `LEAN=2` for 16K and 2K, then `LEAN=0` for the no-regression check, then `STRATA8GB_STG_RING=8` if `miss span` shows the ring starving. The print names fill (wall, aggregate, threads busy, per thread), the DMA and its span, the miss span that holds the bank waits, and the host fence, so the stage that grew is named rather than inferred.
