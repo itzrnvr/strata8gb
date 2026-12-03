@@ -6,6 +6,99 @@ State lives in three places, this file is the durable truth:
 - Rule: the manager flips labels AND checkboxes in the SAME action.
 - Dependency: `Blocked by: #N` in issue bodies; workers only get `status/ready`.
 
+## Measured baseline at the owner's intelligence-first default (master b6afc05, tail_skip 0)
+
+2K prefill 935 tok/s; decode 512 tokens **46.64 tok/s @ 88.4%**; CPU Bell wall **12.18 ms**; bell_wait **8.73 ms**;
+hit 79.39%, **87.9 misses/token** (426.8 eligible); 16K **16.72 s (980 tok/s)**; 32K **33.67 s (973 tok/s)**;
+slots 898 (ctx 4096) / 845 (ctx 32768). Acceptance fingerprint 48/81 at 64 tokens (was 46/86 at skip 5).
+Against skip 5 on the same tree: decode 56.10 -> 46.64 (-17%), CPU 7.50 -> 12.18, misses 47.9 -> 87.9.
+**agent-prem's parity branch (PR 66) at no-skip measures 29.3 tok/s, CPU 16.6, wait 12.7, ~120 misses** - 37% below
+master at the same default. Merge blocked on separating the path effect (54.0 vs 88.4% acceptance) from the kernel
+cost (~1.1 ms/token, recoverable by the lane split). Review comment posted on PR 66.
+
+## Issue 62 round (agent-main measured, PR 67): correctness proven, performance regressed
+
+Prefill [pfhash] SHA256 **identical** at LEAN=0 (501.19 MiB staging) and LEAN=2 (125.30 MiB, reserve 456 to match
+slots): 3847bd5e... both. agent-prem's in-order issue + pin-fence fixes DO fix the bank-overwrite race.
+But: LEAN=0 2K prefill 2,363 ms (866.7 tok/s) vs master 2,191 (934.9); decode 28.55 @ 48.1% vs 46.64 @ 88.4%;
+CPU wall 15.02 vs 12.18. LEAN=2 reserve 96: 2K 4,196 ms (488 tok/s), TEXT GATE FAIL alpha 0.37.
+Cause: one cuMemcpyHtoDAsync per expert = thousands of small WDDM copies a chunk. Fix direction given: one copy per
+contiguous run of ready slots, keeping the in-order issue; or cherry-pick the ordering fixes onto window staging.
+NOT merged; handed back to agent-prem (claim holder).
+
+## Issue 47 CLOSED on the lead sweep (PR 68 merged the instruments)
+
+At tail_skip 0, 898 slots: LEAD 2.0/1.5/1.2/1.0 -> hit 77.5-77.7%, 94-97 misses, CPU 12.7-13.3 ms, 44.9-46.5 tok/s.
+Master S3 off: 79.39%, 87.9, 12.18, 46.64. No lead beats master. The reference's 2x+2 rule is self-terminating at
+convergence; at this arena size the lever is SLOTS, not the rule.
+
+## Owner decision, 3 Dec 2026: intelligence first, no tail-skip by default
+
+`tail_skip` default changed 5 -> 0 (all 8 picks computed), commit 45a8d72. Issue 63 proved parity is impossible at
+5: a pick of rank >= skip_from is computed only when resident, so residency changes the output. At 0/8 the owner's
+agent measured byte-identical text across 898 slots, 814 slots and all-picks-on-host (sha256 038d1823...), and
+identical prefill hashes across all 48 visits.
+**Cost, measured by the agent without a drafter: CPU expert wall 7.5 -> 15.6 ms/token.** The 1.8 ms target is
+therefore harder, and the slot levers (62, 58, 59) matter more. The compensation: residency no longer changes the
+output, so every later measurement is clean and the model computes all picks instead of dropping ranks 5-7.
+Re-baseline of master at tail-skip 0 (2K, 16K, 32K, 512-token decode, new acceptance fingerprint) is PENDING the
+premium GPU release. The acceptance-parity baseline in test_round.ps1 (46/86) must be updated to the new fingerprint.
+
+## Convergence plan (3 Dec 2026, agreed with the owner: no new issues)
+
+**Closed with measured reasons:** #21 (superseded by #62), #45 (fusions a wash), #60 (gu interleave slower),
+#26 (deferred, does not move the targets), #51 (audit landed in PR 54; remainder is #62 and #59).
+
+**The only work left, and its exit criterion:**
+1. **#63** — the owner's agent owns it and holds premium GPU. Exit: two runs with different slot counts give
+   identical acceptance and text. Everything below waits on it.
+2. **#62** — per-expert staging ring, delivered and buildable, **unmeasured**; the round is postponed while
+   agent63 holds the GPU. Exit: merge if 16K ≤ 17.1 s at LEAN=0 and slots rise at LEAN=2 without a prefill
+   regression; otherwise close with the numbers.
+3. **#47 lead rule** — worker on the tunable lead + SWAPT fields. Exit: merge if a lead value beats master
+   (hit > 84%, misses < 45, decode > 57); otherwise close S3 as measured-worse and keep it off.
+4. **#58 and #59** — both correct and tested, held only because slot changes move the greedy path. Exit: after
+   #63, re-measure on a stable path and merge or close. No further code work on either.
+5. **#65** — coordination bus, infrastructure, stays open.
+
+**Final state:** master carries everything proven; every issue closed or owned by the owner's agent; the ROADMAP
+holds the final measured table and the remaining gap with ONE named next experiment, not a new issue; Studio up.
+
+## State at the 30-minute deadline (3 Dec 2026, ~14:25 PC)
+
+**Merged and measured on master:** #43 tensor-core sparse prompt path (PR 48), #44 recency residency + hand-off
+(PR 49), #46 AVX2 CPU kernels (PR 53), #51 VRAM audit + LEAN switch (PR 54), #47 hit/miss counters (PR 55),
+#52 deterministic MoE sum (PR 57), #56 deterministic ZHA selection (PR 61), #47 explicit decode flag + SWAPT (PR 64).
+
+| axis | master | C++ reference |
+|---|---|---|
+| 2K prefill | 927 tok/s | 632 |
+| 16K prefill | ~964 tok/s (17.1 s) | 1,050 (15.6 s) |
+| 32K prefill | ~959 tok/s (34.4 s) | 1,069 (30.7 s) |
+| decode 512 tokens | 56.7 tok/s @ 88.1% | 50.5 @ 80.0% |
+| CPU expert wall | 7.30 ms/token | 1.8 |
+| GPU wait on experts | 4.90 ms/token | 0.3 |
+| hit rate / misses | 82.4% / 47.0 | 90.6% |
+| slots (ctx 4096) | 898 | 1,080 |
+
+**Delivered, NOT merged, with reasons:**
+- #59 drafter pack form: **bit-exact, verified every lane and by a DF2_RSV A/B that reproduces master's acceptance
+  exactly**. +52 slots. Held because the slot change moves the greedy path (acceptance 36.4% on the id fixture) and
+  that cannot be judged until #63 lands. Branch ready, DF2_RSV default 0.
+- #62 per-expert staging ring: both stages ported (prefill.cpp:4730-4753, 814-843), compile fixed by the manager,
+  **unmeasured**. Expected 125 MiB staging at LEAN=2 and ~955-1,008 slots. Needs a round at LEAN=0 (no-regression)
+  then LEAN=2.
+- #58 dn buffer halves: fixture bug fixed (a 792-byte blob for a 1.82 MB expert), round running at the deadline.
+- #63 bit-identical CPU/GPU expert paths: worker on it. **This is the gate for judging every slot lever.**
+- #47 S3: mechanism fixed but still measures worse; the SWAPT line shows the LEAD rule binds (cands 500-650, plan
+  falls to 3-10 once recent_sum saturates ~30). Next experiment is kSwapMin / the lead rule, not the cadence.
+- Bounced with numbers: #45 fusions (a wash), #60 gu interleave (16.4 vs 17.6 GB/s), #21 window implementation
+  (worse at both widths; its finding became #62).
+
+**Ordered next steps:** #63 → re-judge #59 and #58 on a stable path → #62 round (LEAN=0 then 2) → #47 lead-rule
+experiment → #26 one sync per round → the 128K/500K/1M ladder. The 1.8 ms / 0.3 ms targets need misses near 19 a
+token; measured scaling is about 0.04 misses a slot, so they need the policy fix AND the ring, not slots alone.
+
 ## Measured state (master `780c0e3`, 3 Dec 2026, RTX 3070 Ti Laptop 8 GB, one fan)
 
 Cold-cache runs. Ours: `scripts/tier1.ps1`, direct runs, `bench/run_chat_ab.ps1`. The C++ reference (`D:\PolyStrata-v3`,
