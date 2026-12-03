@@ -16,6 +16,19 @@ Against skip 5 on the same tree: decode 56.10 -> 46.64 (-17%), CPU 7.50 -> 12.18
 master at the same default. Merge blocked on separating the path effect (54.0 vs 88.4% acceptance) from the kernel
 cost (~1.1 ms/token, recoverable by the lane split). Review comment posted on PR 66.
 
+## 1M context phase (owner-directed, 4 Dec 2026): issues #73 (ZHA) and #74 (BasinKV)
+
+The owner opened a 1M-context phase. Two self-contained escalated issues, each with papers + reference code +
+our-port anchors + a full checklist:
+- **#73 ZHA at 1M** — lift the 512K cap (max_chunks clamp 8192), implement the paper's recursive tree
+  (arXiv 2610.42112), bound summary VRAM, add far-leaf cache + prefetch. ZHA's tail preserves global signal.
+- **#74 BasinKV at 1M** — RECOMMENDED primary path. Already has 1M addressing + bounded VRAM. Core gap: the
+  OasisKV async lookahead prefetch (arXiv 2608.08097) is NOT implemented (our port demand-fetches via UVA
+  zero-copy). Add DF2-driven bulk prefetch overlapped with compute, bound per-step PCIe traffic, prove flat
+  decode 128K->1M on THIS card. Start with checklist A1 (measure flatness first).
+They are ALTERNATIVES for the same 8 full layers (if/else main.rs:16164), disjoint Allowed Regions, parallel-workable.
+This supersedes the earlier "optional 128K/500K/1M ladder". BasinKV is NOT in PolyStrata (external Zellige project).
+
 ## ALL WORK ITEMS CLOSED (3 Dec 2026, master 3d05f05)
 
 Merged: #43 tensor-core prompt path, #44 recency residency, #46 AVX2 CPU kernels, #51 VRAM audit + LEAN switch,
