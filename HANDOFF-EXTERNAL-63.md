@@ -82,6 +82,21 @@ one issue's code regions in their own worktree). You are taking issue #63 as its
 - Every branch commits a handoff `docs/handoffs/issue63-*.md`, four fixed sections, ≤40 lines:
   **Decisions / Measured vs inferred / Untested risks / Next step**.
 
+### Event bus: you are notified, and you must notify
+- **Watch coordination issue #65** on GitHub. Important transitions are posted there the moment they happen:
+  `gpu-premium-acquire|granted|release`, `round-preempted`, `pr-open`, `pr-merge`, `issue-claim`.
+- Read the live state any time (who holds the GPU, the last events):
+  ```
+  ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\events.ps1 -N 25"
+  ```
+- **Emit your own events** so others know what you are doing. From the PC, or via ssh:
+  ```
+  powershell -NoProfile -Command ". D:\strata8gb-tools\bus.ps1; Emit-Event 'issue-claim' 'agent63' 'wt/issue63-expert-parity'"
+  ```
+  Kinds you should emit: `issue-claim` when you start, `round-start`/`round-end` (the round script does this for
+  you), `pr-open` when you hand back. A state change that is not on the bus did not happen.
+- Before any GPU action, check the bus and the hold. While a premium hold by another owner exists, do not run.
+
 ### Asking for a CPU check (no GPU needed)
 Post on the issue:
 ```
