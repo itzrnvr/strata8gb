@@ -6635,6 +6635,110 @@ extern "C" __global__ void ink_qkv_win_kernel(
     clip_head_dev(r + ((size_t)row * n_head + head) * n_rel, rs, rel_thr, n_rel, alpha, floor_, pos0 + row, part);
 }
 
+// ---- Issue #36: the prefill (rows > 8) KV write, row-parallel. ----
+// ink_qkv_win_kernel above is decode-shaped: its K/V arm is 2*n_kv blocks that walk every row in a serial loop with two
+// __syncthreads() per row, on a grid sized for rows <= 8 (2*rows*n_head + 2*n_kv blocks). At 2048 rows only n_kv*2 = 16
+// blocks do all the Conv+clip+store work, each 4 warps, so 30 of 46 SMs sit idle and the stage is one long latency chain
+// (5.3 ms measured per visit, issue #36). A prefill chunk's rows are independent -- the ShortConv re-reads x from global
+// for every t >= taps, and the ring state is read only by t < taps -- so the same work runs with one block per (row, head).
+// Block size 128 with one element per thread is load-bearing: it keeps block_sum/block_max (blockDim.x/32 = 4 warps,
+// part[0..3] summed in order) and store_kv_head's warp_max on exactly the arithmetic tree they had, so every stored value
+// is bit-identical to the serial loop's. Reference for the shape: store_q8_at_kernel / store_f16_at_kernel in the C++
+// engine (reference/polystrata engine/src/poly/kernels.cu:940 and :820) parallelise the store over rows and 32-value
+// blocks the same way; store_q8_at_kernel<<<grid(all, 256), 256>>> at kernels.cu:3802.
+extern "C" __global__ void ink_qkv_win_big_kernel(
+    float* __restrict__ q, float* __restrict__ r,
+    const float* __restrict__ q_scale, const float* __restrict__ r_scale,
+    int n_head, int dim, int n_rel, float qk_thr, float rel_thr, float alpha, float floor_,
+    long long pos0, int rows) {
+    __shared__ float part[8];
+    int head = (int)blockIdx.x, row = (int)blockIdx.y;
+    if (head >= n_head || row >= rows) return;
+    if (blockIdx.z == 0) {
+        const float* qs = q_scale ? (q_scale + (size_t)head * dim) : nullptr;
+        clip_head_dev(q + ((size_t)row * n_head + head) * dim, qs, qk_thr, dim, alpha, floor_, pos0 + row, part);
+    } else {
+        const float* rs = r_scale ? (r_scale + (size_t)head * n_rel) : nullptr;
+        clip_head_dev(r + ((size_t)row * n_head + head) * n_rel, rs, rel_thr, n_rel, alpha, floor_, pos0 + row, part);
+    }
+}
+
+// One block per (row, kv head, k|v): the body of ink_qkv_win_kernel's serial row loop, for a single t. Same helpers, same
+// order of writes, same one-element-per-thread mapping, so the values it produces are identical.
+extern "C" __global__ void ink_qkv_kv_big_kernel(
+    const float* __restrict__ kraw, const float* __restrict__ vraw,
+    float* __restrict__ k, float* __restrict__ v,
+    float* __restrict__ kstate, float* __restrict__ vstate,
+    const float* __restrict__ kw, const float* __restrict__ vw,
+    const float* __restrict__ kdyn, const float* __restrict__ vdyn,
+    void* __restrict__ keys_cache, void* __restrict__ vals_cache,
+    int n_kv, int dim, int taps, float qk_thr, float eps, float k_norm, float v_norm,
+    long long pos0, int rows, int ring, int kv_fmt) {
+    __shared__ float part[8];
+    int b = (int)blockIdx.x;
+    if (b >= 2 * n_kv) return;
+    int is_v = b >= n_kv;
+    int h = is_v ? (b - n_kv) : b;
+    int t = (int)blockIdx.y;
+    if (t >= rows) return;
+    int i = (int)threadIdx.x;
+    int channels = n_kv * dim;
+    const float* x = is_v ? vraw : kraw;
+    float* st = is_v ? vstate : kstate;
+    const float* cw = is_v ? vw : kw;
+    const float* dyn = is_v ? vdyn : kdyn;
+    float* out = is_v ? v : k;
+    float cn = is_v ? v_norm : k_norm;
+    void* cache = is_v ? vals_cache : keys_cache;
+    if (i < dim) {
+        int c = h * dim + i;
+        out[(size_t)t * channels + c] = conv_val_dev(x, st, cw, dyn, channels, n_kv, taps, t, c, cn);
+    }
+    __syncthreads();
+    float* head = out + ((size_t)t * n_kv + h) * dim;
+    if (is_v) rms_head_dev(head, dim, eps, part);
+    else clip_head_dev(head, nullptr, qk_thr, dim, 0.0f, 1.0f, pos0 + t, part);
+    long long cell = (ring > 0) ? ((pos0 + t) % ring) : (pos0 + t);
+    store_kv_head(head, cache, kv_fmt, cell, n_kv, dim, h, is_v, part);
+    __syncthreads();
+}
+
+// The tail of ink_qkv_win_kernel's K/V arm, verbatim, for the same 2*n_kv blocks: the ShortConv ring state and the optional
+// snapshot. Its own launch, AFTER the row blocks, because the rows with t < taps read the old state and the tail overwrites
+// it -- the serial loop got that order for free from being one block, a parallel grid needs the launch boundary.
+extern "C" __global__ void ink_qkv_kvstate_kernel(
+    const float* __restrict__ kraw, const float* __restrict__ vraw,
+    float* __restrict__ kstate, float* __restrict__ vstate,
+    float* __restrict__ ksnap, float* __restrict__ vsnap,
+    int n_kv, int dim, int taps, int rows) {
+    int b = (int)blockIdx.x;
+    if (b >= 2 * n_kv) return;
+    int is_v = b >= n_kv;
+    int h = is_v ? (b - n_kv) : b;
+    int i = (int)threadIdx.x;
+    int channels = n_kv * dim;
+    const float* x = is_v ? vraw : kraw;
+    float* st = is_v ? vstate : kstate;
+    float* snp = is_v ? vsnap : ksnap;
+    if (i < dim) {
+        int c = h * dim + i;
+        int keep = taps - 1;
+        if (snp) {
+            for (int t = 0; t < rows; ++t) {
+                float* dst = snp + (size_t)t * keep * channels;
+                for (int kk = 0; kk < keep; ++kk) {
+                    int u = t + 1 - keep + kk;
+                    dst[(size_t)kk * channels + c] = (u >= 0) ? x[(size_t)u * channels + c] : st[(size_t)(keep + u) * channels + c];
+                }
+            }
+        }
+        for (int kk = 0; kk < keep; ++kk) {
+            int u = rows - keep + kk;
+            st[(size_t)kk * channels + c] = (u >= 0) ? x[(size_t)u * channels + c] : st[(size_t)(keep + u) * channels + c];
+        }
+    }
+}
+
 extern "C" __global__ void ink_mul_sigmoid_kernel(float* __restrict__ x, const float* __restrict__ gate, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= 1.0f / (1.0f + expf(-gate[i]));
@@ -8994,6 +9098,9 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub ink_control3_gate: CuFunction,
         pub ink_control3_gate_rms_q8: CuFunction,
         pub ink_qkv_win: CuFunction,
+        pub ink_qkv_win_big: CuFunction,
+        pub ink_qkv_kv_big: CuFunction,
+        pub ink_qkv_kvstate: CuFunction,
         pub ink_mul_sigmoid: CuFunction,
         pub ink_mul_sigmoid_q8_1: CuFunction,
         pub ink_conv_update: CuFunction,
@@ -9110,6 +9217,9 @@ extern "C" __global__ void df2_select_q4_kernel(
                 ink_control3_gate: get_fn("ink_control3_gate_kernel")?,
                 ink_control3_gate_rms_q8: get_fn("ink_control3_gate_rms_q8_kernel")?,
                 ink_qkv_win: get_fn("ink_qkv_win_kernel")?,
+                ink_qkv_win_big: get_fn("ink_qkv_win_big_kernel")?,
+                ink_qkv_kv_big: get_fn("ink_qkv_kv_big_kernel")?,
+                ink_qkv_kvstate: get_fn("ink_qkv_kvstate_kernel")?,
                 ink_mul_sigmoid: get_fn("ink_mul_sigmoid_kernel")?,
                 ink_mul_sigmoid_q8_1: get_fn("ink_mul_sigmoid_q8_1_kernel")?,
                 ink_conv_update: get_fn("ink_conv_update_kernel")?,
@@ -13940,21 +14050,70 @@ mod engine {
                     let (mut qt, mut rt, mut al, mut fl, mut ep, mut kn, mut vn) =
                         (self.spec.qk_clip, self.spec.rel_clip, alpha_f, floor_f, self.spec.eps, kv_norm, kv_norm);
                     let (mut pos0_i, mut rows_i, mut r_i, mut fmt_i) = (pos0 as i64, rows as i32, ring_i as i32, kv_fmt_i);
-                    self.kernels.launch(
-                        &self.cu,
-                        self.kernels.ink_qkv_win,
-                        ((2 * rows * n_head + 2 * n_kv) as u32, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        self.cu.st_main,
-                        &mut [
-                            cptr(&mut pq), cptr(&mut pr), cptr(&mut pqs), cptr(&mut prs), cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pk), cptr(&mut pv),
-                            cptr(&mut pks), cptr(&mut pvs), cptr(&mut pksp), cptr(&mut pvsp), cptr(&mut pkw), cptr(&mut pvw), cptr(&mut pkd), cptr(&mut pvd),
-                            cptr(&mut pkc), cptr(&mut pvc), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i),
-                            cptr(&mut tp_i), cptr(&mut qt), cptr(&mut rt), cptr(&mut al), cptr(&mut fl), cptr(&mut ep),
-                            cptr(&mut kn), cptr(&mut vn), cptr(&mut pos0_i), cptr(&mut rows_i), cptr(&mut r_i), cptr(&mut fmt_i),
-                        ],
-                    )?;
+                    // Issue #36: a prefill chunk's rows are independent (see ink_qkv_*_big_kernel), so rows > 8 runs one
+                    // block per (row, head) in three launches instead of 2*n_kv blocks walking every row serially. dim is
+                    // <= 128 in this model (head_dim 128) and the 128-thread mapping is what keeps the reductions identical;
+                    // anything outside that, and the decode path (rows <= 8), keeps the original kernel untouched.
+                    if rows > 8 && dim <= 128 {
+                        self.kernels.launch(
+                            &self.cu,
+                            self.kernels.ink_qkv_win_big,
+                            (n_head as u32, rows as u32, 2),
+                            (128, 1, 1),
+                            0,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pq), cptr(&mut pr), cptr(&mut pqs), cptr(&mut prs),
+                                cptr(&mut nh_i), cptr(&mut dim_i), cptr(&mut nr_i), cptr(&mut qt), cptr(&mut rt),
+                                cptr(&mut al), cptr(&mut fl), cptr(&mut pos0_i), cptr(&mut rows_i),
+                            ],
+                        )?;
+                        self.kernels.launch(
+                            &self.cu,
+                            self.kernels.ink_qkv_kv_big,
+                            ((2 * n_kv) as u32, rows as u32, 1),
+                            (128, 1, 1),
+                            0,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pk), cptr(&mut pv),
+                                cptr(&mut pks), cptr(&mut pvs), cptr(&mut pkw), cptr(&mut pvw),
+                                cptr(&mut pkd), cptr(&mut pvd), cptr(&mut pkc), cptr(&mut pvc),
+                                cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut tp_i), cptr(&mut qt), cptr(&mut ep),
+                                cptr(&mut kn), cptr(&mut vn), cptr(&mut pos0_i), cptr(&mut rows_i),
+                                cptr(&mut r_i), cptr(&mut fmt_i),
+                            ],
+                        )?;
+                        self.kernels.launch(
+                            &self.cu,
+                            self.kernels.ink_qkv_kvstate,
+                            ((2 * n_kv) as u32, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pks), cptr(&mut pvs),
+                                cptr(&mut pksp), cptr(&mut pvsp), cptr(&mut nkv_i), cptr(&mut dim_i),
+                                cptr(&mut tp_i), cptr(&mut rows_i),
+                            ],
+                        )?;
+                    } else {
+                        self.kernels.launch(
+                            &self.cu,
+                            self.kernels.ink_qkv_win,
+                            ((2 * rows * n_head + 2 * n_kv) as u32, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pq), cptr(&mut pr), cptr(&mut pqs), cptr(&mut prs), cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pk), cptr(&mut pv),
+                                cptr(&mut pks), cptr(&mut pvs), cptr(&mut pksp), cptr(&mut pvsp), cptr(&mut pkw), cptr(&mut pvw), cptr(&mut pkd), cptr(&mut pvd),
+                                cptr(&mut pkc), cptr(&mut pvc), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i),
+                                cptr(&mut tp_i), cptr(&mut qt), cptr(&mut rt), cptr(&mut al), cptr(&mut fl), cptr(&mut ep),
+                                cptr(&mut kn), cptr(&mut vn), cptr(&mut pos0_i), cptr(&mut rows_i), cptr(&mut r_i), cptr(&mut fmt_i),
+                            ],
+                        )?;
+                    }
                 }
 
                 if do_prof {
