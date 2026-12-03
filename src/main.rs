@@ -19887,6 +19887,201 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
     }
 
     // ---------------------------------------------------------------------------------
+    // 3c. (issue #63) BASELINE, temporary: how far apart the two decode expert paths are today, on real experts.
+    //     The same (expert, activation row) goes through the GPU kernels the decode visit launches
+    //     (quantize_q8_1 -> moe_ids_mmvq -> situ_rows -> moe_ids_mmvq) and through the CPU functions the Bell
+    //     thread calls (quantize_for_type -> gemv_2rows_col1_cpu -> situ -> quantize_row_q8_0 -> gemv_4rows_cpu).
+    // ---------------------------------------------------------------------------------
+    {
+        let meta_f = |name: &str, d: f32| g.meta.get(name).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
+        let (beta, lb) = (meta_f("activation.situ_beta", 4.0), meta_f("activation.situ_linear_beta", 25.0));
+        let (ti_gu, raw_gu) = g.tensor_bytes("blk.0.ffn_gate_up_exps.weight").ok_or("missing gu")?;
+        if ti_gu.dims.len() < 3 {
+            return Err(format!("unexpected gate_up dims {:?}", ti_gu.dims));
+        }
+        let n_expert = ti_gu.dims[2];
+        let n_in_gu = ti_gu.dims[0];
+        let n_out_gu = ti_gu.dims[1];
+        let n_ff = n_out_gu / 2;
+        let rb_gu_row = ti_gu.ty.row_bytes(n_in_gu);
+        let rb_gu = rb_gu_row * n_out_gu;
+        let experts = [3usize, 40, 77, 120];
+        let nrows = 4usize;
+        let count = experts.len() * nrows;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+
+        // four activation rows of pseudo-Gaussian values at four scales: 1.0 (a normalised hidden state is
+        // about this), and small ones, where Q8_0's f16 scale goes subnormal
+        let mut rng = 0x243F_6A88_85A3_08D3u64;
+        let mut gauss = || {
+            let mut u = || {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((rng >> 11) as f32 + 0.5) * (1.0 / (1u64 << 53) as f32)
+            };
+            (-2.0f32 * u().ln()).sqrt() * (6.28318530718 * u()).cos()
+        };
+        let scales = [1.0f32, 0.25, 0.02, 0.001];
+        let x_h: Vec<f32> = (0..nrows * n_in_gu).map(|i| gauss() * scales[i / n_in_gu]).collect();
+
+        let d_x = DevBuf::alloc(&cu, x_h.len() * 4)?;
+        d_x.upload_f32(&x_h)?;
+        let d_xq8 = DevBuf::alloc(&cu, nrows * (n_in_gu / 32) * 36)?;
+        let (mut p_x, mut p_xq, mut nin_i, mut nr_i) = (d_x.ptr, d_xq8.ptr, n_in_gu as i32, nrows as i32);
+        k.launch(&cu, k.quantize_q8_1, (nrows as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_x), cptr(&mut p_xq), cptr(&mut nin_i), cptr(&mut nr_i)])?;
+
+        let d_gu_all = DevBuf::alloc(&cu, experts.len() * rb_gu)?;
+        let mut gu_slots_h = vec![0u64; n_expert];
+        for (i, &e) in experts.iter().enumerate() {
+            cu.htod(d_gu_all.ptr + (i * rb_gu) as u64, &raw_gu[e * rb_gu..(e + 1) * rb_gu])?;
+            gu_slots_h[e] = d_gu_all.ptr + (i * rb_gu) as u64;
+        }
+        let d_gslots = DevBuf::alloc(&cu, n_expert * 8)?;
+        d_gslots.upload_bytes(unsafe { std::slice::from_raw_parts(gu_slots_h.as_ptr() as *const u8, n_expert * 8) })?;
+        let ids_h: Vec<i32> = experts.iter().flat_map(|&e| std::iter::repeat(e as i32).take(nrows)).collect();
+        let d_ids = DevBuf::alloc(&cu, count * 4)?;
+        d_ids.upload_bytes(unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, count * 4) })?;
+
+        // GPU gate/up, then its SiTU twice: as floats (for the SiTU comparison on one input) and quantised
+        let d_gu_y = DevBuf::alloc(&cu, count * n_out_gu * 4)?;
+        let (mut t_gu, mut p_gs, mut p_id, mut p_xq2, mut p_gy, mut xe, mut cnt, mut nig, mut nog, mut nex, mut zm) =
+            (ti_gu.ty as i32, d_gslots.ptr, d_ids.ptr, d_xq8.ptr, d_gu_y.ptr, 1i32, count as i32, n_in_gu as i32, n_out_gu as i32, n_expert as i32, 0i32);
+        k.launch(&cu, k.moe_ids_mmvq, (((n_out_gu + 3) / 4) as u32, count as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id), cptr(&mut p_xq2), cptr(&mut p_gy), cptr(&mut xe), cptr(&mut cnt), cptr(&mut nig), cptr(&mut nog), cptr(&mut nex), cptr(&mut zm)])?;
+        let d_h = DevBuf::alloc(&cu, count * n_ff * 4)?;
+        let d_sy = DevBuf::alloc(&cu, count * (n_ff / 32) * 36)?;
+        let (mut p_gy, mut p_out, mut p_q8, mut nff_i, mut cnt2, mut b_s, mut lb_s) = (d_gu_y.ptr, d_h.ptr, 0u64, n_ff as i32, count as i32, beta, lb);
+        k.launch(&cu, k.situ_rows, (1, count as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy), cptr(&mut p_out), cptr(&mut p_q8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s), cptr(&mut lb_s)])?;
+        p_out = 0u64;
+        p_q8 = d_sy.ptr;
+        k.launch(&cu, k.situ_rows, (1, count as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut p_gy), cptr(&mut p_out), cptr(&mut p_q8), cptr(&mut nff_i), cptr(&mut cnt2), cptr(&mut b_s), cptr(&mut lb_s)])?;
+        cu.sync()?;
+
+        let gu_gpu = d_gu_y.download_f32(count * n_out_gu)?;
+        let h_gpu = d_h.download_f32(count * n_ff)?;
+
+        // the CPU Bell thread's arithmetic, one (expert, row) a time
+        let qrb_in = ti_gu.ty.q8_act_type().row_bytes(n_in_gu);
+        let mut gu_cpu = vec![0.0f32; count * n_out_gu];
+        let mut h_cpu_situ = vec![0.0f32; count * n_ff]; // the CPU's situ at the GPU's own gate/up values
+        let mut h_cpu = vec![0.0f32; count * n_ff];
+        for (ei, &e) in experts.iter().enumerate() {
+            for r in 0..nrows {
+                let s = ei * nrows + r;
+                let mut xq = vec![0u8; qrb_in];
+                quant::quantize_for_type(ti_gu.ty, &x_h[r * n_in_gu..(r + 1) * n_in_gu], &mut xq);
+                let gu_sl = &raw_gu[e * rb_gu..(e + 1) * rb_gu];
+                let (mut g2, mut u2) = ([0.0f32; 2], [0.0f32; 2]);
+                let mut rr = 0usize;
+                while rr < n_ff {
+                    let gw = &gu_sl[rr * rb_gu_row..(rr + 2) * rb_gu_row];
+                    let uw = &gu_sl[(n_ff + rr) * rb_gu_row..(n_ff + rr + 2) * rb_gu_row];
+                    quant::gemv_2rows_col1_cpu(ti_gu.ty, n_in_gu, gw, rb_gu_row, &xq, &mut g2, use_avx2);
+                    quant::gemv_2rows_col1_cpu(ti_gu.ty, n_in_gu, uw, rb_gu_row, &xq, &mut u2, use_avx2);
+                    gu_cpu[s * n_out_gu + rr] = g2[0];
+                    gu_cpu[s * n_out_gu + rr + 1] = g2[1];
+                    gu_cpu[s * n_out_gu + n_ff + rr] = u2[0];
+                    gu_cpu[s * n_out_gu + n_ff + rr + 1] = u2[1];
+                    h_cpu[s * n_ff + rr] = quant::situ(g2[0], u2[0], beta, lb);
+                    h_cpu[s * n_ff + rr + 1] = quant::situ(g2[1], u2[1], beta, lb);
+                    rr += 2;
+                }
+                for i in 0..n_ff {
+                    h_cpu_situ[s * n_ff + i] = quant::situ(gu_gpu[s * n_out_gu + i], gu_gpu[s * n_out_gu + n_ff + i], beta, lb);
+                }
+            }
+        }
+
+        // (values that differ, largest |a-b|, largest |a-b| / max(|a|,|b|)) over two float arrays
+        let diff = |a: &[f32], b: &[f32]| -> (usize, f32, f32) {
+            let (mut nd, mut ma, mut mr) = (0usize, 0.0f32, 0.0f32);
+            for i in 0..a.len() {
+                if a[i].to_bits() == b[i].to_bits() {
+                    continue;
+                }
+                nd += 1;
+                let d = (a[i] - b[i]).abs();
+                ma = ma.max(d);
+                let m = a[i].abs().max(b[i].abs());
+                if m > 1e-30 {
+                    mr = mr.max(d / m);
+                }
+            }
+            (nd, ma, mr)
+        };
+        let (nd, ma, mr) = diff(&gu_gpu, &gu_cpu);
+        println!(
+            "BASELINE issue-63 gate/up (IQ3_S), {} experts x {} rows: GPU(Q8_1 per 32) vs CPU(Q8_K per 256): {} of {} values differ, max abs {:.3e}, max rel {:.3e}",
+            experts.len(), nrows, nd, gu_gpu.len(), ma, mr
+        );
+        let (nd, ma, mr) = diff(&h_gpu, &h_cpu_situ);
+        println!(
+            "BASELINE issue-63 SiTU on ONE gate/up input, {} rows: GPU expf/tanhf vs CPU exp/tanh: {} of {} values differ, max abs {:.3e}, max rel {:.3e}",
+            count, nd, h_gpu.len(), ma, mr
+        );
+        let (nd, ma, mr) = diff(&h_gpu, &h_cpu);
+        println!(
+            "BASELINE issue-63 SiTU end to end (each path's own gate/up): {} of {} values differ, max abs {:.3e}, max rel {:.3e}",
+            nd, h_gpu.len(), ma, mr
+        );
+
+        // the down projection, per type the model has
+        for dn_name in ["blk.0.ffn_down_exps.weight", "blk.6.ffn_down_exps.weight"] {
+            let (ti_dn, raw_dn) = g.tensor_bytes(dn_name).ok_or("missing dn")?;
+            let n_embd = ti_dn.dims[1];
+            let n_in_dn = ti_dn.dims[0];
+            let rb_dn_row = ti_dn.ty.row_bytes(n_in_dn);
+            let rb_dn = rb_dn_row * n_embd;
+            let d_dn_all = DevBuf::alloc(&cu, experts.len() * rb_dn)?;
+            let mut dn_slots_h = vec![0u64; n_expert];
+            for (i, &e) in experts.iter().enumerate() {
+                cu.htod(d_dn_all.ptr + (i * rb_dn) as u64, &raw_dn[e * rb_dn..(e + 1) * rb_dn])?;
+                dn_slots_h[e] = d_dn_all.ptr + (i * rb_dn) as u64;
+            }
+            let d_dslots = DevBuf::alloc(&cu, n_expert * 8)?;
+            d_dslots.upload_bytes(unsafe { std::slice::from_raw_parts(dn_slots_h.as_ptr() as *const u8, n_expert * 8) })?;
+            let d_dn_y = DevBuf::alloc(&cu, count * n_embd * 4)?;
+            let (mut t_dn, mut p_ds, mut p_id3, mut p_sq, mut p_dy, mut xe2, mut cnt3, mut nid, mut nod, mut nex2, mut zm1) =
+                (ti_dn.ty as i32, d_dslots.ptr, d_ids.ptr, d_sy.ptr, d_dn_y.ptr, 1i32, count as i32, n_in_dn as i32, n_embd as i32, n_expert as i32, 1i32);
+            k.launch(&cu, k.moe_ids_mmvq, (((n_embd + 3) / 4) as u32, count as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut xe2), cptr(&mut cnt3), cptr(&mut nid), cptr(&mut nod), cptr(&mut nex2), cptr(&mut zm1)])?;
+            cu.sync()?;
+            let dn_gpu = d_dn_y.download_f32(count * n_embd)?;
+            let qrb_dn = ti_dn.ty.q8_act_type().row_bytes(n_in_dn);
+            let mut dn_cpu = vec![0.0f32; count * n_embd];
+            for (ei, &e) in experts.iter().enumerate() {
+                let dn_sl = &raw_dn[e * rb_dn..(e + 1) * rb_dn];
+                for r in 0..nrows {
+                    let s = ei * nrows + r;
+                    let mut aq = vec![0u8; qrb_dn];
+                    quant::quantize_for_type(ti_dn.ty, &h_cpu[s * n_ff..(s + 1) * n_ff], &mut aq);
+                    let mut d4 = [0.0f32; 4];
+                    let mut rr = 0usize;
+                    while rr < n_embd {
+                        quant::gemv_4rows_cpu(ti_dn.ty, n_in_dn, &dn_sl[rr * rb_dn_row..(rr + 4) * rb_dn_row], rb_dn_row, &aq, &mut d4, use_avx2);
+                        dn_cpu[s * n_embd + rr..s * n_embd + rr + 4].copy_from_slice(&d4);
+                        rr += 4;
+                    }
+                }
+            }
+            // how many quantised bytes of the activation differ when the SiTU input is the same
+            let mut qdiff = 0usize;
+            for s in 0..count {
+                let mut aq2 = vec![0u8; qrb_dn];
+                quant::quantize_for_type(ti_dn.ty, &h_gpu[s * n_ff..(s + 1) * n_ff], &mut aq2);
+                let mut aq1 = vec![0u8; qrb_dn];
+                quant::quantize_for_type(ti_dn.ty, &h_cpu_situ[s * n_ff..(s + 1) * n_ff], &mut aq1);
+                qdiff += aq1.iter().zip(aq2.iter()).filter(|(a, b)| a != b).count();
+            }
+            let (nd, ma, mr) = diff(&dn_gpu, &dn_cpu);
+            println!(
+                "BASELINE issue-63 down ({:?}, {}), {} experts x {} rows: GPU vs CPU: {} of {} values differ, max abs {:.3e}, max rel {:.3e}; CPU Q8_0 bytes differing on an identical SiTU input: {} of {}",
+                ti_dn.ty, dn_name, experts.len(), nrows, nd, dn_gpu.len(), ma, mr, qdiff, count * qrb_dn
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
     // 4. Test ZHA kernels (store_q4 -> build_chunk -> score_select -> pool_fill -> attend)
     // ---------------------------------------------------------------------------------
     {
