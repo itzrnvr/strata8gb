@@ -18713,48 +18713,6 @@ mod engine {
                             &mut [cptr(&mut p_dn_s), cptr(&mut p_w_s), cptr(&mut p_inv_s), cptr(&mut p_del_s), cptr(&mut ne_s2), cptr(&mut nu_s2), cptr(&mut nr_s2)],
                         )?;
                     }
-                    // issue #63 diagnostic (temporary): STRATA8GB_PF_HASH=1 prints, a prefill visit, an FNV hash of its
-                    // input rows, of every pick's down row in ROUTER order (through the pack's inverse map, so the hash
-                    // does not depend on which picks were resident), of the gate/up SiTU rows likewise, and of the delta.
-                    if std::env::var_os("STRATA8GB_PF_HASH").is_some() {
-                        self.cu.sync()?;
-                        let fnv = |b: &[u8]| -> u64 { let mut h = 0xcbf29ce484222325u64; for &x in b { h ^= x as u64; h = h.wrapping_mul(0x100000001b3); } h };
-                        let npk = rows * n_used;
-                        let mut inv_b = vec![0u8; npk * 4];
-                        self.cu.dtoh(&mut inv_b, self.scratch.d_pf_inv.ptr)?;
-                        let mut dn_b = vec![0u8; count_u * n_embd * 4];
-                        self.cu.dtoh(&mut dn_b, self.scratch.d_moe_dn_y.ptr)?;
-                        let mut sq_b = vec![0u8; count_u * rb_s];
-                        self.cu.dtoh(&mut sq_b, self.scratch.d_moe_situ_q8.ptr)?;
-                        let mut x_b = vec![0u8; count_u * rb_x];
-                        self.cu.dtoh(&mut x_b, self.scratch.d_pf_x_q8.ptr)?;
-                        let mut x_o = Vec::with_capacity(npk * rb_x);
-                        let mut del_b = vec![0u8; rows * n_embd * 4];
-                        self.cu.dtoh(&mut del_b, self.scratch.d_delta.ptr)?;
-                        let mut dn_o = Vec::with_capacity(npk * n_embd * 4);
-                        let mut sq_o = Vec::with_capacity(npk * rb_s);
-                        for k in 0..npk {
-                            let sl = i32::from_le_bytes([inv_b[4 * k], inv_b[4 * k + 1], inv_b[4 * k + 2], inv_b[4 * k + 3]]);
-                            if sl < 0 || sl as usize >= count_u { dn_o.extend_from_slice(&[0xffu8; 4]); continue; }
-                            let sl = sl as usize;
-                            dn_o.extend_from_slice(&dn_b[sl * n_embd * 4..(sl + 1) * n_embd * 4]);
-                            sq_o.extend_from_slice(&sq_b[sl * rb_s..(sl + 1) * rb_s]);
-                            x_o.extend_from_slice(&x_b[sl * rb_x..(sl + 1) * rb_x]);
-                        }
-                        if v_idx == 0 {
-                            let mut eid_b = vec![0u8; count_u * 4];
-                            self.cu.dtoh(&mut eid_b, self.scratch.d_pf_eid.ptr)?;
-                            let base = std::env::var("STRATA8GB_PF_HASH").unwrap_or_default();
-                            if base.len() > 1 {
-                                let _ = fs::write(format!("{}.inv", base), &inv_b);
-                                let _ = fs::write(format!("{}.eid", base), &eid_b);
-                                let _ = fs::write(format!("{}.dn", base), &dn_o);
-                                let _ = fs::write(format!("{}.sq", base), &sq_o);
-                            }
-                        }
-                        eprintln!("PFH v{} L{} pos{} rows={} res={} miss={} x={:016x} situ={:016x} dn={:016x} delta={:016x}",
-                            v_idx, il, pos0, rows, res_u, count_u - res_u, fnv(&x_o), fnv(&sq_o), fnv(&dn_o), fnv(&del_b));
-                    }
                     if v_idx + 1 < nv_visits && !direct_all {
                         stage_dma(&mut self.scratch, &self.cu, &self.kernels, v_idx + 1)?;
                     }
