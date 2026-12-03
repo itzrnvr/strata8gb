@@ -9,7 +9,8 @@ param(
     [switch]$SkipDecode,
     [switch]$NoBuild,
     [switch]$Long,
-    [string]$EnvVars = ''
+    [string]$EnvVars = '',
+    [int]$AcceptBase = 46
 )
 $ErrorActionPreference = 'Continue'
 if ($EnvVars -ne '') {
@@ -82,6 +83,17 @@ if ($m.Success) {
     if ($ms -gt 3000) { Write-Output "CLOCK CANARY: 2K prefill $ms ms is far over master (2,164-2,284 ms). Check for a stuck profiler clock lock: ncu --clock-control reset" }
 }
 if (-not ($p1 | Select-String 'TEXT GATE PASS')) { Write-Output 'RESULT: TEXT GATE FAILED'; exit 1 }
+# Acceptance parity: the engine is deterministic (issues 52, 56), so the 64-token draft acceptance on this fixed
+# fixture is a fingerprint of the numerics. Master bf74a28 gives 46/86. A drop means a numeric regression
+# (issue 59's drafter read fell to 42/92 here and to 36.4 percent at 512 tokens). Update -AcceptBase only when a
+# change is INTENDED to move the numerics, and say so in the PR.
+$am = [regex]::Match(($p1 -join ' '), 'dflash2=(\d+)/(\d+)')
+if ($am.Success) {
+    $acc = [int]$am.Groups[1].Value; $tot = [int]$am.Groups[2].Value
+    $ok = [math]::Abs($acc - $AcceptBase) -le 2
+    Write-Output ("ACCEPTANCE PARITY: {0}/{1} (baseline {2}/86) {3}" -f $acc, $tot, $AcceptBase, $(if ($ok) { 'OK' } else { 'FAIL - numeric regression' }))
+    if (-not $ok) { Write-Output 'RESULT: ACCEPTANCE PARITY FAILED'; exit 1 }
+}
 Write-Output ("gpu $(Gpu-Temp) C")
 
 if (-not $SkipDecode) {
