@@ -6998,6 +6998,295 @@ ink_flash_gqa3_tile_kernel(const float* __restrict__ q, const float* __restrict_
 }
 #undef INK_GQA3T_KEYS
 
+// ---------------------------------------------------------------------------------------------
+// Tensor-core prefill attention (issue #34): the port of poly/inkling2.cu:2214-2443 ink_flash_kernel
+// without LEAN, the shape sm_86 keeps (flash_lean(), poly/inkling2.cu:4284-4293, is sm_80 only).
+// A block takes INK_TC_TOKENS (64) rows of one key head, a warp 16 of them for one of the head's 3
+// query heads - 4 sub-groups x 3 heads = 12 warps = 384 threads, the reference's
+// __launch_bounds__(TOKENS / 16 * G * 32, 1) (poly/inkling2.cu:2214) - and the keys go INK_TC_KEYS
+// (64) at a time in two buffers of halves: cp.async for fp16 rows, a dequantising store for the
+// quantised ones.  ldmatrix.x4 brings the K and V fragments of mma.m16n8k16 (halves in, floats
+// accumulated) and each row's softmax stays in the registers.  The arithmetic is the reference's, in
+// its order: the query rounded to halves with NO scale (poly/inkling2.cu:2234-2246), its product with
+// the key summed in floats and times q_scale (2387), plus the bias by distance summed in floats in
+// the same order and minus the sink (2376-2388), the weight rounded to a half for the values' product
+// and summed as that half (2409-2412), and the softmax with one more term of score 0 (2431).
+// So the output is NOT bit-identical to ink_flash_exact_kernel: q and the weights are rounded to
+// halves.  The self-test prints the gap per KV layout.
+// Differences from the reference, both forced by this engine: the KV cache has five layouts here, so
+// every fetched tile is dequantised to halves on the way into shared memory (the reference's
+// kv8 / kvq8 / kvv4 / fp16 branches, poly/inkling2.cu:2266-2326) and the pull index is the ring's
+// cell; and there is no gate argument - ink_mul_sigmoid_kernel applies the gate after attention, as
+// it does for the SIMT kernels.  Without LEAN there is no bias table in shared memory, no tile is
+// skipped and blocks run in plain order, which is what the reference launches on sm_86.
+#define INK_TC_KEYS 64      // kFlashKeys (poly/inkling2.cu:2204)
+#define INK_TC_ROW 136      // kFlashRow: 128 halves + 8, so ldmatrix's 8 rows leave one bank group
+#define INK_TC_TOKENS 64    // flash_tokens(false) (poly/inkling2.cu:2205)
+#define INK_TC_NR 16        // kFlashRel
+#define INK_TC_DIM 128
+#define INK_TC_WARPS (INK_TC_TOKENS / 16 * 3)
+#define INK_TC_THREADS (INK_TC_WARPS * 32)
+// a block's shared memory: keys and values of both buffers, then the block's r (flash_smem, 2208-2211,
+// for G = 3 without LEAN): 4 * 64 * 136 * 2 + 64 * 3 * 16 * 4 = 81,920 bytes
+#define INK_TC_SMEM (4 * INK_TC_KEYS * INK_TC_ROW * 2 + INK_TC_TOKENS * 3 * INK_TC_NR * 4)
+
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+// two floats rounded to halves, low first (ink_h2, poly/inkling2.cu:2161)
+__device__ __forceinline__ uint32_t ink_tc_h2(float lo, float hi) {
+    return (uint32_t)f32_to_f16(lo) | ((uint32_t)f32_to_f16(hi) << 16);
+}
+
+// c += a * b: halves in, floats accumulated (ink_mma, poly/inkling2.cu:2135-2145, the sm_80 branch)
+__device__ __forceinline__ void ink_tc_mma(float* c, const uint32_t* a, const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// four 8 x 16-byte matrices of shared halves as a thread's fragment (ink_ldsm4, poly/inkling2.cu:2151)
+__device__ __forceinline__ void ink_tc_ldsm4(uint32_t* r, const uint16_t* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((uint32_t)__cvta_generic_to_shared(p))
+                 : "memory");
+}
+__device__ __forceinline__ void ink_tc_ldsm4t(uint32_t* r, const uint16_t* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((uint32_t)__cvta_generic_to_shared(p))
+                 : "memory");
+}
+
+// 16 bytes global -> shared, zeros where whole is false (ink_cp16, poly/inkling2.cu:2170)
+__device__ __forceinline__ void ink_tc_cp16(uint16_t* dst, const uint16_t* src, int whole) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src), "r"(whole ? 16 : 0));
+}
+__device__ __forceinline__ void ink_tc_cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int ahead> __device__ __forceinline__ void ink_tc_cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(ahead));
+}
+
+// Eight halves of one head of a key or a value row, as the four 32-bit words a uint4 store takes:
+// load_kv_elem's four values a thread widen to eight (a 16-byte shared store), the same layouts and
+// the same dequantisation order the one-row kernels use.  fp16 (kv_fmt 0) does not come here: its
+// rows are 16 bytes of the cache and go by cp.async.
+__device__ __forceinline__ void ink_tc_kv8(const void* cache, int kv_fmt, long long cell, int n_kv, int g,
+                                           int c, int is_v, uint32_t h[4]) {
+    h[0] = h[1] = h[2] = h[3] = 0u;
+    if (kv_fmt == 1) {   // FP8 E4M3: a float scale a head (load_kv_elem's kv_fmt 1)
+        const size_t rb = (size_t)n_kv * INK_TC_DIM + (size_t)n_kv * 4;
+        const uint8_t* r = (const uint8_t*)cache + (size_t)cell * rb;
+        const float sc = *(const float*)(r + (size_t)n_kv * INK_TC_DIM + g * 4);
+        const uint2 q = *(const uint2*)(r + (size_t)g * INK_TC_DIM + c);
+        const uint8_t* b = (const uint8_t*)&q;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) h[e] = ink_tc_h2(e4m3_val(b[2 * e]) * sc, e4m3_val(b[2 * e + 1]) * sc);
+    } else if (kv_fmt == 4 || (kv_fmt == 3 && is_v)) {   // 4-bit codes, a half scale a 32 values
+        const size_t rb = (size_t)n_kv * (INK_TC_DIM >> 1) + (size_t)n_kv * (INK_TC_DIM >> 5) * 2;
+        const uint8_t* r = (const uint8_t*)cache + (size_t)cell * rb;
+        const size_t at = (size_t)g * INK_TC_DIM + c;
+        const float d = f16_to_f32(((const uint16_t*)(r + (size_t)n_kv * (INK_TC_DIM >> 1)))[at >> 5]);
+        const uint32_t w4 = *(const uint32_t*)(r + (at >> 1));
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t by = (w4 >> (8 * e)) & 0xffu;
+            h[e] = ink_tc_h2((float)((int)(by & 15u) - 7) * d, (float)((int)((by >> 4) & 15u) - 7) * d);
+        }
+    } else {   // Q8_0 codes (and K8V4's keys): a half scale a 32 values
+        const size_t rb = (size_t)n_kv * INK_TC_DIM + (size_t)n_kv * (INK_TC_DIM >> 5) * 2;
+        const uint8_t* r = (const uint8_t*)cache + (size_t)cell * rb;
+        const size_t at = (size_t)g * INK_TC_DIM + c;
+        const float d = f16_to_f32(((const uint16_t*)(r + (size_t)n_kv * INK_TC_DIM))[at >> 5]);
+        const uint2 q = *(const uint2*)(r + at);
+        const int8_t* b = (const int8_t*)&q;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) h[e] = ink_tc_h2((float)b[2 * e] * d, (float)b[2 * e + 1] * d);
+    }
+}
+
+// The reference's kernel: fragment layouts are PTX's for mma.m16n8k16, a thread holds rows gid and
+// gid + 8 and columns 2 tig and 2 tig + 1 of each block of 8 (poly/inkling2.cu:2228-2229).
+extern "C" __global__ void __launch_bounds__(INK_TC_THREADS, 1)
+ink_flash_tc_kernel(const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+                    const float* __restrict__ rel_bias,
+                    const void* __restrict__ keys, const void* __restrict__ vals,
+                    float* __restrict__ out,
+                    int n_head, int n_kv, int dim, int n_rel, int extent, int window,
+                    int ring, int kv_fmt, float q_scale, long long pos0, int rows) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    extern __shared__ __align__(16) uint16_t ink_tc_sm[];
+    uint16_t(*ks)[INK_TC_KEYS][INK_TC_ROW] = (uint16_t(*)[INK_TC_KEYS][INK_TC_ROW])ink_tc_sm;
+    uint16_t(*vs)[INK_TC_KEYS][INK_TC_ROW] = (uint16_t(*)[INK_TC_KEYS][INK_TC_ROW])(ink_tc_sm + 2 * INK_TC_KEYS * INK_TC_ROW);
+    float(*rs)[3][INK_TC_NR] = (float(*)[3][INK_TC_NR])(ink_tc_sm + 4 * INK_TC_KEYS * INK_TC_ROW);
+    const int g = (int)blockIdx.y, t0 = (int)blockIdx.x * INK_TC_TOKENS;
+    const int lane = (int)(threadIdx.x & 31u), w = (int)(threadIdx.x >> 5);
+    const int gid = lane >> 2, tig = lane & 3, hg = w % 3, sub = w / 3, head = g * 3 + hg;
+    const int tok[2] = {t0 + 16 * sub + gid, t0 + 16 * sub + gid + 8};
+    // the block's r, [token of the block][head of 3][NR] (poly/inkling2.cu:2230-2233)
+    for (int i = (int)threadIdx.x; i < INK_TC_TOKENS * 3 * INK_TC_NR; i += INK_TC_THREADS) {
+        const int tt = t0 + i / (3 * INK_TC_NR);
+        rs[i / (3 * INK_TC_NR)][(i / INK_TC_NR) % 3][i % INK_TC_NR] =
+            tt < rows ? r[((size_t)tt * n_head + g * 3 + (i / INK_TC_NR) % 3) * INK_TC_NR + i % INK_TC_NR] : 0.0f;
+    }
+    uint32_t qa[8][4];   // a block of 16 values a step, the query rounded to halves and NOT scaled
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int hi = 0; hi < 2; ++hi) {
+                float2 x = make_float2(0.0f, 0.0f);
+                if (tok[i] < rows)
+                    x = *(const float2*)(q + ((size_t)tok[i] * n_head + head) * INK_TC_DIM + 16 * k + 8 * hi + 2 * tig);
+                qa[k][i + 2 * hi] = ink_tc_h2(x.x, x.y);
+            }
+    float skv[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) skv[i] = tok[i] < rows ? sink[(size_t)tok[i] * n_head + head] : 0.0f;
+    float o[16][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    // the block's rows attend positions [lo, hi): from the first row's window edge to the last row (2252-2253)
+    const long long hi = pos0 + (long long)((t0 + INK_TC_TOKENS < rows) ? (t0 + INK_TC_TOKENS) : rows);
+    const long long lo = (window > 0) ? (((long long)(pos0 + t0 - window + 1) > 0) ? (long long)(pos0 + t0 - window + 1) : 0LL) : 0LL;
+    const uint16_t* kc = (const uint16_t*)keys;
+    const uint16_t* vc = (const uint16_t*)vals;
+    const int tf = (int)threadIdx.x;
+    const auto fetch = [&](int buf, long long k0) {
+        for (int i = tf; i < INK_TC_KEYS * (INK_TC_DIM / 8); i += INK_TC_THREADS) {
+            const int kx = i / (INK_TC_DIM / 8), c = 8 * (i % (INK_TC_DIM / 8));
+            const long long key = k0 + kx;
+            const int whole = (key >= lo && key < hi) ? 1 : 0;   // the others are zeros, which no weight reads
+            if (kv_fmt == 0) {   // fp16: the row's 16 bytes straight from the ring
+                const size_t at = whole ? (size_t)(((ring > 0) ? (key % ring) : key) * n_kv + g) * INK_TC_DIM + c : 0;
+                ink_tc_cp16(&ks[buf][kx][c], kc + at, whole);
+                ink_tc_cp16(&vs[buf][kx][c], vc + at, whole);
+                continue;
+            }
+            uint4 kh = make_uint4(0u, 0u, 0u, 0u), vh = make_uint4(0u, 0u, 0u, 0u);
+            if (whole) {
+                const long long cell = (ring > 0) ? (key % ring) : key;
+                uint32_t hk[4], hv[4];
+                ink_tc_kv8(keys, kv_fmt, cell, n_kv, g, c, 0, hk);
+                ink_tc_kv8(vals, kv_fmt, cell, n_kv, g, c, 1, hv);
+                kh = make_uint4(hk[0], hk[1], hk[2], hk[3]);
+                vh = make_uint4(hv[0], hv[1], hv[2], hv[3]);
+            }
+            *(uint4*)&ks[buf][kx][c] = kh;
+            *(uint4*)&vs[buf][kx][c] = vh;
+        }
+        ink_tc_cp_commit();
+    };
+    const long long first = (lo / INK_TC_KEYS) * INK_TC_KEYS;
+    fetch(0, first);
+    int buf = 0;
+    for (long long k0 = first; k0 < hi; k0 += INK_TC_KEYS, buf ^= 1) {
+        __syncthreads();   // the buffer the last tile was worked on in is free (and rs is written)
+        if (k0 + INK_TC_KEYS < hi) {
+            fetch(buf ^ 1, k0 + INK_TC_KEYS);
+            ink_tc_cp_wait<1>();
+        } else {
+            ink_tc_cp_wait<0>();
+        }
+        __syncthreads();
+        float s[8][4];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; k += 2) {
+                uint32_t b[4];   // keys 8 n.., values 16 k.. and 16 (k + 1)..
+                ink_tc_ldsm4(b, &ks[buf][8 * n + (lane & 7)][16 * k + 8 * (lane >> 3)]);
+                ink_tc_mma(s[n], qa[k], b);
+                ink_tc_mma(s[n], qa[k + 1], b + 2);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const long long own = pos0 + tok[i];   // the row's token attends positions (own - window, own]
+            const float* rp = &rs[16 * sub + gid + 8 * i][hg][0];
+            float rw[INK_TC_NR];
+#pragma unroll
+            for (int q = 0; q < INK_TC_NR; ++q) rw[q] = rp[q];
+            float mx = -INFINITY;
+#pragma unroll
+            for (int n = 0; n < 8; ++n)
+#pragma unroll
+                for (int j = 2 * i; j < 2 * i + 2; ++j) {
+                    const long long key = k0 + 8 * n + 2 * tig + (j & 1);
+                    // without LEAN every score of every tile takes the test (the reference's `edge` is
+                    // true here, poly/inkling2.cu:2345-2346)
+                    float v = -INFINITY;
+                    if (tok[i] < rows && key <= own && (window <= 0 || key > own - window)) {
+                        const long long d = own - key;
+                        float add = 0.0f;
+                        if (d < extent) {
+                            const float* col = rel_bias + (size_t)d * INK_TC_NR;
+#pragma unroll
+                            for (int qq = 0; qq < INK_TC_NR / 4; ++qq) {
+                                const float4 c4 = *(const float4*)(col + 4 * qq);
+                                add += c4.x * rw[4 * qq];
+                                add += c4.y * rw[4 * qq + 1];
+                                add += c4.z * rw[4 * qq + 2];
+                                add += c4.w * rw[4 * qq + 3];
+                            }
+                        }
+                        v = s[n][j] * q_scale;
+                        v += add - skv[i];
+                    }
+                    s[n][j] = v;
+                    mx = fmaxf(mx, v);
+                }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            const float now = fmaxf(m[i], mx), base = (now == -INFINITY) ? 0.0f : now;
+            const float f = expf(m[i] - base);
+            m[i] = now;
+            l[i] *= f;
+#pragma unroll
+            for (int n = 0; n < 16; ++n) { o[n][2 * i] *= f; o[n][2 * i + 1] *= f; }
+#pragma unroll
+            for (int n = 0; n < 8; ++n)
+#pragma unroll
+                for (int j = 2 * i; j < 2 * i + 2; ++j) {
+                    s[n][j] = f16_to_f32(f32_to_f16(expf(s[n][j] - base)));   // the weight the values get
+                    l[i] += s[n][j];
+                }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {   // keys 16 k..: the weights as an A fragment
+            const uint32_t pa[4] = {ink_tc_h2(s[2 * k][0], s[2 * k][1]), ink_tc_h2(s[2 * k][2], s[2 * k][3]),
+                                    ink_tc_h2(s[2 * k + 1][0], s[2 * k + 1][1]), ink_tc_h2(s[2 * k + 1][2], s[2 * k + 1][3])};
+#pragma unroll
+            for (int n = 0; n < 16; n += 2) {
+                uint32_t b[4];   // keys 16 k.., values 8 n.. and 8 (n + 1)..
+                ink_tc_ldsm4t(b, &vs[buf][16 * k + (lane & 7) + 8 * ((lane >> 3) & 1)][8 * n + 8 * (lane >> 4)]);
+                ink_tc_mma(o[n], pa, b);
+                ink_tc_mma(o[n + 1], pa, b + 2);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+        if (tok[i] >= rows) continue;
+        const float inv = 1.0f / (l[i] + expf(0.0f - m[i]));   // the term of score 0, against the row's top
+        const size_t at = ((size_t)tok[i] * n_head + head) * INK_TC_DIM + 2 * tig;
+#pragma unroll
+        for (int n = 0; n < 16; ++n)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) out[at + 8 * n + e] = o[n][2 * i + e] * inv;
+    }
+#else
+    (void)q; (void)r; (void)sink; (void)rel_bias; (void)keys; (void)vals; (void)out;
+    (void)n_head; (void)n_kv; (void)dim; (void)n_rel; (void)extent; (void)window;
+    (void)ring; (void)kv_fmt; (void)q_scale; (void)pos0; (void)rows;   // below sm_80: no launch site picks it
+#endif
+}
+#endif
+
 extern "C" __global__ void route_rows_ring_kernel(
     const float* __restrict__ logits, int n_expert, int n_used, int rows,
     const float* __restrict__ bias, float w_scale,
@@ -8967,6 +9256,11 @@ extern "C" __global__ void df2_select_q4_kernel(
 }
 "#;
 
+    // ink_flash_tc_kernel's shared memory (issue #34), the kernel's own INK_TC_SMEM: keys and values of both
+    // 64-key buffers, 64 * 136 halves each, then the block's r, 64 tokens * 3 heads * 16 floats
+    // = 4 * 64 * 136 * 2 + 64 * 3 * 16 * 4 = 81,920 bytes.  Above 48 KiB, so the kernel needs the opt-in size.
+    pub const INK_TC_SMEM_BYTES: u32 = 4 * 64 * 136 * 2 + 64 * 3 * 16 * 4;
+
     pub struct CudaKernels {
         pub module: CuModule,
         pub quantize_q8_1: CuFunction,
@@ -9000,6 +9294,7 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub ink_flash_exact: CuFunction,
         pub ink_flash_gqa3: CuFunction,
         pub ink_flash_gqa3_tile: CuFunction,
+        pub ink_flash_tc: CuFunction,
         pub route_rows_ring: CuFunction,
         pub bell_sum_add: CuFunction,
         pub route_rows_only: CuFunction,
@@ -9116,6 +9411,25 @@ extern "C" __global__ void df2_select_q4_kernel(
                 ink_flash_exact: get_fn("ink_flash_exact_kernel")?,
                 ink_flash_gqa3: get_fn("ink_flash_gqa3_kernel")?,
                 ink_flash_gqa3_tile: get_fn("ink_flash_gqa3_tile_kernel")?,
+                ink_flash_tc: {
+                    // 81,920 bytes of shared memory a block: the opt-in size of sm_86 (99 KiB), as
+                    // zha_pick_select_dec_multi does for its 64 KiB
+                    let f = get_fn("ink_flash_tc_kernel")?;
+                    unsafe {
+                        let rc = (cu.api.cu_func_set_attribute)(
+                            f,
+                            crate::cu::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            INK_TC_SMEM_BYTES as i32,
+                        );
+                        if rc != 0 {
+                            eprintln!(
+                                "[strata8gb] ink_flash_tc: cuFuncSetAttribute({} bytes) failed, CUDA error {}: its launch will be refused",
+                                INK_TC_SMEM_BYTES, rc
+                            );
+                        }
+                    }
+                    f
+                },
                 route_rows_ring: get_fn("route_rows_ring_kernel")?,
                 bell_sum_add: get_fn("bell_sum_add_kernel")?,
                 route_rows_only: get_fn("route_rows_only_kernel")?,
@@ -14245,26 +14559,41 @@ mod engine {
                         (self.scratch.d_q.ptr, self.scratch.d_rel.ptr, self.scratch.d_sink.ptr, lw.attn_rel_bias.gpu.ptr, keys_cache, vals_cache, self.scratch.d_attn_o.ptr);
                     let (mut nh_i, mut nkv_i, mut dim_i, mut nr_i, mut ext_i, mut win_i, mut r_i, mut fmt_i, mut qs_f, mut p0_i, mut nrw_i) =
                         (n_head as i32, n_kv as i32, dim as i32, n_rel as i32, extent as i32, window_i, ring_i as i32, kv_fmt_i, qscale, pos0 as i64, rows as i32);
-                    // Prefill (rows > 8) with 24 heads on 8 key heads and head_dim 128 runs the tiled kernel: 16 rows
-                    // and one key head a block, the K/V of a 32-key tile staged in shared memory once for all 16 rows
-                    // (issue #22).  Everything else keeps the one-row-per-block kernels: same KV layouts, same
-                    // window/ring/rel-bias semantics, bit-identical attention output.  Grid is (row tiles, n_kv) so
-                    // the blocks resident together are neighbouring row tiles of ONE key head: their key ranges
-                    // overlap by window-16, which is what keeps the staged tiles in L2 instead of DRAM.
-                    let (attn_fn, attn_grid, attn_blk) = if rows > 8 && n_head == n_kv * 3 && dim == 128 {
+                    // Prefill (rows > 8) with 24 heads on 8 key heads, head_dim 128 and 16 relative values runs the
+                    // tensor-core kernel (issue #34): 64 rows and one key head a block, mma.m16n8k16 over 64-key
+                    // tiles of halves in shared memory, the reference's numbers (poly/inkling2.cu:2214).  Its output
+                    // is not bit-identical to the SIMT kernels (q and the weights are rounded to halves, as the
+                    // reference does), so STRATA8GB_ATTN_SIMT=1 keeps the SIMT tiled kernel (issue #22: 16 rows a
+                    // block, a 32-key tile in shared memory, bit-identical to ink_flash_exact) as the A/B switch.
+                    // Everything else keeps the one-row-per-block kernels: same KV layouts, same
+                    // window/ring/rel-bias semantics.  Grid is (row tiles, n_kv) so the blocks resident together
+                    // are neighbouring row tiles of ONE key head: their key ranges overlap by the window, which is
+                    // what keeps the staged tiles in L2 instead of DRAM.
+                    let attn_simt = std::env::var("STRATA8GB_ATTN_SIMT").map(|v| v == "1").unwrap_or(false);
+                    let attn_tc = rows > 8 && n_head == n_kv * 3 && dim == 128 && n_rel == 16 && !attn_simt
+                        && self.cu.sm_major >= 8;
+                    if attn_tc {
+                        static TC_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !TC_ON.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!("[strata8gb] prefill attention: ink_flash_tc_kernel (tensor cores, 64 rows a block); STRATA8GB_ATTN_SIMT=1 for the SIMT tiled kernel");
+                        }
+                    }
+                    let (attn_fn, attn_grid, attn_blk, attn_smem) = if attn_tc {
+                        (self.kernels.ink_flash_tc, ((rows as u32 + 63) / 64, n_kv as u32, 1), (384, 1, 1), crate::cuda_src::INK_TC_SMEM_BYTES)
+                    } else if rows > 8 && n_head == n_kv * 3 && dim == 128 {
                         let wrows = 16u32;
-                        (self.kernels.ink_flash_gqa3_tile, ((rows as u32 + wrows - 1) / wrows, n_kv as u32, 1), (wrows * 32, 1, 1))
+                        (self.kernels.ink_flash_gqa3_tile, ((rows as u32 + wrows - 1) / wrows, n_kv as u32, 1), (wrows * 32, 1, 1), 0u32)
                     } else if rows > 8 && n_head == n_kv * 3 {
-                        (self.kernels.ink_flash_gqa3, (n_kv as u32, rows as u32, 1), (128, 1, 1))
+                        (self.kernels.ink_flash_gqa3, (n_kv as u32, rows as u32, 1), (128, 1, 1), 0u32)
                     } else {
-                        (self.kernels.ink_flash_exact, (n_head as u32, rows as u32, 1), (128, 1, 1))
+                        (self.kernels.ink_flash_exact, (n_head as u32, rows as u32, 1), (128, 1, 1), 0u32)
                     };
                     self.kernels.launch(
                         &self.cu,
                         attn_fn,
                         attn_grid,
                         attn_blk,
-                        0,
+                        attn_smem,
                         self.cu.st_main,
                         &mut [
                             cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
@@ -16105,6 +16434,9 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let sink_h: Vec<f32> = (0..qrows * n_head).map(|i| -0.2 + 0.1 * (i as f32)).collect();
         let rel_bias_h: Vec<f32> = (0..extent * n_rel).map(|i| ((i as f32 * 0.03).sin()) * 0.25).collect();
 
+        // issue #34: the tensor-core kernel's gap to ink_flash_exact per KV layout, collected so every format's number
+        // prints before the self-test decides (a tolerance is the manager's call, not the kernel's)
+        let mut tc_over: Vec<(&str, f32, f32)> = Vec::new();
         for (kv_fmt, fname, tol) in [(0, "FP16", 2e-3), (1, "FP8", 0.08), (2, "Q8_0", 0.02), (3, "K8V4", 0.10), (4, "Q4_0", 0.12)] {
             let ring = 64usize;
             let k_rb = match kv_fmt {
@@ -16257,6 +16589,55 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             if tdiff > tol {
                 return Err(format!("ink_flash_gqa3_tile ({}) differs from ink_flash_exact by {} > {}", fname, tdiff, tol));
             }
+
+            // The tensor-core prefill kernel (issue #34) against the same trusted one-row kernel.  It rounds q and the
+            // weights to halves as the reference does, so this is NOT bit-for-bit: the printed number is the f16
+            // rounding's own scale.  Two runs: pos0 = 0 exercises one 64-key tile (the keys past the block's last row
+            // are zeros, which the mask drops), pos0 = 128 walks three tiles through the double buffer with the ring's
+            // 64 cells wrapped twice, so the k0 loop, the prefetch and the running softmax are all crossed.
+            if cu.sm_major >= 8 {
+                let run_at = |f: crate::cu::CuFunction, grid: (u32, u32, u32), blk: u32, smem: u32, p0v: i64, outp: u64| -> Result<(), String> {
+                    let (mut a_q, mut a_r, mut a_sk, mut a_rb, mut a_kc, mut a_vc, mut a_o) =
+                        (dq.ptr, dr.ptr, dsink.ptr, drb.ptr, dkc.ptr, dvc.ptr, outp);
+                    let (mut i_nh, mut i_nkv, mut i_dim, mut i_nr, mut i_ext) =
+                        (n_head as i32, n_kv as i32, dim as i32, n_rel as i32, extent as i32);
+                    let (mut i_win, mut i_ring, mut i_fmt, mut f_qs, mut i_p0, mut i_rows) =
+                        (1024i32, ring as i32, kv_fmt, qscale, p0v, qrows as i32);
+                    k.launch(&cu, f, grid, (blk, 1, 1), smem, cu.st_main, &mut [
+                        cptr(&mut a_q), cptr(&mut a_r), cptr(&mut a_sk), cptr(&mut a_rb),
+                        cptr(&mut a_kc), cptr(&mut a_vc), cptr(&mut a_o),
+                        cptr(&mut i_nh), cptr(&mut i_nkv), cptr(&mut i_dim), cptr(&mut i_nr), cptr(&mut i_ext),
+                        cptr(&mut i_win), cptr(&mut i_ring), cptr(&mut i_fmt), cptr(&mut f_qs), cptr(&mut i_p0), cptr(&mut i_rows),
+                    ])
+                };
+                let mut tc_err = [0.0f32; 2];
+                for (ri, &p0v) in [0i64, 128i64].iter().enumerate() {
+                    run_at(k.ink_flash_exact, (n_head as u32, qrows as u32, 1), 128, 0, p0v, dout.ptr)?;
+                    run_at(k.ink_flash_tc, (1, n_kv as u32, 1), 384, cuda_src::INK_TC_SMEM_BYTES, p0v, dout_t.ptr)?;
+                    cu.sync()?;
+                    let oe = dout.download_f32(q_init.len())?;
+                    let ot = dout_t.download_f32(q_init.len())?;
+                    for i in 0..oe.len() {
+                        let e = (oe[i] - ot[i]).abs();
+                        if e > tc_err[ri] { tc_err[ri] = e; }
+                    }
+                }
+                println!("CUDA ink_flash_tc ({}): max|tc-exact|={:.7} (1 key tile, pos0=0)", fname, tc_err[0]);
+                println!("CUDA ink_flash_tc ({}): max|tc-exact|={:.7} (3 key tiles, pos0=128)", fname, tc_err[1]);
+                let te = if tc_err[0] > tc_err[1] { tc_err[0] } else { tc_err[1] };
+                if te > tol {
+                    println!("tolerance decision needed: max err {:.7} > {} for {}", te, tol, fname);
+                    tc_over.push((fname, te, tol));
+                }
+            } else {
+                println!("CUDA ink_flash_tc ({}): skipped, sm_{}{} has no mma.m16n8k16", fname, cu.sm_major, cu.sm_minor);
+            }
+        }
+        if !tc_over.is_empty() {
+            return Err(format!(
+                "ink_flash_tc exceeds the existing tolerances for {:?} - tolerance decision needed (the numbers are printed above; f16 q and weight rounding with f32 accumulation is the expected scale)",
+                tc_over
+            ));
         }
     }
 
