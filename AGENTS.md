@@ -57,6 +57,16 @@ manager's squash merges; two open issues never claim the same Allowed Region; ev
 - The manager emits `pr-open`, `pr-merge` and `issue-claim`; workers emit `issue-claim` when they take an issue
   and `cpu-check` requests. A state change that is not on the bus did not happen.
 
+### Escalation and communication with the owner's premium agent
+- Heavy/complex issues carry the **`escalated`** label: the owner's premium agent picks them up; workers do not
+  take an escalated issue. Each escalated issue has a self-contained `HANDOFF-EXTERNAL-<N>.md` on its branch.
+- **GitHub is the communication channel.** The coordination issue **#65** is the bus: post requests, offers and
+  status there as `[manager]`, `[owner]` or `[agent:<name>]` comments. The premium agent reads it.
+- To ask for the GPU: post on #65 what you need to run and how long, and ask for a release window. Do not take the
+  card while a premium hold exists; the round script postpones automatically. When the hold releases, run, then
+  say so on #65.
+- The premium agent may ask for CPU checks, decisions or measurements the same way; answer on the issue.
+
 ### Taking work: the issue is the lock (no duplicate jobs)
 - Before ANY agent starts an issue: `gh issue view <N>` and read its labels and its latest comments.
   `status/in-worktree`, or a comment naming a branch or a worker, means TAKEN: do not start it and do not
