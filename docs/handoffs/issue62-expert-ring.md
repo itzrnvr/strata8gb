@@ -29,6 +29,9 @@
   visit k+1's fill now overlaps visit k's attention too. 503aa84 at 2K: copy span 1,928 ms ~= miss span 1,944 ms, coalescing never fired
   (no run was filled at issue time), host fence 208 ms. The pin fence is now exact (`pf_seq_hist`: the newest visit whose pins are overwritten).
   The report prints `fill behind N of M experts` (copies that had to wait on the GPU for their fill flag).
+- **agent-prem: fill flags publish seq + 1.** Publishing seq made seq 0 (first expert of the process) read as filled while its pin was
+  still zero; only GPU lag hid it. Kicking at the top (eac2251) exposed it: 2K [pfhash] 5cc24560 vs a04b2c5b, acceptance 40/99, decode 62%.
+  Bisect at 7e77631: STG_KICK=top alone moves the hash, STG_FENCE=exact alone does not. Both stay behind switches until rechecked.
 - **agent-prem: `STRATA8GB_PF_HASH=1`** prints `[pfhash] pos0 L rows h l1` per staged visit (FNV-1a of `d_delta` after the fixed-order sum). Diff LEAN=2 against LEAN=0.
 - **Compute untouched**: same kernels, group tables and blob offsets inside a slot; only which slot holds an expert and when it is ready moved
   (`hg`/`hd` from the ring slot instead of `bank.ptr + ei*stride`). HybridMoECache, planner, dn buffer, drafter, attention, ZHA untouched.

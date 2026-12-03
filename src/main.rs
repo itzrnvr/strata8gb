@@ -15036,7 +15036,8 @@ mod engine {
         pub flat: Vec<i32>,
         pub woff: Vec<usize>,
         // issue #62: the visit's first expert's global sequence number; expert j of the visit is pin slot
-        // (seq_base + j) % n_pin and its fill flag is h_fill_flags[(seq_base + j) % n_pin] = seq_base + j.
+        // (seq_base + j) % n_pin and its fill flag is h_fill_flags[(seq_base + j) % n_pin] = seq_base + j + 1 (the +1 so
+        // the zeroed flags never read as filled for seq 0).
         pub seq_base: usize,
         pub tick: AtomicUsize,
         pub bg_seq: u64,
@@ -16895,7 +16896,12 @@ mod engine {
                             unsafe {
                                 quant::fast_stream_copy((r.gu_host as *const u8).add(e * r.gu_len), dst, r.gu_len);
                                 quant::fast_stream_copy((r.dn_host as *const u8).add(e * r.dn_len), dst.add(r.gu_len), r.dn_len);
-                                (&*flags.add(pin)).store(seq as u64, AtomicOrd::Release);
+                                // agent-prem: publish seq + 1, never seq.  The flags start at 0, so publishing seq made
+                                // the very first expert of a process (seq 0) look filled before the fill had written a
+                                // byte: its copy could read a zero or half-written pin.  It was hidden only while the
+                                // copy stream was still busy when that copy was issued (the GPU lag); issuing visit 0's
+                                // copies earlier (STRATA8GB_STG_KICK=top) exposed it as a different prefill hash.
+                                (&*flags.add(pin)).store(seq as u64 + 1, AtomicOrd::Release);
                             }
                             STG_HCOPY_NS.fetch_add(t_c.elapsed().as_nanos() as u64, AtomicOrd::Relaxed);
                             STG_HCOPY_BYTES.fetch_add((r.gu_len + r.dn_len) as u64, AtomicOrd::Relaxed);
@@ -16989,8 +16995,8 @@ mod engine {
                             let src = pin_base + pin * pstride;
                             // the fill is usually ahead, so the GPU wait is only enqueued when the flag has
                             // not reached this expert yet: a per-expert host read instead of a launch
-                            if (*(flags_h.add(pin))).load(AtomicOrd::Acquire) < seq as u64 {
-                                let (mut p_f, mut until) = (flags_d + ((pin * 8) as u64), seq as u64);
+                            if (*(flags_h.add(pin))).load(AtomicOrd::Acquire) < seq as u64 + 1 {
+                                let (mut p_f, mut until) = (flags_d + ((pin * 8) as u64), seq as u64 + 1);
                                 kernels.launch(cu, kernels.stager_wait, (1, 1, 1), (32, 1, 1), 0, cu.st_swap, &mut [cptr(&mut p_f), cptr(&mut until)])?;
                                 STG_FILL_BEHIND.fetch_add(1, AtomicOrd::Relaxed);
                                 cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, exp_stride), cu.st_swap)?;
@@ -17001,7 +17007,7 @@ mod engine {
                             let mut run = 1usize;
                             if coalesce {
                                 while i + run < n_ex && slot0 + run < n_slots && pin + run < n_pin
-                                    && (*(flags_h.add(pin + run))).load(AtomicOrd::Acquire) >= (seq + run) as u64 { run += 1; }
+                                    && (*(flags_h.add(pin + run))).load(AtomicOrd::Acquire) >= (seq + run) as u64 + 1 { run += 1; }
                             }
                             let len = (run - 1) * pstride + exp_stride;
                             cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, len), cu.st_swap)?;
