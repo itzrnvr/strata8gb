@@ -44,7 +44,8 @@ function Cpu-Temp {
 }
 function Cool([int]$to = 72) {
     $t = Gpu-Temp; $c = Cpu-Temp
-    for ($i = 0; $i -lt 120 -and ($t -gt $to -or $c -gt 75); $i++)   # one fan: cool the CPU to 75, not 84, or runs are heat-inflated { Start-Sleep -Seconds 3; $t = Gpu-Temp; $c = Cpu-Temp }
+    # one fan: cool the CPU to 75, not 84, or runs are heat-inflated
+    for ($i = 0; $i -lt 120 -and ($t -gt $to -or $c -gt 75); $i++) { Start-Sleep -Seconds 3; $t = Gpu-Temp; $c = Cpu-Temp }
     return $t
 }
 function Take-Lock {
