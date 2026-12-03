@@ -14133,9 +14133,9 @@ mod engine {
     //   d_pf_rows d_pf_wts d_pf_eid  96        0.19  pick, pack output
     //   d_eid_ids                    32        0.06  pick, expert id table (<= 768 picks are used)
     //   d_moe_gu_y               73,728      144.00  fallback + decode: 8 rows (0.56 MiB total) when
-    //   d_moe_dn_y               73,728      144.00  every layer runs fused, else max_rows (unchanged)
-    //   d_moe_dn_y (issue #52)               144.00  always max_rows now: the deterministic sum reads every
-    //                                                pick's down projection (packed slot < rows*n_used)
+    //                                                every layer runs fused, else max_rows (unchanged)
+    //   d_moe_dn_y               73,728      144.00  both prefill paths + fallback + decode: always max_rows
+    //                                                since issue #52 (the ordered sum reads every pick)
     //   d_taps_tmp[3]            27,648       54.00  draft
     //   d_taps_all               36,864       72.00  draft
     //   d_x_f16                   6,144       12.00  dense (cuBLAS f16 activation)
@@ -14143,6 +14143,7 @@ mod engine {
     //   row-scaled total        604,196    1,180.10  before issue #23
     //                           528,164    1,031.60  after, on a model with a fallback layer
     //                           380,708      743.50  after, on the fully fused model (+1.1 MiB fixed)
+    //                           380,708      886.90  issue #52: d_moe_dn_y pick-sized on both models
     // Deleted as dead, each named exactly twice in master (declaration + this literal) and nowhere
     // else: d_bank_out 18.00 MiB, d_hy_prefill 18.00, d_pf_x_f16 72.00, d_pf_gu_f32 18.00,
     // d_pf_situ_f16 4.50, d_pf_dn_f32 18.00, d_moe_situ_y 0.28, d_bank_slots (256 B), h_pf_wts
@@ -14691,7 +14692,7 @@ mod engine {
                 d_moe_situ_q8: GpuAlloc::zero(&cu, max_rows * spec.n_used * (n_ff / 32) * 36)?,
                 // Issue #52: pick-sized, NOT pf_pick_rows-sized.  The deterministic sum reads the down projection
                 // of every pick of the chunk at its packed slot (p < rows*n_used), so the buffer must hold all of
-                // them: max_rows*n_used*n_embd*4 = 37.7 MiB at --prefill-batch 512 and 150.99 MB (144 MiB) at
+                // them: max_rows*n_used*n_embd*4 = 36.0 MiB (37.7 MB) at --prefill-batch 512 and 144 MiB at
                 // 2048, the size issue #23 shrank to 8 rows when only decode used it.  The reference allocates the
                 // same buffer for the same reason (inkling2.cu's `d_`, rows*n_used*channels).  Cost: about 42 of
                 // the planner's 3.42 MiB expert slots at --prefill-batch 2048 (the planner reads free VRAM after
