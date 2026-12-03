@@ -11781,7 +11781,8 @@ mod engine {
                 draft_conf: 0.0,
                 max_draft: 7,
                 profile: false,
-                tail_skip: 5,
+                tail_skip: 0,   // owner 3 Dec 2026: intelligence first, no tail skipping by default (0 = all n_used picks).
+                // Issue 63 proved parity is impossible at 5: a rank>=skip_from pick is computed only when resident.
                 freeze_experts: false,
                 prefill_batch: 512,
                 pinned_experts_mib: 0,
