@@ -19940,14 +19940,15 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         }
         let d_gslots = DevBuf::alloc(&cu, n_expert * 8)?;
         d_gslots.upload_bytes(unsafe { std::slice::from_raw_parts(gu_slots_h.as_ptr() as *const u8, n_expert * 8) })?;
-        let ids_h: Vec<i32> = experts.iter().flat_map(|&e| std::iter::repeat(e as i32).take(nrows)).collect();
+        // pick s = r * NE + e, the order moe_ids_mmvq reads activation rows in (row = pick / x_every)
+        let ids_h: Vec<i32> = (0..nrows).flat_map(|_| experts.iter().map(|&e| e as i32)).collect();
         let d_ids = DevBuf::alloc(&cu, count * 4)?;
         d_ids.upload_bytes(unsafe { std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, count * 4) })?;
 
         // GPU gate/up, then its SiTU twice: as floats (for the SiTU comparison on one input) and quantised
         let d_gu_y = DevBuf::alloc(&cu, count * n_out_gu * 4)?;
         let (mut t_gu, mut p_gs, mut p_id, mut p_xq2, mut p_gy, mut xe, mut cnt, mut nig, mut nog, mut nex, mut zm) =
-            (ti_gu.ty as i32, d_gslots.ptr, d_ids.ptr, d_xq8.ptr, d_gu_y.ptr, 1i32, count as i32, n_in_gu as i32, n_out_gu as i32, n_expert as i32, 0i32);
+            (ti_gu.ty as i32, d_gslots.ptr, d_ids.ptr, d_xq8.ptr, d_gu_y.ptr, experts.len() as i32, count as i32, n_in_gu as i32, n_out_gu as i32, n_expert as i32, 0i32);
         k.launch(&cu, k.moe_ids_mmvq, (((n_out_gu + 3) / 4) as u32, count as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_gu), cptr(&mut p_gs), cptr(&mut p_id), cptr(&mut p_xq2), cptr(&mut p_gy), cptr(&mut xe), cptr(&mut cnt), cptr(&mut nig), cptr(&mut nog), cptr(&mut nex), cptr(&mut zm)])?;
         let d_h = DevBuf::alloc(&cu, count * n_ff * 4)?;
         let d_sy = DevBuf::alloc(&cu, count * (n_ff / 32) * 36)?;
@@ -19968,7 +19969,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let mut h_cpu = vec![0.0f32; count * n_ff];
         for (ei, &e) in experts.iter().enumerate() {
             for r in 0..nrows {
-                let s = ei * nrows + r;
+                let s = r * experts.len() + ei;
                 let mut xq = vec![0u8; qrb_in];
                 quant::quantize_for_type(ti_gu.ty, &x_h[r * n_in_gu..(r + 1) * n_in_gu], &mut xq);
                 let gu_sl = &raw_gu[e * rb_gu..(e + 1) * rb_gu];
@@ -20043,7 +20044,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             d_dslots.upload_bytes(unsafe { std::slice::from_raw_parts(dn_slots_h.as_ptr() as *const u8, n_expert * 8) })?;
             let d_dn_y = DevBuf::alloc(&cu, count * n_embd * 4)?;
             let (mut t_dn, mut p_ds, mut p_id3, mut p_sq, mut p_dy, mut xe2, mut cnt3, mut nid, mut nod, mut nex2, mut zm1) =
-                (ti_dn.ty as i32, d_dslots.ptr, d_ids.ptr, d_sy.ptr, d_dn_y.ptr, 1i32, count as i32, n_in_dn as i32, n_embd as i32, n_expert as i32, 1i32);
+                (ti_dn.ty as i32, d_dslots.ptr, d_ids.ptr, d_sy.ptr, d_dn_y.ptr, experts.len() as i32, count as i32, n_in_dn as i32, n_embd as i32, n_expert as i32, 1i32);
             k.launch(&cu, k.moe_ids_mmvq, (((n_embd + 3) / 4) as u32, count as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut t_dn), cptr(&mut p_ds), cptr(&mut p_id3), cptr(&mut p_sq), cptr(&mut p_dy), cptr(&mut xe2), cptr(&mut cnt3), cptr(&mut nid), cptr(&mut nod), cptr(&mut nex2), cptr(&mut zm1)])?;
             cu.sync()?;
             let dn_gpu = d_dn_y.download_f32(count * n_embd)?;
@@ -20052,7 +20053,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             for (ei, &e) in experts.iter().enumerate() {
                 let dn_sl = &raw_dn[e * rb_dn..(e + 1) * rb_dn];
                 for r in 0..nrows {
-                    let s = ei * nrows + r;
+                    let s = r * experts.len() + ei;
                     let mut aq = vec![0u8; qrb_dn];
                     quant::quantize_for_type(ti_dn.ty, &h_cpu[s * n_ff..(s + 1) * n_ff], &mut aq);
                     let mut d4 = [0.0f32; 4];
