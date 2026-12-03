@@ -20619,8 +20619,8 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let nb = n_in / 32;
         let out_pad = ((n_out + 15) / 16) * 16;
         let d_src = DevBuf::alloc(&cu, tbytes.len())?; d_src.upload_bytes(tbytes)?;
-        let d_wq = DevBuf::alloc(&cu, out_pad * nb * 16)?;
-        let d_wd = DevBuf::alloc(&cu, out_pad * nb * 2)?;
+        let d_wq = DevBuf::zero(&cu, out_pad * nb * 16)?;
+        let d_wd = DevBuf::zero(&cu, out_pad * nb * 2)?;
         let (mut ps, mut pq, mut pd, mut no_i, mut ni_i) = (d_src.ptr, d_wq.ptr, d_wd.ptr, n_out as i32, n_in as i32);
         k.launch(&cu, k.df2_q4_tile, (((n_out + 15) / 16) as u32, ((nb + 15) / 16) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ps), cptr(&mut pq), cptr(&mut pd), cptr(&mut no_i), cptr(&mut ni_i)])?;
 
