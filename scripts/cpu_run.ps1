@@ -10,7 +10,8 @@ $env:CARGO_TARGET_DIR = 'D:\strata8gb-cpu\target'
 $w = 'D:\strata8gb-cpu'
 $sw = [Diagnostics.Stopwatch]::StartNew()
 git -C $w fetch -q origin
-git -C $w checkout -q -f -B $Branch "origin/$Branch"
+# detached: a named branch here would block the GPU checkout of the same branch in D:\strata8gb
+git -C $w checkout -q --detach "origin/$Branch"
 if ($LASTEXITCODE -ne 0) { Write-Output "CHECKOUT FAILED: $Branch"; exit 1 }
 Write-Output ("cpu-run " + $Branch + "  " + (git -C $w log --oneline -n 1))
 $out = & cargo $Cmd --release --manifest-path "$w\Cargo.toml" 2>&1 | ForEach-Object { "$_" }
