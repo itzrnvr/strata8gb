@@ -6548,6 +6548,48 @@ ink_ctrl_down_rows_kernel(CtrlKernelArgs c) {
     }
 }
 
+// Prefill (rows > 8) controller down-projection, activation side (issue #41): one block a token, writing the row the
+// cuBLAS f16 GEMM then contracts, 2 * n_embd wide - cur scaled by its norm, then msg scaled by its own:
+//   x16[r][i] = cur[r][i] * ia,  x16[r][n_embd + i] = msg[r][i] * ib,
+//   ia = rsqrtf(mean(cur[r]^2) + 1e-6), ib = rsqrtf(mean(msg[r]^2) + 1e-6),
+// so down row o . x16[r] = (down_l . cur[r]) * ia + (down_r . msg[r]) * ib - ink_ctrl_down_kernel's product in the
+// reference (reference/polystrata-v3speed engine/src/poly/inkling2.cu:657-661, where x is scaled inside the sum) and
+// this file's, term for term.  The two norms take that kernel's order exactly - the thread-strided i loop over 256
+// threads, warp_sum, then the 8 warp sums in their order - so ia and ib are its bits.  t0 is the tile's first row in
+// the source; the destination row is the tile's own, because the GEMM reads the tile from its start.
+extern "C" __global__ void __launch_bounds__(256)
+ink_ctrl_down_prep_kernel(const float* __restrict__ cur, const float* __restrict__ msg,
+                          uint16_t* __restrict__ x16, int n_embd, int t0, int rows) {
+    const int r = t0 + (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (r >= rows) return;
+    __shared__ float part[8][2];
+    float cc = 0.0f, mm = 0.0f;
+    for (int i = tid; i < n_embd; i += (int)blockDim.x) {
+        float cv = cur[(size_t)r * n_embd + i];
+        float mv = msg[(size_t)r * n_embd + i];
+        cc += cv * cv;
+        mm += mv * mv;
+    }
+    cc = warp_sum(cc);
+    mm = warp_sum(mm);
+    if ((tid & 31) == 0) { part[tid >> 5][0] = cc; part[tid >> 5][1] = mm; }
+    __syncthreads();
+    if (tid == 0) {
+        float a = 0.0f, b = 0.0f;
+        for (int w = 0; w < (int)blockDim.x / 32; ++w) { a += part[w][0]; b += part[w][1]; }
+        part[0][0] = rsqrtf(a / (float)n_embd + 1e-6f);
+        part[0][1] = rsqrtf(b / (float)n_embd + 1e-6f);
+    }
+    __syncthreads();
+    const float ia = part[0][0], ib = part[0][1];
+    uint16_t* dst = x16 + (size_t)blockIdx.x * (size_t)2 * (size_t)n_embd;
+    for (int i = tid; i < n_embd; i += (int)blockDim.x) {
+        dst[i] = f32_to_f16(cur[(size_t)r * n_embd + i] * ia);
+        dst[n_embd + i] = f32_to_f16(msg[(size_t)r * n_embd + i] * ib);
+    }
+}
+
 extern "C" __global__ void ink_control3_gate_kernel(CtrlKernelArgs c) {
     int i = (int)blockIdx.x * blockDim.x + threadIdx.x;
     int r = (int)blockIdx.y;
@@ -9666,6 +9708,7 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub ink_mix: CuFunction,
         pub ink_ctrl_down: CuFunction,
         pub ink_ctrl_down_rows: CuFunction,
+        pub ink_ctrl_down_prep: CuFunction,
         pub ink_control3_gate: CuFunction,
         pub ink_control3_gate_rms_q8: CuFunction,
         pub ink_control3_gate_rms_q8_rows: CuFunction,
@@ -9790,6 +9833,7 @@ extern "C" __global__ void df2_select_q4_kernel(
                 ink_mix: get_fn("ink_mix_kernel")?,
                 ink_ctrl_down: get_fn("ink_ctrl_down_kernel")?,
                 ink_ctrl_down_rows: get_fn("ink_ctrl_down_rows_kernel")?,
+                ink_ctrl_down_prep: get_fn("ink_ctrl_down_prep_kernel")?,
                 ink_control3_gate: get_fn("ink_control3_gate_kernel")?,
                 ink_control3_gate_rms_q8: get_fn("ink_control3_gate_rms_q8_kernel")?,
                 ink_control3_gate_rms_q8_rows: get_fn("ink_control3_gate_rms_q8_rows_kernel")?,
@@ -14433,6 +14477,51 @@ mod engine {
             Ok(())
         }
 
+        // Prefill (rows > 8): the controller down-projection on the tensor cores (issue #41), same math as
+        // ink_ctrl_down_rows_kernel, per element
+        //   ch[j][r][o] = (sum_i W_down[j][o][i] * cur[j][r][i]) * ia + (sum_i W_down[j][o][n_embd+i] * msg[j][r][i]) * ib
+        //   ia = rsqrt(mean_i cur[j][r][i]^2 + 1e-6), ib = rsqrt(mean_i msg[j][r][i]^2 + 1e-6),
+        // as one 2*n_embd-long dot a rank: the two norms by ink_ctrl_down_prep_kernel (that kernel's bits), the dot by
+        // cublasGemmEx f16 -> f32, a tile of tokens at a time - d_x_f16 holds the tile's [cur*ia | msg*ib], d_w_f16 the
+        // dequantized bf16/f32 down rows (both buffers already exist, so nothing is allocated).  Returns Ok(false) -
+        // and the caller runs the kernel - when cuBLAS is absent or the batch outgrows those two buffers.
+        fn launch_ctrl_down_gemm(&self, c: &CtrlKernelArgs, rows: usize, n_embd: usize) -> Result<bool, String> {
+            let rank = c.rank.max(0) as usize;
+            let cnt = c.count.max(0) as usize;
+            let n_in = 2 * n_embd;
+            if self.cu.cublas.is_null() || rank == 0 || cnt == 0 || cnt > 3 || n_in == 0 || rows == 0 {
+                return Ok(false);
+            }
+            let w_el = 3072 * 2304;                  // d_w_f16, f16 elements
+            let x_el = self.scratch.max_rows * 3072; // d_x_f16, f16 elements
+            if cnt * rank * n_in > w_el {
+                return Ok(false);
+            }
+            let tile = (x_el / n_in).min(rows);
+            if tile == 0 {
+                return Ok(false);
+            }
+            let ty = if c.bf16 != 0 { GgmlType::BF16 as i32 } else { GgmlType::F32 as i32 };
+            for j in 0..cnt {
+                let (mut win, mut wout) = (c.w_down[j], self.scratch.d_w_f16.ptr + (j * rank * n_in * 2) as u64);
+                let (mut ty_i, mut ni, mut no) = (ty, n_in as i32, rank as i32);
+                self.kernels.launch(&self.cu, self.kernels.dequant_to_f16, (rank as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut win), cptr(&mut wout), cptr(&mut ty_i), cptr(&mut ni), cptr(&mut no)])?;
+            }
+            let mut t0 = 0usize;
+            while t0 < rows {
+                let t = tile.min(rows - t0);
+                for j in 0..cnt {
+                    let (mut cur, mut msg, mut x16) = (c.cur[j], c.msg[j], self.scratch.d_x_f16.ptr);
+                    let (mut ni, mut t0i, mut ri) = (n_embd as i32, t0 as i32, rows as i32);
+                    self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_prep, (t as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cur), cptr(&mut msg), cptr(&mut x16), cptr(&mut ni), cptr(&mut t0i), cptr(&mut ri)])?;
+                    let w16 = self.scratch.d_w_f16.ptr + (j * rank * n_in * 2) as u64;
+                    self.cu.gemm_f16_f32(rank as i32, t as i32, n_in as i32, w16, self.scratch.d_x_f16.ptr, c.ch[j] + (t0 * rank * 4) as u64)?;
+                }
+                t0 += t;
+            }
+            Ok(true)
+        }
+
         fn launch_rms_norm(&self, x: CuDevPtr, w: CuDevPtr, y: CuDevPtr, q8: CuDevPtr, n: usize, rows: usize) -> Result<(), String> {
             let (mut xp, mut wp, mut yp, mut qp, mut ni, mut ri, mut ep) = (x, w, y, q8, n as i32, rows as i32, self.spec.eps);
             self.kernels.launch(
@@ -14580,10 +14669,12 @@ mod engine {
                             eps: self.spec.eps, pad: rows as i32,
                         };
                         if rows > 8 && n_embd == 2304 {
-                            // Prefill: 4 tokens and 4 outputs a block for the product, 8 tokens a block for the gates
-                            // (see ink_ctrl_down_rows_kernel / ink_control3_gate_rms_q8_rows_kernel).
-                            let cg = ((self.spec.gate_rank + 3) / 4) as u32;
-                            self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                            // Prefill: the product on the tensor cores (issue #41), 8 tokens a block for the gates
+                            // (see launch_ctrl_down_gemm; ink_ctrl_down_rows is the fallback, ink_control3_gate_rms_q8_rows the gates).
+                            if !self.launch_ctrl_down_gemm(&cargs, rows, n_embd)? {
+                                let cg = ((self.spec.gate_rank + 3) / 4) as u32;
+                                self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                            }
                             self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         } else {
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
@@ -14618,10 +14709,12 @@ mod engine {
                             eps: self.spec.eps, pad: rows as i32,
                         };
                         if rows > 8 && n_embd == 2304 {
-                            // Prefill: 4 tokens and 4 outputs a block for the product, 8 tokens a block for the gates
-                            // (see ink_ctrl_down_rows_kernel / ink_control3_gate_rms_q8_rows_kernel).
-                            let cg = ((self.spec.gate_rank + 3) / 4) as u32;
-                            self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                            // Prefill: the product on the tensor cores (issue #41), 8 tokens a block for the gates
+                            // (see launch_ctrl_down_gemm; ink_ctrl_down_rows is the fallback, ink_control3_gate_rms_q8_rows the gates).
+                            if !self.launch_ctrl_down_gemm(&cargs, rows, n_embd)? {
+                                let cg = ((self.spec.gate_rank + 3) / 4) as u32;
+                                self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                            }
                             self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                         } else {
                         self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, ((3 * self.spec.gate_rank) as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
@@ -15232,10 +15325,12 @@ mod engine {
                         eps: self.spec.eps, pad: rows as i32,
                     };
                     if rows > 8 && n_embd == 2304 {
-                        // Prefill: 4 tokens and 4 outputs a block for the product, 8 tokens a block for the gate
-                        // (see ink_ctrl_down_rows_kernel / ink_control3_gate_rms_q8_rows_kernel).
-                        let cg = ((self.spec.gate_rank + 3) / 4) as u32;
-                        self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        // Prefill: the product on the tensor cores (issue #41), 8 tokens a block for the gates
+                        // (see launch_ctrl_down_gemm; ink_ctrl_down_rows is the fallback, ink_control3_gate_rms_q8_rows the gates).
+                        if !self.launch_ctrl_down_gemm(&cargs, rows, n_embd)? {
+                            let cg = ((self.spec.gate_rank + 3) / 4) as u32;
+                            self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down_rows, ((cargs.count as u32) * cg, ((rows + 3) / 4) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
+                        }
                         self.kernels.launch(&self.cu, self.kernels.ink_control3_gate_rms_q8_rows, (cargs.count as u32, ((rows + 7) / 8) as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
                     } else {
                     self.kernels.launch(&self.cu, self.kernels.ink_ctrl_down, (self.spec.gate_rank as u32, rows as u32, 1), (256, 1, 1), 0, self.cu.st_main, &mut [cptr(&mut cargs)])?;
