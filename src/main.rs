@@ -12296,7 +12296,10 @@ mod engine {
                 draft_conf: 0.0,
                 max_draft: 7,
                 profile: false,
-                tail_skip: 5,
+                // issue #63 (owner, 3 Dec 2026): no expert is skipped by default - 0 means every pick of every token
+                // is computed, on the card or on the host, so the output does not depend on residency. A value in
+                // 1..n_used is an opt-in and NOT recommended: picks of rank >= N are then computed only when resident.
+                tail_skip: 0,
                 freeze_experts: false,
                 prefill_batch: 512,
                 pinned_experts_mib: 0,
@@ -16334,6 +16337,9 @@ mod engine {
             // issue #51: name the staging ring in the load line, so a test round can see the switch take effect
             // (a cmd `set` keeps its trailing space; the level printed here is the one that sized the banks).
             let stg_mib = (stream_bank_exps * max_exp_bytes) as f64 / (1u64 << 20) as f64;
+            if opts.tail_skip > 0 && opts.tail_skip < spec.n_used {
+                eprintln!("[strata8gb] WARNING --tail-skip {}: picks of rank >= {} are dropped unless resident, so the output depends on VRAM residency (issue #63). Not recommended; the default 0 computes every pick.", opts.tail_skip, opts.tail_skip);
+            }
             eprintln!(
                 "[strata8gb] Loaded Inkling 2 Mini in {:.1} ms | KV={} ({:.1} MiB VRAM, {:.1} MiB ZHA RAM, ctx={}){} | STG={}x{:.1} MiB VRAM+{}x{:.1} MiB pin (STRATA8GB_VRAM_LEAN={}) | MoE GPU={}/{} slots ({:.1} MiB free VRAM remaining)",
                 t0.elapsed().as_secs_f64() * 1000.0,
@@ -22354,6 +22360,8 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
              \x20 --vram-reserve-mib <N>      VRAM reserve above buffers/MoE slots (default 384)\n\
              \x20 --gpu-experts <N>           Cap GPU resident expert slots\n\
              \x20 --no-expert-swaps           Disable hot expert swapping\n\
+             \x20 --tail-skip <N>             NOT RECOMMENDED. Drop picks of rank >= N unless their expert is resident:\n\
+             \x20                             faster, but the output then depends on VRAM residency. Default 0: none\n\
              \x20 --threads <N>               CPU threads for hybrid Bell MoE (default 12)\n\
              \x20 --session-reuse / --no-session-reuse  Prefix KV reuse (default on)\n\
              \x20 --park-mib <N>              Host RAM session parking budget MiB (default 1024)\n\

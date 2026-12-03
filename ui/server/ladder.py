@@ -46,7 +46,7 @@ def main():
     a = ap.parse_args()
 
     cmd = [EXE, "--use-df2", "--use-zha", "--zha-pool", str(a.zha_pool), "--vram-reserve-mib", "96",
-           "--tail-skip", "5", "--prefill-batch", str(a.prefill_batch), "--kv", a.kv,
+           "--prefill-batch", str(a.prefill_batch), "--kv", a.kv,
            "--max-context", str(a.max_context), "--no-think", "--max-new", str(a.max_new),
            "--profile", "--tokens-file", a.tokens]
     if a.gpu_experts > 0:
