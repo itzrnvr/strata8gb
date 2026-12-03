@@ -5894,8 +5894,10 @@ __device__ __forceinline__ int fx_wrow_index(int bx, int ur, int n_out) {
 }
 
 // the fused tile: one expert (table row y), one tile of FX_ROWS weight rows, up to FX_PICKS picks of that expert.
-// grid = (row tiles, expert table, 64-pick chunks).  GU: gate/up + SiTU + the int8 requant of the row.  Else: the
-// down projection + the weighted scatter into d_delta.
+// grid = (row tiles, 64-pick chunks, expert table): the chunk is the block index that varies second, so all chunks
+// of one expert are dispatched in one streak and its encoded weights are read from VRAM once per visit and then
+// again from L2 instead of being re-read from VRAM per chunk (issue #37; the chunk was on z, which re-read them).
+// GU: gate/up + SiTU + the int8 requant of the row.  Else: the down projection + the weighted scatter into d_delta.
 template <int GU>
 __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, const int32_t* __restrict__ eid_tab,
                                         const int32_t* __restrict__ cnt_tab, const int32_t* __restrict__ off_tab,
@@ -5903,10 +5905,10 @@ __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, cons
                                         uint8_t* __restrict__ hq8, const int32_t* __restrict__ rowmap,
                                         const float* __restrict__ wts, int ty, int n_in, int n_out, float beta,
                                         float lb) {
-    const int y = (int)blockIdx.y;
+    const int y = (int)blockIdx.z;
     const int e = eid_tab ? (int)eid_tab[y] : y;
     const int cnt = (int)cnt_tab[e];
-    const int p0 = (int)blockIdx.z * FX_PICKS;
+    const int p0 = (int)blockIdx.y * FX_PICKS;
     const int np = (cnt - p0) < FX_PICKS ? (cnt - p0) : FX_PICKS;
     if (np <= 0) return;
     const uint64_t slot = slots[y];
@@ -14740,8 +14742,8 @@ mod engine {
                     }
                     let t_res = if pf_prof { Some(Instant::now()) } else { None };
                     if fx_ok {
-                        // one launch pair for the whole resident segment: grid.y walks the expert table,
-                        // grid.z the 64-pick chunks of each expert (an expert past its last chunk exits at once)
+                        // one launch pair for the whole resident segment: grid.z walks the expert table,
+                        // grid.y the 64-pick chunks of each expert (an expert past its last chunk exits at once)
                         if res_u > 0 {
                             let mut c_max = 0usize;
                             for e in 0..self.spec.n_expert {
@@ -14757,7 +14759,7 @@ mod engine {
                                 n_embd as i32, n_ff as i32, beta_s, lb_s,
                             );
                             self.kernels.launch(
-                                &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut p_sl), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_xq), cptr(&mut p_hq), cptr(&mut ty_g), cptr(&mut nin_g), cptr(&mut nout_g), cptr(&mut bt), cptr(&mut lbt)],
                             )?;
                             let (mut p_sd, mut p_dl, mut p_rm, mut p_wt, mut ty_d, mut nin_d, mut nout_d) = (
@@ -14765,7 +14767,7 @@ mod engine {
                                 self.scratch.d_pf_wts.ptr, dn_ty_i, n_ff as i32, n_embd as i32,
                             );
                             self.kernels.launch(
-                                &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_hq), cptr(&mut p_dl), cptr(&mut p_rm), cptr(&mut p_wt), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d)],
                             )?;
                             self.cu.kick();
@@ -14819,7 +14821,7 @@ mod engine {
                         self.cu.htod_async(self.scratch.d_bank_gu.ptr, unsafe { std::slice::from_raw_parts(hg.as_ptr() as *const u8, nb * 8) }, self.cu.st_main)?;
                         self.cu.htod_async(self.scratch.d_bank_dn.ptr, unsafe { std::slice::from_raw_parts(hd.as_ptr() as *const u8, nb * 8) }, self.cu.st_main)?;
                         if fx_ok {
-                            // one launch pair for the window: grid.y is the window's expert slot (its blob
+                            // one launch pair for the window: grid.z is the window's expert slot (its blob
                             // pointer from d_bank_gu/d_bank_dn), eid_tab the global expert of each slot, so the
                             // kernel reads the pack's own count/offset tables and no pick slicing is needed
                             self.cu.htod_async(self.scratch.d_eid_ids.ptr, unsafe { std::slice::from_raw_parts(win_exps[bi].as_ptr() as *const u8, nb * 4) }, self.cu.st_main)?;
@@ -14837,7 +14839,7 @@ mod engine {
                                 n_embd as i32, n_ff as i32, beta_s, lb_s,
                             );
                             self.kernels.launch(
-                                &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &self.cu, self.kernels.moe_fused_gu_tc, ((n_ff / 64) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut p_sl), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_xq), cptr(&mut p_hq), cptr(&mut ty_g), cptr(&mut nin_g), cptr(&mut nout_g), cptr(&mut bt), cptr(&mut lbt)],
                             )?;
                             let (mut p_sd, mut p_dl, mut p_rm, mut p_wt, mut ty_d, mut nin_d, mut nout_d) = (
@@ -14845,7 +14847,7 @@ mod engine {
                                 self.scratch.d_pf_wts.ptr, dn_ty_i, n_ff as i32, n_embd as i32,
                             );
                             self.kernels.launch(
-                                &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, ny, gz), (256, 1, 1), 0, self.cu.st_main,
+                                &self.cu, self.kernels.moe_fused_dn_tc, ((n_embd / 128) as u32, gz, ny), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut p_sd), cptr(&mut p_et), cptr(&mut p_ct), cptr(&mut p_ot), cptr(&mut p_hq), cptr(&mut p_dl), cptr(&mut p_rm), cptr(&mut p_wt), cptr(&mut ty_d), cptr(&mut nin_d), cptr(&mut nout_d)],
                             )?;
                         } else {
