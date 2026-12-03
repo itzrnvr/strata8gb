@@ -5943,8 +5943,8 @@ __device__ __forceinline__ int fx_wrow_index(int bx, int ur, int n_out) {
 // grid = (row tiles, 64-pick chunks, expert table): the chunk is the block index that varies second, so all chunks
 // of one expert are dispatched in one streak and its encoded weights are read from VRAM once per visit and then
 // again from L2 instead of being re-read from VRAM per chunk (issue #37; the chunk was on z, which re-read them).
-// GU: gate/up + SiTU + the int8 requant of the row.  Else: the down projection + the weighted scatter into
-// d_delta.
+// GU: gate/up + SiTU + the int8 requant of the row.  Else: the down projection, stored unweighted at the pick's
+// own packed slot (issue #52: the weighting and the row sum are moe_sum_rows_kernel's, in fixed order).
 template <int GU>
 __device__ __forceinline__ void fx_body(const uint64_t* __restrict__ slots, const int32_t* __restrict__ eid_tab,
                                         const int32_t* __restrict__ cnt_tab, const int32_t* __restrict__ off_tab,
