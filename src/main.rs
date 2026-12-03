@@ -8120,7 +8120,10 @@ extern "C" __global__ void route_rows_ring_kernel(
         if (lane < n_used) {
             ids[warp * n_used + lane] = my_id;
             w[warp * n_used + lane] = (mine / (sum + 1e-20f)) * w_scale;
-            if (uses && my_id >= 0 && my_id < n_expert) atomicAdd(&uses[my_id], 1);
+            // The swap rule's recent-use counter counts a pick only where it can become a CPU job: the ranks
+            // --tail-skip drops are never computed on the CPU, so counting them only ever inflated the score of
+            // experts the ring keeps (issue #47 stage 2; reference count_picks, engine.cpp:5388-5397).
+            if (uses && lane < skip_from && my_id >= 0 && my_id < n_expert) atomicAdd(&uses[my_id], 1);
         }
     }
     __syncthreads();
@@ -12430,6 +12433,18 @@ mod engine {
         // though the counters are never cleared (a 2K prefill leaves hundreds to thousands of counts there).
         pub recent: Vec<f32>,
         pub seen: Vec<i32>,
+        // The ranks a pick can become a CPU job on (--tail-skip, clamped to n_used) - the denominator of the
+        // decay: a decode token makes skip_from counted picks in every one of spec.visits() layer visits.
+        pub skip_from: usize,
+        // Trades whose copy is still on the swap stream: (slot, layer, expert, gu ptr, dn ptr).  The slot has no
+        // owner in the table until the copy lands, so no kernel can read it while it is being written, and the
+        // incoming expert is installed (resident[], its pointers, the layer's slot table) by the next call once
+        // cuStreamQuery says the swap stream is empty (issue #47 stage 3; the reference's Swap::kSent arrival,
+        // engine.cpp:3152-3190).
+        pub sw_pending: Vec<(usize, usize, usize, u64, u64)>,
+        // The two pinned upload banks' completion events, kept across calls: a bank may be refilled only when the
+        // copy that read it has finished, and that copy can still be in flight when the call returns.
+        pub sw_evs: Vec<crate::cu::CuEvent>,
     }
 
     impl HybridMoECache {
@@ -12624,6 +12639,19 @@ mod engine {
             let mut layer_gpu_count = vec![0usize; spec.n_layer];
             let swap_pin = PinnedAlloc::new(cu, max_stride)?;
             let swap_pin2 = PinnedAlloc::new(cu, max_stride)?;
+            // two events for the two pinned upload banks, created once: the copies outlive the call that starts
+            // them, so a bank's completion has to be recorded on an event the cache keeps (issue #47 stage 3)
+            let mut sw_evs: Vec<crate::cu::CuEvent> = Vec::with_capacity(2);
+            for k in 0..2usize {
+                let mut ev: crate::cu::CuEvent = ptr::null_mut();
+                unsafe {
+                    cu.api.ck(
+                        (cu.api.cu_event_create)(&mut ev, crate::cu::CU_EVENT_DISABLE_TIMING),
+                        if k == 0 { "ev_swp0" } else { "ev_swp1" },
+                    )?;
+                }
+                sw_evs.push(ev);
+            }
             let prof = Arc::new(BellProfile::new());
 
             let mut seed_slot = |si: usize, il: usize, e: usize| -> Result<(), String> {
@@ -13069,6 +13097,9 @@ mod engine {
                 warm_margin: 0,
                 recent: Vec::new(),
                 seen: Vec::new(),
+                skip_from: if opts.tail_skip == 0 || opts.tail_skip > spec.n_used { spec.n_used } else { opts.tail_skip },
+                sw_pending: Vec::new(),
+                sw_evs,
             })
         }
 
@@ -13259,16 +13290,55 @@ mod engine {
             if self.assigned_slots == 0 || max_swaps == 0 {
                 return Ok(0);
             }
-            // Pull live expert usage histograms asynchronously -> sync
-            let mut h_uses = vec![vec![0i32; spec.n_expert]; spec.n_layer];
-            for il in 0..spec.n_layer {
-                cu.dtoh_async(
-                    unsafe { std::slice::from_raw_parts_mut(h_uses[il].as_mut_ptr() as *mut u8, spec.n_expert * 4) },
-                    self.d_uses[il].ptr,
-                    cu.st_swap,
-                )?;
+            // Install the trades whose copies have landed since the last call.  The slots have had no owner
+            // since then (see sw_pending), so this is the first moment they may be used, and the slot table is
+            // uploaded on the main stream now - after every copy, because cuStreamQuery said the swap stream is
+            // empty (issue #47 stage 3).
+            let mut install_dirty: Vec<usize> = Vec::new();
+            if !self.sw_pending.is_empty() {
+                let q = unsafe { (cu.api.cu_stream_query)(cu.st_swap) };
+                if q == 0 {
+                    for &(slot, nil, ne, p_gu, p_dn) in self.sw_pending.iter() {
+                        self.resident[nil][ne] = slot as i32;
+                        self.h_gu_slots[nil][ne] = p_gu;
+                        self.h_dn_slots[nil][ne] = p_dn;
+                        self.slot_meta[slot] = ExpertSlotMeta { layer: nil as i32, expert: ne as i32, gu_off: 0, dn_off: (p_dn - p_gu) as usize };
+                        self.layer_gpu_count[nil] += 1;
+                        if !install_dirty.contains(&nil) { install_dirty.push(nil); }
+                    }
+                    self.sw_pending.clear();
+                    for &il in install_dirty.iter() {
+                        cu.htod_async(self.d_gu_slots[il].ptr, unsafe {
+                            std::slice::from_raw_parts(self.h_gu_slots[il].as_ptr() as *const u8, spec.n_expert * 8)
+                        }, cu.st_main)?;
+                        cu.htod_async(self.d_dn_slots[il].ptr, unsafe {
+                            std::slice::from_raw_parts(self.h_dn_slots[il].as_ptr() as *const u8, spec.n_expert * 8)
+                        }, cu.st_main)?;
+                    }
+                }
             }
-            cu.sync_swap()?;
+            if self.sw_pending.len() >= 64 {
+                // the swap stream has not caught up with the last batch: no new trades this call, and no wait -
+                // the round goes on with the experts that are resident (issue #47 stage 3)
+                return Ok(0);
+            }
+            // The usage histograms ride the swap stream, as before, but that stream may still be copying an
+            // earlier call's trades (they are asynchronous now), so they are read only when it is empty: 24 KB of
+            // copies behind a batch of expert uploads would otherwise hold this thread up.  A call that skips
+            // the read keeps `seen` as it was - the next read's delta covers both rounds - and decays `recent`
+            // by a round's worth of rows instead (issue #47 stage 3).
+            let mut h_uses = vec![vec![0i32; spec.n_expert]; spec.n_layer];
+            let have_counts = unsafe { (cu.api.cu_stream_query)(cu.st_swap) } == 0;
+            if have_counts {
+                for il in 0..spec.n_layer {
+                    cu.dtoh_async(
+                        unsafe { std::slice::from_raw_parts_mut(h_uses[il].as_mut_ptr() as *mut u8, spec.n_expert * 4) },
+                        self.d_uses[il].ptr,
+                        cu.st_swap,
+                    )?;
+                }
+                cu.sync_swap()?;
+            }
 
             let max_slot_cap = self.slot_cap.iter().copied().max().unwrap_or(0);
             // What a trade compares, per (layer, expert) - issue #44 stage 3.
@@ -13294,20 +13364,28 @@ mod engine {
             // request) is not recent use of the answer being decoded now.
             let mut score = vec![0.0f32; ne_all];
             let mut added = 0i64;
-            for il in 0..spec.n_layer {
-                for e in 0..spec.n_expert {
-                    let i = il * spec.n_expert + e;
-                    let cur = h_uses[il][e];
-                    let mut d = if fresh { 0 } else { cur - self.seen[i] };
-                    if d < 0 { d = cur; }   // the counters were cleared under us: all of it is new
-                    self.seen[i] = cur;
-                    if d > 0 { added += d as i64; }
-                    if decode_rule { self.recent[i] += d.max(0) as f32; }
+            if have_counts {
+                for il in 0..spec.n_layer {
+                    for e in 0..spec.n_expert {
+                        let i = il * spec.n_expert + e;
+                        let cur = h_uses[il][e];
+                        let mut d = if fresh { 0 } else { cur - self.seen[i] };
+                        if d < 0 { d = cur; }   // the counters were cleared under us: all of it is new
+                        self.seen[i] = cur;
+                        if d > 0 { added += d as i64; }
+                        if decode_rule { self.recent[i] += d.max(0) as f32; }
+                    }
                 }
             }
             if decode_rule {
-                let denom = (spec.n_used.max(1) * spec.n_layer).max(1) as i64;
-                let rows = (added / denom) as f32;
+                // The rows the counts came from: one counted pick for every rank < skip_from, in every layer
+                // VISIT - spec.visits() is 48 here, not n_layer (24), because the looped layers run loop_count
+                // times.  Dividing by n_used * n_layer halved the estimate, so the effective half-life was 64
+                // tokens against the reference's kSwapHalf = 128 (runtime.hpp:43-47, engine.cpp:3194-3195;
+                // issue #47 stage 2).
+                let per_tok = (self.skip_from.max(1) * spec.visits().len().max(1)) as i64;
+                // a round that skipped the read still decays, by the rows one round writes
+                let rows = if have_counts { (added / per_tok) as f32 } else { 8.0 };
                 let keep = (-rows / 128.0f32).exp2();   // kSwapHalf
                 for i in 0..ne_all {
                     self.recent[i] *= keep;
@@ -13326,6 +13404,9 @@ mod engine {
                 if need > max_slot_cap { continue; }
                 for e in 0..spec.n_expert {
                     if self.resident[il][e] < 0 {
+                        // an expert whose copy is still on the swap stream is not a candidate again: it would
+                        // be given a second slot and orphan the first
+                        if self.sw_pending.iter().any(|&(_, pil, pe, _, _)| pil == il && pe == e) { continue; }
                         let sc = score[il * spec.n_expert + e];
                         if sc >= 2.0 { cands.push((sc, il, e, need)); }   // kSwapMin
                     }
@@ -13377,19 +13458,39 @@ mod engine {
                 plan.push((cold_slot, nil, ne));
             }
 
+            // The uploads, and what makes them asynchronous (issue #47 stage 3).  A trade takes the outgoing
+            // expert out of the slot table at once - slot_meta, resident[], its two pointers - and copies the
+            // incoming expert into the slot while NO table entry points at it, so no kernel of the round that is
+            // about to be launched can read a half-written slot.  The incoming expert is installed by the next
+            // call, when cuStreamQuery reports the swap stream empty; until then it is simply not resident and is
+            // computed on the CPU, which is correct.  Nothing here waits for the card: the cleared tables go out
+            // on st_main (ordered behind everything already queued there), the copies on st_swap, and the host
+            // returns to launching the next round.  Reference: follow() asks for a free Swap buffer and returns
+            // (engine.cpp:3238-3240), follow_loop() copies on its own stream and follow() takes the arrival by
+            // cudaEventQuery (engine.cpp:3152-3190).
             let mut swaps = 0usize;
             let mut dirty = vec![false; spec.n_layer];
-            let mut ev_buf = [ptr::null_mut(); 2];
-            if !plan.is_empty() {
-                unsafe {
-                    cu.api.ck((cu.api.cu_event_create)(&mut ev_buf[0], crate::cu::CU_EVENT_DISABLE_TIMING), "ev_sw0")?;
-                    cu.api.ck((cu.api.cu_event_create)(&mut ev_buf[1], crate::cu::CU_EVENT_DISABLE_TIMING), "ev_sw1")?;
-                }
-            }
+            // How many bytes of expert one call may stage.  The plan may name up to max_swaps trades (64, the
+            // reference's free upload buffers, engine.cpp:2654/2658), but the host-side copy into the pinned bank
+            // is the one part of an upload that is on the calling thread, and 64 experts would be 220 MB of PCIe
+            // - about 19 ms of it - inside one round.  The budget keeps that at a couple of ms a call (7 experts
+            // at the default 24 MiB) and the remaining trades wait for the next call, which comes one round
+            // later; STRATA8GB_SWAP_MIB sets it for an A/B (issue #47 stage 3).
+            let swap_budget: usize = std::env::var("STRATA8GB_SWAP_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(24)
+                << 20;
+            let mut staged = 0usize;
             for (k, &(cold_slot, nil, ne)) in plan.iter().enumerate() {
                 let bank = k & 1;
+                let trade_bytes = layers[nil].gu_exp_bytes + layers[nil].dn_exp_bytes;
+                if swaps > 0 && staged + trade_bytes > swap_budget { break; }
                 if k >= 2 {
-                    unsafe { cu.api.ck((cu.api.cu_event_sync)(ev_buf[bank]), "ev_sw_sync")?; }
+                    // The pinned bank is refilled only after the copy that read it has finished: the copies run
+                    // on across calls now, so these two events outlive the call (sw_evs).
+                    let ev = self.sw_evs[bank];
+                    unsafe { cu.api.ck((cu.api.cu_event_sync)(ev), "ev_sw_sync")?; }
                 }
                 let (oil, oe) = (self.slot_meta[cold_slot].layer as usize, self.slot_meta[cold_slot].expert as usize);
                 let (p_gu, gu_len, dn_len) = (self.slot_addrs[cold_slot], layers[nil].gu_exp_bytes, layers[nil].dn_exp_bytes);
@@ -13405,21 +13506,26 @@ mod engine {
                 let st_ro = pin.as_slice();
                 cu.htod_async(p_gu, &st_ro[..gu_len], cu.st_swap)?;
                 cu.htod_async(p_dn, &st_ro[gu_len..gu_len + dn_len], cu.st_swap)?;
-                unsafe { cu.api.ck((cu.api.cu_event_record)(ev_buf[bank], cu.st_swap), "ev_sw_rec")?; }
+                unsafe { cu.api.ck((cu.api.cu_event_record)(self.sw_evs[bank], cu.st_swap), "ev_sw_rec")?; }
 
                 self.resident[oil][oe] = -1; self.h_gu_slots[oil][oe] = 0; self.h_dn_slots[oil][oe] = 0;
                 self.layer_gpu_count[oil] = self.layer_gpu_count[oil].saturating_sub(1);
-                self.resident[nil][ne] = cold_slot as i32; self.h_gu_slots[nil][ne] = p_gu; self.h_dn_slots[nil][ne] = p_dn;
-                self.layer_gpu_count[nil] += 1;
-                self.slot_meta[cold_slot] = ExpertSlotMeta { layer: nil as i32, expert: ne as i32, gu_off: 0, dn_off: gu_len };
-                dirty[oil] = true; dirty[nil] = true;
-                swaps += 1; self.total_swaps += 1;
-            }
-            if !plan.is_empty() {
-                cu.sync_swap()?;
-                unsafe { let _ = (cu.api.cu_event_destroy)(ev_buf[0]); let _ = (cu.api.cu_event_destroy)(ev_buf[1]); }
+                dirty[oil] = true;
+                if decode_rule {
+                    // decode: the slot has no owner until the copy lands, and the install waits for the stream
+                    self.slot_meta[cold_slot] = ExpertSlotMeta { layer: -1, expert: -1, gu_off: 0, dn_off: 0 };
+                    self.sw_pending.push((cold_slot, nil, ne, p_gu, p_dn));
+                } else {
+                    // prefill keeps its blocking trade: the table must be right before the next chunk is staged
+                    self.resident[nil][ne] = cold_slot as i32; self.h_gu_slots[nil][ne] = p_gu; self.h_dn_slots[nil][ne] = p_dn;
+                    self.layer_gpu_count[nil] += 1;
+                    self.slot_meta[cold_slot] = ExpertSlotMeta { layer: nil as i32, expert: ne as i32, gu_off: 0, dn_off: gu_len };
+                    dirty[nil] = true;
+                }
+                swaps += 1; self.total_swaps += 1; staged += trade_bytes;
             }
             if swaps > 0 {
+                if !decode_rule { cu.sync_swap()?; }   // the old blocking order for prefill, unchanged
                 for il in 0..spec.n_layer {
                     if dirty[il] {
                         cu.htod_async(self.d_gu_slots[il].ptr, unsafe {
@@ -13430,7 +13536,9 @@ mod engine {
                         }, cu.st_main)?;
                     }
                 }
-                cu.sync()?;
+                // decode: no cu.sync() - the next round's launches follow these uploads on st_main and the
+                // ring kernel reads the table only after them.  Prefill keeps the sync it had.
+                if !decode_rule { cu.sync()?; }
             }
             Ok(swaps)
         }
@@ -18605,13 +18713,14 @@ mod engine {
                         spec_drafted += w;
                         spec_accepted += m;
 
-                        if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1600 && (step_idx & 1) == 1) || (step_idx & 7) == 7) {
+                        // Every round, as the reference's follow(rows) runs at every step (engine.cpp:7941),
+                        // with the reference's budget: up to 64 trades a call, one per free upload buffer
+                        // (engine.cpp:2654, 2658, 3238-3240), and no cap on the total - the decayed score and
+                        // the "twice the coldest plus two" lead are what bound it now, and the uploads no longer
+                        // hold the card up (issue #47 stage 3).
+                        if self.opts.expert_swaps && !self.opts.freeze_experts {
                             let tsw = Instant::now();
-                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 24);
-                            // The half-every-eight-steps decay of d_uses is gone (issue #44 stage 3): the
-                            // swap rule now decays its own recent-use score over the rows the counters cover
-                            // (HybridMoECache::maybe_swap_hot), and a halved counter would read as a negative
-                            // delta there.
+                            let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 64);
                             if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                         }
                         step_idx += 1;
@@ -18644,10 +18753,10 @@ mod engine {
                 cur = self.sample_row(0, temp, top_k, top_p, &mut rng)?;
                 if self.prof_active { self.prof.sample_ms += ts2.elapsed().as_secs_f64() * 1000.0; }
                 out.push(cur);
-                if self.opts.expert_swaps && !self.opts.freeze_experts && ((self.moe.total_swaps < 1600 && (step_idx & 3) == 3) || (step_idx & 15) == 15) {
+                // As in the window's path above: every step, 64 trades, no total cap (issue #47 stage 3).
+                if self.opts.expert_swaps && !self.opts.freeze_experts {
                     let tsw = Instant::now();
-                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 20);
-                    // As in the window's path above: the decay lives in the swap rule's own score now.
+                    let _ = self.moe.maybe_swap_hot(&self.cu, &self.spec, &self.layers, 64);
                     if self.prof_active { self.prof.swap_ms += tsw.elapsed().as_secs_f64() * 1000.0; }
                 }
                 step_idx += 1;
