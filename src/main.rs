@@ -9676,6 +9676,337 @@ extern "C" __global__ void df2_select_q4_kernel(
         __syncthreads();
     }
 }
+
+// ---- Issue #43: the reference's prompt path for the full-attention layers ----
+// A prompt's rows do not take the answer-token tiles: the reference gates those with rows == 1 and rows <= 4
+// (poly/inkling2_zha.cu:2434, :2451).  A prompt's rows score the chunk summaries on tiles of 64 rows a group
+// (zha_score_kernel, :1763), pick the B best chunks of a tile together (zha_select_tile3_kernel, :766), read the
+// picked chunks exactly from the 4-bit leaves staged in VRAM (zha_exact_kernel, :1596), the unpicked ones from the
+// summaries (zha_tail_mma_kernel, :1944) and the recent keys from the Q8_0 ring, then join the sink (:1406).
+
+__device__ __forceinline__ int zha_pf_far(long long own, int C, int recent, long long* fr) {
+    *fr = max(1LL, own + 1 - (long long)recent) / C * C;
+    return max(0, (int)(*fr / C) - 1);
+}
+
+// a float's atomic max on shared memory (the word starts all ones, a NaN, which every value replaces)
+__device__ __forceinline__ void zha_pf_atomic_max(float* at, float v) {
+    if (__float_as_int(v) >= 0) atomicMax(reinterpret_cast<int*>(at), __float_as_int(v));
+    else atomicMin(reinterpret_cast<unsigned int*>(at), __float_as_uint(v));
+}
+
+// four 4-bit codes of a summary row as int8 (-8 biased), packed for __dp4a
+__device__ __forceinline__ int zha_pf_codes4(uint16_t w) {
+    const int b0 = ((int)(w & 15u) - 8) & 0xff, b1 = ((int)((w >> 4) & 15u) - 8) & 0xff;
+    const int b2 = ((int)((w >> 8) & 15u) - 8) & 0xff, b3 = ((int)((w >> 12) & 15u) - 8) & 0xff;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// a prompt's queries, 32 values a block with a half scale each (the ring's Q8_0 layout, so the score and the tail
+// read them as the summaries' own codes): zha_store_q8, poly/inkling2_zha.cu:274
+extern "C" __global__ void zha_pf_q8_kernel(
+    const float* __restrict__ q, int8_t* __restrict__ qc, uint16_t* __restrict__ qs,
+    int n_head, int hd, int rows, float q_scale) {
+    int t = (int)blockIdx.x, h = (int)blockIdx.y;
+    if (t >= rows || h >= n_head) return;
+    int w = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
+    if (w >= hd / 32) return;
+    const float* src = q + ((size_t)t * n_head + h) * hd + w * 32;
+    float v[4];
+    float amax = 0.0f;
+    for (int c = 0; c < 4; ++c) { v[c] = src[lane * 4 + c] * q_scale; amax = fmaxf(amax, fabsf(v[c])); }
+    amax = warp_max(amax);
+    float d = amax > 0.0f ? amax / 127.0f : 0.0f, inv = d > 0.0f ? 1.0f / d : 0.0f;
+    int8_t* dst = qc + ((size_t)t * n_head + h) * hd + w * 32;
+    for (int c = 0; c < 4; ++c) {
+        int x = (int)lrintf(v[c] * inv);
+        dst[lane * 4 + c] = (int8_t)min(127, max(-127, x));
+    }
+    if (lane == 0) qs[((size_t)t * n_head + h) * (hd / 32) + w] = f32_to_f16(d);
+}
+
+// A tile's chunk scores and picks: blockIdx.x the tile of 64 rows, blockIdx.y the KV group; 1024 threads.  Every
+// (head, row) keeps its best score over its far chunks (zha_score_kernel's `top`), then every far chunk the best
+// over the tile's (head, row) of its best score less that row's best (zha_select_tile3_kernel's comb), the B best
+// of those go to sel_ids and the mask, and their 4-bit leaves to the staged slots of this (group, tile).
+extern "C" __global__ void __launch_bounds__(1024)
+zha_pf_score_sel_kernel(
+    const int8_t* __restrict__ qc, const uint16_t* __restrict__ qs,
+    const uint8_t* __restrict__ khc, const uint16_t* __restrict__ khs, const float* __restrict__ bhat,
+    const uint8_t* __restrict__ lkc, const uint16_t* __restrict__ lks,
+    const uint8_t* __restrict__ lvc, const uint16_t* __restrict__ lvs,
+    int32_t* __restrict__ sel_ids, int32_t* __restrict__ sel_cnt, uint8_t* __restrict__ sel_mask,
+    uint8_t* __restrict__ skc, uint16_t* __restrict__ sks,
+    uint8_t* __restrict__ svc, uint16_t* __restrict__ svs,
+    int n_head, int n_kv, int hd, int R, int C, int rows, int tiles, int max_chunks, long long pos0,
+    int recent, float budget, int min_chunks, int max_sel) {
+    extern __shared__ float comb[];
+    __shared__ __align__(16) int8_t qsh[3][64][128];
+    __shared__ float qsf[3][64][4];
+    __shared__ float tmf[3][64];
+    __shared__ int nfs[64];
+    __shared__ float wv[32];
+    __shared__ int wi[32];
+    const int g = (int)blockIdx.y, tile = (int)blockIdx.x, tid = (int)threadIdx.x;
+    const int wrp = tid >> 5, lane = tid & 31;
+    const int t0 = tile * 64;
+    if (g >= n_kv || t0 >= rows) return;
+    const int rt = min(64, rows - t0);
+    const size_t sel_base = ((size_t)g * tiles + tile) * (size_t)max_sel;
+    const size_t msk_base = ((size_t)g * tiles + tile) * (size_t)max_chunks;
+    if (tid < 64) {
+        long long fr;
+        nfs[tid] = (tid < rt) ? zha_pf_far(pos0 + t0 + tid, C, recent, &fr) : 0;
+    }
+    for (int i = tid; i < 64 * 3 * 32; i += 1024) {   // the tile's queries, int8
+        const int j = i & 31, u = i >> 5, p = u % 3, t = u / 3;
+        const int row = t0 + t, head = g * 3 + p;
+        uint32_t x = 0u;
+        if (row < rows) x = ((const uint32_t*)qc)[((size_t)row * n_head + head) * 32 + j];
+        ((uint32_t*)&qsh[p][t][0])[j] = x;
+    }
+    for (int i = tid; i < 64 * 12; i += 1024) {       // and their scales
+        const int b = i & 3, u = i >> 2, p = u % 3, t = u / 3;
+        const int row = t0 + t, head = g * 3 + p;
+        qsf[p][t][b] = (row < rows) ? f16_to_f32(qs[((size_t)row * n_head + head) * 4 + b]) : 0.0f;
+    }
+    if (tid < 192) tmf[tid % 3][tid / 3] = -INFINITY;
+    __syncthreads();
+    // each (head, row)'s best over its far chunks 1..nf
+    for (int pr = wrp; pr < 192; pr += 32) {
+        const int p = pr % 3, t = pr / 3;
+        if (t >= rt) continue;
+        const int nf = nfs[t];
+        const int32_t qa = *(const int32_t*)(&qsh[p][t][lane * 4]);
+        const float fq = qsf[p][t][lane >> 3];
+        float mx = -INFINITY;
+        for (int c = 1; c <= nf; ++c) {
+            float best = -INFINITY;
+            for (int r = 0; r < R; ++r) {
+                const size_t row_id = ((size_t)c * R + r) * n_kv + g;
+                const int32_t ka = zha_pf_codes4(*(const uint16_t*)(khc + row_id * 64 + lane * 2));
+                const float fk = f16_to_f32(khs[row_id * 4 + (lane >> 3)]);
+                const float s = warp_sum((float)__dp4a(qa, ka, 0) * (fq * fk)) + bhat[row_id];
+                best = fmaxf(best, s);
+            }
+            mx = fmaxf(mx, best);
+        }
+        if (lane == 0) tmf[p][t] = mx;
+    }
+    for (int c = tid; c < max_chunks; c += 1024) comb[c] = -INFINITY;
+    __syncthreads();
+    // each far chunk's best over the tile of its score less that (head, row)'s best
+    for (int pr = wrp; pr < 192; pr += 32) {
+        const int p = pr % 3, t = pr / 3;
+        if (t >= rt) continue;
+        const int nf = nfs[t];
+        const float tp = tmf[p][t];
+        const int32_t qa = *(const int32_t*)(&qsh[p][t][lane * 4]);
+        const float fq = qsf[p][t][lane >> 3];
+        for (int c = 1; c <= nf; ++c) {
+            float best = -INFINITY;
+            for (int r = 0; r < R; ++r) {
+                const size_t row_id = ((size_t)c * R + r) * n_kv + g;
+                const int32_t ka = zha_pf_codes4(*(const uint16_t*)(khc + row_id * 64 + lane * 2));
+                const float fk = f16_to_f32(khs[row_id * 4 + (lane >> 3)]);
+                const float s = warp_sum((float)__dp4a(qa, ka, 0) * (fq * fk)) + bhat[row_id];
+                best = fmaxf(best, s);
+            }
+            if (lane == 0) zha_pf_atomic_max(&comb[c], best - tp);
+        }
+    }
+    __syncthreads();
+    // the B best, chunk 0 the sink always first (zha_cap_sel, poly/inkling2_zha.cu:303)
+    const int nf1 = nfs[rt - 1];
+    int bcap = min(max_sel - 1, max_chunks - 1);
+    int nb = 0;
+    if (nf1 > 0 && bcap > 0) {
+        nb = max(min_chunks, (int)lrintf(budget * (float)nf1));
+        nb = min(nb, bcap);
+        nb = min(nb, nf1);
+    }
+    int cnt = 0;
+    if (nf1 > 0) {
+        if (tid == 0) sel_ids[sel_base] = 0;
+        cnt = 1 + nb;
+        for (int k = 0; k < nb; ++k) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+            for (int c = 1 + tid; c <= nf1; c += 1024) {
+                const float v = comb[c];
+                if (v > bv || (v == bv && c < bi)) { bv = v; bi = c; }
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) { wv[wrp] = bv; wi[wrp] = bi; }
+            __syncthreads();
+            if (tid == 0) {
+                float v = -INFINITY;
+                int ix = 0x7fffffff;
+                for (int q = 0; q < 32; ++q)
+                    if (wv[q] > v || (wv[q] == v && wi[q] < ix)) { v = wv[q]; ix = wi[q]; }
+                if (ix >= 1 && ix < max_chunks) comb[ix] = -INFINITY;
+                sel_ids[sel_base + 1 + k] = ix;
+            }
+            __syncthreads();
+        }
+    }
+    if (tid == 0) sel_cnt[g * tiles + tile] = cnt;
+    for (int c = tid; c < max_chunks; c += 1024) sel_mask[msk_base + c] = 0;
+    __syncthreads();
+    for (int j = tid; j < cnt; j += 1024) {
+        const int cid = sel_ids[sel_base + j];
+        if (cid >= 0 && cid < max_chunks) sel_mask[msk_base + cid] = 1;
+    }
+    __syncthreads();
+    // the picked chunks' 4-bit leaves from pinned host memory into their staged slot (zha_gather_kernel, :520)
+    for (int i = tid; i < cnt * C; i += 1024) {
+        const int j = i / C, tt = i - j * C;
+        const int cid = sel_ids[sel_base + j];
+        if (cid < 0 || cid >= max_chunks) continue;
+        const long long p = (long long)cid * C + tt;
+        const size_t slot = (((size_t)g * tiles + tile) * (size_t)max_sel + j) * (size_t)C + tt;
+        const uint8_t* hk = lkc + ((size_t)p * n_kv + g) * (size_t)(hd >> 1);
+        const uint8_t* hv = lvc + ((size_t)p * n_kv + g) * (size_t)(hd >> 1);
+        uint8_t* dk = skc + slot * (size_t)(hd >> 1);
+        uint8_t* dv = svc + slot * (size_t)(hd >> 1);
+        for (int x = 0; x < 4; ++x) {
+            ((uint4*)dk)[x] = ((const uint4*)hk)[x];
+            ((uint4*)dv)[x] = ((const uint4*)hv)[x];
+        }
+        const uint16_t* ks = lks + ((size_t)p * n_kv + g) * 4;
+        const uint16_t* vs = lvs + ((size_t)p * n_kv + g) * 4;
+        for (int x = 0; x < 4; ++x) { sks[slot * 4 + x] = ks[x]; svs[slot * 4 + x] = vs[x]; }
+    }
+}
+
+// A prompt's row: its tile's picked chunks exactly from the staged leaves, its unpicked far chunks from the
+// summaries, the recent keys from the Q8_0 ring, the sink at logit 0 (zha_join_group_kernel, :1428).
+extern "C" __global__ void __launch_bounds__(128)
+zha_pf_attend_kernel(
+    const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+    const float* __restrict__ rel_bias,
+    const uint8_t* __restrict__ skc, const uint16_t* __restrict__ sks,
+    const uint8_t* __restrict__ svc, const uint16_t* __restrict__ svs,
+    const void* __restrict__ recent_k, const void* __restrict__ recent_v, int ring_slots, int ring_fmt,
+    const int8_t* __restrict__ qc, const uint16_t* __restrict__ qs,
+    const uint8_t* __restrict__ khc, const uint16_t* __restrict__ khs, const float* __restrict__ bhat,
+    const uint8_t* __restrict__ vhc, const uint16_t* __restrict__ vhs,
+    const int32_t* __restrict__ sel_ids, const int32_t* __restrict__ sel_cnt,
+    const uint8_t* __restrict__ sel_mask, float* __restrict__ out,
+    int n_head, int n_kv, int hd, int R, int C, int tiles, int rows, int max_chunks, int max_sel,
+    long long pos0, int recent, int n_rel, int extent, float q_scale) {
+    const int h = (int)blockIdx.x, tr = (int)blockIdx.y;
+    if (h >= n_head || tr >= rows) return;
+    const int per = n_head / n_kv, g = h / per;
+    const int wrp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
+    const long long pos = pos0 + tr;
+    long long fr;
+    const int nf = zha_pf_far(pos, C, recent, &fr);
+    const int tile = tr >> 6;
+    const size_t sel_base = ((size_t)g * tiles + tile) * (size_t)max_sel;
+    const int cnt = sel_cnt[g * tiles + tile];
+    const uint8_t* msk = sel_mask + ((size_t)g * tiles + tile) * (size_t)max_chunks;
+    const size_t qrow = ((size_t)tr * n_head + h);
+    float ql[4];
+    for (int k = 0; k < 4; ++k) ql[k] = q[qrow * hd + lane * 4 + k] * q_scale;
+    const float rl = (lane < n_rel) ? r[qrow * n_rel + lane] : 0.0f;
+    const float sk = sink[qrow];
+    float m_w = 0.0f, l_w = (wrp == 0) ? 1.0f : 0.0f;   // the sink's logit 0
+    float o_w[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // the picked chunks, exactly
+    for (int j = 0; j < cnt; ++j) {
+        const int cid = sel_ids[sel_base + j];
+        if (cid < 0 || cid > nf) continue;
+        const size_t slot = ((size_t)g * tiles + tile) * (size_t)max_sel + j;
+        for (int tt = wrp; tt < C; tt += 4) {
+            const long long kp = (long long)cid * C + tt;
+            if (kp > pos) continue;
+            const size_t bc = (slot * (size_t)C + tt) * (size_t)(hd >> 1) + lane * 2;
+            const size_t bs = (slot * (size_t)C + tt) * 4 + (lane >> 3);
+            const float dk = f16_to_f32(sks[bs]), dv = f16_to_f32(svs[bs]);
+            const uint16_t kb2 = *(const uint16_t*)(skc + bc);
+            const uint16_t vb2 = *(const uint16_t*)(svc + bc);
+            const float kv[4] = {(float)((int)(kb2 & 15u) - 8) * dk, (float)((int)((kb2 >> 4) & 15u) - 8) * dk,
+                                 (float)((int)((kb2 >> 8) & 15u) - 8) * dk, (float)((int)((kb2 >> 12) & 15u) - 8) * dk};
+            const float vv[4] = {(float)((int)(vb2 & 15u) - 8) * dv, (float)((int)((vb2 >> 4) & 15u) - 8) * dv,
+                                 (float)((int)((vb2 >> 8) & 15u) - 8) * dv, (float)((int)((vb2 >> 12) & 15u) - 8) * dv};
+            const long long dist = pos - kp;
+            const float rb = (lane < n_rel && dist < extent) ? rel_bias[(size_t)dist * n_rel + lane] : 0.0f;
+            const float sc = warp_sum(ql[0] * kv[0] + ql[1] * kv[1] + ql[2] * kv[2] + ql[3] * kv[3] + rb * rl) - sk;
+            const float m_new = fmaxf(m_w, sc), corr = expf(m_w - m_new), pw = expf(sc - m_new);
+            l_w = l_w * corr + pw;
+            for (int k = 0; k < 4; ++k) o_w[k] = o_w[k] * corr + pw * vv[k];
+            m_w = m_new;
+        }
+    }
+    // the unpicked far chunks, from their summaries (zha_tail_mma_kernel, :1944)
+    {
+        const int32_t qa = *(const int32_t*)(qc + qrow * hd + lane * 4);
+        const float fq = f16_to_f32(qs[qrow * (hd >> 5) + (lane >> 3)]);
+        for (int c = 1 + wrp; c <= nf; c += 4) {
+            if (msk[c]) continue;
+            float best = -INFINITY;
+            int bg = 0;
+            for (int rr = 0; rr < R; ++rr) {
+                const size_t row_id = ((size_t)c * R + rr) * n_kv + g;
+                const int32_t ka = zha_pf_codes4(*(const uint16_t*)(khc + row_id * 64 + lane * 2));
+                const float fk = f16_to_f32(khs[row_id * 4 + (lane >> 3)]);
+                const float s = warp_sum((float)__dp4a(qa, ka, 0) * (fq * fk)) + bhat[row_id];
+                if (s > best) { best = s; bg = rr; }
+            }
+            const size_t vrow = ((size_t)c * R + bg) * n_kv + g;
+            const float dv = f16_to_f32(vhs[vrow * 4 + (lane >> 3)]);
+            const uint16_t vb2 = *(const uint16_t*)(vhc + vrow * 64 + lane * 2);
+            const float vv[4] = {(float)((int)(vb2 & 15u) - 8) * dv, (float)((int)((vb2 >> 4) & 15u) - 8) * dv,
+                                 (float)((int)((vb2 >> 8) & 15u) - 8) * dv, (float)((int)((vb2 >> 12) & 15u) - 8) * dv};
+            const float sc = best - sk;
+            const float m_new = fmaxf(m_w, sc), corr = expf(m_w - m_new), pw = expf(sc - m_new);
+            l_w = l_w * corr + pw;
+            for (int k = 0; k < 4; ++k) o_w[k] = o_w[k] * corr + pw * vv[k];
+            m_w = m_new;
+        }
+    }
+    // the recent keys, exactly from the ring: from fr, the first recent key, so a picked chunk at c*C >= fr
+    // stays the ring's alone (zha_exact_dec_kernel's `rc0 = fr / C`, poly/inkling2_zha.cu:952)
+    {
+        const long long tail_lo = fr;
+        const int n_tail = (pos >= tail_lo) ? (int)(pos - tail_lo + 1) : 0;
+        for (int tt = wrp; tt < n_tail; tt += 4) {
+            const long long kp = tail_lo + tt;
+            const long long rcell = kp % (long long)ring_slots;
+            float kv[4], vv[4];
+            load_kv_elem(recent_k, ring_fmt, rcell, n_kv, hd, g, lane, 0, kv);
+            load_kv_elem(recent_v, ring_fmt, rcell, n_kv, hd, g, lane, 1, vv);
+            const long long dist = pos - kp;
+            const float rb = (lane < n_rel && dist < extent) ? rel_bias[(size_t)dist * n_rel + lane] : 0.0f;
+            const float sc = warp_sum(ql[0] * kv[0] + ql[1] * kv[1] + ql[2] * kv[2] + ql[3] * kv[3] + rb * rl) - sk;
+            const float m_new = fmaxf(m_w, sc), corr = expf(m_w - m_new), pw = expf(sc - m_new);
+            l_w = l_w * corr + pw;
+            for (int k = 0; k < 4; ++k) o_w[k] = o_w[k] * corr + pw * vv[k];
+            m_w = m_new;
+        }
+    }
+    __shared__ float wm[4], wl[4], wo[4][128];
+    if (lane == 0) { wm[wrp] = m_w; wl[wrp] = l_w; }
+    for (int k = 0; k < 4; ++k) wo[wrp][lane * 4 + k] = o_w[k];
+    __syncthreads();
+    if (wrp == 0) {
+        const float m_all = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+        const float c0 = expf(wm[0] - m_all), c1 = expf(wm[1] - m_all);
+        const float c2 = expf(wm[2] - m_all), c3 = expf(wm[3] - m_all);
+        const float z = wl[0] * c0 + wl[1] * c1 + wl[2] * c2 + wl[3] * c3;
+        const float inv = z > 0.0f ? 1.0f / z : 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const int d = lane * 4 + k;
+            out[qrow * hd + d] = (wo[0][d] * c0 + wo[1][d] * c1 + wo[2][d] * c2 + wo[3][d] * c3) * inv;
+        }
+    }
+}
+
 "#;
 
     // ink_flash_tc_kernel's shared memory (issue #34), the kernel's own INK_TC_SMEM: keys and values of both
@@ -9745,6 +10076,9 @@ extern "C" __global__ void df2_select_q4_kernel(
         pub zha_pick_select_dec_multi: CuFunction,
         pub zha_tail_dec_multi: CuFunction,
         pub zha_exact_dec_multi: CuFunction,
+        pub zha_pf_q8: CuFunction,
+        pub zha_pf_score_sel: CuFunction,
+        pub zha_pf_attend: CuFunction,
         pub basin_store_wht4: CuFunction,
         pub basin_build_index: CuFunction,
         pub basin_score_blocks: CuFunction,
@@ -9898,6 +10232,20 @@ extern "C" __global__ void df2_select_q4_kernel(
                 },
                 zha_tail_dec_multi: get_fn("zha_tail_dec_multi_kernel")?,
                 zha_exact_dec_multi: get_fn("zha_exact_dec_multi_kernel")?,
+                zha_pf_q8: get_fn("zha_pf_q8_kernel")?,
+                zha_pf_score_sel: {
+                    // max_chunks floats of a tile's chunk values, the reference's zha_select_tile3_kernel room
+                    let f = get_fn("zha_pf_score_sel_kernel")?;
+                    unsafe {
+                        let _ = (cu.api.cu_func_set_attribute)(
+                            f,
+                            crate::cu::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            65536,
+                        );
+                    }
+                    f
+                },
+                zha_pf_attend: get_fn("zha_pf_attend_kernel")?,
                 basin_store_wht4: get_fn("basin_store_wht4_kernel")?,
                 basin_build_index: get_fn("basin_build_index_kernel")?,
                 basin_score_blocks: get_fn("basin_score_blocks_kernel")?,
@@ -10848,6 +11196,11 @@ mod engine {
     /// 8 full visits x 4096 rows x 2176 B (Q8_0 K+V, 8 KV heads, head_dim 128) = 71 MiB; a prefill chunk that
     /// reaches past the ring keeps the sparse ZHA tiles, so a long context never grows this reservation.
     pub const ZHA_DENSE_RING: usize = 4096;
+
+    /// Issue #43: the rows one sparse prompt pass covers and how many tiles of 64 rows it stages.  Fixed, so the
+    /// staged 4-bit slots a pass needs - n_kv * ZHA_PF_TILES * max_sel chunks - never grow with the context.
+    pub const ZHA_PF_ROWS: usize = 256;
+    pub const ZHA_PF_TILES: usize = ZHA_PF_ROWS / 64;
 
     pub enum VisitKv {
         Swa {
@@ -13157,6 +13510,17 @@ mod engine {
         pub d_zha_rstar: Option<GpuAlloc>,
         pub d_zha_sel_mask: Option<GpuAlloc>,
         pub d_zha_tail_part: Option<GpuAlloc>,
+        // issue #43: the sparse prompt path's own scratch - the queries quantized, one selection and one staged
+        // slot set a (KV group, tile of 64 rows), and the mask the tail skips the exact part's chunks with
+        pub d_zha_pf_qc: Option<GpuAlloc>,
+        pub d_zha_pf_qs: Option<GpuAlloc>,
+        pub d_zha_pf_sel: Option<GpuAlloc>,
+        pub d_zha_pf_cnt: Option<GpuAlloc>,
+        pub d_zha_pf_mask: Option<GpuAlloc>,
+        pub d_zha_pf_kc: Option<GpuAlloc>,
+        pub d_zha_pf_ks: Option<GpuAlloc>,
+        pub d_zha_pf_vc: Option<GpuAlloc>,
+        pub d_zha_pf_vs: Option<GpuAlloc>,
         pub d_basin_scores: Option<GpuAlloc>,
         pub d_w_f16: GpuAlloc,
         pub d_x_f16: GpuAlloc,
@@ -13528,6 +13892,9 @@ mod engine {
             }
 
             let max_rows = opts.prefill_batch.clamp(8, 2048);
+            // issue #43: the sparse prompt path's selection width and its chunk room, the two sizes its scratch reads
+            let zpf_msel = opts.zha_max_sel.clamp(1, 64);
+            let zpf_chunks = ((opts.max_context + 63) / 64).clamp(1, 8192);
             let stream_bank_exps = 32usize;
             let mut _pf_ev_dma: [*mut c_void; 8] = [ptr::null_mut(); 8];
             let mut _pf_ev_cmp: [*mut c_void; 4] = [ptr::null_mut(); 4];
@@ -13670,6 +14037,33 @@ mod engine {
                 } else { None },
                 d_zha_tail_part: if zha_enabled {
                     Some(GpuAlloc::zero(&cu, 8 * spec.n_head * (spec.head_dim + 2) * 4)?)
+                } else { None },
+                d_zha_pf_qc: if zha_enabled {
+                    Some(GpuAlloc::zero(&cu, ZHA_PF_ROWS * spec.n_head * spec.head_dim)?)
+                } else { None },
+                d_zha_pf_qs: if zha_enabled {
+                    Some(GpuAlloc::zero(&cu, ZHA_PF_ROWS * spec.n_head * (spec.head_dim / 32) * 2)?)
+                } else { None },
+                d_zha_pf_sel: if zha_enabled {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * zpf_msel * 4)?)
+                } else { None },
+                d_zha_pf_cnt: if zha_enabled {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * 4)?)
+                } else { None },
+                d_zha_pf_mask: if zha_enabled {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * zpf_chunks)?)
+                } else { None },
+                d_zha_pf_kc: if zha_enabled {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * zpf_msel * 64 * (spec.head_dim / 2))?)
+                } else { None },
+                d_zha_pf_ks: if zha_enabled {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * zpf_msel * 64 * 4 * 2)?)
+                } else { None },
+                d_zha_pf_vc: if zha_enabled {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * zpf_msel * 64 * (spec.head_dim / 2))?)
+                } else { None },
+                d_zha_pf_vs: if zha_enabled {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * zpf_msel * 64 * 4 * 2)?)
                 } else { None },
                 d_basin_scores: if opts.use_basin {
                     let mb = ((opts.max_context + 63) / 64).clamp(1, 16384);
@@ -15035,7 +15429,18 @@ mod engine {
                     // Dense is the exact computation (the ZHA tiles pick chunks per row and approximate the rest
                     // from the unselected chunks' summaries), and it is what a full layer does when the index is
                     // off (VisitKv::FullDense).  Same KV ring, same rel bias, window 0 = every key up to the row.
-                    let zha_dense = rows > 8 && pos0 + rows <= z.recent_ring;
+                    // Issue #43: a prompt's rows take the reference's sparse prompt path at every context length -
+                    // its own code keeps the answer-token tiles for rows <= 4 (poly/inkling2_zha.cu:2434,2451) and
+                    // gives a prompt the summary scoring, the per-64-token-tile selection and the staged exact keys.
+                    // STRATA8GB_ZHA_DENSE_PF=1 keeps issue #40's dense ring instead, for A/B.
+                    let zha_pf_env_dense = std::env::var("STRATA8GB_ZHA_DENSE_PF").map(|v| v == "1").unwrap_or(false);
+                    let zha_pf_path = rows > 8
+                        && !zha_pf_env_dense
+                        && n_head == n_kv * 3
+                        && dim == 128
+                        && z.csz == 64
+                        && self.cu.sm_major >= 8;
+                    let zha_dense = !zha_pf_path && rows > 8 && pos0 + rows <= z.recent_ring;
                     if zha_dense {
                         let zha_simt = std::env::var("STRATA8GB_ATTN_SIMT").map(|v| v == "1").unwrap_or(false);
                         let zha_tc = n_head == n_kv * 3 && dim == 128 && n_rel == 16 && !zha_simt
@@ -15082,7 +15487,118 @@ mod engine {
                     let p_zrs = self.scratch.d_zha_rstar.as_ref().unwrap().ptr;
                     let p_zsm = self.scratch.d_zha_sel_mask.as_ref().unwrap().ptr;
                     let p_ztp = self.scratch.d_zha_tail_part.as_ref().unwrap().ptr;
-                    let mut t0 = if zha_dense { rows } else { 0usize };
+                    // Issue #43: the sparse prompt path, in passes of ZHA_PF_ROWS rows (ZHA_PF_TILES tiles of 64).
+                    // Three launches a pass - the queries quantized once, the tile scoring + selection + staging,
+                    // then the exact keys, the unselected summaries and the ring joined - instead of the decode
+                    // tiles' five launches an 8-row tile (108+ a prefill visit, ~9.5 s of a 16K prompt).
+                    if zha_pf_path {
+                        static ZHA_PF_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !ZHA_PF_ON.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!("[strata8gb] full-attention prefill: the sparse prompt path (issue #43, {} rows a pass, up to {} chunks a tile); STRATA8GB_ZHA_DENSE_PF=1 for the dense ring", ZHA_PF_ROWS, z.max_sel.min(64));
+                        }
+                        let pf_msel = z.max_sel.clamp(1, 64);
+                        let pf_passes = (rows + ZHA_PF_ROWS - 1) / ZHA_PF_ROWS;
+                        let (pf_qc, pf_qs) = (
+                            self.scratch.d_zha_pf_qc.as_ref().unwrap().ptr,
+                            self.scratch.d_zha_pf_qs.as_ref().unwrap().ptr,
+                        );
+                        let (pf_sel, pf_cnt, pf_mask) = (
+                            self.scratch.d_zha_pf_sel.as_ref().unwrap().ptr,
+                            self.scratch.d_zha_pf_cnt.as_ref().unwrap().ptr,
+                            self.scratch.d_zha_pf_mask.as_ref().unwrap().ptr,
+                        );
+                        let (pf_kc, pf_ks, pf_vc, pf_vs) = (
+                            self.scratch.d_zha_pf_kc.as_ref().unwrap().ptr,
+                            self.scratch.d_zha_pf_ks.as_ref().unwrap().ptr,
+                            self.scratch.d_zha_pf_vc.as_ref().unwrap().ptr,
+                            self.scratch.d_zha_pf_vs.as_ref().unwrap().ptr,
+                        );
+                        let pf_smem = (z.max_chunks * 4) as u32;
+                        for pi in 0..pf_passes {
+                            let pf_t0 = pi * ZHA_PF_ROWS;
+                            let pf_rows = (rows - pf_t0).min(ZHA_PF_ROWS);
+                            let pf_tiles = (pf_rows + 63) / 64;
+                            // 1) the pass's queries as Q8_0 codes and scales (zha_store_q8, inkling2_zha.cu:274)
+                            {
+                                let (mut pq, mut pqc, mut pqs) = (
+                                    self.scratch.d_q.ptr + (pf_t0 * n_head * dim * 4) as u64, pf_qc, pf_qs,
+                                );
+                                let (mut nh_i, mut hd_i, mut nr_i, mut qs_f) =
+                                    (n_head as i32, dim as i32, pf_rows as i32, qscale);
+                                self.kernels.launch(
+                                    &self.cu, self.kernels.zha_pf_q8,
+                                    (pf_rows as u32, n_head as u32, 1), (128, 1, 1), 0, self.cu.st_main,
+                                    &mut [cptr(&mut pq), cptr(&mut pqc), cptr(&mut pqs), cptr(&mut nh_i), cptr(&mut hd_i), cptr(&mut nr_i), cptr(&mut qs_f)],
+                                )?;
+                            }
+                            // 2) the tile's chunk scores, its top-B selection, and the picked leaves into the stage
+                            {
+                                let (mut pqc, mut pqs) = (pf_qc, pf_qs);
+                                let (mut pkhc, mut pkhs, mut pbh) = (z.d_khc.ptr, z.d_khs.ptr, z.d_bhat.ptr);
+                                let (mut plkc, mut plks, mut plvc, mut plvs) = (z.h_lkc.dev, z.h_lks.dev, z.h_lvc.dev, z.h_lvs.dev);
+                                let (mut psi, mut psc, mut psm) = (pf_sel, pf_cnt, pf_mask);
+                                let (mut pkc, mut pks, mut pvc, mut pvs) = (pf_kc, pf_ks, pf_vc, pf_vs);
+                                let (mut nh_i, mut nkv_i, mut hd_i, mut r_i) = (n_head as i32, n_kv as i32, dim as i32, z.rcnt as i32);
+                                let (mut c_i, mut nr_i, mut tl_i, mut mc_i) = (z.csz as i32, pf_rows as i32, pf_tiles as i32, z.max_chunks as i32);
+                                let (mut p0_i, mut rc_i, mut bg_f, mut mnc_i, mut ms_i) =
+                                    (pos0 as i64, 256i32, 0.04f32, 16i32, pf_msel as i32);
+                                self.kernels.launch(
+                                    &self.cu, self.kernels.zha_pf_score_sel,
+                                    (pf_tiles as u32, n_kv as u32, 1), (1024, 1, 1), pf_smem, self.cu.st_main,
+                                    &mut [
+                                        cptr(&mut pqc), cptr(&mut pqs), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh),
+                                        cptr(&mut plkc), cptr(&mut plks), cptr(&mut plvc), cptr(&mut plvs),
+                                        cptr(&mut psi), cptr(&mut psc), cptr(&mut psm),
+                                        cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                                        cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut r_i), cptr(&mut c_i),
+                                        cptr(&mut nr_i), cptr(&mut tl_i), cptr(&mut mc_i), cptr(&mut p0_i),
+                                        cptr(&mut rc_i), cptr(&mut bg_f), cptr(&mut mnc_i), cptr(&mut ms_i),
+                                    ],
+                                )?;
+                            }
+                            // 3) each row: the tile's picked chunks exactly, the unpicked far chunks from their
+                            // summaries, the recent keys from the ring, the sink (zha_exact_kernel + zha_tail_mma
+                            // + zha_join_group, inkling2_zha.cu:1596,1944,1428)
+                            {
+                                let (mut pq, mut pr, mut psk, mut prb) = (
+                                    self.scratch.d_q.ptr + (pf_t0 * n_head * dim * 4) as u64,
+                                    self.scratch.d_rel.ptr + (pf_t0 * n_head * n_rel * 4) as u64,
+                                    self.scratch.d_sink.ptr + (pf_t0 * n_head * 4) as u64,
+                                    lw.attn_rel_bias.gpu.ptr,
+                                );
+                                let (mut pkc, mut pks, mut pvc, mut pvs) = (pf_kc, pf_ks, pf_vc, pf_vs);
+                                let (mut prk, mut prv, mut ring_i, mut fmt_i) = (
+                                    z.d_recent_k.ptr, z.d_recent_v.ptr, z.recent_ring as i32, KvFmt::Q8_0 as i32,
+                                );
+                                let (mut pqc, mut pqs) = (pf_qc, pf_qs);
+                                let (mut pkhc, mut pkhs, mut pbh) = (z.d_khc.ptr, z.d_khs.ptr, z.d_bhat.ptr);
+                                let (mut pvhc, mut pvhs) = (z.d_vhc.ptr, z.d_vhs.ptr);
+                                let (mut psi, mut psc, mut psm) = (pf_sel, pf_cnt, pf_mask);
+                                let mut po = self.scratch.d_attn_o.ptr + (pf_t0 * n_head * dim * 4) as u64;
+                                let (mut nh_i, mut nkv_i, mut hd_i, mut r_i) = (n_head as i32, n_kv as i32, dim as i32, z.rcnt as i32);
+                                let (mut c_i, mut tl_i, mut nr_i, mut mc_i, mut ms_i) =
+                                    (z.csz as i32, pf_tiles as i32, pf_rows as i32, z.max_chunks as i32, pf_msel as i32);
+                                let (mut p0_i, mut rc_i, mut nrel_i, mut ext_i, mut qs_f) =
+                                    (pos0 as i64, 256i32, n_rel as i32, extent as i32, qscale);
+                                self.kernels.launch(
+                                    &self.cu, self.kernels.zha_pf_attend,
+                                    (n_head as u32, pf_rows as u32, 1), (128, 1, 1), 0, self.cu.st_main,
+                                    &mut [
+                                        cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
+                                        cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                                        cptr(&mut prk), cptr(&mut prv), cptr(&mut ring_i), cptr(&mut fmt_i),
+                                        cptr(&mut pqc), cptr(&mut pqs), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh),
+                                        cptr(&mut pvhc), cptr(&mut pvhs),
+                                        cptr(&mut psi), cptr(&mut psc), cptr(&mut psm), cptr(&mut po),
+                                        cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut r_i), cptr(&mut c_i),
+                                        cptr(&mut tl_i), cptr(&mut nr_i), cptr(&mut mc_i), cptr(&mut ms_i),
+                                        cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut nrel_i), cptr(&mut ext_i), cptr(&mut qs_f),
+                                    ],
+                                )?;
+                            }
+                        }
+                    }
+                    let mut t0 = if zha_dense || zha_pf_path { rows } else { 0usize };
                     while t0 < rows {
                         let chunk_r = (rows - t0).min(8);
                         let p_start = pos0 + t0;
@@ -17765,6 +18281,256 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         if zerr > 0.03 {
             return Err(format!("ZHA mismatch {}", zerr));
         }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // 4b. Issue #43: the sparse prompt path - tile summary scoring, top-B selection, staged exact keys
+    // ---------------------------------------------------------------------------------
+    // A prompt's rows take the reference's path (poly/inkling2_zha.cu:1763,766,1596,1944): every far chunk is
+    // scored from its summaries, each tile of 64 rows picks its B best chunks, the picked ones are read exactly
+    // from the 4-bit leaves and the rest approximated from the summaries.  With B >= the far chunk count every
+    // key is exact, so that case must agree with dense attention to arithmetic error; the partial case prints
+    // the approximation's own error, which is what the reference's selection costs.
+    if zr.chunk_size == 64 {
+        let (n_head, n_kv, hd, n_rel, extent) = (24usize, 8usize, 128usize, 16usize, 1024usize);
+        let (csz, rcnt) = (zr.chunk_size, zr.refs_per_head);
+        let n_tok = 640usize;      // 10 chunks; the rows at 616..640 have far chunks 1..=5
+        let n_rows = 24usize;
+        let pos0 = 616i64;
+        let ring = 512usize;
+        let recent = 256i32;
+        let max_chunks = n_tok / csz;
+        let tiles = 1usize;        // one tile (ZHA_PF_ROWS/ZHA_PF_TILES = 64 rows) holds all 24 rows
+        let qsc = 1.0f32 / (hd as f32).sqrt();
+        let (lkc_h, lkc_d) = cu.alloc_pinned(n_tok * n_kv * (hd / 2))?;
+        let (lks_h, lks_d) = cu.alloc_pinned(n_tok * n_kv * 4 * 2)?;
+        let (lvc_h, lvc_d) = cu.alloc_pinned(n_tok * n_kv * (hd / 2))?;
+        let (lvs_h, lvs_d) = cu.alloc_pinned(n_tok * n_kv * 4 * 2)?;
+        let refs_all: Vec<f32> = (0..n_kv).flat_map(|_| zr.refs[0].iter().cloned()).collect();
+        let d_refs = DevBuf::alloc(&cu, refs_all.len() * 4)?;
+        d_refs.upload_f32(&refs_all)?;
+        let d_khc = DevBuf::zero(&cu, max_chunks * rcnt * n_kv * (hd / 2))?;
+        let d_khs = DevBuf::zero(&cu, max_chunks * rcnt * n_kv * 4 * 2)?;
+        let d_vhc = DevBuf::zero(&cu, max_chunks * rcnt * n_kv * (hd / 2))?;
+        let d_vhs = DevBuf::zero(&cu, max_chunks * rcnt * n_kv * 4 * 2)?;
+        let d_bhat = DevBuf::zero(&cu, max_chunks * rcnt * n_kv * 4)?;
+        let msel = 8usize;         // B caps at msel - 1 = 7 >= the 5 far chunks: every key exact
+        let d_pf_sel = DevBuf::zero(&cu, n_kv * tiles * msel * 4)?;
+        let d_pf_cnt = DevBuf::zero(&cu, n_kv * tiles * 4)?;
+        let d_pf_mask = DevBuf::zero(&cu, n_kv * tiles * max_chunks)?;
+        let d_st_kc = DevBuf::zero(&cu, n_kv * tiles * msel * csz * (hd / 2))?;
+        let d_st_ks = DevBuf::zero(&cu, n_kv * tiles * msel * csz * 4 * 2)?;
+        let d_st_vc = DevBuf::zero(&cu, n_kv * tiles * msel * csz * (hd / 2))?;
+        let d_st_vs = DevBuf::zero(&cu, n_kv * tiles * msel * csz * 4 * 2)?;
+        let d_qc = DevBuf::zero(&cu, n_rows * n_head * hd)?;
+        let d_qs = DevBuf::zero(&cu, n_rows * n_head * (hd / 32) * 2)?;
+        let k_q8_rb = n_kv * hd + n_kv * 4 * 2;
+        let d_rk = DevBuf::zero(&cu, ring * k_q8_rb)?;
+        let d_rv = DevBuf::zero(&cu, ring * k_q8_rb)?;
+        let k_all: Vec<f32> = (0..n_tok * n_kv * hd).map(|i| ((i as f32 * 0.031).sin()) * 0.6).collect();
+        let v_all: Vec<f32> = (0..n_tok * n_kv * hd).map(|i| ((i as f32 * 0.047).cos()) * 0.6).collect();
+        let d_k = DevBuf::alloc(&cu, k_all.len() * 4)?;
+        d_k.upload_f32(&k_all)?;
+        let d_v = DevBuf::alloc(&cu, v_all.len() * 4)?;
+        d_v.upload_f32(&v_all)?;
+        let q_all: Vec<f32> = (0..n_rows * n_head * hd).map(|i| ((i as f32 * 0.071).sin()) * 0.5).collect();
+        let r_all: Vec<f32> = (0..n_rows * n_head * n_rel).map(|i| ((i as f32 * 0.09).cos()) * 0.3).collect();
+        let sink_all: Vec<f32> = (0..n_rows * n_head).map(|i| 0.1 + 0.01 * ((i % 7) as f32)).collect();
+        let rb_all: Vec<f32> = (0..extent * n_rel).map(|i| ((i as f32 * 0.02).sin()) * 0.2).collect();
+        let d_q = DevBuf::alloc(&cu, q_all.len() * 4)?;
+        d_q.upload_f32(&q_all)?;
+        let d_r = DevBuf::alloc(&cu, r_all.len() * 4)?;
+        d_r.upload_f32(&r_all)?;
+        let d_sink = DevBuf::alloc(&cu, sink_all.len() * 4)?;
+        d_sink.upload_f32(&sink_all)?;
+        let d_rb = DevBuf::alloc(&cu, rb_all.len() * 4)?;
+        d_rb.upload_f32(&rb_all)?;
+        let d_out = DevBuf::zero(&cu, n_rows * n_head * hd * 4)?;
+        // the ring's Q8_0 rows, packed here so the CPU reads the same bytes the kernel does
+        fn q8_pack(dst: &mut [u8], src: &[f32], n_kv: usize, hd: usize, n_tok: usize, ring: usize, rb: usize) {
+            for p in 0..n_tok {
+                let slot = p % ring;
+                for g in 0..n_kv {
+                    for b in 0..(hd / 32) {
+                        let base = (p * n_kv + g) * hd + b * 32;
+                        let mut amax = 0.0f32;
+                        for d in 0..32 {
+                            amax = amax.max(src[base + d].abs());
+                        }
+                        let sc = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                        let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+                        for d in 0..32 {
+                            let qv = (src[base + d] * inv).round().clamp(-127.0, 127.0) as i32 as i8;
+                            dst[slot * rb + g * hd + b * 32 + d] = qv as u8;
+                        }
+                        let off = slot * rb + n_kv * hd + (g * 4 + b) * 2;
+                        let bits = quant::f32_to_f16(sc);
+                        dst[off] = (bits & 0xff) as u8;
+                        dst[off + 1] = (bits >> 8) as u8;
+                    }
+                }
+            }
+        }
+        fn q8_at(bytes: &[u8], rb: usize, n_kv: usize, hd: usize, slot: usize, g: usize, d: usize) -> f32 {
+            let code = bytes[slot * rb + g * hd + d] as i8 as f32;
+            let off = slot * rb + n_kv * hd + (g * 4 + d / 32) * 2;
+            let bits = bytes[off] as u16 | ((bytes[off + 1] as u16) << 8);
+            code * quant::f16_to_f32(bits)
+        }
+        let mut ring_k = vec![0u8; ring * k_q8_rb];
+        let mut ring_v = vec![0u8; ring * k_q8_rb];
+        q8_pack(&mut ring_k, &k_all, n_kv, hd, n_tok, ring, k_q8_rb);
+        q8_pack(&mut ring_v, &v_all, n_kv, hd, n_tok, ring, k_q8_rb);
+        d_rk.upload_bytes(&ring_k)?;
+        d_rv.upload_bytes(&ring_v)?;
+        {
+            let (mut pk, mut pv, mut plkc, mut plks, mut plvc, mut plvs) =
+                (d_k.ptr, d_v.ptr, lkc_d, lks_d, lvc_d, lvs_d);
+            let (mut nkv_i, mut hd_i, mut p0_i, mut nr_i) = (n_kv as i32, hd as i32, 0i64, n_tok as i32);
+            k.launch(&cu, k.zha_store_q4, (n_tok as u32, n_kv as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                cptr(&mut pk), cptr(&mut pv), cptr(&mut plkc), cptr(&mut plks), cptr(&mut plvc), cptr(&mut plvs),
+                cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut p0_i), cptr(&mut nr_i),
+            ])?;
+        }
+        {
+            let (mut plkc, mut plks, mut plvc, mut plvs, mut pre) = (lkc_d, lks_d, lvc_d, lvs_d, d_refs.ptr);
+            let (mut pkhc, mut pkhs, mut pvhc, mut pvhs, mut pbh) = (d_khc.ptr, d_khs.ptr, d_vhc.ptr, d_vhs.ptr, d_bhat.ptr);
+            let (mut nkv_i, mut hd_i, mut c_i, mut r_i, mut c0_i, mut nc_i, mut mc_i) =
+                (n_kv as i32, hd as i32, csz as i32, rcnt as i32, 0i32, max_chunks as i32, max_chunks as i32);
+            k.launch(&cu, k.zha_build_chunk, (max_chunks as u32, n_kv as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                cptr(&mut plkc), cptr(&mut plks), cptr(&mut plvc), cptr(&mut plvs), cptr(&mut pre),
+                cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pvhc), cptr(&mut pvhs), cptr(&mut pbh),
+                cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut c_i), cptr(&mut r_i), cptr(&mut c0_i), cptr(&mut nc_i), cptr(&mut mc_i),
+            ])?;
+        }
+        let mut pf_err = [0.0f32; 2];
+        for (case, msel_case) in [msel, 2usize].iter().enumerate() {
+            let ms = *msel_case;
+            {
+                let (mut pq, mut pqc, mut pqs) = (d_q.ptr, d_qc.ptr, d_qs.ptr);
+                let (mut nh_i, mut hd_i, mut nr_i, mut qs_f) = (n_head as i32, hd as i32, n_rows as i32, qsc);
+                k.launch(&cu, k.zha_pf_q8, (n_rows as u32, n_head as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut pq), cptr(&mut pqc), cptr(&mut pqs), cptr(&mut nh_i), cptr(&mut hd_i), cptr(&mut nr_i), cptr(&mut qs_f),
+                ])?;
+            }
+            {
+                let (mut pqc, mut pqs, mut pkhc, mut pkhs, mut pbh) = (d_qc.ptr, d_qs.ptr, d_khc.ptr, d_khs.ptr, d_bhat.ptr);
+                let (mut plkc, mut plks, mut plvc, mut plvs) = (lkc_d, lks_d, lvc_d, lvs_d);
+                let (mut psi, mut psc, mut psm) = (d_pf_sel.ptr, d_pf_cnt.ptr, d_pf_mask.ptr);
+                let (mut pkc, mut pks, mut pvc, mut pvs) = (d_st_kc.ptr, d_st_ks.ptr, d_st_vc.ptr, d_st_vs.ptr);
+                let (mut nh_i, mut nkv_i, mut hd_i, mut r_i, mut c_i) = (n_head as i32, n_kv as i32, hd as i32, rcnt as i32, csz as i32);
+                let (mut nr_i, mut tl_i, mut mc_i, mut p0_i, mut rc_i) = (n_rows as i32, tiles as i32, max_chunks as i32, pos0, recent);
+                let (mut bg_f, mut mnc_i, mut ms_i) = (0.04f32, 16i32, ms as i32);
+                k.launch(&cu, k.zha_pf_score_sel, (tiles as u32, n_kv as u32, 1), (1024, 1, 1), (max_chunks * 4) as u32, cu.st_main, &mut [
+                    cptr(&mut pqc), cptr(&mut pqs), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh),
+                    cptr(&mut plkc), cptr(&mut plks), cptr(&mut plvc), cptr(&mut plvs),
+                    cptr(&mut psi), cptr(&mut psc), cptr(&mut psm), cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                    cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut r_i), cptr(&mut c_i),
+                    cptr(&mut nr_i), cptr(&mut tl_i), cptr(&mut mc_i), cptr(&mut p0_i),
+                    cptr(&mut rc_i), cptr(&mut bg_f), cptr(&mut mnc_i), cptr(&mut ms_i),
+                ])?;
+            }
+            {
+                let (mut pq, mut pr, mut psk, mut prb) = (d_q.ptr, d_r.ptr, d_sink.ptr, d_rb.ptr);
+                let (mut pkc, mut pks, mut pvc, mut pvs) = (d_st_kc.ptr, d_st_ks.ptr, d_st_vc.ptr, d_st_vs.ptr);
+                let (mut prk, mut prv, mut ring_i, mut fmt_i) = (d_rk.ptr, d_rv.ptr, ring as i32, 2i32);
+                let (mut pqc, mut pqs, mut pkhc, mut pkhs, mut pbh) = (d_qc.ptr, d_qs.ptr, d_khc.ptr, d_khs.ptr, d_bhat.ptr);
+                let (mut pvhc, mut pvhs) = (d_vhc.ptr, d_vhs.ptr);
+                let (mut psi, mut psc, mut psm, mut po) = (d_pf_sel.ptr, d_pf_cnt.ptr, d_pf_mask.ptr, d_out.ptr);
+                let (mut nh_i, mut nkv_i, mut hd_i, mut r_i, mut c_i) = (n_head as i32, n_kv as i32, hd as i32, rcnt as i32, csz as i32);
+                let (mut tl_i, mut nr_i, mut mc_i, mut ms_i, mut p0_i) = (tiles as i32, n_rows as i32, max_chunks as i32, ms as i32, pos0);
+                let (mut rc_i, mut nrel_i, mut ext_i, mut qs_f) = (recent, n_rel as i32, extent as i32, qsc);
+                k.launch(&cu, k.zha_pf_attend, (n_head as u32, n_rows as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
+                    cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                    cptr(&mut prk), cptr(&mut prv), cptr(&mut ring_i), cptr(&mut fmt_i),
+                    cptr(&mut pqc), cptr(&mut pqs), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh), cptr(&mut pvhc), cptr(&mut pvhs),
+                    cptr(&mut psi), cptr(&mut psc), cptr(&mut psm), cptr(&mut po),
+                    cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut r_i), cptr(&mut c_i),
+                    cptr(&mut tl_i), cptr(&mut nr_i), cptr(&mut mc_i), cptr(&mut ms_i), cptr(&mut p0_i),
+                    cptr(&mut rc_i), cptr(&mut nrel_i), cptr(&mut ext_i), cptr(&mut qs_f),
+                ])?;
+            }
+            cu.sync()?;
+            let out = d_out.download_f32(n_rows * n_head * hd)?;
+            let sel = d_pf_sel.download_i32(n_kv * tiles * ms)?;
+            let cnt = d_pf_cnt.download_i32(n_kv * tiles)?;
+            let lkc_sl = unsafe { std::slice::from_raw_parts(lkc_h as *const u8, n_tok * n_kv * (hd / 2)) };
+            let lks_sl = unsafe { std::slice::from_raw_parts(lks_h as *const u16, n_tok * n_kv * 4) };
+            let lvc_sl = unsafe { std::slice::from_raw_parts(lvc_h as *const u8, n_tok * n_kv * (hd / 2)) };
+            let lvs_sl = unsafe { std::slice::from_raw_parts(lvs_h as *const u16, n_tok * n_kv * 4) };
+            let mut err = 0.0f32;
+            for t in 0..n_rows {
+                let pos = pos0 + t as i64;
+                // fr, the first recent key: the leaves hold [0, fr), the ring [fr, pos] (zha_far, inkling2_zha.cu:295)
+                let fr = ((pos + 1 - recent as i64).max(1) / csz as i64) * csz as i64;
+                for h in 0..n_head {
+                    let g = h / (n_head / n_kv);
+                    let qp = &q_all[(t * n_head + h) * hd..(t * n_head + h + 1) * hd];
+                    let rp = &r_all[(t * n_head + h) * n_rel..(t * n_head + h + 1) * n_rel];
+                    let mut m = 0.0f32;
+                    let mut l = 1.0f32;
+                    let mut o = vec![0.0f32; hd];
+                    for kp in 0..=pos as usize {
+                        let mut dot = 0.0f32;
+                        let mut vv = vec![0.0f32; hd];
+                        if (kp as i64) < fr {
+                            let base = (kp * n_kv + g) * (hd / 2);
+                            let sbase = (kp * n_kv + g) * 4;
+                            for d in 0..hd {
+                                let kb = lkc_sl[base + (d >> 1)];
+                                let kq = if (d & 1) != 0 { kb >> 4 } else { kb & 15 } as i32 - 8;
+                                let kd = quant::f16_to_f32(lks_sl[sbase + (d >> 5)]);
+                                let vb = lvc_sl[base + (d >> 1)];
+                                let vq = if (d & 1) != 0 { vb >> 4 } else { vb & 15 } as i32 - 8;
+                                let vd = quant::f16_to_f32(lvs_sl[sbase + (d >> 5)]);
+                                dot += (qp[d] * qsc) * (kq as f32 * kd);
+                                vv[d] = vq as f32 * vd;
+                            }
+                        } else {
+                            for d in 0..hd {
+                                dot += (qp[d] * qsc) * q8_at(&ring_k, k_q8_rb, n_kv, hd, kp % ring, g, d);
+                                vv[d] = q8_at(&ring_v, k_q8_rb, n_kv, hd, kp % ring, g, d);
+                            }
+                        }
+                        let dist = pos - kp as i64;
+                        for d in 0..n_rel {
+                            dot += rb_all[dist as usize * n_rel + d] * rp[d];
+                        }
+                        let sc = dot - sink_all[t * n_head + h];
+                        let mn = m.max(sc);
+                        let corr = (m - mn).exp();
+                        let pw = (sc - mn).exp();
+                        l = l * corr + pw;
+                        for d in 0..hd {
+                            o[d] = o[d] * corr + pw * vv[d];
+                        }
+                        m = mn;
+                    }
+                    for d in 0..hd {
+                        err = err.max((o[d] / l - out[(t * n_head + h) * hd + d]).abs());
+                    }
+                }
+            }
+            pf_err[case] = err;
+            if case == 0 {
+                println!("CUDA ZHA prompt path, every far chunk selected (cnt={} of 6 slots, q8_0 ring + q4 leaves): max_err={:.6}", cnt[0], err);
+            } else {
+                println!("CUDA ZHA prompt path, one chunk a tile (summary tail for the rest, cnt={}): max_err={:.4} (the selection's own error, not a bug)", cnt[0], err);
+            }
+            if case == 0 && err > 0.01 {
+                return Err(format!("ZHA prompt path mismatch {}", err));
+            }
+            if !(err.is_finite() && err < 1.5) {
+                return Err(format!("ZHA prompt path diverged {}", err));
+            }
+            let _ = sel;
+        }
+        let _ = pf_err;
+        cu.free_pinned(lkc_h);
+        cu.free_pinned(lks_h);
+        cu.free_pinned(lvc_h);
+        cu.free_pinned(lvs_h);
     }
 
     // ---------------------------------------------------------------------------------
