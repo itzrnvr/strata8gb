@@ -20843,7 +20843,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let d_sw = DevBuf::alloc(&cu, sw.len() * 4)?;
         d_sw.upload_f32(&sw)?;
         let mut situ_checks = 0usize;
-        for (what, gu_dev, gu_host: &[f32], rows) in [("the card's gate/up outputs", d_gu_y.ptr, &gu_gpu[..], count), ("the sweep", d_sw.ptr, &sw[..], 16)] {
+        for (what, gu_dev, gu_host, rows) in [("the card's gate/up outputs", d_gu_y.ptr, &gu_gpu[..], count), ("the sweep", d_sw.ptr, &sw[..], 16)] {
             let d_h = DevBuf::alloc(&cu, rows * n_ff * 4)?;
             let d_sq = DevBuf::zero(&cu, rows * q0b)?;
             let (mut p_gy, mut p_out, mut p_q8, mut nff_i, mut cnt2, mut b_s, mut lb_s) = (gu_dev, d_h.ptr, d_sq.ptr, n_ff as i32, rows as i32, beta, lb);
