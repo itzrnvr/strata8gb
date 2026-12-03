@@ -6487,9 +6487,11 @@ __device__ __forceinline__ void moe_iq3s_rows4(
     for (int c = 0; c < NCOLS; ++c) acc[c] = 0.0f;
     for (int kb = 0; kb < nb; ++kb) {
         const uint8_t* b = w_row + (size_t)kb * 110;
-        const uint32_t sc4 = *(const uint32_t*)(b + 106);        // the 8 scale nibbles
-        const uint32_t qh_lo = *(const uint32_t*)(b + 66);       // the 8 high code bits, bytes 0..3 and 4..7
-        const uint32_t qh_hi = *(const uint32_t*)(b + 70);
+        // every word through ld_i32_b2 (two 16-bit loads): a block is 110 bytes, so a row's blocks start at
+        // even addresses only, and an aligned 32-bit load faults on the even rows (CUDA error 716)
+        const uint32_t sc4 = (uint32_t)ld_i32_b2(b + 106, 0);    // the 8 scale nibbles
+        const uint32_t qh_lo = (uint32_t)ld_i32_b2(b + 66, 0);   // the 8 high code bits, bytes 0..3 and 4..7
+        const uint32_t qh_hi = (uint32_t)ld_i32_b2(b + 70, 0);
         int s[NCOLS];
 #pragma unroll
         for (int c = 0; c < NCOLS; ++c) s[c] = 0;
@@ -6497,7 +6499,7 @@ __device__ __forceinline__ void moe_iq3s_rows4(
         for (int ib = 0; ib < 8; ++ib) {
             const int qh = (int)((ib < 4 ? (qh_lo >> (8 * ib)) : (qh_hi >> (8 * (ib - 4)))) & 0xFFu);
             const uint32_t g = tbl[b[2 + 8 * ib + j] | ((qh << (8 - j)) & 0x100)];
-            const uint32_t sg4 = *(const uint32_t*)(b + 74 + 4 * ib);                 // the sub-block's 4 sign bytes
+            const uint32_t sg4 = (uint32_t)ld_i32_b2(b + 74 + 4 * ib, 0);             // the sub-block's 4 sign bytes
             const int n = (int)((sg4 >> (8 * (j >> 1) + (j & 1) * 4)) & 0xFu);         // this lane's 4 signs, bits 0..3
             const int m = __vcmpne4(((n & 0x03u) << 7) | ((n & 0x0cu) << 21), 0u);     // 0xFF in a byte with the sign
             const int gd = __vsub4((int)g ^ m, m);
@@ -6532,7 +6534,7 @@ __device__ __forceinline__ void moe_dn_rows4(
             const int2 t = table16_lookup(c_kvalues_iq4nl, v);
             w4 = (j < 4) ? t.x : t.y;
         } else {
-            const uint32_t vh = *(const uint32_t*)(b + 2) >> (4 * j);        // this lane's 4 high bits, one a value
+            const uint32_t vh = (uint32_t)ld_i32_b2(b + 2, 0) >> (4 * j);   // this lane's 4 high bits, one a value
             const int hi = (int)(((vh << 4) & 0x10u) | ((vh << 11) & 0x1000u) | ((vh << 18) & 0x100000u) | ((vh << 25) & 0x10000000u));
             w4 = __vsub4((j < 4 ? (v & 0x0f0f0f0f) : ((v >> 4) & 0x0f0f0f0f)) | hi, 0x10101010);
         }
