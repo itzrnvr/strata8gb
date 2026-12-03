@@ -23,6 +23,8 @@
   so each `cuStreamWaitEvent(pf_ev_cmp)` binds to the compute that actually read the slot — the issue-63 bank-overwrite race cannot recur.
 - **agent-prem: pin fence** waits on the window before the *previous* visit (`pf_fence_base`): that is the newest window whose pins a fill can
   overwrite (n_pin = 2 x n_expert) and it is always issued; the old slot (previous visit's last window) could be unissued, binding an older record.
+- **agent-prem: copies coalesced** over runs of contiguous ring slots whose pins are contiguous and all already filled (one `htod` a run); an
+  expert whose fill is behind keeps the per-expert wait + copy. `STRATA8GB_STG_COALESCE=0` restores one copy an expert for the A/B.
 - **agent-prem: `STRATA8GB_PF_HASH=1`** prints `[pfhash] pos0 L rows h l1` per staged visit (FNV-1a of `d_delta` after the fixed-order sum). Diff LEAN=2 against LEAN=0.
 - **Compute untouched**: same kernels, group tables and blob offsets inside a slot; only which slot holds an expert and when it is ready moved
   (`hg`/`hd` from the ring slot instead of `bank.ptr + ei*stride`). HybridMoECache, planner, dn buffer, drafter, attention, ZHA untouched.

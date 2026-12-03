@@ -11653,6 +11653,13 @@ mod engine {
     static SW_S3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static SW_S4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
+    // issue #62 (agent-prem): ring copies coalesced over contiguous ready runs, default on; =0 one copy an expert.
+    static STG_COALESCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[inline]
+    pub fn stg_coalesce_on() -> bool {
+        *STG_COALESCE.get_or_init(|| std::env::var("STRATA8GB_STG_COALESCE").map(|v| v.trim() != "0").unwrap_or(true))
+    }
+
     // issue #62 (agent-prem): the prefill hash probe, read once (see the [pfhash] print in the staged MoE visit).
     static PF_HASH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[inline]
@@ -17980,24 +17987,50 @@ mod engine {
                         unsafe {
                             if let Some(i) = ev_i { let _ = (cu.api.cu_event_record)(scratch.stg_ev[i] as *mut c_void, cu.st_swap); }
                             if g >= d { let _e = (cu.api.cu_stream_wait_event)(cu.st_swap, scratch.pf_ev_cmp[g % d] as *mut c_void, 0); }
-                            for i in 0..n_ex {
+                            // agent-prem: copies are coalesced over RUNS of experts whose ring slots and sources are
+                            // contiguous (no wrap) and, on the pinned side, whose fill flags are ALL already published
+                            // (host reads).  One cuMemcpyHtoDAsync a run instead of one an expert; an expert whose fill
+                            // is behind keeps the per-expert path (GPU wait on its flag, then its own copy), so the
+                            // ordering guarantees are the same.  STRATA8GB_STG_COALESCE=0 restores one copy an expert.
+                            let coalesce = stg_coalesce_on();
+                            let mut i = 0usize;
+                            while i < n_ex {
                                 let seq = seq_base + st + i;
-                                let dst = ring + (((g * bank + i) % n_slots) * pstride) as u64;
+                                let slot0 = (g * bank + i) % n_slots;
+                                let dst = ring + (slot0 * pstride) as u64;
                                 if direct {
                                     let e = flat_k[st + i] as usize;
                                     let src = pool_base + pool_off + e * exp_stride;
-                                    cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, exp_stride), cu.st_swap)?;
+                                    let mut run = 1usize;
+                                    if coalesce && exp_stride == pstride {
+                                        while i + run < n_ex && slot0 + run < n_slots && flat_k[st + i + run] as usize == e + run { run += 1; }
+                                    }
+                                    let len = (run - 1) * pstride + exp_stride;
+                                    cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, len), cu.st_swap)?;
+                                    STG_DMA_BYTES.fetch_add((run * exp_stride) as u64, AtomicOrd::Relaxed);
+                                    i += run;
                                 } else {
                                     let pin = seq % n_pin;
+                                    let src = pin_base + pin * pstride;
                                     // the fill is usually ahead, so the GPU wait is only enqueued when the flag has
                                     // not reached this expert yet: a per-expert host read instead of a launch
                                     if (*(flags_h.add(pin))).load(AtomicOrd::Acquire) < seq as u64 {
                                         let (mut p_f, mut until) = (flags_d + ((pin * 8) as u64), seq as u64);
                                         kernels.launch(cu, kernels.stager_wait, (1, 1, 1), (32, 1, 1), 0, cu.st_swap, &mut [cptr(&mut p_f), cptr(&mut until)])?;
+                                        cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, exp_stride), cu.st_swap)?;
+                                        STG_DMA_BYTES.fetch_add(exp_stride as u64, AtomicOrd::Relaxed);
+                                        i += 1;
+                                        continue;
                                     }
-                                    let src = pin_base + pin * pstride;
-                                    cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, exp_stride), cu.st_swap)?;
-                                    STG_DMA_BYTES.fetch_add(exp_stride as u64, AtomicOrd::Relaxed);
+                                    let mut run = 1usize;
+                                    if coalesce {
+                                        while i + run < n_ex && slot0 + run < n_slots && pin + run < n_pin
+                                            && (*(flags_h.add(pin + run))).load(AtomicOrd::Acquire) >= (seq + run) as u64 { run += 1; }
+                                    }
+                                    let len = (run - 1) * pstride + exp_stride;
+                                    cu.htod_async(dst, std::slice::from_raw_parts(src as *const u8, len), cu.st_swap)?;
+                                    STG_DMA_BYTES.fetch_add((run * exp_stride) as u64, AtomicOrd::Relaxed);
+                                    i += run;
                                 }
                             }
                             cu.api.ck((cu.api.cu_event_record)(scratch.pf_ev_dma[g % d] as *mut c_void, cu.st_swap), "ev_pd_n")?;
