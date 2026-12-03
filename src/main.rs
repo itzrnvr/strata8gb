@@ -262,6 +262,10 @@ mod cu {
     pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
     pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
     pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
+    // issue #37: the fused MoE kernels' compiled resource use (cuda.h CUfunction_attribute order)
+    pub const CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
+    pub const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
+    pub const CU_FUNC_ATTRIBUTE_NUM_REGS: c_int = 4;
 
     // cuBLAS constants
     pub const CUBLAS_OP_N: c_int = 0;
@@ -312,6 +316,7 @@ mod cu {
         pub cu_module_get_function: extern "system" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
         pub cu_module_get_global: extern "system" fn(*mut CuDevPtr, *mut usize, CuModule, *const c_char) -> CuResult,
         pub cu_func_set_attribute: extern "system" fn(CuFunction, c_int, c_int) -> CuResult,
+        pub cu_func_get_attribute: extern "system" fn(*mut c_int, c_int, CuFunction) -> CuResult,
         pub cu_launch_kernel: extern "system" fn(
             CuFunction,
             c_uint,
@@ -471,6 +476,7 @@ mod cu {
                     cu_module_get_function: std::mem::transmute(win::load_sym(nvcuda, "cuModuleGetFunction")?),
                     cu_module_get_global: std::mem::transmute(win::load_sym(nvcuda, "cuModuleGetGlobal_v2")?),
                     cu_func_set_attribute: std::mem::transmute(win::load_sym(nvcuda, "cuFuncSetAttribute")?),
+                    cu_func_get_attribute: std::mem::transmute(win::load_sym(nvcuda, "cuFuncGetAttribute")?),
                     cu_launch_kernel: std::mem::transmute(win::load_sym(nvcuda, "cuLaunchKernel")?),
                     nvrtc_create: std::mem::transmute(win::load_sym(nvrtc, "nvrtcCreateProgram")?),
                     nvrtc_compile: std::mem::transmute(win::load_sym(nvrtc, "nvrtcCompileProgram")?),
@@ -9168,6 +9174,40 @@ extern "C" __global__ void df2_select_q4_kernel(
             })
         }
 
+        // Issue #37: the fused MoE kernels' compiled resource use, printed once per process under --profile.
+        // `local` is the one number the port could not give: 0 B means the 128-row x 64-pick tile keeps all of its
+        // accumulators (acc[4][2][4] plus the stage's fragments) in registers, >0 B names the spill, and `smem`
+        // says whether __launch_bounds__(256, 2) gets its 2 blocks per SM out of the 24 KiB static tile (48 KiB of
+        // 100 KiB) or the launch is cut to 1.
+        pub fn report_fused_moe_resources(&self, cu: &CuContextState) {
+            let get = |f: CuFunction, attr: c_int| -> i32 {
+                let mut v: c_int = -1;
+                unsafe {
+                    let _ = (cu.api.cu_func_get_attribute)(&mut v, attr, f);
+                }
+                v
+            };
+            let (gu_r, gu_l) = (
+                get(self.moe_fused_gu_tc, CU_FUNC_ATTRIBUTE_NUM_REGS),
+                get(self.moe_fused_gu_tc, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
+            );
+            let (dn_r, dn_l) = (
+                get(self.moe_fused_dn_tc, CU_FUNC_ATTRIBUTE_NUM_REGS),
+                get(self.moe_fused_dn_tc, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
+            );
+            eprintln!(
+                "[strata8gb] fused MoE kernels: gu regs={} local={}B, dn regs={} local={}B",
+                gu_r, gu_l, dn_r, dn_l
+            );
+            eprintln!(
+                "[strata8gb] fused MoE kernels: gu smem={}B max_threads={}, dn smem={}B max_threads={} (launch_bounds 256 x 2)",
+                get(self.moe_fused_gu_tc, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
+                get(self.moe_fused_gu_tc, 0),
+                get(self.moe_fused_dn_tc, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
+                get(self.moe_fused_dn_tc, 0),
+            );
+        }
+
         #[inline]
         pub fn launch(&self, cu: &CuContextState, f: CuFunction, grid: (u32, u32, u32), block: (u32, u32, u32),
                       smem: u32, stream: CuStream, params: &mut [*mut c_void]) -> Result<(), String> {
@@ -12946,6 +12986,9 @@ mod engine {
                 cu.free_vram() as f64 / (1u64 << 20) as f64
             );
 
+            if opts.profile {
+                kernels.report_fused_moe_resources(&cu);
+            }
             let prof_events = if opts.profile {
                 let mut qt = String::new();
                 for (i, lw) in layers.iter().enumerate() {
