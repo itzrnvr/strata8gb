@@ -15001,7 +15001,8 @@ mod engine {
                 };
                 let z = |x: f64| -> f64 { if x.abs() < 0.005 { 0.0 } else { x } };
                 eprintln!("    phases STRATA8GB_PHASES=1, ms on st_main per visit, GPU order; boundaries b0..b7 of the visit loop:");
-                eprintln!("    visit |   pre |    in0   qkvp   kvwr   attn   post   rout   pack |  dense |  whole");
+                eprintln!("    visit | {:>5} | {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} | {:>6} | {:>6}",
+                    "pre", "in0", "qkvp", "kvwr", "attn", "post", "rout", "pack", "dense", "whole");
                 let mut tot = [0.0f64; 10];
                 for v in 0..nv {
                     let b = |k: usize| ms(1 + 8 * v + k);
