@@ -18887,6 +18887,11 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             let d_o2 = DevBuf::alloc(&cu, n_el * 4)?;
             let d_a1 = DevBuf::alloc(&cu, n_el * 4)?;
             let d_a2 = DevBuf::alloc(&cu, n_el * 4)?;
+            // acc is an INPUT in mode 1 (keep = its old value): both paths must start from the same bytes.
+            // DevBuf::alloc is not zeroed.
+            let acc0: Vec<f32> = (0..n_el).map(|i| ((i as f32 * 0.013).sin()) * 0.3).collect();
+            d_a1.upload_f32(&acc0)?;
+            d_a2.upload_f32(&acc0)?;
             let d_k1 = DevBuf::alloc(&cu, n_el * 4)?;
             let d_k2 = DevBuf::alloc(&cu, n_el * 4)?;
             let d_s1 = DevBuf::alloc(&cu, st0.len() * 4)?;
