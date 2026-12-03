@@ -2476,6 +2476,187 @@ mod quant {
         out[3] = hsum256_ps(acc3);
     }
 
+    // ---- the down kernels, two blocks an iteration (issue #46) --------------------------------------------------
+    // Port of the reference's dot_iq4_nl_q8_0_x4_avx2 (quant/x86/dot_avx2.cpp:1046-1102): two Q8_0 blocks a turn,
+    // both loaded once for the four weight rows, four blocks ahead prefetched, eight products a row in flight
+    // instead of four.  The two blocks' products go into the row's ONE accumulator in block order - the order the
+    // replaced kernel used, not the reference's two accumulators added up at the end - so every out[r] keeps the
+    // old kernel's bits (the self-test checks it).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_iq4_nl_q8_0_x4b_avx2(n: usize, out: &mut [f32; 4], w_base: *const u8, row_bytes: usize, y_q: *const u8) {
+        let nb = n / 32;
+        let lut = f16_lut_ptr();
+        let kvals = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+        let m4 = _mm_set1_epi8(0x0F);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let w0 = w_base;
+        let w1 = w_base.add(row_bytes);
+        let w2 = w_base.add(row_bytes * 2);
+        let w3 = w_base.add(row_bytes * 3);
+        let mut ib = 0usize;
+        while ib + 1 < nb {
+            if ib + 4 < nb {
+                for &wp in [w0, w1, w2, w3].iter() {
+                    _mm_prefetch(wp.add((ib + 4) * 18) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let (o0, o1) = (ib * 18, (ib + 1) * 18);
+            let (y0, y1) = (ib * 34, (ib + 1) * 34);
+            let dy0 = *lut.add(ptr::read_unaligned(y_q.add(y0) as *const u16).to_le() as usize);
+            let dy1 = *lut.add(ptr::read_unaligned(y_q.add(y1) as *const u16).to_le() as usize);
+            let qy0 = _mm256_loadu_si256(y_q.add(y0 + 2) as *const __m256i);
+            let qy1 = _mm256_loadu_si256(y_q.add(y1 + 2) as *const __m256i);
+            macro_rules! step2 {
+                ($wp:expr, $acc:expr) => {{
+                    for &k in [0usize, 1usize].iter() {
+                        let p = $wp.add(if k == 0 { o0 } else { o1 });
+                        let dy = if k == 0 { dy0 } else { dy1 };
+                        let qy = if k == 0 { qy0 } else { qy1 };
+                        let d = *lut.add(ptr::read_unaligned(p as *const u16).to_le() as usize) * dy;
+                        let q4 = _mm_loadu_si128(p.add(2) as *const __m128i);
+                        let lo = _mm_shuffle_epi8(kvals, _mm_and_si128(q4, m4));
+                        let hi = _mm_shuffle_epi8(kvals, _mm_and_si128(_mm_srli_epi16(q4, 4), m4));
+                        let qx = _mm256_set_m128i(hi, lo);
+                        let pr = mul_sum_i8_quads_avx2(qx, qy);
+                        $acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(pr), $acc);
+                    }
+                }};
+            }
+            step2!(w0, acc0);
+            step2!(w1, acc1);
+            step2!(w2, acc2);
+            step2!(w3, acc3);
+            ib += 2;
+        }
+        while ib < nb {
+            let off = ib * 18;
+            let yoff = ib * 34;
+            let dy = *lut.add(ptr::read_unaligned(y_q.add(yoff) as *const u16).to_le() as usize);
+            let qy = _mm256_loadu_si256(y_q.add(yoff + 2) as *const __m256i);
+            macro_rules! step1 {
+                ($wp:expr, $acc:expr) => {{
+                    let p = $wp.add(off);
+                    let d = *lut.add(ptr::read_unaligned(p as *const u16).to_le() as usize) * dy;
+                    let q4 = _mm_loadu_si128(p.add(2) as *const __m128i);
+                    let lo = _mm_shuffle_epi8(kvals, _mm_and_si128(q4, m4));
+                    let hi = _mm_shuffle_epi8(kvals, _mm_and_si128(_mm_srli_epi16(q4, 4), m4));
+                    let qx = _mm256_set_m128i(hi, lo);
+                    let pr = mul_sum_i8_quads_avx2(qx, qy);
+                    $acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(pr), $acc);
+                }};
+            }
+            step1!(w0, acc0);
+            step1!(w1, acc1);
+            step1!(w2, acc2);
+            step1!(w3, acc3);
+            ib += 1;
+        }
+        out[0] = hsum256_ps(acc0);
+        out[1] = hsum256_ps(acc1);
+        out[2] = hsum256_ps(acc2);
+        out[3] = hsum256_ps(acc3);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q5_0_q8_0_x4b_avx2(n: usize, out: &mut [f32; 4], w_base: *const u8, row_bytes: usize, y_q: *const u8) {
+        let nb = n / 32;
+        let lut = f16_lut_ptr();
+        let m4 = _mm_set1_epi8(0x0F);
+        let bias16 = _mm256_set1_epi8(16);
+        let bit_mask = _mm_setr_epi8(
+            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, -128i8,
+            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, -128i8,
+        );
+        let bm = _mm256_set_m128i(bit_mask, bit_mask);
+        let shuf0 = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+            2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+        );
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let w0 = w_base;
+        let w1 = w_base.add(row_bytes);
+        let w2 = w_base.add(row_bytes * 2);
+        let w3 = w_base.add(row_bytes * 3);
+        let mut ib = 0usize;
+        while ib + 1 < nb {
+            if ib + 4 < nb {
+                for &wp in [w0, w1, w2, w3].iter() {
+                    _mm_prefetch(wp.add((ib + 4) * 22) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let (o0, o1) = (ib * 22, (ib + 1) * 22);
+            let (y0, y1) = (ib * 34, (ib + 1) * 34);
+            let dy0 = *lut.add(ptr::read_unaligned(y_q.add(y0) as *const u16).to_le() as usize);
+            let dy1 = *lut.add(ptr::read_unaligned(y_q.add(y1) as *const u16).to_le() as usize);
+            let qy0 = _mm256_loadu_si256(y_q.add(y0 + 2) as *const __m256i);
+            let qy1 = _mm256_loadu_si256(y_q.add(y1 + 2) as *const __m256i);
+            macro_rules! step2 {
+                ($wp:expr, $acc:expr) => {{
+                    for &k in [0usize, 1usize].iter() {
+                        let p = $wp.add(if k == 0 { o0 } else { o1 });
+                        let dy = if k == 0 { dy0 } else { dy1 };
+                        let qy = if k == 0 { qy0 } else { qy1 };
+                        let d = *lut.add(ptr::read_unaligned(p as *const u16).to_le() as usize) * dy;
+                        let qh_u32 = ptr::read_unaligned(p.add(2) as *const i32);
+                        let q4 = _mm_loadu_si128(p.add(6) as *const __m128i);
+                        let lo = _mm_and_si128(q4, m4);
+                        let hi = _mm_and_si128(_mm_srli_epi16(q4, 4), m4);
+                        let bx = _mm256_set_m128i(hi, lo);
+                        let qh_v = _mm256_shuffle_epi8(_mm256_set1_epi32(qh_u32), shuf0);
+                        let hb = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh_v, bm), bm), bias16);
+                        let qx = _mm256_sub_epi8(_mm256_or_si256(bx, hb), bias16);
+                        let pr = mul_sum_i8_quads_avx2(qx, qy);
+                        $acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(pr), $acc);
+                    }
+                }};
+            }
+            step2!(w0, acc0);
+            step2!(w1, acc1);
+            step2!(w2, acc2);
+            step2!(w3, acc3);
+            ib += 2;
+        }
+        while ib < nb {
+            let off = ib * 22;
+            let yoff = ib * 34;
+            let dy = *lut.add(ptr::read_unaligned(y_q.add(yoff) as *const u16).to_le() as usize);
+            let qy = _mm256_loadu_si256(y_q.add(yoff + 2) as *const __m256i);
+            macro_rules! step1 {
+                ($wp:expr, $acc:expr) => {{
+                    let p = $wp.add(off);
+                    let d = *lut.add(ptr::read_unaligned(p as *const u16).to_le() as usize) * dy;
+                    let qh_u32 = ptr::read_unaligned(p.add(2) as *const i32);
+                    let q4 = _mm_loadu_si128(p.add(6) as *const __m128i);
+                    let lo = _mm_and_si128(q4, m4);
+                    let hi = _mm_and_si128(_mm_srli_epi16(q4, 4), m4);
+                    let bx = _mm256_set_m128i(hi, lo);
+                    let qh_v = _mm256_shuffle_epi8(_mm256_set1_epi32(qh_u32), shuf0);
+                    let hb = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh_v, bm), bm), bias16);
+                    let qx = _mm256_sub_epi8(_mm256_or_si256(bx, hb), bias16);
+                    let pr = mul_sum_i8_quads_avx2(qx, qy);
+                    $acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(pr), $acc);
+                }};
+            }
+            step1!(w0, acc0);
+            step1!(w1, acc1);
+            step1!(w2, acc2);
+            step1!(w3, acc3);
+            ib += 1;
+        }
+        out[0] = hsum256_ps(acc0);
+        out[1] = hsum256_ps(acc1);
+        out[2] = hsum256_ps(acc2);
+        out[3] = hsum256_ps(acc3);
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_iq3_s_q8_K_x4_avx2(n: usize, out: &mut [f32; 4], w_base: *const u8, row_bytes: usize, y_q: *const u8) {
@@ -2998,8 +3179,9 @@ mod quant {
             unsafe {
                 match ty {
                     GgmlType::IQ3_S => { dot_iq3_s_q8_K_x4_avx2(n_in, out4, w4.as_ptr(), rb, y_q.as_ptr()); return; }
-                    GgmlType::IQ4_NL => { dot_iq4_nl_q8_0_x4_avx2(n_in, out4, w4.as_ptr(), rb, y_q.as_ptr()); return; }
-                    GgmlType::Q5_0 => { dot_q5_0_q8_0_x4_avx2(n_in, out4, w4.as_ptr(), rb, y_q.as_ptr()); return; }
+                    // the two-block down kernels (issue #46); the _x4 form stays for the self-test's A/B
+                    GgmlType::IQ4_NL => { dot_iq4_nl_q8_0_x4b_avx2(n_in, out4, w4.as_ptr(), rb, y_q.as_ptr()); return; }
+                    GgmlType::Q5_0 => { dot_q5_0_q8_0_x4b_avx2(n_in, out4, w4.as_ptr(), rb, y_q.as_ptr()); return; }
                     _ => {}
                 }
             }
@@ -10327,6 +10509,101 @@ fn self_test_cpu(model_path: &Path, df2_path: Option<&Path>, zha_path: Option<&P
             let newp = t.elapsed().as_secs_f64() * 1e3;
             println!(
                 "CPU kernel gate_up iq3_s 2row ({} threads): old {:.1} GB/s, new {:.1} GB/s, max|old-new| = {:.3e}",
+                nt,
+                bytes / (oldp * 1e6),
+                bytes / (newp * 1e6),
+                maxd
+            );
+            let _ = (s, s2);
+        }
+        if let Some((ti, raw)) = g.tensor_bytes("blk.0.ffn_down_exps.weight") {
+            let n_in = ti.dims[0];
+            let rb = ti.ty.row_bytes(n_in);
+            let rows = ((gb / rb).min(raw.len() / rb.max(1))) & !3usize; // a multiple of four: the x4 kernels
+            let mut a = vec![0u8; ti.ty.q8_act_type().row_bytes(n_in)];
+            quant::quantize_for_type(ti.ty, &act_f32[..n_in], &mut a);
+            let wp = raw.as_ptr() as usize;
+            let yp = a.as_ptr() as usize;
+            let bytes = (rows * rb) as f64;
+            let (mut oa, mut ob) = ([0.0f32; 4], [0.0f32; 4]);
+            let mut maxd = 0.0f32;
+            let run_old = |r: usize, o: &mut [f32; 4]| unsafe {
+                match ti.ty {
+                    quant::GgmlType::IQ4_NL => quant::dot_iq4_nl_q8_0_x4_avx2(n_in, o, (wp as *const u8).add(r * rb), rb, yp as *const u8),
+                    _ => quant::dot_q5_0_q8_0_x4_avx2(n_in, o, (wp as *const u8).add(r * rb), rb, yp as *const u8),
+                }
+            };
+            let run_new = |r: usize, o: &mut [f32; 4]| unsafe {
+                match ti.ty {
+                    quant::GgmlType::IQ4_NL => quant::dot_iq4_nl_q8_0_x4b_avx2(n_in, o, (wp as *const u8).add(r * rb), rb, yp as *const u8),
+                    _ => quant::dot_q5_0_q8_0_x4b_avx2(n_in, o, (wp as *const u8).add(r * rb), rb, yp as *const u8),
+                }
+            };
+            for r in (0..rows.min(256)).step_by(4) {
+                run_old(r, &mut oa);
+                run_new(r, &mut ob);
+                for k in 0..4 {
+                    maxd = maxd.max((oa[k] - ob[k]).abs());
+                }
+            }
+            let t = Instant::now();
+            let mut s = 0.0f32;
+            for r in (0..rows).step_by(4) {
+                run_old(r, &mut oa);
+                s += oa[0];
+            }
+            let old1 = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            let mut s2 = 0.0f32;
+            for r in (0..rows).step_by(4) {
+                run_new(r, &mut ob);
+                s2 += ob[0];
+            }
+            let new1 = t.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "CPU kernel down {:?} x4 (1 thread): old {:.1} GB/s, new {:.1} GB/s, max|old-new| = {:.3e}",
+                ti.ty,
+                bytes / (old1 * 1e6),
+                bytes / (new1 * 1e6),
+                maxd
+            );
+            let (nrows, nt) = (rows, pool.n_threads());
+            let acc = std::sync::atomic::AtomicU64::new(0);
+            let t = Instant::now();
+            pool.run(|tid, nt2| {
+                let mut o = [0.0f32; 4];
+                let mut r = tid * 4;
+                let mut sum = 0.0f32;
+                while r + 4 <= nrows {
+                    match ti.ty {
+                        quant::GgmlType::IQ4_NL => unsafe { quant::dot_iq4_nl_q8_0_x4_avx2(n_in, &mut o, (wp as *const u8).add(r * rb), rb, yp as *const u8) },
+                        _ => unsafe { quant::dot_q5_0_q8_0_x4_avx2(n_in, &mut o, (wp as *const u8).add(r * rb), rb, yp as *const u8) },
+                    }
+                    sum += o[0];
+                    r += nt2 * 4;
+                }
+                acc.fetch_add((sum * 1e3) as i64 as u64, std::sync::atomic::Ordering::Relaxed);
+            });
+            let oldp = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            pool.run(|tid, nt2| {
+                let mut o = [0.0f32; 4];
+                let mut r = tid * 4;
+                let mut sum = 0.0f32;
+                while r + 4 <= nrows {
+                    match ti.ty {
+                        quant::GgmlType::IQ4_NL => unsafe { quant::dot_iq4_nl_q8_0_x4b_avx2(n_in, &mut o, (wp as *const u8).add(r * rb), rb, yp as *const u8) },
+                        _ => unsafe { quant::dot_q5_0_q8_0_x4b_avx2(n_in, &mut o, (wp as *const u8).add(r * rb), rb, yp as *const u8) },
+                    }
+                    sum += o[0];
+                    r += nt2 * 4;
+                }
+                acc.fetch_add((sum * 1e3) as i64 as u64, std::sync::atomic::Ordering::Relaxed);
+            });
+            let newp = t.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "CPU kernel down {:?} x4 ({} threads): old {:.1} GB/s, new {:.1} GB/s, max|old-new| = {:.3e}",
+                ti.ty,
                 nt,
                 bytes / (oldp * 1e6),
                 bytes / (newp * 1e6),
