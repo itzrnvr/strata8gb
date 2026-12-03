@@ -67,7 +67,7 @@ const CONFIG_DEFAULTS: EngineConfig = {
   zha_pool: 320,
   zha_max_sel: 16,
   vram_reserve_mib: 96,
-  tail_skip: 5,
+  tail_skip: 0, // issue #63: 0 = every expert pick computed; >0 is not recommended
   prefill_batch: 64,
   threads: 11,
   gpu_experts: 0,
@@ -708,7 +708,7 @@ export function ConfigPanel() {
                 min={0}
               />
               <NumberField
-                label="Tail skip"
+                label="Tail skip (0 = off; not recommended)"
                 value={draft?.tail_skip ?? CONFIG_DEFAULTS.tail_skip}
                 onChange={(v) => update({ tail_skip: v })}
                 min={0}
