@@ -9890,12 +9890,12 @@ extern "C" __global__ void df2_select_q4_kernel(
                 v
             };
             let (gu_r, gu_l) = (
-                get(self.moe_fused_gu_tc, CU_FUNC_ATTRIBUTE_NUM_REGS),
-                get(self.moe_fused_gu_tc, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
+                get(self.moe_fused_gu_tc, crate::cu::CU_FUNC_ATTRIBUTE_NUM_REGS),
+                get(self.moe_fused_gu_tc, crate::cu::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
             );
             let (dn_r, dn_l) = (
-                get(self.moe_fused_dn_tc, CU_FUNC_ATTRIBUTE_NUM_REGS),
-                get(self.moe_fused_dn_tc, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
+                get(self.moe_fused_dn_tc, crate::cu::CU_FUNC_ATTRIBUTE_NUM_REGS),
+                get(self.moe_fused_dn_tc, crate::cu::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES),
             );
             eprintln!(
                 "[strata8gb] fused MoE kernels: gu regs={} local={}B, dn regs={} local={}B",
@@ -9903,9 +9903,9 @@ extern "C" __global__ void df2_select_q4_kernel(
             );
             eprintln!(
                 "[strata8gb] fused MoE kernels: gu smem={}B max_threads={}, dn smem={}B max_threads={} (launch_bounds 256 x 2)",
-                get(self.moe_fused_gu_tc, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
+                get(self.moe_fused_gu_tc, crate::cu::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
                 get(self.moe_fused_gu_tc, 0),
-                get(self.moe_fused_dn_tc, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
+                get(self.moe_fused_dn_tc, crate::cu::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES),
                 get(self.moe_fused_dn_tc, 0),
             );
         }
