@@ -8977,10 +8977,10 @@ zha_pick_select_dec_multi_kernel(
 
     // Slots in ASCENDING chunk index, so the slot order cannot depend on thread scheduling (issue #56). Ascending
     // index is the reference's own rule: zha_cap_sel keeps "the first B selected chunks by index -- a block-wide
-    // prefix sum of the bytes, deterministic whatever the ties" (perf500k/engine-src/poly/inkling2_zha.cu:303) and
-    // zha_select_tile3_kernel caps a selection the same way (:766). The two passes keep their meaning -- every chunk
-    // strictly above the threshold first, then the ties at it, up to max_sel, the sink holding slot 0 -- but the
-    // qualification is compacted 32 chunks a ballot by one warp, so a slot is ceil(nf/32) serial steps instead of nf.
+    // prefix sum of the bytes, deterministic whatever the ties" (poly/inkling2_zha.cu:303) and zha_select_tile3_kernel
+    // caps a selection the same way (:766). The two passes keep their meaning -- every chunk strictly above the
+    // threshold first, then the ties at it, up to max_sel, the sink holding slot 0 -- but the qualification is
+    // compacted 32 chunks a ballot by one warp, so a slot costs ceil(nf/32) serial steps instead of nf.
     if (w == 0) {
         int total = 1; // slot 0 is the attention sink
         for (int pass = 0; pass < 2 && total < max_sel; ++pass) {
