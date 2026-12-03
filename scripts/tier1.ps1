@@ -8,7 +8,7 @@ param(
     [int]$PrefillBatch = 2048,
     [string]$Prose = (Join-Path (Split-Path -Parent $PSScriptRoot) 'bench\prose.txt')
 )
-$common = @('--use-df2', '--use-zha', '--zha-pool', '320', '--vram-reserve-mib', '96', '--tail-skip', '5',
+$common = @('--use-df2', '--use-zha', '--zha-pool', '320', '--vram-reserve-mib', '96',
             '--prefill-batch', "$PrefillBatch", '--no-think')
 
 Write-Output '--- 2K prefill profile ---'

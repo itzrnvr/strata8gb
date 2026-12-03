@@ -38,7 +38,7 @@ DEFAULT_CONFIG = {
     "zha_pool": 320,
     "zha_max_sel": 16,
     "vram_reserve_mib": 96,
-    "tail_skip": 5,
+    "tail_skip": 0,
     "prefill_batch": 64,
     "threads": 11,
     "gpu_experts": 0,

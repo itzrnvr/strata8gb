@@ -2,7 +2,7 @@
 param([int]$Dcap = 1, [string]$Tag = "dcap")
 if ($Dcap -eq 1) { $env:STRATA8GB_DCAP = "1" } else { Remove-Item Env:STRATA8GB_DCAP -ErrorAction SilentlyContinue }
 $exe = 'D:\strata8gb\target\release\strata8gb.exe'
-$a = @('--use-df2','--use-zha','--zha-pool','320','--vram-reserve-mib','96','--tail-skip','5','--prefill-batch','2048',
+$a = @('--use-df2','--use-zha','--zha-pool','320','--vram-reserve-mib','96','--prefill-batch','2048',
        '--max-context','8192','--serve','--host','127.0.0.1','--port','8099')
 $p = Start-Process -FilePath $exe -ArgumentList $a -RedirectStandardError "D:\strata8gb\chat_$Tag.err" -RedirectStandardOutput "D:\strata8gb\chat_$Tag.out" -PassThru -WindowStyle Hidden
 for ($i = 0; $i -lt 160; $i++) {

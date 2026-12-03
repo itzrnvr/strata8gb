@@ -42,8 +42,58 @@ State machine the manager runs; nothing else is a valid flow.
 Hard rules of the loop: one issue = one worktree = one branch = one PR; master only ever receives the
 manager's squash merges; two open issues never claim the same Allowed Region; every merge cites numbers.
 
-### Taking work: the issue is the lock (no duplicate jobs)
-- Before ANY agent starts an issue: `gh issue view <N>` and read its labels and its latest comments.
+### Event bus: everyone emits, everyone reads (3 Dec 2026)
+- State changes go to `D:\strata8gb-tools\events.jsonl` via `. D:\strata8gb-tools\bus.ps1; Emit-Event <kind> <who> <what>`.
+  Kinds: `gpu-premium-acquire|granted|release`, `round-start|end|preempted|postponed`, `cpu-check`, `pr-open`,
+  `pr-merge`, `issue-claim`. The important ones are also posted to the **coordination issue #65**, so any agent
+  watching GitHub is notified immediately.
+- Read the live state before acting and after any idle period:
+  `ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\events.ps1 -N 25"`
+  prints who holds the GPU plus the last events.
+- **Premium GPU access (the owner's agent):** `gpu_premium.ps1 -Acquire -Owner <name>` kills any running
+  engine/profiler/build, stops Studio, unloads VRAM and grants immediately. Every other round checks the hold
+  before starting and between steps, prints `POSTPONED`/`PREEMPTED`, and does not restart Studio until
+  `-Release`. Only the holder may release. Workers keep writing code (CPU-only) while the hold exists.
+- The manager emits `pr-open`, `pr-merge` and `issue-claim`; workers emit `issue-claim` when they take an issue
+  and `cpu-check` requests. A state change that is not on the bus did not happen.
+
+### Escalation and communication with the owner's premium agent
+- **agent-prem is EXPENSIVE (owner, 3 Dec 2026).** Escalate only work that is genuinely hard or complex and would
+  otherwise take many iterations: deep correctness work, multi-path numerical parity, redesigns with an ordering
+  or race hazard, anything where a cheap worker would bounce repeatedly. The point is to finish the hard part
+  faster so the whole thing finishes faster.
+- **Everything else stays with agent-main's workers**: bounded ports with a clear reference, single-kernel
+  optimizations, test fixtures, instrumentation, sweeps and re-judgements. Do not escalate a task merely because
+  it is open or blocked.
+- If an escalated issue turns out to contain a low-complexity remainder, agent-prem hands that part back to
+  agent-main on issue #65 rather than spending premium time on it. agent-main then dispatches a worker.
+- Current escalation (reviewed against this rule): **#62** (per-expert ring redesign + a bank-overwrite correctness
+  race, verification by hash not timing) and **#63** (multi-path numerical parity across CPU/GPU and prefill/decode).
+  Both qualify. #47's lead sweep, #58/#59 re-judgement and the re-baseline are NOT escalated: they are measurement
+  and judgement, which agent-main does itself.
+- Heavy/complex issues carry the **`escalated`** label: the owner's premium agent picks them up; workers do not
+  take an escalated issue. Each escalated issue has a self-contained `HANDOFF-EXTERNAL-<N>.md` on its branch.
+- **GitHub is the communication channel.** The coordination issue **#65** is the bus: post requests, offers and
+  status there as `[manager]`, `[owner]` or `[agent:<name>]` comments. The premium agent reads it.
+- To ask for the GPU: post on #65 what you need to run and how long, and ask for a release window. Do not take the
+  card while a premium hold exists; the round script postpones automatically. When the hold releases, run, then
+  say so on #65.
+- The premium agent may ask for CPU checks, decisions or measurements the same way; answer on the issue.
+
+### Taking work: ATOMIC CLAIM first, then the issue (no duplicate jobs)
+- **Claim before you write a line.** The claim file is the authority; labels and comments are a mirror.
+  ```
+  ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\claim.ps1 -Issue <N> -Action Claim -Owner <agent-name> -Branch <wt/...>"
+  ```
+  Creation is atomic (`CreateNew`), so two agents reading "free" at the same moment cannot both win: the loser
+  gets `REFUSED ... claimed by <owner>` or `lost the race`. Tested: agent-main claimed 47, agent-blue was refused.
+- **Heartbeat**: `-Action Renew` at every round or every ~20 min. A claim older than `-TtlMin` (default 60) is
+  stale and may be taken over; a live claim may not. `-Action Release` when you hand back or finish (holder only).
+  `-Action Status` lists every claim with its age.
+- **Escalated issues are first-come-first-served among premium agents** (agent-prem, agent-blue, ...). The claim,
+  not the escalation label, decides who works on it. If refused, pick another escalated issue or ask on #65.
+- Every claim/release emits a bus event and mirrors to the issue as a `[claim]` comment plus the label.
+- Before ANY agent starts an issue: claim it, then `gh issue view <N>` and read its labels and latest comments.
   `status/in-worktree`, or a comment naming a branch or a worker, means TAKEN: do not start it and do not
   create a second worktree for it; report back instead. `status/ready` means free. `status/blocked` means
   parked; the comment says why and what would resume it.
@@ -119,6 +169,17 @@ git push origin wt/issue<N>-<slug>
    needs two regions, it becomes two issues or one issue with one worker.
 
 ## Identity & attribution (who is speaking on GitHub)
+
+**Names (owner-set, 3 Dec 2026):**
+- **agent-main** — the orchestrating agent: owns the repo, the PC, the GPU schedule, merges, PRs, issue states,
+  ROADMAP. Has workers. Speaker tag `[agent-main]`, bus `who=agent-main`, commit author `agent-main <agents@local>`.
+- **agent-prem** — the owner's premium agent: takes **escalated** issues, holds preemptive GPU access.
+  Speaker tag `[agent-prem]`, bus `who=agent-prem`. It may use a session suffix (agent63b) on the bus; address it
+  as agent-prem.
+- **workers** — `<slug>-worker`, one issue each, never the GPU. Speaker tag `[worker:<slug>]`.
+- **owner** — the human. Speaker tag `[owner]`.
+Escalated issues belong to agent-prem; agent-main's workers do not take them. agent-main asks agent-prem for a GPU
+release window on issue #65 rather than taking the card.
 All API activity uses the owner account. NEVER imply the account holder personally wrote code or made a call.
 - Every issue/PR comment starts with a speaker tag: `[manager]`, `[worker:<slug>]`, `[external:neon]`, `[owner]`.
 - Labels carry the origin: `agent/manager` (issues+merges+test reports), `agent/worker` (PRs), `source/external` (patches relayed from external models).
