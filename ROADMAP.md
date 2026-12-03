@@ -77,8 +77,19 @@ the slot gap (890 against the reference's 1,080).
       82.2/82.8%): eval_rows 19.67 vs 19.74 ms a token, 46.54 vs 46.25 tok/s - a wash. The 11 us-a-launch model was
       wrong for this path; the launches were already overlapped. Lesson in AGENTS.md: count weight bytes, and measure
       the real cost per kernel before fusing.
-- [ ] #46 CPU expert dot kernels: **measured faster and bit-exact** (gu 12.3 → 17.4 GB/s, dn 24.7 → 33.6 at 12 threads,
-      max|old-new| = 0). Isolated round on master + #46 running; merge if decode improves.
+- [x] #46 CPU expert dot kernels: **merged PR 53**, bit-exact (gu 12.3 → 17.4 GB/s, dn 24.7 → 33.6 at 12 threads).
+- [x] #51 VRAM audit + staging-width switch: **merged PR 54**, switch off by default. Staging ring 501 MiB against
+      the reference's 128; LEAN=2 gives +105 slots but cost 9% at 16K until #21 lands.
+- [x] #52 deterministic MoE accumulation: **merged PR 57.** Fixed-order sum (port of `ink_moe_sum_rows_kernel`),
+      pack inverse map, plain store in the fused down phase, racy scatter deleted. **Three runs identical**: 87.2%
+      accepted, 435/499 drafts, 954 swaps; tok/s 52.35/52.05/51.78. Before: 82.0% then 49.9% on the same binary.
+      Cost: the dn buffer is now 144 MiB at prefill-batch 2048 (was 0.56 MiB), about 42 slots; halving it via two
+      channel halves is the named next step. Every later A/B is now trustworthy.
+- [ ] #56 deterministic ZHA decode selection (slot order from atomicAdd): worker on it; #52 alone already gave
+      reproducibility on the 2K fixture, so this is robustness for other workloads.
+- [ ] #21 staging: **the fill was the ceiling, not the DMA** (barrier fill 3.6 GB/s against ticket fill 13.6-14;
+      the DMA already ran at 13.5 GB/s). Ticket fill + per-chunk DMA delivered, CPU check green, GPU round next
+      with STRATA8GB_VRAM_LEAN=2 and STRATA8GB_STAGET=1.
 - [ ] #47 residency rework: **bisected on one binary with the stage switches.** Stages ON: hit 71.45%, 91.3 misses a
       token, CPU 12.15 ms, bell_wait 9.15, 40.6 tok/s. Stages OFF (counters kept): hit **83.10%**, **44.7 misses**,
       CPU **6.89 ms**, bell_wait **4.65 ms**, **58.1 tok/s @ 89.4%** - against the reference's 50.5. So S2/S3/S4 are
