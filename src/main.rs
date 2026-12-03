@@ -17639,7 +17639,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 let d_q8g = DevBuf::alloc(&cu, qrows * nb45 * 36)?;
                 let d_q8r = DevBuf::alloc(&cu, qrows * nb45 * 36)?;
                 {
-                    let (mut pgt, mut pqq) = (d_gate45.ptr, d_q8g.ptr);
+                    let (mut pgt, mut pqq, mut po45) = (d_gate45.ptr, d_q8g.ptr, d_out45.ptr);
                     k.launch(
                         &cu,
                         k.ink_flash_exact_gate,
@@ -17649,7 +17649,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                         cu.st_main,
                         &mut [
                             cptr(&mut p_q), cptr(&mut p_r), cptr(&mut p_sk), cptr(&mut p_rb),
-                            cptr(&mut p_kc), cptr(&mut p_vc), cptr(&mut p_o),
+                            cptr(&mut p_kc), cptr(&mut p_vc), cptr(&mut po45),
                             cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i), cptr(&mut ext_i),
                             cptr(&mut win_i), cptr(&mut ring_i), cptr(&mut fmt_i), cptr(&mut qs_f), cptr(&mut pos0_i), cptr(&mut rows_i),
                             cptr(&mut pgt), cptr(&mut pqq),
