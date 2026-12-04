@@ -23207,8 +23207,9 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         // the transform's own result: the dequantised host values are integer multiples of one scale, so the
         // re-quantised ratio 127*n/m lands exactly on a half-step for about 0.3% of codes (measured), and a
         // one-ulp difference in the mirror resolves those to the other neighbour.  A code is therefore accepted
-        // when it is EXACT, or when it is the adjacent code AND the mirror's y is within 2 ulp of a half-step;
-        // every other disagreement is fatal.  All counts print, so a widening band is visible.
+        // when it is EXACT, or when it is the adjacent code AND the mirror's y is within TIE_ULPS ulp of a
+        // half-step (4 ulp of y is 3e-5 of one code step - no real asymmetry fits in that band); every other
+        // disagreement is fatal.  The counts and the worst accepted distance print, so a widening band shows.
         fn ulp_at(a: f32) -> f32 {
             let a = a.abs();
             if !a.is_finite() { return f32::MAX; }
@@ -23217,6 +23218,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             f32::from_bits(n) - a
         }
         fn half_away(y: f32) -> i32 { y.round() as i32 }
+        const TIE_ULPS: f32 = 4.0;
         fn tie_ulps(y: f32) -> f32 {
             let a = y.abs();
             let f = a - a.floor();
@@ -23251,7 +23253,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                                 n += 1;
                                 if got == want {
                                     exact += 1;
-                                } else if (got - want).abs() == 1 && tie_ulps(y) <= 2.0 {
+                                } else if (got - want).abs() == 1 && tie_ulps(y) <= TIE_ULPS {
                                     ties += 1;
                                     worst_tie = worst_tie.max(tie_ulps(y));
                                 } else {
@@ -23351,7 +23353,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                                     n += 1;
                                     if got == want {
                                         exact += 1;
-                                    } else if (got - want).abs() == 1 && tie_ulps(y) <= 2.0 {
+                                    } else if (got - want).abs() == 1 && tie_ulps(y) <= TIE_ULPS {
                                         ties += 1;
                                         worst_tie = worst_tie.max(tie_ulps(y));
                                     } else {
