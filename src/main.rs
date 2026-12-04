@@ -14429,6 +14429,144 @@ mod engine {
         )
     }
 
+    /// Issue #73 (tree): one summary value as the kernels read it - code `d` of a row (two 4-bit codes a byte) times
+    /// its 32-value block's fp16 scale.
+    pub fn zha_sum_deq(codes: &[u8], scales: &[u16], row: usize, d: usize) -> f32 {
+        let b = codes[row * 64 + (d >> 1)];
+        let q = if d & 1 != 0 { b >> 4 } else { b & 15 };
+        (q as i32 - 8) as f32 * quant::f16_to_f32(scales[row * 4 + (d >> 5)])
+    }
+
+    /// Issue #73 (tree): one level-2 node on the host, the merge zha_tree_build_kernel does, for --self-test-cuda:
+    /// the node's key and value codes and scales, its bias, the float key and value before their 4-bit rounding,
+    /// and the children's log-sum-exp at the reference query.
+    #[allow(clippy::too_many_arguments)]
+    pub fn zha_tree_node_ref(
+        khc: &[u8], khs: &[u16], vhc: &[u8], vhs: &[u16], bhat: &[f32], refs: &[f32],
+        n_kv: usize, hd: usize, rcnt: usize, fan: usize, nd: usize, g: usize, r: usize,
+    ) -> (Vec<u8>, Vec<u16>, Vec<u8>, Vec<u16>, f32, Vec<f32>, Vec<f32>, f32) {
+        let qscale = 1.0f32 / (hd as f32).sqrt();
+        let base = nd * fan;
+        let mut sc = vec![0f32; fan];
+        for i in 0..fan {
+            let crow = (base + i) * rcnt * n_kv + r * n_kv + g;
+            let mut acc = 0f32;
+            for d in 0..hd {
+                acc += refs[(g * rcnt + r) * hd + d] * qscale * zha_sum_deq(khc, khs, crow, d);
+            }
+            sc[i] = acc + bhat[crow];
+        }
+        let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let l: f32 = sc.iter().map(|x| (x - m).exp()).sum();
+        let inv = 1.0f32 / l;
+        let (mut kh, mut vh) = (vec![0f32; hd], vec![0f32; hd]);
+        for i in 0..fan {
+            let row = (base + i) * rcnt * n_kv + r * n_kv + g;
+            let w = (sc[i] - m).exp() * inv;
+            for d in 0..hd {
+                kh[d] += w * zha_sum_deq(khc, khs, row, d);
+                vh[d] += w * zha_sum_deq(vhc, vhs, row, d);
+            }
+        }
+        // the summaries' 4-bit format: a block of 32 values, the scale its largest magnitude / 7, round to nearest
+        let quant = |x: &[f32]| -> (Vec<u8>, Vec<u16>, Vec<f32>) {
+            let (mut c, mut s, mut dq) = (vec![0u8; 64], vec![0u16; 4], vec![0f32; hd]);
+            for blk in 0..(hd / 32) {
+                let amax = x[blk * 32..blk * 32 + 32].iter().fold(0f32, |a, &v| a.max(v.abs()));
+                let kd = if amax > 0.0 { amax / 7.0 } else { 0.0 };
+                let kinv = if kd > 0.0 { 1.0 / kd } else { 0.0 };
+                s[blk] = quant::f32_to_f16(kd);
+                for d in blk * 32..blk * 32 + 32 {
+                    let code = (((x[d] * kinv).round() as i32) + 8).clamp(1, 15) as u8;
+                    dq[d] = (code as i32 - 8) as f32 * kd;
+                    if d & 1 == 0 {
+                        c[d >> 1] = code;
+                    } else {
+                        c[d >> 1] |= code << 4;
+                    }
+                }
+            }
+            (c, s, dq)
+        };
+        let (kc, ks, kdq) = quant(&kh);
+        let (vc, vs, _) = quant(&vh);
+        let dot: f32 = (0..hd).map(|d| refs[(g * rcnt + r) * hd + d] * qscale * kdq[d]).sum();
+        (kc, ks, vc, vs, m + l.ln() - dot, kh, vh, m + l.ln())
+    }
+
+    /// Issue #73 (tree): the gate's decision on the host, for --self-test-cuda - a KV group's expanded nodes
+    /// (glist), their far chunks (clist), the gsel bytes, the top-p prefix count before the clamp, and whether that
+    /// prefix's cut sits too near a boundary to compare (the kernel sums in float, this in double).
+    #[allow(clippy::too_many_arguments)]
+    pub fn zha_tree_gate_ref(
+        s2: &[f32], n_kv: usize, n_head: usize, rows: usize, g: usize, pos0: i64, csz: usize, recent: i64,
+        fan: usize, n_built: usize, n_far: usize, n_chunks: usize, max_groups: usize, p: f32, kmin: usize, kmax: usize,
+        cap: usize,
+    ) -> (Vec<i32>, Vec<i32>, Vec<u8>, usize, bool) {
+        let per = n_head / n_kv;
+        let at = |h: usize, t: usize, j: usize| s2[(h * rows + t) * max_groups + j];
+        let mut force = vec![0u8; n_built];
+        if n_built > 0 {
+            force[0] = 1;
+        }
+        for t in 0..rows {
+            let own = pos0 + t as i64;
+            let fr = std::cmp::max(1, own + 1 - recent) / csz as i64 * csz as i64;
+            for j in [((fr / csz as i64) as usize) / fan, ((own / csz as i64) as usize) / fan] {
+                if j < n_built {
+                    force[j] = 1;
+                }
+            }
+        }
+        let mut jv = vec![f32::NEG_INFINITY; n_built];
+        for hp in 0..per {
+            for t in 0..rows {
+                let h = g * per + hp;
+                let own = pos0 + t as i64;
+                let vb = std::cmp::min(n_built, (((own / csz as i64) + 1) as usize) / fan);
+                let mut top = f32::NEG_INFINITY;
+                for j in 1..vb {
+                    top = top.max(at(h, t, j));
+                }
+                for j in 1..vb {
+                    jv[j] = jv[j].max(at(h, t, j) - top);
+                }
+            }
+        }
+        let mut order: Vec<usize> = (1..n_built).filter(|&j| force[j] == 0).collect();
+        order.sort_by(|&a, &b| jv[b].partial_cmp(&jv[a]).unwrap().then(a.cmp(&b)));
+        let total: f64 = order.iter().map(|&j| (jv[j] as f64).exp()).sum();
+        let mut cum = 0f64;
+        let (mut m_raw, mut ambiguous) = (0usize, false);
+        for (i, &j) in order.iter().enumerate() {
+            cum += (jv[j] as f64).exp();
+            m_raw = i + 1;
+            if (cum - p as f64 * total).abs() < 1e-5 && i + 1 < order.len() {
+                ambiguous = true;
+            }
+            if cum >= p as f64 * total {
+                break;
+            }
+        }
+        let m = std::cmp::min(std::cmp::min(order.len(), kmax), std::cmp::max(kmin, m_raw));
+        let mut sel = force;
+        for &j in &order[..m] {
+            sel[j] = 1;
+        }
+        let mut glist: Vec<i32> = (0..n_built).filter(|&j| sel[j] != 0).map(|j| j as i32).collect();
+        if n_built * fan < n_chunks && glist.len() < cap {
+            glist.push(n_built as i32);
+        }
+        let clist: Vec<i32> = glist
+            .iter()
+            .flat_map(|&k| k as usize * fan..(k as usize + 1) * fan)
+            .filter(|&c| c >= 1 && c < n_far && c < n_chunks)
+            .map(|c| c as i32)
+            .collect();
+        let gsel: Vec<u8> = (0..max_groups).map(|j| if j < n_built { sel[j] } else { 0 }).collect();
+        (glist, clist, gsel, m_raw, ambiguous)
+    }
+
     pub fn zha_tree_scratch_layout(n_head: usize, n_kv: usize, max_chunks: usize, max_groups: usize, cap: usize, fan: usize) -> ZhaTreeScratch {
         let (score2, a) = (0usize, n_head * ZHA_TREE_ROWS * max_groups * 4);
         let (rstar2, b) = (a, n_head * ZHA_TREE_ROWS * max_groups);
@@ -24034,6 +24172,486 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
     }
 
     // ---------------------------------------------------------------------------------
+    // ---------------------------------------------------------------------------------
+    // 4a-ter. Issue #73: the tree's second level and a decode tile's top-down route
+    // ---------------------------------------------------------------------------------
+    // (a) zha_tree_build_kernel against the host's merge (engine::zha_tree_node_ref) and the property the scorer
+    //     relies on: at its reference query a node's score is its children's log-sum-exp.
+    // (b) Every node expanded: the tree route IS the one-level route - scores and picks with tolerance 0, the
+    //     tail and the attention output to 1e-6 (the level-1 score kernel is the one-level kernel's arithmetic on
+    //     a list, and the level-2 tail adds nothing when no node is pruned).
+    // (c) K = 4 of 7 free nodes: the gate's lists, the tail mask and the picks with tolerance 0 against
+    //     engine::zha_tree_gate_ref, the merged level-2 tail to 1e-4.  (d) top-p.  (e) run to run identical.
+    // No flag: the kernels are launched as the engine launches them under STRATA8GB_ZHA_TREE=1, so Tier 0 covers
+    // their NVRTC compile on every run.
+    if zr.chunk_size == 64 && zr.refs_per_head == 4 {
+        fn lcg(s: &mut u32) -> u32 {
+            *s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *s
+        }
+        fn u16_bytes(v: &[u16]) -> Vec<u8> {
+            v.iter().flat_map(|x| x.to_le_bytes()).collect()
+        }
+        let (nh, nkv, hd, csz, rcnt) = (24usize, 8usize, 128usize, zr.chunk_size, zr.refs_per_head);
+        let (rows, built, mc, mg) = (4usize, 40usize, 64usize, 16usize);
+        let pos0: i64 = 2556;                               // rows 2556..2559, 40 chunks built
+        let n_far: usize = ((pos0 - 256) as usize) / csz;   // 35: far chunks 1..34, the ring reads 35..
+        let (max_sel, min_chunks, budget) = (16usize, 16usize, 0.04f32);
+        let qsc = 1.0f32 / (hd as f32).sqrt();
+        let mut seed = 0x1234_5678u32;
+        let mut rnd_f = |s: &mut u32| -> f32 { ((lcg(s) >> 8) & 0xffff) as f32 / 32768.0 - 1.0 };
+        // pseudo-random summaries in the summaries' own format, for 64 chunks and 16 nodes
+        let mut fill = |s: &mut u32, n: usize| -> (Vec<u8>, Vec<u16>, Vec<u8>, Vec<u16>, Vec<f32>) {
+            let (mut kc, mut ks, mut vc, mut vs, mut bh) =
+                (vec![0u8; n * 64], vec![0u16; n * 4], vec![0u8; n * 64], vec![0u16; n * 4], vec![0f32; n]);
+            for i in 0..n {
+                for j in 0..64 {
+                    kc[i * 64 + j] = (lcg(s) >> 13) as u8;
+                    vc[i * 64 + j] = (lcg(s) >> 13) as u8;
+                }
+                for j in 0..4 {
+                    let f = |s: &mut u32| quant::f32_to_f16(0.02 + 0.05 * ((lcg(s) >> 9) & 63) as f32 / 63.0);
+                    ks[i * 4 + j] = f(s);
+                    vs[i * 4 + j] = f(s);
+                }
+                bh[i] = rnd_f(s) * 2.0;
+            }
+            (kc, ks, vc, vs, bh)
+        };
+        let (khc, khs, vhc, vhs, bhat) = fill(&mut seed, mc * rcnt * nkv);
+        let (khc2, khs2, vhc2, vhs2, bhat2) = fill(&mut seed, mg * rcnt * nkv);
+        let mut refs = vec![0f32; nkv * rcnt * hd];
+        for x in refs.iter_mut() {
+            *x = rnd_f(&mut seed) * 0.6;
+        }
+        let mut q = vec![0f32; rows * nh * hd];
+        let mut rel = vec![0f32; rows * nh * 16];
+        let mut sink = vec![0f32; rows * nh];
+        let mut rb = vec![0f32; 1024 * 16];
+        for x in q.iter_mut() {
+            *x = rnd_f(&mut seed) * 0.7;
+        }
+        for x in rel.iter_mut() {
+            *x = rnd_f(&mut seed) * 0.3;
+        }
+        for x in sink.iter_mut() {
+            *x = rnd_f(&mut seed) * 0.05;
+        }
+        for x in rb.iter_mut() {
+            *x = rnd_f(&mut seed) * 0.2;
+        }
+        let up = |b: &[u8]| -> Result<DevBuf, String> { let d = DevBuf::alloc(&cu, b.len())?; d.upload_bytes(b)?; Ok(d) };
+        let d_khc = up(&khc)?; let d_khs = up(&u16_bytes(&khs))?; let d_vhc = up(&vhc)?; let d_vhs = up(&u16_bytes(&vhs))?;
+        let d_khc2 = up(&khc2)?; let d_khs2 = up(&u16_bytes(&khs2))?; let d_vhc2 = up(&vhc2)?; let d_vhs2 = up(&u16_bytes(&vhs2))?;
+        let d_bhat = DevBuf::alloc(&cu, bhat.len() * 4)?; d_bhat.upload_f32(&bhat)?;
+        let d_bhat2 = DevBuf::alloc(&cu, bhat2.len() * 4)?; d_bhat2.upload_f32(&bhat2)?;
+        let d_refs = DevBuf::alloc(&cu, refs.len() * 4)?; d_refs.upload_f32(&refs)?;
+        let d_q = DevBuf::alloc(&cu, q.len() * 4)?; d_q.upload_f32(&q)?;
+        let d_rel = DevBuf::alloc(&cu, rel.len() * 4)?; d_rel.upload_f32(&rel)?;
+        let d_sink = DevBuf::alloc(&cu, sink.len() * 4)?; d_sink.upload_f32(&sink)?;
+        let d_rb = DevBuf::alloc(&cu, rb.len() * 4)?; d_rb.upload_f32(&rb)?;
+        let d_ring = DevBuf::zero(&cu, 64 * 4096)?;             // the recent ring and the (never read) pool: zeros
+        let d_cmap = DevBuf::alloc(&cu, nkv * mc * 4)?;
+        d_cmap.upload_bytes(unsafe { std::slice::from_raw_parts(vec![-1i32; nkv * mc].as_ptr() as *const u8, nkv * mc * 4) })?;
+        let getb = |ptr: u64, n: usize| -> Result<Vec<u8>, String> { let mut v = vec![0u8; n]; cu.dtoh(&mut v, ptr)?; Ok(v) };
+        let getf = |ptr: u64, n: usize| -> Result<Vec<f32>, String> { let mut v = vec![0f32; n]; cu.dtoh(unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) }, ptr)?; Ok(v) };
+        let geti = |ptr: u64, n: usize| -> Result<Vec<i32>, String> { let mut v = vec![0i32; n]; cu.dtoh(unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) }, ptr)?; Ok(v) };
+
+        // (a) the merge: 40 chunks = 2 complete nodes of 16
+        let mut zterr = false;
+        {
+            let (fan, n_nodes) = (16usize, 2usize);
+            let (mut pkc, mut pks, mut pvc, mut pvs, mut pbh, mut pre) =
+                (d_khc.ptr, d_khs.ptr, d_vhc.ptr, d_vhs.ptr, d_bhat.ptr, d_refs.ptr);
+            let (mut pk2, mut ps2, mut pv2, mut pvs2, mut pb2) = (d_khc2.ptr, d_khs2.ptr, d_vhc2.ptr, d_vhs2.ptr, d_bhat2.ptr);
+            let (mut nkv_i, mut hd_i, mut fan_i, mut r_i, mut g0_i, mut nn_i, mut mc_i, mut mg_i) =
+                (nkv as i32, hd as i32, fan as i32, rcnt as i32, 0i32, n_nodes as i32, mc as i32, mg as i32);
+            k.launch(&cu, k.zha_tree_build, (n_nodes as u32, nkv as u32, 1), (128, 1, 1), (fan * rcnt * 4) as u32, cu.st_main, &mut [
+                cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs), cptr(&mut pbh), cptr(&mut pre),
+                cptr(&mut pk2), cptr(&mut ps2), cptr(&mut pv2), cptr(&mut pvs2), cptr(&mut pb2),
+                cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut fan_i), cptr(&mut r_i), cptr(&mut g0_i), cptr(&mut nn_i),
+                cptr(&mut mc_i), cptr(&mut mg_i),
+            ])?;
+            cu.sync()?;
+            let g2c = getb(d_khc2.ptr, mg * rcnt * nkv * 64)?;
+            let g2s = getb(d_khs2.ptr, mg * rcnt * nkv * 8)?;
+            let gv2 = getb(d_vhc2.ptr, mg * rcnt * nkv * 64)?;
+            let gvs = getb(d_vhs2.ptr, mg * rcnt * nkv * 8)?;
+            let g2b = getf(d_bhat2.ptr, mg * rcnt * nkv)?;
+            let w16 = |b: &[u8], i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+            let (mut code_diff, mut scale_err, mut dq_err, mut bias_err, mut touch_err) = (0usize, 0f32, 0f32, 0f32, 0f32);
+            let mut n_codes = 0usize;
+            for nd in 0..n_nodes {
+                for g in 0..nkv {
+                    for r in 0..rcnt {
+                        let row = (nd * rcnt + r) * nkv + g;
+                        let (kc, ks, vc, vs, bias, kh, _vh, lse) =
+                            engine::zha_tree_node_ref(&khc, &khs, &vhc, &vhs, &bhat, &refs, nkv, hd, rcnt, fan, nd, g, r);
+                        let dq = |cb: &[u8], sb: &[u8], d: usize| -> f32 {
+                            let bb = cb[row * 64 + (d >> 1)];
+                            let qq = if d & 1 != 0 { bb >> 4 } else { bb & 15 };
+                            (qq as i32 - 8) as f32 * quant::f16_to_f32(w16(sb, row * 4 + (d >> 5)))
+                        };
+                        for d in 0..hd {
+                            let qk = if d & 1 == 0 { g2c[row * 64 + (d >> 1)] & 15 } else { g2c[row * 64 + (d >> 1)] >> 4 };
+                            let qv = if d & 1 == 0 { gv2[row * 64 + (d >> 1)] & 15 } else { gv2[row * 64 + (d >> 1)] >> 4 };
+                            let rk = if d & 1 == 0 { kc[d >> 1] & 15 } else { kc[d >> 1] >> 4 };
+                            let rv = if d & 1 == 0 { vc[d >> 1] & 15 } else { vc[d >> 1] >> 4 };
+                            if qk != rk || qv != rv {
+                                code_diff += 1;
+                            }
+                            n_codes += 2;
+                            let kd = quant::f16_to_f32(w16(&g2s, row * 4 + (d >> 5)));
+                            dq_err = dq_err.max((dq(&g2c, &g2s, d) - kh[d]).abs() / (kd / 2.0 + 1e-9));
+                        }
+                        for blk in 0..4 {
+                            if w16(&g2s, row * 4 + blk) != ks[blk] || w16(&gvs, row * 4 + blk) != vs[blk] {
+                                scale_err = scale_err.max(1.0);
+                            }
+                        }
+                        bias_err = bias_err.max((g2b[row] - bias).abs() / (bias.abs() + 1e-3));
+                        let dot: f32 = (0..hd).map(|d| refs[(g * rcnt + r) * hd + d] * qsc * dq(&g2c, &g2s, d)).sum();
+                        touch_err = touch_err.max((dot + g2b[row] - lse).abs());
+                    }
+                }
+            }
+            let ok = code_diff * 50 <= n_codes && scale_err == 0.0 && dq_err <= 1.02 && bias_err <= 1e-3 && touch_err <= 2e-3;
+            println!("CUDA ZHA tree build (issue #73): {} nodes of {} x {} KV x {} refs | codes off {} of {} | scales off {} | stored vs float key {:.3} half-steps | bias rel {:.2e} | score at the reference query - children's LSE {:.2e} -> {}",
+                n_nodes, fan, nkv, rcnt, code_diff, n_codes, scale_err as usize, dq_err, bias_err, touch_err, if ok { "ok" } else { "FAIL" });
+            zterr = zterr || !ok;
+        }
+
+        // the routes.  Outputs of one tree route run, downloaded.
+        struct TreeOut {
+            s2: Vec<f32>, r2: Vec<u8>, gsel: Vec<u8>, glist: Vec<i32>, clist: Vec<i32>, cnts: Vec<i32>,
+            score: Vec<f32>, rstar: Vec<u8>, tmask: Vec<u8>, ids: Vec<i32>, cnt: Vec<i32>, tp_l1: Vec<f32>, tp: Vec<f32>, out: Vec<f32>,
+        }
+        let exact = |d_score_ids: (usize, usize), d_tp: usize, d_out: usize| -> Result<(), String> {
+            let (mut pq, mut pr, mut psk, mut prb) = (d_q.ptr, d_rel.ptr, d_sink.ptr, d_rb.ptr);
+            let (mut pkc, mut pks, mut pvc, mut pvs) = (d_ring.ptr, d_ring.ptr, d_ring.ptr, d_ring.ptr);
+            let (mut prk, mut prv, mut ring_i, mut fmt_i) = (d_ring.ptr, d_ring.ptr, 64i32, 2i32);
+            let (mut pcm, mut psi, mut psc, mut ptp, mut po) = (d_cmap.ptr, d_score_ids.0 as u64, d_score_ids.1 as u64, d_tp as u64, d_out as u64);
+            let (mut nh_i, mut nkv_i, mut hd_i, mut nr_i, mut ext_i, mut c_i, mut p_i) =
+                (nh as i32, nkv as i32, hd as i32, 16i32, 1024i32, csz as i32, 8i32);
+            let (mut nc_i, mut mc_i, mut ms_i, mut qs_f, mut p0_i, mut nr2_i) =
+                (n_far as i32, mc as i32, max_sel as i32, qsc, pos0, rows as i32);
+            k.launch(&cu, k.zha_exact_dec_multi, (nh as u32, rows as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
+                cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                cptr(&mut prk), cptr(&mut prv), cptr(&mut ring_i), cptr(&mut fmt_i),
+                cptr(&mut pcm), cptr(&mut psi), cptr(&mut psc), cptr(&mut ptp), cptr(&mut po),
+                cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut nr_i), cptr(&mut ext_i),
+                cptr(&mut c_i), cptr(&mut p_i), cptr(&mut nc_i), cptr(&mut mc_i), cptr(&mut ms_i),
+                cptr(&mut qs_f), cptr(&mut p0_i), cptr(&mut nr2_i),
+            ])
+        };
+        // the one-level route of a decode tile: today's three launches before the pool fill and the exact read
+        let one_level = |tag: &str| -> Result<(Vec<f32>, Vec<u8>, Vec<i32>, Vec<i32>, Vec<f32>, Vec<f32>), String> {
+            let d_score = DevBuf::zero(&cu, nh * rows * mc * 4)?;
+            let d_rstar = DevBuf::zero(&cu, nh * rows * mc)?;
+            let d_sm = DevBuf::zero(&cu, nkv * mc)?;
+            let d_ids = DevBuf::alloc(&cu, nkv * max_sel * 4)?;
+            let d_cnt = DevBuf::alloc(&cu, nkv * 4)?;
+            let d_tp = DevBuf::zero(&cu, rows * nh * 130 * 4)?;
+            let d_out = DevBuf::zero(&cu, rows * nh * hd * 4)?;
+            {
+                let (mut pq, mut pkhc, mut pkhs, mut pbh) = (d_q.ptr, d_khc.ptr, d_khs.ptr, d_bhat.ptr);
+                let (mut nc_i, mut mch_i, mut nh_i, mut nkv_i, mut r_i, mut nrw_i, mut qs_f, mut psc, mut prs) =
+                    (n_far as i32, mc as i32, nh as i32, nkv as i32, rcnt as i32, rows as i32, qsc, d_score.ptr, d_rstar.ptr);
+                k.launch(&cu, k.zha_score_dec_multi, (((n_far + 31) / 32) as u32, nkv as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut pq), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh), cptr(&mut nc_i), cptr(&mut mch_i),
+                    cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut nrw_i), cptr(&mut qs_f), cptr(&mut psc),
+                    cptr(&mut prs),
+                ])?;
+                let (mut psc_i, mut pcm_i, mut nc_2, mut mc_2, mut nh_2, mut nkv_2, mut nr_2) =
+                    (d_score.ptr, d_cmap.ptr, n_far as i32, mc as i32, nh as i32, nkv as i32, rows as i32);
+                let (mut bdg_f, mut minc_i, mut ms_2, mut stk_f, mut psm_o, mut psi_o, mut pscnt_o) =
+                    (budget, min_chunks as i32, max_sel as i32, 1.0f32, d_sm.ptr, d_ids.ptr, d_cnt.ptr);
+                k.launch(&cu, k.zha_pick_select_dec_multi, (nkv as u32, 1, 1), (1024, 1, 1), (mc * 4) as u32, cu.st_main, &mut [
+                    cptr(&mut psc_i), cptr(&mut pcm_i), cptr(&mut nc_2), cptr(&mut mc_2), cptr(&mut nh_2),
+                    cptr(&mut nkv_2), cptr(&mut nr_2), cptr(&mut bdg_f), cptr(&mut minc_i), cptr(&mut ms_2),
+                    cptr(&mut stk_f), cptr(&mut psm_o), cptr(&mut psi_o), cptr(&mut pscnt_o),
+                ])?;
+                let (mut psc_t, mut prs_t, mut psm_t, mut pvhc_t, mut pvhs_t) =
+                    (d_score.ptr, d_rstar.ptr, d_sm.ptr, d_vhc.ptr, d_vhs.ptr);
+                let (mut nc_t, mut mc_t, mut nh_t, mut nkv_t, mut r_t, mut nr_t, mut ptp_t) =
+                    (n_far as i32, mc as i32, nh as i32, nkv as i32, rcnt as i32, rows as i32, d_tp.ptr);
+                k.launch(&cu, k.zha_tail_dec_multi, (nh as u32, rows as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut psc_t), cptr(&mut prs_t), cptr(&mut psm_t), cptr(&mut pvhc_t), cptr(&mut pvhs_t),
+                    cptr(&mut nc_t), cptr(&mut mc_t), cptr(&mut nh_t), cptr(&mut nkv_t), cptr(&mut r_t), cptr(&mut nr_t),
+                    cptr(&mut ptp_t),
+                ])?;
+            }
+            exact((d_ids.ptr as usize, d_cnt.ptr as usize), d_tp.ptr as usize, d_out.ptr as usize)?;
+            cu.sync()?;
+            let _ = tag;
+            Ok((getf(d_score.ptr, nh * rows * mc)?, getb(d_rstar.ptr, nh * rows * mc)?, d_ids.download_i32(nkv * max_sel)?,
+                d_cnt.download_i32(nkv)?, getf(d_tp.ptr, rows * nh * 130)?, getf(d_out.ptr, rows * nh * hd)?))
+        };
+        // the tree route: the four launches of zha_tree_route_dec, the level-1 tail with the tree's tail mask, the
+        // level-2 tail, the exact read
+        let tree_route = |tag: &str, fan: usize, kmax: usize, p: f32| -> Result<TreeOut, String> {
+            let n_built = built / fan;
+            let cap = kmax + engine::ZHA_TREE_FORCED;
+            let lay = engine::zha_tree_scratch_layout(nh, nkv, mc, mg, cap, fan);
+            let d_scr = DevBuf::zero(&cu, lay.bytes)?;
+            let base = d_scr.ptr as u64;
+            let (s2, r2, gsel, glist, clist, cnts, tmask) =
+                (base + lay.score2 as u64, base + lay.rstar2 as u64, base + lay.gsel as u64, base + lay.glist as u64,
+                 base + lay.clist as u64, base + lay.cnts as u64, base + lay.tmask as u64);
+            let d_score = DevBuf::zero(&cu, nh * rows * mc * 4)?;
+            let d_rstar = DevBuf::zero(&cu, nh * rows * mc)?;
+            let d_ids = DevBuf::alloc(&cu, nkv * max_sel * 4)?;
+            let d_cnt = DevBuf::alloc(&cu, nkv * 4)?;
+            let d_tp = DevBuf::zero(&cu, rows * nh * 130 * 4)?;
+            let d_out = DevBuf::zero(&cu, rows * nh * hd * 4)?;
+            if n_built > 0 {
+                let (mut pq, mut pkhc, mut pkhs, mut pbh) = (d_q.ptr, d_khc2.ptr, d_khs2.ptr, d_bhat2.ptr);
+                let (mut nc_i, mut mch_i, mut nh_i, mut nkv_i, mut r_i, mut nrw_i, mut qs_f, mut psc, mut prs) =
+                    (n_built as i32, mg as i32, nh as i32, nkv as i32, rcnt as i32, rows as i32, qsc, s2, r2);
+                k.launch(&cu, k.zha_score_dec_multi, (((n_built + 31) / 32) as u32, nkv as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut pq), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh), cptr(&mut nc_i), cptr(&mut mch_i),
+                    cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut nrw_i), cptr(&mut qs_f), cptr(&mut psc),
+                    cptr(&mut prs),
+                ])?;
+            }
+            {
+                let kmin = ((max_sel - 1 + fan - 1) / fan).max(1);
+                let (mut ps2, mut pgsel, mut pglist, mut pclist, mut pcnts) = (s2, gsel, glist, clist, cnts);
+                let (mut nb_i, mut mg_i, mut nh_i, mut nkv_i, mut nr_i, mut p0_i) =
+                    (n_built as i32, mg as i32, nh as i32, nkv as i32, rows as i32, pos0);
+                let (mut c_i, mut rec_i, mut fan_i, mut nf_i, mut nch_i, mut p_f) =
+                    (csz as i32, 256i32, fan as i32, n_far as i32, built as i32, p);
+                let (mut kmin_i, mut kmax_i, mut cap_i) = (kmin as i32, kmax as i32, cap as i32);
+                k.launch(&cu, k.zha_tree_gate_dec, (nkv as u32, 1, 1), (1024, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut ps2), cptr(&mut nb_i), cptr(&mut mg_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i),
+                    cptr(&mut p0_i), cptr(&mut c_i), cptr(&mut rec_i), cptr(&mut fan_i), cptr(&mut nf_i), cptr(&mut nch_i),
+                    cptr(&mut p_f), cptr(&mut kmin_i), cptr(&mut kmax_i), cptr(&mut cap_i), cptr(&mut pgsel),
+                    cptr(&mut pglist), cptr(&mut pclist), cptr(&mut pcnts),
+                ])?;
+            }
+            {
+                let capc = cap * fan;
+                let (mut pq, mut pkhc, mut pkhs, mut pbh) = (d_q.ptr, d_khc.ptr, d_khs.ptr, d_bhat.ptr);
+                let (mut pcl, mut pcn, mut capc_i, mut mc_i, mut nh_i, mut nkv_i, mut r_i, mut nr_i, mut qs_f, mut psc, mut prs) =
+                    (clist, cnts, capc as i32, mc as i32, nh as i32, nkv as i32, rcnt as i32, rows as i32, qsc, d_score.ptr, d_rstar.ptr);
+                k.launch(&cu, k.zha_tree_score1_dec, (((capc + 31) / 32) as u32, nkv as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut pq), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh), cptr(&mut pcl), cptr(&mut pcn),
+                    cptr(&mut capc_i), cptr(&mut mc_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut nr_i),
+                    cptr(&mut qs_f), cptr(&mut psc), cptr(&mut prs),
+                ])?;
+            }
+            {
+                let capc = cap * fan;
+                let (mut psc, mut pcl, mut pcn, mut pcm, mut capc_i, mut nch_i, mut mc_i, mut nh_i, mut nkv_i, mut nr_i) =
+                    (d_score.ptr, clist, cnts, d_cmap.ptr, capc as i32, n_far as i32, mc as i32, nh as i32, nkv as i32, rows as i32);
+                let (mut bdg_f, mut mnc_i, mut msl_i, mut stk_f, mut ptm, mut psi, mut pcs) =
+                    (budget, min_chunks as i32, max_sel as i32, 1.0f32, tmask, d_ids.ptr, d_cnt.ptr);
+                k.launch(&cu, k.zha_tree_select_dec, (nkv as u32, 1, 1), (1024, 1, 1), (capc * 4) as u32, cu.st_main, &mut [
+                    cptr(&mut psc), cptr(&mut pcl), cptr(&mut pcn), cptr(&mut pcm), cptr(&mut capc_i), cptr(&mut nch_i),
+                    cptr(&mut mc_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut bdg_f), cptr(&mut mnc_i),
+                    cptr(&mut msl_i), cptr(&mut stk_f), cptr(&mut ptm), cptr(&mut psi), cptr(&mut pcs),
+                ])?;
+            }
+            {
+                let (mut psc_t, mut prs_t, mut psm_t, mut pvhc_t, mut pvhs_t) = (d_score.ptr, d_rstar.ptr, tmask, d_vhc.ptr, d_vhs.ptr);
+                let (mut nc_t, mut mc_t, mut nh_t, mut nkv_t, mut r_t, mut nr_t, mut ptp_t) =
+                    (n_far as i32, mc as i32, nh as i32, nkv as i32, rcnt as i32, rows as i32, d_tp.ptr);
+                k.launch(&cu, k.zha_tail_dec_multi, (nh as u32, rows as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut psc_t), cptr(&mut prs_t), cptr(&mut psm_t), cptr(&mut pvhc_t), cptr(&mut pvhs_t),
+                    cptr(&mut nc_t), cptr(&mut mc_t), cptr(&mut nh_t), cptr(&mut nkv_t), cptr(&mut r_t), cptr(&mut nr_t),
+                    cptr(&mut ptp_t),
+                ])?;
+            }
+            cu.sync()?;
+            let tp_l1 = getf(d_tp.ptr, rows * nh * 130)?;
+            {
+                let (mut ps2, mut prs, mut pgsel, mut pvhc, mut pvhs) = (s2, r2, gsel, d_vhc2.ptr, d_vhs2.ptr);
+                let (mut nb_i, mut mg_i, mut nf_i, mut nh_i, mut nkv_i, mut r_i, mut fan_i, mut nr_i, mut ptp) =
+                    (n_built as i32, mg as i32, n_far as i32, nh as i32, nkv as i32, rcnt as i32, fan as i32, rows as i32, d_tp.ptr);
+                k.launch(&cu, k.zha_tree_tail_dec, (nh as u32, rows as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut ps2), cptr(&mut prs), cptr(&mut pgsel), cptr(&mut pvhc), cptr(&mut pvhs), cptr(&mut nb_i),
+                    cptr(&mut mg_i), cptr(&mut nf_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut fan_i),
+                    cptr(&mut nr_i), cptr(&mut ptp),
+                ])?;
+            }
+            exact((d_ids.ptr as usize, d_cnt.ptr as usize), d_tp.ptr as usize, d_out.ptr as usize)?;
+            cu.sync()?;
+            let _ = tag;
+            Ok(TreeOut {
+                s2: getf(base + lay.score2 as u64, nh * rows * mg)?,
+                r2: getb(base + lay.rstar2 as u64, nh * rows * mg)?,
+                gsel: getb(gsel, nkv * mg)?,
+                glist: geti(glist, nkv * cap)?,
+                clist: geti(clist, nkv * cap * fan)?,
+                cnts: geti(cnts, 2 * nkv)?,
+                score: getf(d_score.ptr, nh * rows * mc)?,
+                rstar: getb(d_rstar.ptr, nh * rows * mc)?,
+                tmask: getb(tmask, nkv * mc)?,
+                ids: d_ids.download_i32(nkv * max_sel)?,
+                cnt: d_cnt.download_i32(nkv)?,
+                tp_l1,
+                tp: getf(d_tp.ptr, rows * nh * 130)?,
+                out: getf(d_out.ptr, rows * nh * hd)?,
+            })
+        };
+
+        // the host's level-2 tail: every pruned node entirely before the ring, by the kernel's warp partition, then
+        // the merge with the level-1 part as zha_tree_tail_dec_kernel does it
+        let l2_tail_ref = |s2: &[f32], r2: &[u8], gsel: &[u8], n_built: usize, fan: usize, tp_l1: &[f32]| -> Vec<f32> {
+            let mut tp = tp_l1.to_vec();
+            let last = n_far / fan;
+            for h in 0..nh {
+                for t in 0..rows {
+                    let g = h / (nh / nkv);
+                    let (mut wm, mut wl, mut wo) = ([f32::NEG_INFINITY; 4], [0f32; 4], [[0f32; 128]; 4]);
+                    let mut j = [0usize, 1, 2, 3];
+                    for w in 0..4 {
+                        while j[w] < last {
+                            let jj = j[w];
+                            if jj < n_built && gsel[g * mg + jj] == 0 {
+                                let sc = s2[(h * rows + t) * mg + jj];
+                                let rr = r2[(h * rows + t) * mg + jj] as usize;
+                                let row = (jj * rcnt + rr) * nkv + g;
+                                let m_new = wm[w].max(sc);
+                                let corr = if wm[w] == f32::NEG_INFINITY { 0.0 } else { (wm[w] - m_new).exp() };
+                                let pw = (sc - m_new).exp();
+                                wl[w] = wl[w] * corr + pw;
+                                for d in 0..hd {
+                                    wo[w][d] = wo[w][d] * corr + pw * engine::zha_sum_deq(&vhc2, &vhs2, row, d);
+                                }
+                                wm[w] = m_new;
+                            }
+                            j[w] += 4;
+                        }
+                    }
+                    let m2 = wm[0].max(wm[1]).max(wm[2]).max(wm[3]);
+                    let (mut z2, mut o2) = (0f32, [0f32; 128]);
+                    for w in 0..4 {
+                        let c = if wm[w] == f32::NEG_INFINITY { 0.0 } else { (wm[w] - m2).exp() };
+                        z2 += wl[w] * c;
+                        for d in 0..hd {
+                            o2[d] += wo[w][d] * c;
+                        }
+                    }
+                    let at = (t * nh + h) * 130;
+                    if z2 > 0.0 {
+                        let (z1, m1) = (tp_l1[at + 129], tp_l1[at + 128]);
+                        let big = if z1 > 0.0 { m1.max(m2) } else { m2 };
+                        let e1 = if z1 > 0.0 { (m1 - big).exp() } else { 0.0 };
+                        let e2 = (m2 - big).exp();
+                        for d in 0..hd {
+                            tp[at + d] = o2[d] * e2 + tp_l1[at + d] * e1;
+                        }
+                        tp[at + 128] = big;
+                        tp[at + 129] = z2 * e2 + z1 * e1;
+                    }
+                }
+            }
+            tp
+        };
+
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let maxd = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+
+        // (b) every node expanded (16 chunks a node: 2 complete nodes, a third being built) is the one-level route
+        let (sc1, rs1, ids1, cnt1, tp1, out1) = one_level("one-level")?;
+        {
+            let tb = tree_route("all expanded", 16, 100, 1.0)?;
+            let score_same = bits(&tb.score) == bits(&sc1) && tb.rstar == rs1;
+            let ids_same = tb.ids == ids1 && tb.cnt == cnt1;
+            let (dtp, dout) = (maxd(&tb.tp, &tp1), maxd(&tb.out, &out1));
+            let ok = score_same && ids_same && dtp <= 1e-6 && dout <= 1e-6;
+            println!("CUDA ZHA tree route, every node expanded (issue #73): scores and picks identical to the one-level route: {} | tail max |diff| {:.2e}, attention output max |diff| {:.2e} -> {}",
+                if score_same && ids_same { "yes" } else { "NO" }, dtp, dout, if ok { "ok" } else { "FAIL" });
+            zterr = zterr || !ok;
+        }
+
+        // (c) K = 4 of 7 free nodes, (d) the paper's top-p: the gate, the picks and the tail mask with tolerance 0
+        //     against the host, the merged level-2 tail to 1e-4.  4 chunks a node: 10 complete nodes, a 11th being
+        //     built; node 0 and the two nodes holding the rows' ring window and own chunks are unconditional.
+        let mut first_c: Option<TreeOut> = None;
+        for (label, kmax, pp) in [("K = 4 of 7 free nodes", 4usize, 1.0f32), ("top-p 0.6", 100usize, 0.6f32)] {
+            let (fan, n_built) = (4usize, built / 4);
+            let cap = kmax + engine::ZHA_TREE_FORCED;
+            let t = tree_route(label, fan, kmax, pp)?;
+            let kmin = ((max_sel - 1 + fan - 1) / fan).max(1);
+            let (mut bad, mut cand, mut notes) = (0usize, 0usize, 0usize);
+            for g in 0..nkv {
+                let (glist, clist, gsel, m_raw, ambiguous) =
+                    engine::zha_tree_gate_ref(&t.s2, nkv, nh, rows, g, pos0, csz, 256, fan, n_built, n_far, built, mg, pp, kmin, kmax, cap);
+                let (ng, nc) = (t.cnts[g] as usize, t.cnts[nkv + g] as usize);
+                if ng > cap || nc > cap * fan {
+                    return Err(format!("ZHA tree (issue #73): group {} counts {},{} past the lists' room {},{}", g, ng, nc, cap, cap * fan));
+                }
+                let (kg, kc, kgs) = (&t.glist[g * cap..g * cap + ng], &t.clist[g * cap * fan..g * cap * fan + nc], &t.gsel[g * mg..(g + 1) * mg]);
+                cand += nc;
+                if ambiguous {
+                    notes += 1;   // the kernel sums in float: this prefix's cut is too near a boundary to compare
+                } else if kg != glist.as_slice() || kc != clist.as_slice() || kgs != gsel {
+                    bad += 1;
+                    println!("  gate group {}: nodes {:?} (host {:?}), {} chunks (host {}), m_raw {}", g, kg, glist, nc, clist.len(), m_raw);
+                }
+                // the picks: the sink first, then ascending candidates; the tail mask skips the picks and the non-candidates
+                let cnt = t.cnt[g] as usize;
+                let mut in_c = vec![false; mc];
+                let mut picked = vec![false; mc];
+                for &c in kc.iter() {
+                    if (c as usize) < mc {
+                        in_c[c as usize] = true;
+                    }
+                }
+                if cnt < 1 || cnt > max_sel || t.ids[g * max_sel] != 0 {
+                    bad += 1;
+                }
+                for i in 0..cnt.min(max_sel) {
+                    let c = t.ids[g * max_sel + i] as usize;
+                    if i > 0 && (c <= t.ids[g * max_sel + i - 1] as usize || c >= mc || !in_c[c]) {
+                        bad += 1;
+                    }
+                    if c < mc {
+                        picked[c] = true;
+                    }
+                }
+                for c in 0..n_far {
+                    if t.tmask[g * mc + c] != u8::from(c == 0 || picked[c] || !in_c[c]) {
+                        bad += 1;
+                        break;
+                    }
+                }
+            }
+            let tpr = l2_tail_ref(&t.s2, &t.r2, &t.gsel, n_built, fan, &t.tp_l1);
+            let mut err = 0f32;
+            for i in 0..rows * nh {
+                let at = i * 130;
+                err = err.max((t.tp[at + 128] - tpr[at + 128]).abs());
+                err = err.max((t.tp[at + 129] - tpr[at + 129]).abs() / (tpr[at + 129].abs() + 1e-6));
+                for d in 0..hd {
+                    err = err.max((t.tp[at + d] - tpr[at + d]).abs() / (tpr[at + d].abs() + 1.0));
+                }
+            }
+            let ok = bad == 0 && err <= 1e-4;
+            println!("CUDA ZHA tree route, {} (issue #73): {} nodes of {} chunks, {} candidates against {} far chunks a group over {} groups | gate / picks / tail-mask mismatches {} ({} groups not comparable at the p cut) | merged level-2 tail max rel {:.2e} -> {}",
+                label, n_built, fan, cand, (n_far - 1) * nkv, nkv, bad, notes, err, if ok { "ok" } else { "FAIL" });
+            zterr = zterr || !ok;
+            if kmax == 4 {
+                first_c = Some(t);
+            }
+        }
+        // (e) run to run: the same route twice, every buffer identical
+        if let Some(ref a) = first_c {
+            let b = tree_route("again", 4, 4, 1.0)?;
+            let same = bits(&a.s2) == bits(&b.s2) && a.r2 == b.r2 && a.gsel == b.gsel && a.glist == b.glist && a.clist == b.clist
+                && a.cnts == b.cnts && bits(&a.score) == bits(&b.score) && a.rstar == b.rstar && a.tmask == b.tmask && a.ids == b.ids
+                && a.cnt == b.cnt && bits(&a.tp) == bits(&b.tp) && bits(&a.out) == bits(&b.out);
+            println!("CUDA ZHA tree route, run to run (issue #73): identical -> {}", if same { "yes" } else { "NO" });
+            zterr = zterr || !same;
+        }
+        if zterr {
+            return Err("ZHA tree (issue #73) self-test failed".to_string());
+        }
+    }
+
     // 4b. Issue #43: the sparse prompt path - tile summary scoring, top-B selection, staged exact keys
     // ---------------------------------------------------------------------------------
     // A prompt's rows take the reference's path (poly/inkling2_zha.cu:1763,766,1596,1944): every far chunk is
