@@ -11,6 +11,7 @@
 - Ties: lower node first; slots and lists ascending (issue #56's rule). Selection B is unchanged: computed from ALL far chunks, capped by the candidates, so pruning never shrinks the exact read.
 - Tail kept: a pruned node contributes ONE key (its level-2 summary, best reference) - the reference's tail one level up, the paper's own VII proposal for pruned subtrees - merged into the level-1 part before the exact read.
 - Built when complete (built_chunks / G) by ZhaLayerCache::tree_build after each level-1 build; reset/evict lower built_groups.
+- (agent-minmax, 4 Dec) `zha_tree_select_dec` has the 64 KiB opt-in shared size, and `(K + 8) * G` candidates are refused past 16,384 at the option check: above 48 KiB the driver refused the launch with a bare error.
 
 ## Measured vs inferred
 - Worker-measured on the Mac (clang CPU emulator of the kernel text, real threads; not the GPU): with every node expanded the tree route's picks, tail and attention output are BITWISE the one-level route's; with K=4 of 9 free nodes the gate's lists, tail mask and merged level-2 tail equal a CPU reference (candidates 22 vs 35 scores a group); top-p (p=0.6) likewise. Level-2 merge: node score at its reference query = children's LSE (4.6e-6), tangent below the children's LSE, run-to-run identical.
