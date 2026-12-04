@@ -92,7 +92,9 @@ rep("            let zpf_chunks = ((opts.max_context + 63) / 64).clamp(1, ZHA_MA
     "            let zha_pf_tree = zha_enabled && opts.zha_tree;\n"
     "            let zpf_mg = (zpf_chunks / opts.zha_tree_g).max(1);\n"
     "            let zpf_cap = opts.zha_tree_k + ZHA_TREE_FORCED;\n"
-    "            let zpf_capc = zpf_cap * opts.zha_tree_g;\n"
+    "            // never more room than the context has chunks: at a short context the by-candidate buffers are then\n"
+    "            // no larger than the one-level route's\n"
+    "            let zpf_capc = (zpf_cap * opts.zha_tree_g).min(zpf_chunks);\n"
     "            let zpf_score_stride = if zha_pf_tree { zpf_capc } else { zpf_chunks };\n")
 rep("""                d_zha_pf_score: if zha_enabled {
                     Some(GpuAlloc::zero(&cu, spec.n_head * ZHA_PF_ROWS * zpf_chunks * 4)?)
@@ -158,6 +160,17 @@ rep("""                        Some(ZhaTreeLevel {
                             d_bhat: GpuAlloc::zero(&cu, node_rows * 4)?,
                         })""")
 
+# ------------------------------------------------- 2b. the tree switch's option check
+_old_opt = """            if cfg.zha.is_none() {
+                return Err("--zha-tree needs the ZHA index: pass --use-zha or --zha <PATH>".to_string());
+            }"""
+_new_opt = """            // the self-test commands load the index themselves and take no --use-zha; with the switch in the
+            // environment they were refused here (4 Dec 2026: a round's CPU self-test stopped on it)
+            if cfg.zha.is_none() && !cfg.self_test_cpu && !cfg.self_test_cuda {
+                return Err("--zha-tree needs the ZHA index: pass --use-zha or --zha <PATH>".to_string());
+            }"""
+rep(_old_opt, _new_opt)
+
 # ------------------------------------------------------------------ 3. the pass's route
 rep("""                        let pf_smem = (z.max_chunks * 4).min(ZHA_SEL_SMEM_BYTES as usize) as u32;
 """, """                        let pf_smem = (z.max_chunks * 4).min(ZHA_SEL_SMEM_BYTES as usize) as u32;
@@ -187,7 +200,7 @@ TREE_ROUTE = r"""                            if pf_mma && pf_tree {
                                 let t = z.tree.as_ref().ok_or("ZHA prompt tree: the tree level is off")?;
                                 let (fan, n_built, mg) = (t.fan, t.built_groups, t.max_groups);
                                 let pf_cap = self.opts.zha_tree_k + ZHA_TREE_FORCED;
-                                let pf_capc = pf_cap * fan;
+                                let pf_capc = (pf_cap * fan).min(z.max_chunks);   // the pass's buffers are sized the same way
                                 {
                                     let (mut pq, mut pkhc, mut pkhs, mut pbh) =
                                         (self.scratch.d_q.ptr + (pf_t0 * n_head * dim * 4) as u64, t.d_khc.ptr, t.d_khs.ptr, t.d_bhat.ptr);

@@ -18774,7 +18774,9 @@ mod engine {
             let zha_pf_tree = zha_enabled && opts.zha_tree;
             let zpf_mg = (zpf_chunks / opts.zha_tree_g).max(1);
             let zpf_cap = opts.zha_tree_k + ZHA_TREE_FORCED;
-            let zpf_capc = zpf_cap * opts.zha_tree_g;
+            // never more room than the context has chunks: at a short context the by-candidate buffers are then
+            // no larger than the one-level route's
+            let zpf_capc = (zpf_cap * opts.zha_tree_g).min(zpf_chunks);
             let zpf_score_stride = if zha_pf_tree { zpf_capc } else { zpf_chunks };
             // issue #51: the staging window's width.  A window is the unit the stager fills (host -> pinned), the
             // copy stream DMA's (pinned -> device ring) and one visit's compute walks.  issue #62 decoupled the
@@ -21038,7 +21040,7 @@ mod engine {
                                 let t = z.tree.as_ref().ok_or("ZHA prompt tree: the tree level is off")?;
                                 let (fan, n_built, mg) = (t.fan, t.built_groups, t.max_groups);
                                 let pf_cap = self.opts.zha_tree_k + ZHA_TREE_FORCED;
-                                let pf_capc = pf_cap * fan;
+                                let pf_capc = (pf_cap * fan).min(z.max_chunks);   // the pass's buffers are sized the same way
                                 {
                                     let (mut pq, mut pkhc, mut pkhs, mut pbh) =
                                         (self.scratch.d_q.ptr + (pf_t0 * n_head * dim * 4) as u64, t.d_khc.ptr, t.d_khs.ptr, t.d_bhat.ptr);
