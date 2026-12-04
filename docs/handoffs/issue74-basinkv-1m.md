@@ -38,7 +38,8 @@ measurement are NOT in this branch.
 ## Untested risks
 - The store-direction check is new and may itself report tie-resolved codes; a non-zero `mismatches` count
   there would mean the mirror's transform is not ulp-exact and the band must be revisited, not widened.
-- Rust not compiled locally (~350 hand-written self-test lines); growth stalls the main stream once per
+- The first cargo check caught 8 undefined names in the mirror (the four host WHT-INT4 slices, dropped by
+  the C2 rewrite); defined at 23230 from hkc_h/hks_h/hvc_h/hvs_h. Growth stalls the main stream once per
   doubling (<= 13/visit at 1M), never at steady state.
 
 ## Next step

@@ -23224,6 +23224,13 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             let f = a - a.floor();
             (f - 0.5f32).abs() / ulp_at(a).max(f32::MIN_POSITIVE)
         }
+        // Host side of the four pinned WHT-INT4 slabs the store kernel wrote (256 tokens of capacity, 140
+        // stored): the promote launch above reads the same memory through the device aliases
+        // hkc_d / hks_d / hvc_d / hvs_d, so both mirror loops below compare against these byte slices.
+        let kc = unsafe { std::slice::from_raw_parts(hkc_h as *const u8, 256 * n_kv * 64) };
+        let ks = unsafe { std::slice::from_raw_parts(hks_h as *const f32, 256 * n_kv) };
+        let vc = unsafe { std::slice::from_raw_parts(hvc_h as *const u8, 256 * n_kv * 64) };
+        let vs = unsafe { std::slice::from_raw_parts(hvs_h as *const f32, 256 * n_kv) };
         // (a) forward half: the store kernel's WHT-INT4 from the original K/V, codes and f32 scale.
         {
             let (mut n, mut exact, mut ties, mut mism, mut worst_tie) = (0usize, 0usize, 0usize, 0usize, 0.0f32);
