@@ -47,6 +47,48 @@ Also seen, with `STRATA8GB_PF_HASH=1` (not a benchmark): batch 2,048 leaves 175 
 Tooling: `scripts/guard.ps1` around every engine run in `test_round.ps1` (charger, temperatures, a 120 s budget);
 `scripts/nvrtc_check.py` (NVRTC and ptxas on the CPU, no driver); `scripts/launch_check.py`; `scripts/tree_check.ps1`.
 
+## Master measured again with correct prompts (4 Dec 2026, master `f18abcf`, after PR 80)
+
+2K fixture, `--prefill-batch 2048`, `tail_skip 0`: prefill 2,317 ms (884 tok/s); **decode 512 tokens 29.41 tok/s at
+64.1 % acceptance** (DF2 390/608); 954 slots; CPU Bell 19.22 ms/tok, bell_wait 15.56 ms/tok, 121.9 misses/token.
+Self-tests all pass, prose gate PASS (alpha 0.75, 21 distinct words), acceptance fingerprint on the fixture 40/94 at
+64 tokens. The baseline at the top of this file (46.64 tok/s at 88.4 %) came from the damaged prompt and is void.
+Batch size, one cold 2K run each with 256 decode tokens (`scripts/batch_ab.ps1`): 256: 8.40 s, 23.1 tok/s, 1,160 slots;
+512: 4.72 s, 22.0 tok/s, 1,129; 1024: 2.98 s, 22.4 tok/s, 1,071; 2,048: 2.31 s, 22.4 tok/s, 954. Decode is flat in the
+batch size and prefill is not (2x slower at 512, 3.6x at 256): 2,048 stays.
+A 17 s decode takes the CPU to 84 C; the guard stops a run at 85 C.
+
+## BasinKV prefill: 64-row tiles (4 Dec 2026, PR 77, master `df99d88`, issue 74 first iteration)
+
+One binary, GPU clock 1,110 to 1,140 MHz, `--prefill-batch 2048`: prefill 16K 21.84 / 21.99 / 29.88 s and 32K
+44.98 / 45.06 / 64.02 s for `STRATA8GB_BASIN_PF` 1 / 2 / 0 (1 = 64-row tiles with the promote in-stream, the default;
+2 = the tiles on the classic kernels; 0 = the 8-row loop master had). The tiles take about 30 % off; the in-stream
+promote is not measurable at these sizes. The texts of 1 and 2 are the same bit for bit at 16K and 32K.
+Self-test: score 12,288 of 12,288 exact (0 ulp), promote identical over 372 misses, tile path none differ over 50 cases.
+KV 204.8 MiB at 16K and 207.2 at 32K (the recent ring now holds the batch), 959 slots. ZHA decode unchanged against
+master (29.69 against 29.41 tok/s, drafts 390/608 in both). ZHA's own 32K prefill this morning: 34.9 s.
+**Not measured:** the 64K prefill (stopped at CPU 87 C after 71 s), decode flatness with correct prompts (64-token
+single runs: 21.1 tok/s at 16K, 16.9 at 32K), mode 3 at a long context.
+**Thermal bound of this PC today** (fans on firmware control, nothing forced): a BasinKV prefill takes the CPU from
+73 C to 87 C in about 71 s, a 17 s decode reaches 84 C. The guard stops at 87 / 82 C, one degree under the owner's
+88 / 83. So one prefill run lasts about 70 s of BasinKV or more of ZHA (less CPU work), and every run must also stay
+under the owner's 2 minutes.
+
+## ZHA tree, a second index level, default off (4 Dec 2026, PR 78, master `51ef23e`, issue 73 first iteration)
+
+`STRATA8GB_ZHA_TREE=1` routes a decode tile top-down: the level-2 nodes (16 chunk summaries merged a node) are
+scored, the gate keeps the best 64, and only their chunks are scored at level 1. The default is off, the one-level
+route launch for launch (drafts 390/608 as before). Self-test 4a-ter, five lines, all ok on the card: node build;
+every node expanded: 0 far-chunk scores differ, picks identical, tail and attention output identical to the bit;
+K = 4 of 7 nodes and top-p 0.6 against the host: 0 mismatches; run to run identical.
+Tree off against on: the same text and draft counts at 16K and 64K; decode 18.04 against 16.89 tok/s at 16K and
+17.94 against 16.81 at 64K, about 6.5 % for the route where every node is kept. **What pruning saves past about 65K
+tokens is not measured** (256K and more, beyond a 2-minute run at about 930 tok/s). Level 2 costs 0.1 MiB at 16K,
+0.3 at 64K, 37 at 1M. The card found two defects at the first execution, both fixed: the gate read an unwritten
+shared prefix (`cw[0]`, CUDA error 700), and the self-test compared chunk 0's score, which the tree never writes.
+Still open on issue 73: the prompt path (480 MiB of scratch at 1M), the 592 MiB of level-1 summaries, leaf cache and
+prefetch, retrieval at depth.
+
 ## 1M phase progress (4 Dec 2026)
 
 - **#73 ZHA bounded groundwork MERGED** (PR 76, master d3315b5): cap -> ZHA_MAX_CHUNKS=16384 (1M addressing),

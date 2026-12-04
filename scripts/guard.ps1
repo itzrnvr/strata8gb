@@ -11,7 +11,9 @@
 # What stops a guarded run:
 #   - the charger: AC gone for longer than -AcLossSeconds (3). Shorter drops are counted, not fatal: most are blips of
 #     1 to 3 s that GPU load itself provokes. The two crashes of 28 and 29 Nov followed a loss that stayed.
-#   - CPU at or above -AbortCpu (85) or GPU at or above -AbortGpu (80): below the owner's stops (88 / 83).
+#   - CPU at or above -AbortCpu (87) or GPU at or above -AbortGpu (82): one degree under the owner's stops (88 / 83).
+#     Until 4 Dec 14:40 the defaults were 85 and 80 (the earlier agent's); a BasinKV prefill takes the CPU from 75 to
+#     85 C in 38 s, which stopped a 32K run at 38 s.
 #   - a time budget: a run past its budget is killed, not repeated.
 # Nothing here uses CUDA graphs (banned on this PC).
 
@@ -21,6 +23,14 @@ function Get-GpuTemp {
     $g = 999
     try { $g = [int](nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits | Select-Object -First 1) } catch {}
     return $g
+}
+
+# The GPU's SM clock in MHz. Normal under load on this PC: 1,400 to 1,530. A reading of 510 under load means a killed
+# profiler left the clock locked (undo: ncu --clock-control reset); lower than 1,300 under load is thermal throttling.
+function Get-GpuClock {
+    $c = 0
+    try { $c = [int](nvidia-smi --query-gpu=clocks.sm --format=csv,noheader,nounits | Select-Object -First 1) } catch {}
+    return $c
 }
 
 function Get-CpuTemp {
@@ -95,16 +105,17 @@ function ConvertTo-Arg([string]$a) {
 }
 
 # Starts $FilePath and watches it. Returns a hashtable: why ("" when the program ended by itself), ac_drops, the peak
-# temperatures, seconds, and the program's exit code. The program's output is in $StdOut and $StdErr, never in the
-# pipeline, so nothing the engine prints is lost or interleaved.
+# temperatures, min_clock (the lowest GPU SM clock seen while it ran, sampled with the temperatures), seconds, and the
+# program's exit code. The program's output is in $StdOut and $StdErr, never in the pipeline, so nothing the engine
+# prints is lost or interleaved.
 function Start-Guarded {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
         [string[]]$ArgumentList = @(),
         [Parameter(Mandatory = $true)][string]$StdOut,
         [Parameter(Mandatory = $true)][string]$StdErr,
-        [int]$AbortCpu = 85,
-        [int]$AbortGpu = 80,
+        [int]$AbortCpu = 87,
+        [int]$AbortGpu = 82,
         [int]$BudgetSec = 600,
         [int]$AcLossSeconds = 3
     )
@@ -119,6 +130,7 @@ function Start-Guarded {
     $peakGpu = 0
     $c = Get-CpuTemp
     $g = Get-GpuTemp
+    $minClock = 99999
     $tick = 0
     while (-not $p.HasExited) {
         Start-Sleep -Milliseconds 1000
@@ -139,6 +151,8 @@ function Start-Guarded {
             $g = Get-GpuTemp
             if ($c -gt $peakCpu) { $peakCpu = $c }
             if ($g -gt $peakGpu) { $peakGpu = $g }
+            $cl = Get-GpuClock
+            if ($cl -gt 0 -and $cl -lt $minClock) { $minClock = $cl }
             if ($c -ge $AbortCpu -or $g -ge $AbortGpu) {
                 $why = "HOT: cpu $c C, gpu $g C"
                 break
@@ -156,5 +170,6 @@ function Start-Guarded {
     }
     $code = -1
     if ($p.HasExited) { $code = $p.ExitCode }
-    return @{ why = $why; ac_drops = $acDrops; peak_cpu = $peakCpu; peak_gpu = $peakGpu; seconds = [int]$sw.Elapsed.TotalSeconds; code = $code }
+    if ($minClock -eq 99999) { $minClock = 0 }
+    return @{ why = $why; ac_drops = $acDrops; peak_cpu = $peakCpu; peak_gpu = $peakGpu; min_clock = $minClock; seconds = [int]$sw.Elapsed.TotalSeconds; code = $code }
 }
