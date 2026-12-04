@@ -88,6 +88,7 @@ impl SPtr {
 
 #[derive(Clone, Copy)]
 pub struct Mat<'a> {
+    pub dev: u64, // device copy (0 = host only)
     pub ty: GgmlType,
     pub data: &'a [u8],
     pub n_in: usize,
@@ -100,7 +101,7 @@ impl<'a> Mat<'a> {
         let (t, b) = g.tensor_bytes(name).ok_or_else(|| format!("missing tensor {}", name))?;
         let n_in = t.dims[0];
         let nel: usize = t.dims.iter().product();
-        Ok(Self { ty: t.ty, data: b, n_in, n_out: nel / n_in, rb: t.ty.row_bytes(n_in) })
+        Ok(Self { dev: 0, ty: t.ty, data: b, n_in, n_out: nel / n_in, rb: t.ty.row_bytes(n_in) })
     }
     fn row(&self, r: usize, out: &mut [f32]) {
         quant::dequant_row(self.ty, &self.data[r * self.rb..(r + 1) * self.rb], out)
@@ -108,7 +109,7 @@ impl<'a> Mat<'a> {
     /// One expert of a [n_in, rows, n_expert] tensor.
     fn expert(&self, e: usize, rows: usize) -> Mat<'a> {
         let sz = rows * self.rb;
-        Mat { ty: self.ty, data: &self.data[e * sz..(e + 1) * sz], n_in: self.n_in, n_out: rows, rb: self.rb }
+        Mat { dev: if self.dev != 0 { self.dev + (e * sz) as u64 } else { 0 }, ty: self.ty, data: &self.data[e * sz..(e + 1) * sz], n_in: self.n_in, n_out: rows, rb: self.rb }
     }
 }
 
@@ -138,7 +139,7 @@ struct Job<'a, 'b> {
 }
 
 /// y_j = W_j x_j for several matrices at once, rows spread over all threads.
-fn matvec_multi(jobs: &[Job]) {
+fn cpu_matvec_multi(jobs: &[Job]) {
     let mut starts = Vec::with_capacity(jobs.len() + 1);
     let mut total = 0usize;
     for j in jobs {
@@ -182,9 +183,150 @@ fn matvec_multi(jobs: &[Job]) {
     }
 }
 
-fn matvec(w: &Mat, x: &[f32], y: &mut [f32]) {
-    assert_eq!(y.len(), w.n_out);
-    matvec_multi(&[Job { w: *w, x, y: SPtr(y.as_mut_ptr()) }]);
+// ---------------------------------------------------------------- GPU (dense matvecs)
+
+use crate::cu::CuContextState;
+use crate::cuda_src::CudaKernels;
+use crate::engine::GpuAlloc;
+use std::ffi::c_void;
+
+fn cp<T>(v: &mut T) -> *mut c_void {
+    v as *mut T as *mut c_void
+}
+
+pub struct Gpu {
+    cu: CuContextState,
+    k: CudaKernels,
+    xf: GpuAlloc,
+    xq: GpuAlloc,
+    y: GpuAlloc,
+    keep: Vec<GpuAlloc>,
+    pub bytes: usize,
+    experts: Option<Mutex<ExpertCache>>,
+}
+
+/// LRU cache of routed experts in VRAM. One slot holds one expert's gate, up and down rows.
+pub struct ExpertCache {
+    base: u64,
+    slot_bytes: usize,
+    n_slots: usize,
+    map: std::collections::HashMap<(u16, u16), usize>,
+    owner: Vec<Option<(u16, u16)>>,
+    stamp: Vec<u64>,
+    clock: u64,
+    pub hits: u64,
+    pub misses: u64,
+    _mem: GpuAlloc,
+}
+
+impl ExpertCache {
+    /// Device pointer of (layer, expert); uploads the three row blocks on a miss.
+    fn get(&mut self, cu: &CuContextState, layer: usize, e: usize, parts: [&[u8]; 3]) -> Result<u64, String> {
+        self.clock += 1;
+        let key = (layer as u16, e as u16);
+        if let Some(&s) = self.map.get(&key) {
+            self.stamp[s] = self.clock;
+            self.hits += 1;
+            return Ok(self.base + (s * self.slot_bytes) as u64);
+        }
+        self.misses += 1;
+        let s = (0..self.n_slots).min_by_key(|&i| self.stamp[i]).unwrap();
+        if let Some(old) = self.owner[s].take() {
+            self.map.remove(&old);
+        }
+        let mut off = 0usize;
+        let dst = self.base + (s * self.slot_bytes) as u64;
+        for part in parts {
+            cu.htod_async(dst + off as u64, part, cu.st_main)?;
+            off += part.len();
+        }
+        self.owner[s] = Some(key);
+        self.map.insert(key, s);
+        self.stamp[s] = self.clock;
+        Ok(dst)
+    }
+}
+
+const GPU_X_FLOATS: usize = 1 << 16;
+const GPU_Y_FLOATS: usize = 1 << 19;
+
+impl Gpu {
+    pub fn new() -> Result<Self, String> {
+        let cu = CuContextState::new(0)?;
+        let k = CudaKernels::compile(&cu)?;
+        let xf = GpuAlloc::new(&cu, GPU_X_FLOATS * 4)?;
+        let xq = GpuAlloc::new(&cu, GPU_X_FLOATS / 32 * 36)?;
+        let y = GpuAlloc::new(&cu, GPU_Y_FLOATS * 4)?;
+        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None })
+    }
+    fn upload(&mut self, m: &mut Mat) -> Result<(), String> {
+        if m.dev == 0 {
+            let a = GpuAlloc::from_bytes(&self.cu, m.data)?;
+            m.dev = a.ptr;
+            self.bytes += m.data.len();
+            self.keep.push(a);
+        }
+        Ok(())
+    }
+}
+
+/// Run jobs with a device copy on the GPU and the rest on the CPU pool, overlapped.
+fn mv(gpu: Option<&Gpu>, jobs: &[Job]) {
+    let g = match gpu {
+        Some(g) if jobs.iter().any(|j| j.w.dev != 0) => g,
+        _ => return cpu_matvec_multi(jobs),
+    };
+    let (gj, cj): (Vec<&Job>, Vec<&Job>) = jobs.iter().partition(|j| j.w.dev != 0);
+    // distinct inputs, staged once
+    let mut stage: Vec<f32> = Vec::new();
+    let mut x_off: Vec<usize> = Vec::with_capacity(gj.len());
+    let mut seen: Vec<(*const f32, usize, usize)> = Vec::new();
+    for j in &gj {
+        let key = (j.x.as_ptr(), j.x.len());
+        let off = match seen.iter().find(|s| s.0 == key.0 && s.1 == key.1) {
+            Some(s) => s.2,
+            None => {
+                let off = stage.len();
+                stage.extend_from_slice(j.x);
+                stage.resize((stage.len() + 31) / 32 * 32, 0.0);
+                seen.push((key.0, key.1, off));
+                off
+            }
+        };
+        x_off.push(off);
+    }
+    assert!(stage.len() <= GPU_X_FLOATS, "gpu x staging overflow");
+    let sb = unsafe { std::slice::from_raw_parts(stage.as_ptr() as *const u8, stage.len() * 4) };
+    g.cu.htod_async(g.xf.ptr, sb, g.cu.st_main).unwrap();
+    let st = g.cu.st_main;
+    for s in &seen {
+        let (mut px, mut pq) = (g.xf.ptr + (s.2 * 4) as u64, g.xq.ptr + (s.2 / 32 * 36) as u64);
+        let (mut ni, mut nr) = (((s.1 + 31) / 32 * 32) as i32, 1i32);
+        g.k.launch(&g.cu, g.k.quantize_q8_1, (1, 1, 1), (256, 1, 1), 0, st, &mut [cp(&mut px), cp(&mut pq), cp(&mut ni), cp(&mut nr)]).unwrap();
+    }
+    let mut y_off = Vec::with_capacity(gj.len());
+    let mut yo = 0usize;
+    for (j, &xo) in gj.iter().zip(&x_off) {
+        let float_in = matches!(j.w.ty, GgmlType::F32 | GgmlType::BF16);
+        let mut xp = if float_in { g.xf.ptr + (xo * 4) as u64 } else { g.xq.ptr + (xo / 32 * 36) as u64 };
+        let (mut ty, mut wp, mut yp) = (j.w.ty as i32, j.w.dev, g.y.ptr + (yo * 4) as u64);
+        let (mut ni, mut no, mut nc) = (j.w.n_in as i32, j.w.n_out as i32, 1i32);
+        g.k.launch(&g.cu, g.k.mmvq, (((j.w.n_out + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, st,
+            &mut [cp(&mut ty), cp(&mut wp), cp(&mut xp), cp(&mut yp), cp(&mut ni), cp(&mut no), cp(&mut nc)]).unwrap();
+        y_off.push(yo);
+        yo += j.w.n_out;
+    }
+    assert!(yo <= GPU_Y_FLOATS, "gpu y overflow");
+    // CPU share runs while the GPU works
+    if !cj.is_empty() {
+        let owned: Vec<Job> = cj.iter().map(|j| Job { w: j.w, x: j.x, y: j.y }).collect();
+        cpu_matvec_multi(&owned);
+    }
+    for (j, &o) in gj.iter().zip(&y_off) {
+        let dst = unsafe { std::slice::from_raw_parts_mut(j.y.get() as *mut u8, j.w.n_out * 4) };
+        g.cu.dtoh_async(dst, g.y.ptr + (o * 4) as u64, st).unwrap();
+    }
+    g.cu.sync().unwrap();
 }
 
 // ---------------------------------------------------------------- small ops
@@ -277,6 +419,7 @@ pub struct Model<'a> {
     output: Mat<'a>,
     head: HcW<'a>,
     ple: Option<PleW<'a>>,
+    gpu: Option<Gpu>,
 }
 
 fn meta_i(g: &GgufFile, k: &str) -> Result<usize, String> {
@@ -404,7 +547,7 @@ impl<'a> Model<'a> {
                 })
             }
         };
-        Ok(Self { hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple })
+        Ok(Self { hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None })
     }
 }
 
@@ -449,6 +592,74 @@ impl State {
 // ---------------------------------------------------------------- forward
 
 impl<'a> Model<'a> {
+    /// Upload every dense (non-expert) matrix to VRAM.
+    pub fn enable_gpu(&mut self, expert_cache_gb: f64) -> Result<(), String> {
+        let mut g = Gpu::new()?;
+        for l in self.layers.iter_mut() {
+            for m in [&mut l.hc_attn.down, &mut l.hc_attn.up, &mut l.hc_ffn.down, &mut l.hc_ffn.up, &mut l.gate_inp, &mut l.gate_sh, &mut l.up_sh, &mut l.down_sh] {
+                g.upload(m)?;
+            }
+            match &mut l.mixer {
+                Mixer::Gdn { qkvz, ba, out, .. } => { g.upload(qkvz)?; g.upload(ba)?; g.upload(out)?; }
+                Mixer::Attn { q, k, v, o, .. } => { g.upload(q)?; g.upload(k)?; g.upload(v)?; g.upload(o)?; }
+            }
+        }
+        g.upload(&mut self.head.down)?;
+        g.upload(&mut self.head.up)?;
+        g.upload(&mut self.output)?;
+        if let Some(p) = self.ple.as_mut() {
+            g.upload(&mut p.key)?;
+            g.upload(&mut p.value)?;
+        }
+        eprintln!("[qwen4] GPU: {:.2} GB of dense weights in VRAM", g.bytes as f64 / 1e9);
+        if expert_cache_gb > 0.0 {
+            let ff = self.hp.n_ff_exp;
+            let ne = self.hp.n_embd;
+            let slot = self.layers.iter().map(|l| (l.gate_exps.rb + l.up_exps.rb) * ff + l.down_exps.rb * ne).max().unwrap();
+            let n_slots = ((expert_cache_gb * 1e9) as usize / slot).max(self.hp.n_used * 2);
+            let mem = GpuAlloc::new(&g.cu, n_slots * slot)?;
+            eprintln!("[qwen4] GPU expert cache: {} slots of {:.2} MB ({:.2} GB)", n_slots, slot as f64 / 1e6, (n_slots * slot) as f64 / 1e9);
+            g.experts = Some(Mutex::new(ExpertCache {
+                base: mem.ptr, slot_bytes: slot, n_slots,
+                map: std::collections::HashMap::new(), owner: vec![None; n_slots], stamp: vec![0; n_slots], clock: 0,
+                hits: 0, misses: 0, _mem: mem,
+            }));
+        }
+        self.gpu = Some(g);
+        Ok(())
+    }
+    /// GPU vs CPU on routed-expert matrices of every quant type in the file.
+    pub fn check_kernels(&self) -> Result<(), String> {
+        let g = self.gpu.as_ref().ok_or("--check needs the GPU")?;
+        let mut seen = Vec::new();
+        let mut rng = Rng(12345);
+        for (il, l) in self.layers.iter().enumerate() {
+            for (name, m, rows) in [("gate", l.gate_exps, self.hp.n_ff_exp), ("down", l.down_exps, self.hp.n_embd)] {
+                if seen.contains(&(name, m.ty as i32)) { continue; }
+                seen.push((name, m.ty as i32));
+                let mut e = m.expert(3, rows);
+                let a = GpuAlloc::from_bytes(&g.cu, e.data)?;
+                let x: Vec<f32> = (0..e.n_in).map(|_| rng.next() * 2.0 - 1.0).collect();
+                let mut yc = vec![0.0; rows];
+                cpu_matvec_multi(&[Job { w: e, x: &x, y: SPtr(yc.as_mut_ptr()) }]);
+                e.dev = a.ptr;
+                let mut yg = vec![0.0; rows];
+                mv(Some(g), &[Job { w: e, x: &x, y: SPtr(yg.as_mut_ptr()) }]);
+                let num: f64 = yc.iter().zip(&yg).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+                let den: f64 = yc.iter().map(|a| (*a as f64).powi(2)).sum();
+                eprintln!("[check] layer {:2} {} {:?}: rel err {:.4}  cpu[0..3] {:?} gpu[0..3] {:?}", il, name, m.ty, (num / den.max(1e-30)).sqrt(), &yc[..3], &yg[..3]);
+            }
+        }
+        Ok(())
+    }
+    fn mvj(&self, jobs: &[Job]) {
+        mv(self.gpu.as_ref(), jobs)
+    }
+    fn mv1(&self, w: &Mat, x: &[f32], y: &mut [f32]) {
+        assert_eq!(y.len(), w.n_out);
+        mv(self.gpu.as_ref(), &[Job { w: *w, x, y: SPtr(y.as_mut_ptr()) }]);
+    }
+
     /// Hyper-connection mixer: returns the mixed stream and (for merged down|inject weights) the 4 inject logits.
     fn hc_mix(&self, res: &[f32], w: &HcW, xn_out: &mut Vec<f32>) -> (Vec<f32>, [f32; HC]) {
         let ne = self.hp.n_embd;
@@ -462,7 +673,7 @@ impl<'a> Model<'a> {
             }
         }
         let mut lo = vec![0.0; w.down.n_out];
-        matvec(&w.down, xn_out, &mut lo);
+        self.mv1(&w.down, xn_out, &mut lo);
         for v in lo.iter_mut() {
             *v /= HC as f32;
         }
@@ -473,7 +684,7 @@ impl<'a> Model<'a> {
         }
         let lo: Vec<f32> = lo[..n_lo].iter().map(|&v| silu(v)).collect();
         let mut gate = vec![0.0; w.up.n_out];
-        matvec(&w.up, &lo, &mut gate);
+        self.mv1(&w.up, &lo, &mut gate);
         let mut mixed = vec![0.0; ne];
         for h in 0..HC {
             for i in 0..ne {
@@ -510,7 +721,7 @@ impl<'a> Model<'a> {
         p.reader.lock().unwrap().gather(&rows, &mut emb).map_err(|e| format!("PLE gather: {}", e))?;
         let mut key = vec![0.0; hcd];
         let mut value = vec![0.0; ne];
-        matvec_multi(&[
+        self.mvj(&[
             Job { w: p.key, x: &emb, y: SPtr(key.as_mut_ptr()) },
             Job { w: p.value, x: &emb, y: SPtr(value.as_mut_ptr()) },
         ]);
@@ -564,7 +775,7 @@ impl<'a> Model<'a> {
         let ch = d * (2 * nk + nv);
         let mut qkvz = vec![0.0; qkvz_w.n_out];
         let mut ba = vec![0.0; ba_w.n_out];
-        matvec_multi(&[
+        self.mvj(&[
             Job { w: *qkvz_w, x: cur, y: SPtr(qkvz.as_mut_ptr()) },
             Job { w: *ba_w, x: cur, y: SPtr(ba.as_mut_ptr()) },
         ]);
@@ -624,7 +835,7 @@ impl<'a> Model<'a> {
             }
         });
         let mut y = vec![0.0; outw.n_out];
-        matvec(outw, &o, &mut y);
+        self.mv1(outw, &o, &mut y);
         y
     }
 
@@ -650,7 +861,7 @@ impl<'a> Model<'a> {
         let mut qf = vec![0.0; qw.n_out];
         let mut k = vec![0.0; kw.n_out];
         let mut v = vec![0.0; vw.n_out];
-        matvec_multi(&[
+        self.mvj(&[
             Job { w: *qw, x: cur, y: SPtr(qf.as_mut_ptr()) },
             Job { w: *kw, x: cur, y: SPtr(k.as_mut_ptr()) },
             Job { w: *vw, x: cur, y: SPtr(v.as_mut_ptr()) },
@@ -701,16 +912,16 @@ impl<'a> Model<'a> {
             }
         });
         let mut y = vec![0.0; ow.n_out];
-        matvec(ow, &out, &mut y);
+        self.mv1(ow, &out, &mut y);
         y
     }
 
-    fn moe_step(&self, l: &Layer, cur: &[f32]) -> Vec<f32> {
+    fn moe_step(&self, il: usize, l: &Layer, cur: &[f32]) -> Vec<f32> {
         let hp = &self.hp;
         let ne = hp.n_embd;
         let ff = hp.n_ff_exp;
         let mut logits = vec![0.0; hp.n_expert];
-        matvec(&l.gate_inp, cur, &mut logits);
+        self.mv1(&l.gate_inp, cur, &mut logits);
         let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mut probs: Vec<f32> = logits.iter().map(|v| (v - mx).exp()).collect();
         let s: f32 = probs.iter().sum();
@@ -720,24 +931,39 @@ impl<'a> Model<'a> {
         idx.truncate(hp.n_used);
         let wsum: f32 = idx.iter().map(|&e| probs[e]).sum();
         let n = hp.n_used + 1; // + shared expert
+        // routed experts: device copies from the VRAM cache when the GPU is on
+        let mut ex: Vec<(Mat, Mat, Mat)> = idx.iter().map(|&e| (l.gate_exps.expert(e, ff), l.up_exps.expert(e, ff), l.down_exps.expert(e, ne))).collect();
+        if let Some(cache) = self.gpu.as_ref().and_then(|g| g.experts.as_ref().map(|c| (g, c))) {
+            let (g, c) = cache;
+            let mut c = c.lock().unwrap();
+            for (s, &e) in idx.iter().enumerate() {
+                let (gm, um, dm) = &mut ex[s];
+                let p = c.get(&g.cu, il, e, [gm.data, um.data, dm.data]).unwrap();
+                gm.dev = p;
+                um.dev = p + gm.data.len() as u64;
+                dm.dev = p + (gm.data.len() + um.data.len()) as u64;
+            }
+        }
         let mut g = vec![0.0; n * ff];
         let mut u = vec![0.0; n * ff];
         let mut jobs = Vec::with_capacity(2 * n);
         for (s, &e) in idx.iter().enumerate() {
-            jobs.push(Job { w: l.gate_exps.expert(e, ff), x: cur, y: SPtr(unsafe { g.as_mut_ptr().add(s * ff) }) });
-            jobs.push(Job { w: l.up_exps.expert(e, ff), x: cur, y: SPtr(unsafe { u.as_mut_ptr().add(s * ff) }) });
+            let _ = e;
+            jobs.push(Job { w: ex[s].0, x: cur, y: SPtr(unsafe { g.as_mut_ptr().add(s * ff) }) });
+            jobs.push(Job { w: ex[s].1, x: cur, y: SPtr(unsafe { u.as_mut_ptr().add(s * ff) }) });
         }
         jobs.push(Job { w: l.gate_sh, x: cur, y: SPtr(unsafe { g.as_mut_ptr().add(hp.n_used * ff) }) });
         jobs.push(Job { w: l.up_sh, x: cur, y: SPtr(unsafe { u.as_mut_ptr().add(hp.n_used * ff) }) });
-        matvec_multi(&jobs);
+        self.mvj(&jobs);
         let act: Vec<f32> = g.iter().zip(&u).map(|(a, b)| silu(*a) * b).collect();
         let mut d = vec![0.0; n * ne];
         let mut jobs = Vec::with_capacity(n);
         for (s, &e) in idx.iter().enumerate() {
-            jobs.push(Job { w: l.down_exps.expert(e, ne), x: &act[s * ff..(s + 1) * ff], y: SPtr(unsafe { d.as_mut_ptr().add(s * ne) }) });
+            let _ = e;
+            jobs.push(Job { w: ex[s].2, x: &act[s * ff..(s + 1) * ff], y: SPtr(unsafe { d.as_mut_ptr().add(s * ne) }) });
         }
         jobs.push(Job { w: l.down_sh, x: &act[hp.n_used * ff..], y: SPtr(unsafe { d.as_mut_ptr().add(hp.n_used * ne) }) });
-        matvec_multi(&jobs);
+        self.mvj(&jobs);
         let sg = sigmoid(dot(&l.gate_inp_sh, cur));
         let mut out = vec![0.0; ne];
         for (s, &e) in idx.iter().enumerate() {
@@ -780,7 +1006,7 @@ impl<'a> Model<'a> {
             };
             self.hc_combine(&mut st.res, &out, &inject);
             let (mixed, inject) = self.hc_mix(&st.res, &l.hc_ffn, &mut xn);
-            let out = self.moe_step(l, &mixed);
+            let out = self.moe_step(il, l, &mixed);
             self.hc_combine(&mut st.res, &out, &inject);
         }
         st.pos += 1;
@@ -789,7 +1015,7 @@ impl<'a> Model<'a> {
         }
         let (mixed, _) = self.hc_mix(&st.res, &self.head, &mut xn);
         let mut logits = vec![0.0; self.output.n_out];
-        matvec(&self.output, &mixed, &mut logits);
+        self.mv1(&self.output, &mixed, &mut logits);
         Ok(Some(logits))
     }
 }
@@ -847,6 +1073,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut temp = 0.0f32;
     let mut top_show = 0usize;
     let mut think = false;
+    let mut use_gpu = true;
+    let mut cache_gb = 4.5f64;
+    let mut check = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -858,6 +1087,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--prompt" | "-p" => prompt = val()?,
             "--raw" => raw = true,
             "--think" => think = true,
+            "--cpu" => use_gpu = false,
+            "--check" => check = true,
+            "--expert-cache-gb" => cache_gb = val()?.parse().map_err(|_| "bad --expert-cache-gb")?,
             "-n" | "--n-predict" => n_gen = val()?.parse().map_err(|_| "bad -n")?,
             "--temp" => temp = val()?.parse().map_err(|_| "bad --temp")?,
             "--threads" => {
@@ -874,7 +1106,13 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
     let g = GgufFile::open(&path)?;
     let tok = Tokenizer::from_gguf(&g)?;
-    let model = Model::load(&g, &path)?;
+    let mut model = Model::load(&g, &path)?;
+    if use_gpu {
+        model.enable_gpu(cache_gb)?;
+    }
+    if check {
+        return model.check_kernels();
+    }
     eprintln!("[qwen4] loaded {} layers in {:.1}s, {} threads", model.hp.n_layer, t0.elapsed().as_secs_f32(), n_threads());
     let text = if raw {
         prompt.clone()
@@ -924,5 +1162,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     println!();
     let dt = td.elapsed().as_secs_f32();
     eprintln!("[qwen4] decode {} tok in {:.2}s ({:.2} tok/s)", n_done, dt, n_done as f32 / dt.max(1e-6));
+    if let Some(c) = model.gpu.as_ref().and_then(|g| g.experts.as_ref()) {
+        let c = c.lock().unwrap();
+        eprintln!("[qwen4] expert cache: {} hits, {} misses ({:.1}% hit)", c.hits, c.misses, 100.0 * c.hits as f64 / (c.hits + c.misses).max(1) as f64);
+    }
     Ok(())
 }

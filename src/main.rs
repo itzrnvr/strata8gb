@@ -5917,6 +5917,8 @@ __device__ __forceinline__ size_t type_row_bytes_dev(int ty, int n_in) {
     if (ty == 39) return (size_t)(n_in >> 5) * 17;
     if (ty == 21) return (size_t)(n_in >> 8) * 110;
     if (ty == 22) return (size_t)(n_in >> 8) * 82;
+    if (ty == 12) return (size_t)(n_in >> 8) * 144;
+    if (ty == 23) return (size_t)(n_in >> 8) * 136;
     if (ty == 13) return (size_t)(n_in >> 8) * 176;
     if (ty == 14) return (size_t)(n_in >> 8) * 210;
     return 0;
@@ -6140,6 +6142,71 @@ uint64_t gv = __ldg(&d_iq2s_grid[qs[l0 >> 1] | ((qh << (8 - l0)) & 0x300)]);
                 int dot2_1 = __dp4a(0x01010101, u0_1, __dp4a(0x01010101, u1_1, 0));
                 acc[c] += dw * (d8_0 * (float)(dot1_0 * sc[0]) + d8_1 * (float)(dot1_1 * sc[1]))
                         - dm * (d8_0 * (float)(dot2_0 * mn[0]) + d8_1 * (float)(dot2_1 * mn[1]));
+            }
+        }
+    } else if (ty == 12) {
+        // Q4_K: d, dmin, scales[12], qs[128] = 144 B; two Q8_1 blocks per thread step (VDR 2)
+        int nb = n_in >> 8;
+        for (int t = lane; t < nb * 16; t += 32) {
+            int kbx = t >> 4, iqs = (t & 15) * 2;
+            const uint8_t* b = (const uint8_t*)w_row + (size_t)kbx * 144;
+            float dw = f16_to_f32(*(const uint16_t*)b);
+            float dm = f16_to_f32(*(const uint16_t*)(b + 2));
+            const int bq8_offset = 2 * ((iqs / 2) / 4);
+            const int w = (iqs / 2) % 4;
+            int vl0 = ld_i32_b2(b + 16 + 16 * bq8_offset, w);
+            int vl1 = ld_i32_b2(b + 16 + 16 * bq8_offset, w + 4);
+            const uint16_t* sc16 = (const uint16_t*)(b + 4);
+            int j = bq8_offset / 2, jm = j & 1;
+            uint32_t s0 = sc16[jm], s2 = sc16[jm + 2], s4 = sc16[jm + 4];
+            uint32_t hi = (uint32_t)-(int32_t)(j >= 2);
+            uint16_t aux[2];
+            aux[0] = (uint16_t)(((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi));
+            aux[1] = (uint16_t)(((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi));
+            const uint8_t* sc = (const uint8_t*)aux;
+            const uint8_t* mn = sc + 2;
+            int v0_0 = vl0 & 0x0f0f0f0f, v1_0 = vl1 & 0x0f0f0f0f;
+            int v0_1 = (vl0 >> 4) & 0x0f0f0f0f, v1_1 = (vl1 >> 4) & 0x0f0f0f0f;
+#pragma unroll
+            for (int c = 0; c < NCOLS; ++c) {
+                const Q81Block* ybase = x_q8 + (size_t)c * x_stride_b + kbx * 8 + bq8_offset;
+                float d8_0 = f16_to_f32(ybase[0].d);
+                const int* q8_0 = (const int*)ybase[0].qs + w;
+                int u0_0 = q8_0[0], u1_0 = q8_0[4];
+                int dot1_0 = __dp4a(v0_0, u0_0, __dp4a(v1_0, u1_0, 0));
+                int dot2_0 = __dp4a(0x01010101, u0_0, __dp4a(0x01010101, u1_0, 0));
+                float d8_1 = f16_to_f32(ybase[1].d);
+                const int* q8_1 = (const int*)ybase[1].qs + w;
+                int u0_1 = q8_1[0], u1_1 = q8_1[4];
+                int dot1_1 = __dp4a(v0_1, u0_1, __dp4a(v1_1, u1_1, 0));
+                int dot2_1 = __dp4a(0x01010101, u0_1, __dp4a(0x01010101, u1_1, 0));
+                acc[c] += dw * (d8_0 * (float)(dot1_0 * sc[0]) + d8_1 * (float)(dot1_1 * sc[1]))
+                        - dm * (d8_0 * (float)(dot2_0 * mn[0]) + d8_1 * (float)(dot2_1 * mn[1]));
+            }
+        }
+    } else if (ty == 23) {
+        // IQ4_XS: d, scales_h (u16), scales_l[4], qs[128] = 136 B; one 32-value sub-block per thread step
+        int nb = n_in >> 8;
+        for (int t = lane; t < nb * 8; t += 32) {
+            int kbx = t >> 3, ib = t & 7;
+            const uint8_t* b = (const uint8_t*)w_row + (size_t)kbx * 136;
+            float dw = f16_to_f32(*(const uint16_t*)b);
+            uint32_t sh = *(const uint16_t*)(b + 2);
+            int ls = (int)(((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0x0F) | (((sh >> (2 * ib)) & 3) << 4)) - 32;
+            int2 v[4];
+#pragma unroll
+            for (int jj = 0; jj < 4; ++jj) v[jj] = table16_lookup(c_kvalues_iq4nl, ld_i32_b2(b + 8, ib * 4 + jj));
+#pragma unroll
+            for (int c = 0; c < NCOLS; ++c) {
+                const Q81Block* yc = x_q8 + (size_t)c * x_stride_b + kbx * 8 + ib;
+                const int* q8 = (const int*)yc->qs;
+                int sumi = 0;
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {
+                    sumi = __dp4a(v[jj].x, q8[jj], sumi);
+                    sumi = __dp4a(v[jj].y, q8[jj + 4], sumi);
+                }
+                acc[c] += dw * f16_to_f32(yc->d) * (float)(sumi * ls);
             }
         }
     } else if (ty == 14) {
