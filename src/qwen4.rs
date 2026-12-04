@@ -20,9 +20,17 @@ use std::time::Instant;
 
 const HC: usize = 4;
 
+/// Environment switches, read once (env lookups are slow on Windows and some sit on per-launch paths).
+fn envv(name: &str) -> Option<&'static str> {
+    static ENV: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
+    ENV.get_or_init(|| std::env::vars().filter(|(k, _)| k.starts_with("QWEN4_")).collect()).get(name).map(|s| s.as_str())
+}
+
 // coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core]
 static PROF: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 const PROF_NAMES: [&str; 11] = ["hc_mix", "gdn", "attn", "moe", "moe_upload", "ple", "head", "gdn_recur", "attn_core", "miss_memcpy", "miss_dma"];
+static DOWN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DOWN_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn prof_add(i: usize, t: Instant) {
     PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
 }
@@ -227,6 +235,7 @@ pub struct Gpu {
     keep: Vec<GpuAlloc>,
     pub bytes: usize,
     experts: Option<Mutex<ExpertCache>>,
+    host_tier: Option<Mutex<HostTier>>,
     hx: SPtr,  // pinned host staging for inputs (GPU_X_FLOATS)
     hy: SPtr,  // pinned host staging for outputs (GPU_Y_FLOATS)
     hstage: usize, // pinned staging for expert uploads (STAGE_BYTES), as an address
@@ -312,6 +321,41 @@ impl ExpertCache {
     }
 }
 
+/// Second expert tier: pinned host RAM (LRU). A VRAM miss that hits here is one DMA, no CPU copy.
+pub struct HostTier {
+    base: usize,
+    slot_bytes: usize,
+    n_slots: usize,
+    map: std::collections::HashMap<(u16, u16), usize>,
+    owner: Vec<Option<(u16, u16)>>,
+    stamp: Vec<u64>,
+    clock: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl HostTier {
+    /// (host address of the slot, whether it must be filled from the file)
+    fn slot(&mut self, layer: usize, e: usize) -> (usize, bool) {
+        self.clock += 1;
+        let key = (layer as u16, e as u16);
+        if let Some(&s) = self.map.get(&key) {
+            self.stamp[s] = self.clock;
+            self.hits += 1;
+            return (self.base + s * self.slot_bytes, false);
+        }
+        self.misses += 1;
+        let s = (0..self.n_slots).min_by_key(|&i| self.stamp[i]).unwrap();
+        if let Some(old) = self.owner[s].take() {
+            self.map.remove(&old);
+        }
+        self.owner[s] = Some(key);
+        self.map.insert(key, s);
+        self.stamp[s] = self.clock;
+        (self.base + s * self.slot_bytes, true)
+    }
+}
+
 const GPU_X_FLOATS: usize = 1 << 19;
 const GPU_Y_FLOATS: usize = 1 << 20;
 
@@ -325,7 +369,7 @@ impl Gpu {
         let (hx, _) = cu.alloc_pinned(GPU_X_FLOATS * 4)?;
         let (hy, _) = cu.alloc_pinned(GPU_Y_FLOATS * 4)?;
         let (hs, _) = cu.alloc_pinned(STAGE_BYTES)?;
-        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None,
+        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None, host_tier: None,
                   hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize, files: Vec::new(), map_base: 0 })
     }
     /// Device copy in F16, used with exact f32 activations (for matrices whose outputs cancel strongly).
@@ -723,9 +767,9 @@ impl State {
 
 impl<'a> Model<'a> {
     /// Upload every dense (non-expert) matrix to VRAM.
-    pub fn enable_gpu(&mut self, expert_cache_gb: f64, hc_f16: bool, path: &Path, map_base: usize, fused: bool) -> Result<(), String> {
+    pub fn enable_gpu(&mut self, expert_cache_gb: f64, hc_f16: bool, path: &Path, map_base: usize, fused: bool, host_gb: f64) -> Result<(), String> {
         let mut g = Gpu::new()?;
-        if std::env::var("QWEN4_MISS_IO").map(|v| v == "read").unwrap_or(false) {
+        if envv("QWEN4_MISS_IO").map(|v| v == "read").unwrap_or(false) {
             for _ in 0..n_threads() {
                 g.files.push(std::fs::File::open(path).map_err(|e| format!("open for expert reads: {}", e))?);
             }
@@ -776,10 +820,19 @@ impl<'a> Model<'a> {
             let n_slots = ((expert_cache_gb * 1e9) as usize / slot).max(self.hp.n_used * 2);
             let mem = GpuAlloc::new(&g.cu, n_slots * slot)?;
             eprintln!("[qwen4] GPU expert cache: {} slots of {:.2} MB ({:.2} GB)", n_slots, slot as f64 / 1e6, (n_slots * slot) as f64 / 1e9);
+            if host_gb > 0.0 {
+                let n2 = (host_gb * 1e9) as usize / slot;
+                let (h, _) = g.cu.alloc_pinned(n2 * slot)?;
+                eprintln!("[qwen4] pinned host expert tier: {} slots ({:.2} GB)", n2, (n2 * slot) as f64 / 1e9);
+                g.host_tier = Some(Mutex::new(HostTier {
+                    base: h as usize, slot_bytes: slot, n_slots: n2, map: std::collections::HashMap::new(),
+                    owner: vec![None; n2], stamp: vec![0; n2], clock: 0, hits: 0, misses: 0,
+                }));
+            }
             g.experts = Some(Mutex::new(ExpertCache {
                 base: mem.ptr, slot_bytes: slot, n_slots,
                 map: std::collections::HashMap::new(), owner: vec![None; n_slots], stamp: vec![0; n_slots], clock: 0,
-                freq: vec![0; n_slots], lfu: std::env::var("QWEN4_EVICT").map(|v| v == "lfu").unwrap_or(false),
+                freq: vec![0; n_slots], lfu: envv("QWEN4_EVICT").map(|v| v == "lfu").unwrap_or(false),
                 hits: 0, misses: 0, _mem: mem,
             }));
         }
@@ -897,6 +950,77 @@ impl<'a> Model<'a> {
                     outs.push((down(&res, t * HC * ne), down(&xn, t * HC * ne)));
                 }
                 eprintln!("[check] moe combine+post+norm v2 vs v1: res rel {:.2e}, xn rel {:.2e}", rel(&outs[1].0, &outs[0].0), rel(&outs[1].1, &outs[0].1));
+            }
+            if envv("QWEN4_BENCH").is_some() {
+                // microbenchmark: routed-expert kernels on real weights, 8 distinct experts vs one expert 8 times
+                let api = &g.cu.api;
+                let ev = || -> crate::cu::CuEvent { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (api.cu_event_create)(&mut e, 0) }; e };
+                let (e0, e1) = (ev(), ev());
+                let (ff, ne, nx) = (self.hp.n_ff_exp, self.hp.n_embd, self.hp.n_expert);
+                let mut combos: Vec<(&str, Mat, usize, usize, usize)> = Vec::new();
+                for (il, l) in self.layers.iter().enumerate() {
+                    for (name, m, rows, nin) in [("down", l.down_exps, ne, ff), ("gate", l.gate_exps, ff, ne)] {
+                        if !combos.iter().any(|c| c.0 == name && c.1.ty == m.ty) { combos.push((name, m, rows, nin, il)); }
+                    }
+                }
+                let tycount = |name: &str, ty: GgmlType| self.layers.iter().filter(|l| (if name == "down" { l.down_exps.ty } else { l.gate_exps.ty }) == ty).count();
+                for (name, m, rows, nin, il) in combos {
+                    eprintln!("[bench] layer {} {} {:?} used by {} layers", il, name, m.ty, tycount(name, m.ty));
+                    let mut bytes = Vec::new();
+                    for e in 0..8 { bytes.extend_from_slice(m.expert(e, rows).data); }
+                    let w = GpuAlloc::from_bytes(&g.cu, &bytes)?;
+                    let x = GpuAlloc::zero(&g.cu, 8 * q8b(nin))?;
+                    let y = GpuAlloc::zero(&g.cu, 8 * rows * 4)?;
+                    let ids: Vec<i32> = (0..8).collect();
+                    let idd = GpuAlloc::from_bytes(&g.cu, unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, 32) })?;
+                    let cache = g.experts.as_ref().unwrap().lock().unwrap();
+                    let (cb, csz, cn) = (cache.base, cache.slot_bytes, cache.n_slots);
+                    drop(cache);
+                    // also place the 8 experts in far-apart slots of the real VRAM expert cache (its contents are scratch here)
+                    let far: Vec<u64> = (0..8).map(|e| cb + ((e * (cn / 8) + 3) * csz) as u64).collect();
+                    for e in 0..8 { g.cu.htod(far[e], m.expert(e, rows).data)?; }
+                    // zero-copy: the same 8 experts in pinned, device-mapped host memory
+                    let (hzc, dzc) = g.cu.alloc_pinned(bytes.len())?;
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), hzc as *mut u8, bytes.len()) };
+                    for mode in [0usize, 5] {
+                        let same = mode == 1;
+                        let mut sl = vec![0u64; nx];
+                        for e in 0..8 { sl[e] = if mode == 2 { far[e] } else { w.ptr + if same { 0 } else { (e * m.expert(0, rows).data.len()) as u64 } }; }
+                        if mode >= 3 && mode < 5 { for e in 0..8 { sl[e] = far[e]; } }
+                        if mode == 5 { for e in 0..8 { sl[e] = dzc + (e * m.expert(0, rows).data.len()) as u64; } }
+                        let sld = GpuAlloc::from_bytes(&g.cu, unsafe { std::slice::from_raw_parts(sl.as_ptr() as *const u8, nx * 8) })?;
+                        // mode 3: resident x/y buffers (eq8, ed); mode 4: also the resident ids/slots tables
+                        if mode == 4 {
+                            g.cu.htod(r.ids.ptr, unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, 32) })?;
+                            g.cu.htod(r.d_slots.ptr, unsafe { std::slice::from_raw_parts(sl.as_ptr() as *const u8, nx * 8) })?;
+                        }
+                        let (xb, yb) = if mode == 3 || mode == 4 { (r.eq8.ptr, r.ed.ptr) } else { (x.ptr, y.ptr) };
+                        let (sb, ib) = if mode == 4 { (r.d_slots.ptr, r.ids.ptr) } else { (sld.ptr, idd.ptr) };
+                        for (kname, k4) in [("ids4", true)] {
+                            let run = || {
+                                let (mut ty, mut slp, mut ip, mut xp, mut yp) = (m.ty as i32, sb, ib, xb, yb);
+                                if k4 {
+                                    let (mut xe, mut ni, mut no) = (1i32, nin as i32, rows as i32);
+                                    self.rl(r.f.moe_ids4, ((rows / 16) as u32, 8, 1), 128, &mut [cp(&mut ty), cp(&mut slp), cp(&mut ip), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut ni), cp(&mut no)]);
+                                } else {
+                                    let (mut xe, mut cnt, mut ni, mut no, mut nxx, mut zm) = (1i32, 8i32, nin as i32, rows as i32, nx as i32, 0i32);
+                                    g.k.launch(&g.cu, g.k.moe_ids_mmvq, (((rows + 3) / 4) as u32, 8, 1), (128, 1, 1), 0, g.cu.st_main,
+                                        &mut [cp(&mut ty), cp(&mut slp), cp(&mut ip), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut cnt), cp(&mut ni), cp(&mut no), cp(&mut nxx), cp(&mut zm)]).unwrap();
+                                }
+                            };
+                            run();
+                            unsafe { (api.cu_event_record)(e0, g.cu.st_main) };
+                            for _ in 0..50 { run(); }
+                            unsafe { (api.cu_event_record)(e1, g.cu.st_main) };
+                            g.cu.sync()?;
+                            let mut ms = 0f32;
+                            unsafe { (api.cu_event_elapsed_time)(&mut ms, e0, e1) };
+                            let us = ms * 1000.0 / 50.0;
+                            let mb = (8 * m.expert(0, rows).data.len()) as f64 / 1e6;
+                            eprintln!("[bench] {} {:?} {:6} {}: {:7.1} us  ({:.0} GB/s of distinct-expert bytes)", name, m.ty, kname, ["distinct", "same x8 ", "cacheslot", "res x/y", "res all", "zero-copy host"][mode], us, mb / 1e3 / (us as f64 / 1e6));
+                        }
+                    }
+                }
             }
             // attention kernels vs an exact CPU softmax over n cells (f16 K/V as stored)
             let (nh, nkv, hd) = (self.hp.n_head, self.hp.n_head_kv, self.hp.head_dim);
@@ -1539,6 +1663,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut think = false;
     let mut use_gpu = true;
     let mut cache_gb = 4.2f64;
+    let mut host_gb = 8.0f64;
     let mut check = false;
     let mut batch = 8usize;
     let mut parity = false;
@@ -1570,6 +1695,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--chunk" => chunk = val()?.parse().map_err(|_| "bad --chunk")?,
             "--batch" => batch = val()?.parse::<usize>().map_err(|_| "bad --batch")?.clamp(1, 8),
             "--expert-cache-gb" => cache_gb = val()?.parse().map_err(|_| "bad --expert-cache-gb")?,
+            "--host-cache-gb" => host_gb = val()?.parse().map_err(|_| "bad --host-cache-gb")?,
             "-n" | "--n-predict" => n_gen = val()?.parse().map_err(|_| "bad -n")?,
             "--temp" => temp = val()?.parse().map_err(|_| "bad --temp")?,
             "--threads" => {
@@ -1589,7 +1715,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut model = Model::load(&g, &path)?;
     model.dense_attn = dense;
     if use_gpu {
-        model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize, fast)?;
+        model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize, fast, host_gb)?;
         if fast {
             model.enable_resident(max_ctx, chunk)?;
         }
@@ -1647,12 +1773,27 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         let _ = std::io::stdout().flush();
         printed += valid;
         n_done += 1;
+        if n_done % 100 == 0 && envv("QWEN4_PROGRESS").is_some() {
+            static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+            let mut l = LAST.lock().unwrap();
+            let now = Instant::now();
+            let from = l.unwrap_or(td);
+            eprintln!("[qwen4] tokens {}..{}: {:.2} tok/s", n_done - 100, n_done, 100.0 / now.duration_since(from).as_secs_f32());
+            *l = Some(now);
+        }
         logits = if fast { model.step_fast(&mut st, &[id], true)?.unwrap() } else { model.step(&mut st, id, true)?.unwrap() };
     }
     println!();
     let dt = td.elapsed().as_secs_f32();
     eprintln!("[qwen4] decode {} tok in {:.2}s ({:.2} tok/s)", n_done, dt, n_done as f32 / dt.max(1e-6));
-    if std::env::var("QWEN4_PROF").is_ok() {
+    if DOWN_N.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        eprintln!("[qwen4] in-run routed down kernel: {:.1} us average over {} launches",
+            DOWN_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / DOWN_N.load(std::sync::atomic::Ordering::Relaxed) as f64, DOWN_N.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    if envv("QWEN4_BENCHDOWN").is_some() {
+        model.bench_last_down()?;
+    }
+    if envv("QWEN4_PROF").is_some() {
         let tot: u64 = (0..7).map(|i| PROF[i].load(std::sync::atomic::Ordering::Relaxed)).sum();
         for i in 0..11 {
             let v = PROF[i].load(std::sync::atomic::Ordering::Relaxed);
@@ -1662,6 +1803,14 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     if let Some(c) = model.gpu.as_ref().and_then(|g| g.experts.as_ref()) {
         let c = c.lock().unwrap();
         eprintln!("[qwen4] expert cache: {} hits, {} misses ({:.1}% hit)", c.hits, c.misses, 100.0 * c.hits as f64 / (c.hits + c.misses).max(1) as f64);
+        if let Some(r) = model.res_gpu.as_ref() {
+            let (h, t) = (r.pred_hit.load(std::sync::atomic::Ordering::Relaxed), r.pred_tot.load(std::sync::atomic::Ordering::Relaxed));
+            if t > 0 { eprintln!("[qwen4] next-layer expert prediction covered {:.1}% of routed experts", 100.0 * h as f64 / t as f64); }
+        }
+        if let Some(h) = model.gpu.as_ref().and_then(|g| g.host_tier.as_ref()) {
+            let h = h.lock().unwrap();
+            eprintln!("[qwen4] host tier: {} hits, {} misses ({:.1}% of VRAM misses served from pinned RAM)", h.hits, h.misses, 100.0 * h.hits as f64 / (h.hits + h.misses).max(1) as f64);
+        }
     }
     Ok(())
 }
@@ -2257,6 +2406,24 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
     }
 }
 
+// routed experts, decode: 4 rows a warp (independent loads in flight before the reductions); same dot code as mmvq
+extern "C" __global__ void __launch_bounds__(128) q4_moe_ids4(int ty, const uint64_t* __restrict__ slots, const int32_t* __restrict__ ids,
+                                                       const Q81Block* __restrict__ x_q8, float* __restrict__ y,
+                                                       int x_every, int n_in, int n_out) {
+    int pr = blockIdx.y;
+    const uint8_t* wp = (const uint8_t*)(uintptr_t)slots[ids[pr]];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int row0 = (blockIdx.x * 4 + warp) * 4;
+    if (row0 >= n_out) return;
+    size_t rb = type_row_bytes_dev(ty, n_in);
+    const Q81Block* xr = x_q8 + (size_t)(pr / x_every) * (n_in >> 5);
+    float acc[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) { float a[1]; mmvq_compute_row_t<1>(ty, wp + (size_t)(row0 + r) * rb, xr, n_in, a, d_iq3s_grid); acc[r] = a[0]; }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) { float sm = warp_sum(acc[r]); if (lane == 0) y[(size_t)pr * n_out + row0 + r] = sm; }
+}
+
 // softmax over 256 experts, top-8 (ties to the lower id), renormalised; plus the shared-expert gate
 extern "C" __global__ void q4_moe_route(const float* __restrict__ logits, int nx, int k,
                                         int* __restrict__ ids, float* __restrict__ wts,
@@ -2364,7 +2531,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize,
 }
 
 enum GMix {
@@ -2390,6 +2557,10 @@ pub struct Resident {
     grp: GpuAlloc,
     h_grp: usize,
     hpre: usize,                 // pinned staging for next-layer expert prefetch (PRE_BYTES)
+    plog: GpuAlloc, pids: GpuAlloc, pwts: GpuAlloc, psg: GpuAlloc, // predicted next-layer routing
+    pred: Mutex<Option<(usize, Vec<usize>)>>,
+    ev_t0: usize, ev_t1: usize, // (layer, predicted expert ids) waiting for their prefetch
+    pub pred_hit: std::sync::atomic::AtomicU64, pub pred_tot: std::sync::atomic::AtomicU64,
     ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
     pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
     iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc,
@@ -2418,11 +2589,23 @@ impl<'a> Model<'a> {
     pub fn enable_resident(&mut self, max_ctx: usize, tb: usize) -> Result<(), String> {
         let g = self.gpu.as_ref().ok_or("--fast needs the GPU")?;
         let cu = &g.cu;
-        let src = format!("{}\n{}", crate::cuda_src::CUDA_KERNEL_COMMON, Q4_CU);
+        let src = format!("{}\n{}\n{}", crate::cuda_src::CUDA_KERNEL_COMMON, crate::cuda_src::CUDA_KERNEL_MMVQ, Q4_CU);
         let arch = format!("compute_{}{}", cu.sm_major, cu.sm_minor);
         let ptx = cu.api.compile_or_load_ptx(&src, &arch, "qwen4_resident")?;
         let mut module: crate::cu::CuModule = std::ptr::null_mut();
         unsafe { cu.api.ck((cu.api.cu_module_load_data)(&mut module, ptx.as_ptr() as *const c_void), "qwen4 module")? };
+        {
+            // per-module constant tables used by the dot kernels (as CudaKernels::compile sets them)
+            let set = |sym: &str, bytes: &[u8]| -> Result<(), String> {
+                let cn = std::ffi::CString::new(sym).unwrap();
+                let (mut dp, mut sz) = (0u64, 0usize);
+                unsafe { cu.api.ck((cu.api.cu_module_get_global)(&mut dp, &mut sz, module, cn.as_ptr()), sym)? };
+                if sz < bytes.len() { return Err(format!("{} too small", sym)); }
+                cu.htod(dp, bytes)
+            };
+            set("c_kvalues_iq4nl", unsafe { std::slice::from_raw_parts(quant::KVALUES_IQ4NL.as_ptr() as *const u8, 16) })?;
+            set("d_iq3s_grid", unsafe { std::slice::from_raw_parts(quant::IQ3S_GRID.as_ptr() as *const u8, quant::IQ3S_GRID.len() * 4) })?;
+        }
         let get = |n: &str| -> Result<usize, String> {
             let cn = std::ffi::CString::new(n).unwrap();
             let mut f: crate::cu::CuFunction = std::ptr::null_mut();
@@ -2438,7 +2621,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -2485,7 +2668,7 @@ impl<'a> Model<'a> {
             }
             None => None,
         };
-        let (hids, _) = cu.alloc_pinned(pairs * 8)?;
+        let (hids, _) = cu.alloc_pinned(pairs * 8 + 8 * 16 * 4)?;
         let (hsl, _) = cu.alloc_pinned(3 * hp.n_expert * 8)?;
         let (hlog, _) = cu.alloc_pinned(self.output.n_out * 4)?;
         let (hres, _) = cu.alloc_pinned(t * hcd * 4)?;
@@ -2498,15 +2681,19 @@ impl<'a> Model<'a> {
             gate: z(t * hcd * 4)?, mixed: z(t * ne * 4)?, mq8: z(t * q8b(ne))?, out: z(t * ne * 4)?,
             qkvz: z(t * 16384 * 4)?, ba: z(t * 128 * 4)?, co: z(t * ch * 4)?, o: z(t * 8192 * 4)?, oq8: z(t * q8b(8192))?,
             qf: z(t * (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4)?, kk: z(t * 1024 * 4)?, vv: z(t * 1024 * 4)?,
-            qbuf: z(t * hp.n_head * hp.head_dim * 4)?, sc: z(if std::env::var("QWEN4_ATTN2P").is_ok() || std::env::var("QWEN4_SCBIG").is_ok() { 8 * hp.n_head * max_ctx * 4 } else { 16 })?, tb: t,
+            qbuf: z(t * hp.n_head * hp.head_dim * 4)?, sc: z(if envv("QWEN4_ATTN2P").is_some() || envv("QWEN4_SCBIG").is_some() { 8 * hp.n_head * max_ctx * 4 } else { 16 })?, tb: t,
             grp: z(GRP_BYTES * MAX_GRP)?, h_grp: { let (h, _) = cu.alloc_pinned(GRP_BYTES * MAX_GRP)?; h as usize },
-            hpre: if tb > 8 && std::env::var("QWEN4_PREFETCH").is_ok() { let (h, _) = cu.alloc_pinned(PRE_BYTES)?; h as usize } else { 0 },
+            hpre: if tb > 8 && envv("QWEN4_PREFETCH").is_some() { let (h, _) = cu.alloc_pinned(PRE_BYTES)?; h as usize } else { 0 },
             ev_pre: {
                 let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
                 unsafe { cu.api.ck((cu.api.cu_event_create)(&mut ev, 0), "prefetch event")? };
                 ev as usize
             },
             pre_pending: Mutex::new(None),
+            plog: z(8 * hp.n_expert * 4)?, pids: z(8 * 16 * 4)?, pwts: z(8 * 16 * 4)?, psg: z(8 * 4)?,
+            pred: Mutex::new(None),
+            ev_t0: { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (cu.api.cu_event_create)(&mut e, 0) }; e as usize },
+            ev_t1: { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (cu.api.cu_event_create)(&mut e, 0) }; e as usize }, pred_hit: std::sync::atomic::AtomicU64::new(0), pred_tot: std::sync::atomic::AtomicU64::new(0),
             logits: z(t * hp.n_expert * 4)?, ids: z(pairs * 4)?, wts: z(pairs * 4)?, sg: z(t * 4)?,
             ge: z((pairs + t) * 2 * ff * 4)?, ue: z(16)?, eact: z(16)?, eq8: z((pairs + t) * q8b(ff))?, ed: z(pairs * ne * 4)?,
             gs: z(t * ff * 4)?, us: z(t * ff * 4)?, ash: z(t * ff * 4)?, ashq8: z(t * q8b(ff))?, dsh: z(t * ne * 4)?,
@@ -2563,7 +2750,7 @@ impl<'a> Model<'a> {
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
             (r.lo.ptr, w.down.n_out as i32, w.up.n_in as i32, w.up.dev, r.xn.ptr, r.mixed.ptr, r.mq8.ptr, r.inj.ptr);
         let (mut b0, mut b1, mut b2) = (ne as i32, HC as i32, t as i32);
-        let v1 = std::env::var("QWEN4_V1").is_ok() || std::env::var("QWEN4_V1MIX").is_ok() || w.up.n_in != 256;
+        let v1 = envv("QWEN4_V1").is_some() || envv("QWEN4_V1MIX").is_some() || w.up.n_in != 256;
         self.rl(if v1 { r.f.hc_up_mix } else { r.f.hc_up_mix2 }, ((ne / 32) as u32, ((t + 7) / 8) as u32, 1), if v1 { 256 } else { 512 }, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
             cp(&mut b0), cp(&mut b1), cp(&mut b2)]);
     }
@@ -2576,7 +2763,7 @@ impl<'a> Model<'a> {
     }
 
     fn r_moe_post_norm(&self, r: &Resident, norm: u64, t: usize) {
-        if std::env::var("QWEN4_V1").is_err() && std::env::var("QWEN4_V1COMB").is_err() {
+        if envv("QWEN4_V1").is_none() && envv("QWEN4_V1COMB").is_none() {
             let ne = self.hp.n_embd;
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6) = (r.ed.ptr, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.out.ptr, ne as i32);
             self.rl(r.f.moe_combine2, (((ne + 255) / 256) as u32, t as u32, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6)]);
@@ -2606,7 +2793,7 @@ impl<'a> Model<'a> {
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
             (r.co.ptr, r.qkvz.ptr, nq as i32, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr);
         let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr);
-        let v1 = std::env::var("QWEN4_V1").is_ok() || std::env::var("QWEN4_V1REC").is_ok();
+        let v1 = envv("QWEN4_V1").is_some() || envv("QWEN4_V1REC").is_some();
         self.rl(if v1 { r.f.gdn_rec } else { r.f.gdn_rec2 }, (nv as u32, 1, 1), if v1 { d as u32 } else { 4 * d as u32 }, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
             cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6)]);
         self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
@@ -2664,6 +2851,16 @@ impl<'a> Model<'a> {
         let g = self.gpu.as_ref().unwrap();
         let (ne, ff, k) = (hp.n_embd, hp.n_ff_exp, hp.n_used);
         let pairs = t * k;
+        // experts predicted for this layer by the previous one: stream them in while this layer's pre-MoE work runs
+        let pred_now = r.pred.lock().unwrap().take();
+        if let Some((pl, list)) = pred_now.as_ref() {
+            if *pl == il {
+                let tp = Instant::now();
+                self.r_prefetch_list(r, il, list);
+                prof_add(4, tp);
+            }
+        }
+        let npred = if t <= 8 && il + 1 < hp.n_layer { envv("QWEN4_PRED").and_then(|v| v.parse().ok()).unwrap_or(0usize).min(16) } else { 0 };
         self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, t);
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
             (r.logits.ptr, hp.n_expert as i32, k as i32, r.ids.ptr, r.wts.ptr, gl.gsh.ptr, r.mixed.ptr, ne as i32, r.sg.ptr);
@@ -2671,10 +2868,33 @@ impl<'a> Model<'a> {
         // shared expert gate|up (one matrix) runs while the host waits for the routing; rows follow the routed pairs
         let sh_gu = r.ge.ptr + (pairs * 2 * ff * 4) as u64;
         self.rmv(&l.cat_sh, r.mixed.ptr, r.mq8.ptr, sh_gu, t);
+        if npred > 0 {
+            // next layer's router on this layer's MoE input: a guess at which experts it will want
+            let nl = &self.layers[il + 1];
+            self.rmv(&nl.gate_inp, r.mixed.ptr, r.mq8.ptr, r.plog.ptr, t);
+            let ngl = &r.layers[il + 1];
+            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
+                (r.plog.ptr, hp.n_expert as i32, npred as i32, r.pids.ptr, r.pwts.ptr, ngl.gsh.ptr, r.mixed.ptr, ne as i32, r.psg.ptr);
+            self.rl(r.f.route2, (t as u32, 1, 1), hp.n_expert as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+        }
         let hid = r.h_ids.get() as *mut u8;
         g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hid, pairs * 4) }, r.ids.ptr, g.cu.st_main).unwrap();
+        if npred > 0 {
+            g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hid.add(pairs * 4), t * npred * 4) }, r.pids.ptr, g.cu.st_main).unwrap();
+        }
         g.cu.sync().unwrap();
         let ids: Vec<usize> = (0..pairs).map(|i| unsafe { *(hid as *const i32).add(i) } as usize).collect();
+        if let Some((pl, list)) = pred_now.as_ref() {
+            if *pl == il {
+                let hit = ids.iter().filter(|e| list.contains(e)).count();
+                r.pred_hit.fetch_add(hit as u64, std::sync::atomic::Ordering::Relaxed);
+                r.pred_tot.fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if npred > 0 {
+            let p: Vec<usize> = (0..t * npred).map(|i| unsafe { *(hid as *const i32).add(pairs + i) } as usize).collect();
+            *r.pred.lock().unwrap() = Some((il + 1, p));
+        }
         {
             let mut pend = r.pre_pending.lock().unwrap();
             if *pend == Some(il) {
@@ -2708,6 +2928,54 @@ impl<'a> Model<'a> {
             }
             drop(c);
             let sz = |s: usize| ex[s].0.data.len() + ex[s].1.data.len() + ex[s].2.data.len();
+            if let Some(ht) = g.host_tier.as_ref() {
+                // host tier: fill tier slots that are missing from the file (parallel pieces), then one DMA per expert
+                let mut ht = ht.lock().unwrap();
+                let mut fills: Vec<(usize, usize)> = Vec::new(); // (index into ex, host slot)
+                let mut dma: Vec<(usize, u64, usize)> = Vec::new(); // (host slot, device slot, bytes)
+                for &(s, p) in &miss {
+                    let (hsl, fill) = ht.slot(il, ids[s]);
+                    if fill {
+                        fills.push((s, hsl));
+                    }
+                    dma.push((hsl, p, sz(s)));
+                }
+                drop(ht);
+                let tm = Instant::now();
+                if !fills.is_empty() {
+                    const PIECE: usize = 64 << 10;
+                    let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
+                    for &(s, hsl) in &fills {
+                        let mut o = hsl;
+                        for part in [ex[s].0.data, ex[s].1.data, ex[s].2.data] {
+                            let mut a = 0;
+                            while a < part.len() {
+                                let n = PIECE.min(part.len() - a);
+                                pieces.push((part.as_ptr() as usize + a, o + a, n));
+                                a += n;
+                            }
+                            o += part.len();
+                        }
+                    }
+                    let nt = n_threads();
+                    let pr = &pieces;
+                    par(&|tid| {
+                        let mut i = tid;
+                        while i < pr.len() {
+                            let (src, dst, n) = pr[i];
+                            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n) };
+                            i += nt;
+                        }
+                    });
+                }
+                prof_add(9, tm);
+                let td = Instant::now();
+                for &(hsl, p, n) in &dma {
+                    g.cu.htod_async(p, unsafe { std::slice::from_raw_parts(hsl as *const u8, n) }, g.cu.st_main).unwrap();
+                }
+                prof_add(10, td);
+                miss.clear();
+            }
             let half = STAGE_BYTES / 2;
             let mut i0 = 0;
             let mut hb = 0usize; // staging half in use
@@ -2738,7 +3006,7 @@ impl<'a> Model<'a> {
             {
                 let tm = Instant::now();
                 // split every missing expert into 256 KB pieces so all threads copy, even for one miss
-                const PIECE: usize = 256 << 10;
+                const PIECE: usize = 64 << 10;
                 let mut pieces: Vec<(usize, usize, usize)> = Vec::new(); // (src addr, dst offset, len)
                 for (kk, &(s, _)) in miss_ref.iter().enumerate() {
                     let mut o = offs_ref[kk];
@@ -2792,7 +3060,7 @@ impl<'a> Model<'a> {
                     let src = unsafe { std::slice::from_raw_parts((g.hstage as *const u8).add(offs[kk]), sz(s)) };
                     g.cu.htod_async(p, src, g.cu.st_main).unwrap();
                 }
-                if std::env::var("QWEN4_PROF").is_ok() {
+                if envv("QWEN4_PROF").is_some() {
                     g.cu.sync().unwrap();
                 }
                 prof_add(10, td);
@@ -2814,7 +3082,14 @@ impl<'a> Model<'a> {
             }
         }
         g.cu.htod_async(r.d_slots.ptr, unsafe { std::slice::from_raw_parts(hs as *const u8, 3 * nx * 8) }, g.cu.st_main).unwrap();
+        let ids4 = envv("QWEN4_IDS1").is_none();
         let grouped = |which: usize, w: &Mat, x: u64, y: u64, every: usize| {
+            if ids4 && w.n_out % 16 == 0 {
+                let (mut ty, mut sl, mut idp, mut xp, mut yp) = (w.dev_ty as i32, r.d_slots.ptr + (which * nx * 8) as u64, r.ids.ptr, x, y);
+                let (mut xe, mut ni, mut no) = (every as i32, w.n_in as i32, w.n_out as i32);
+                self.rl(r.f.moe_ids4, ((w.n_out / 16) as u32, pairs as u32, 1), 128, &mut [cp(&mut ty), cp(&mut sl), cp(&mut idp), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut ni), cp(&mut no)]);
+                return;
+            }
             let (mut ty, mut sl, mut idp, mut xp, mut yp) = (w.dev_ty as i32, r.d_slots.ptr + (which * nx * 8) as u64, r.ids.ptr, x, y);
             let (mut xe, mut cnt, mut ni, mut no, mut nxx, mut zm) = (every as i32, pairs as i32, w.n_in as i32, w.n_out as i32, nx as i32, 0i32);
             g.k.launch(&g.cu, g.k.moe_ids_mmvq, (((w.n_out + 3) / 4) as u32, pairs as u32, 1), (128, 1, 1), 0, g.cu.st_main,
@@ -2843,10 +3118,23 @@ impl<'a> Model<'a> {
         if t > 8 {
             grouped_big(2, &ex[0].2, r.eq8.ptr, r.ed.ptr, true);
         } else {
+            let timed = envv("QWEN4_TIMEDOWN").is_some();
+            if timed { unsafe { (g.cu.api.cu_event_record)(r.ev_t0 as crate::cu::CuEvent, g.cu.st_main) }; }
             grouped(2, &ex[0].2, r.eq8.ptr, r.ed.ptr, 1);
+            if timed {
+                unsafe { (g.cu.api.cu_event_record)(r.ev_t1 as crate::cu::CuEvent, g.cu.st_main) };
+                g.cu.sync().unwrap();
+                let mut ms = 0f32;
+                unsafe { (g.cu.api.cu_event_elapsed_time)(&mut ms, r.ev_t0 as crate::cu::CuEvent, r.ev_t1 as crate::cu::CuEvent) };
+                DOWN_US.fetch_add((ms * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed);
+                DOWN_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if envv("QWEN4_DOWN2").is_some() {
+                grouped(2, &ex[0].2, r.eq8.ptr, r.ed.ptr, 1);
+            }
         }
         self.rmv(&l.down_sh, 0, r.eq8.ptr + (pairs * q8b(ff)) as u64, r.dsh.ptr, t);
-        if t >= 64 && r.hpre != 0 && std::env::var("QWEN4_PREFETCH").is_ok() {
+        if t >= 64 && r.hpre != 0 && envv("QWEN4_PREFETCH").is_some() {
             let tp = Instant::now();
             self.r_prefetch(r, (il + 1) % self.hp.n_layer);
             prof_add(4, tp);
@@ -2881,7 +3169,7 @@ impl<'a> Model<'a> {
         if todo.is_empty() {
             return;
         }
-        const PIECE: usize = 256 << 10;
+        const PIECE: usize = 64 << 10;
         let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
         for (o, _, parts) in &todo {
             let mut d = *o;
@@ -2913,6 +3201,92 @@ impl<'a> Model<'a> {
         }
         unsafe { api.ck((api.cu_event_record)(r.ev_pre as crate::cu::CuEvent, g.cu.st_swap), "prefetch record").unwrap() };
         *r.pre_pending.lock().unwrap() = Some(il);
+    }
+
+    /// Bring the listed experts of layer `il` into VRAM on the copy stream (through the pinned tier).
+    fn r_prefetch_list(&self, r: &Resident, il: usize, list: &[usize]) {
+        let g = self.gpu.as_ref().unwrap();
+        let ht = match g.host_tier.as_ref() { Some(h) => h, None => return };
+        let l = &self.layers[il];
+        let (ff, ne) = (self.hp.n_ff_exp, self.hp.n_embd);
+        let mut todo: Vec<(usize, u64, usize)> = Vec::new(); // (expert, device slot, host slot)
+        let mut fills: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+            let mut h = ht.lock().unwrap();
+            for &e in list {
+                if todo.iter().any(|t| t.0 == e) { continue; }
+                let (p, fill) = c.slot(il, e);
+                if !fill { continue; }
+                let (hs, hfill) = h.slot(il, e);
+                if hfill { fills.push((e, hs)); }
+                todo.push((e, p, hs));
+            }
+        }
+        if todo.is_empty() { return; }
+        if !fills.is_empty() {
+            const PIECE: usize = 64 << 10;
+            let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
+            for &(e, hs) in &fills {
+                let mut o = hs;
+                for part in [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data] {
+                    let mut a = 0;
+                    while a < part.len() {
+                        let n = PIECE.min(part.len() - a);
+                        pieces.push((part.as_ptr() as usize + a, o + a, n));
+                        a += n;
+                    }
+                    o += part.len();
+                }
+            }
+            let nt = n_threads();
+            let pr = &pieces;
+            par(&|tid| {
+                let mut i = tid;
+                while i < pr.len() {
+                    let (src, dst, n) = pr[i];
+                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n) };
+                    i += nt;
+                }
+            });
+        }
+        for &(e, p, hs) in &todo {
+            let n = l.gate_exps.expert(e, ff).data.len() + l.up_exps.expert(e, ff).data.len() + l.down_exps.expert(e, ne).data.len();
+            g.cu.htod_async(p, unsafe { std::slice::from_raw_parts(hs as *const u8, n) }, g.cu.st_swap).unwrap();
+        }
+        let api = &g.cu.api;
+        unsafe { api.ck((api.cu_event_record)(r.ev_pre as crate::cu::CuEvent, g.cu.st_swap), "pred record").unwrap() };
+        *r.pre_pending.lock().unwrap() = Some(il);
+    }
+
+    /// Re-launch the last layer's routed down projection on its real inputs (timing probe).
+    pub fn bench_last_down(&self) -> Result<(), String> {
+        let r = self.res_gpu.as_ref().ok_or("no resident")?;
+        let g = self.gpu.as_ref().unwrap();
+        let api = &g.cu.api;
+        let l = &self.layers[self.hp.n_layer - 1];
+        let (ff, ne) = (self.hp.n_ff_exp, self.hp.n_embd);
+        let w = l.down_exps.expert(0, ne);
+        let mut e0: crate::cu::CuEvent = std::ptr::null_mut();
+        let mut e1: crate::cu::CuEvent = std::ptr::null_mut();
+        unsafe { (api.cu_event_create)(&mut e0, 0); (api.cu_event_create)(&mut e1, 0); }
+        for (name, x) in [("real x", r.eq8.ptr), ("zero x", r.ed.ptr + (64 << 20))] {
+            let run = || {
+                let (mut ty, mut sl, mut idp, mut xp, mut yp) = (w.ty as i32, r.d_slots.ptr + (2 * self.hp.n_expert * 8) as u64, r.ids.ptr, x, r.ed.ptr);
+                let (mut xe, mut ni, mut no) = (1i32, ff as i32, ne as i32);
+                self.rl(r.f.moe_ids4, ((ne / 16) as u32, 8, 1), 128, &mut [cp(&mut ty), cp(&mut sl), cp(&mut idp), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut ni), cp(&mut no)]);
+            };
+            let _ = name;
+            run();
+            unsafe { (api.cu_event_record)(e0, g.cu.st_main) };
+            for _ in 0..50 { run(); }
+            unsafe { (api.cu_event_record)(e1, g.cu.st_main) };
+            g.cu.sync()?;
+            let mut ms = 0f32;
+            unsafe { (api.cu_event_elapsed_time)(&mut ms, e0, e1) };
+            eprintln!("[bench] last-layer down, {}: {:.1} us", name, ms * 1000.0 / 50.0);
+        }
+        Ok(())
     }
 
     /// Fill MoeGpuGroups structs (pinned), upload them; returns how many structs to launch.
@@ -2953,22 +3327,29 @@ impl<'a> Model<'a> {
         n
     }
 
-    fn r_ple(&self, r: &Resident, st: &State, t: usize) -> Result<(), String> {
+    /// PLE rows of the newest t tokens, gathered from the SSD (run on a helper thread during layer 0).
+    fn ple_gather(&self, tokens: &[i32], t: usize) -> Result<Vec<f32>, String> {
+        let p = self.ple.as_ref().unwrap();
+        let nh = p.hash.head_count();
+        let hl = p.hash.history_len();
+        let n_all = tokens.len();
+        let mut rows = vec![0u32; t * nh];
+        for c in 0..t {
+            let at = n_all - t + c;
+            p.hash.rows(tokens[at], &tokens[at.saturating_sub(hl)..at], &mut rows[c * nh..(c + 1) * nh]).map_err(|e| e.to_string())?;
+        }
+        let mut e = vec![0.0f32; t * nh * self.hp.ple_dim];
+        p.reader.lock().unwrap().gather(&rows, &mut e).map_err(|e| format!("PLE gather: {}", e))?;
+        Ok(e)
+    }
+
+    fn r_ple(&self, r: &Resident, e: Vec<f32>, t: usize) -> Result<(), String> {
         let hp = &self.hp;
         let p = self.ple.as_ref().unwrap();
         let (emb, key, value, pg, pmv, nkw, nqw, ncw, convw, hist, _) = r.ple.as_ref().unwrap();
         let g = self.gpu.as_ref().unwrap();
         let ne = hp.n_embd;
-        let nh = p.hash.head_count();
-        let hl = p.hash.history_len();
-        let n_all = st.tokens.len();
-        let mut rows = vec![0u32; t * nh];
-        for c in 0..t {
-            let at = n_all - t + c;
-            p.hash.rows(st.tokens[at], &st.tokens[at.saturating_sub(hl)..at], &mut rows[c * nh..(c + 1) * nh]).map_err(|e| e.to_string())?;
-        }
-        let mut e = vec![0.0f32; t * nh * hp.ple_dim];
-        p.reader.lock().unwrap().gather(&rows, &mut e).map_err(|e| format!("PLE gather: {}", e))?;
+        let _ = p;
         g.cu.htod_async(emb.ptr, unsafe { std::slice::from_raw_parts(e.as_ptr() as *const u8, e.len() * 4) }, g.cu.st_main)?;
         g.cu.sync()?; // `e` is pageable and dropped below
         self.rmv(&p.key, emb.ptr, 0, key.ptr, t);
@@ -3003,13 +3384,18 @@ impl<'a> Model<'a> {
             }
         }
         g.cu.htod_async(r.res.ptr, unsafe { std::slice::from_raw_parts(hres as *const u8, t * hcd * 4) }, g.cu.st_main)?;
+        // the PLE rows come from the SSD: read them on a helper thread while the GPU runs the first layer(s)
+        let ple_toks: Vec<i32> = if hp.ple_layer.is_some() { st.tokens[st.tokens.len().saturating_sub(t + 8)..].to_vec() } else { Vec::new() };
+        std::thread::scope(|sc| -> Result<(), String> {
+        let mut ple_job = if hp.ple_layer.is_some() { Some(sc.spawn(|| self.ple_gather(&ple_toks, t))) } else { None };
         let mut normed = false; // r.xn holds this layer's attention-side norm
         for il in 0..hp.n_layer {
             let l = &self.layers[il];
             let gl = &r.layers[il];
             if Some(il) == hp.ple_layer {
                 let t0 = Instant::now();
-                self.r_ple(r, st, t)?;
+                let e = ple_job.take().unwrap().join().map_err(|_| "PLE thread panicked".to_string())??;
+                self.r_ple(r, e, t)?;
                 prof_add(5, t0);
                 normed = false;
             }
@@ -3031,6 +3417,8 @@ impl<'a> Model<'a> {
             self.r_moe_post_norm(r, next, t);
             normed = next != 0;
         }
+        Ok(())
+        })?;
         st.pos += t;
         if !want_logits {
             g.cu.sync()?;

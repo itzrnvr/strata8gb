@@ -6119,11 +6119,10 @@ uint64_t gv = __ldg(&d_iq2s_grid[qs[l0 >> 1] | ((qh << (8 - l0)) & 0x300)]);
             int j = bq8_offset / 2, jm = j & 1;
             uint32_t s0 = sc16[jm], s2 = sc16[jm + 2], s4 = sc16[jm + 4];
             uint32_t hi = (uint32_t)-(int32_t)(j >= 2);
-            uint16_t aux[2];
-            aux[0] = (uint16_t)(((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi));
-            aux[1] = (uint16_t)(((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi));
-            const uint8_t* sc = (const uint8_t*)aux;
-            const uint8_t* mn = sc + 2;
+            uint32_t aux0 = (((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi)) & 0xffffu;
+            uint32_t aux1 = (((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi)) & 0xffffu;
+            const int sc[2] = { (int)(aux0 & 0xffu), (int)(aux0 >> 8) };
+            const int mn[2] = { (int)(aux1 & 0xffu), (int)(aux1 >> 8) };
             int v0_0 = (vl0 & 0x0f0f0f0f) | ((vh0 << 4) & 0x10101010);
             int v1_0 = (vl1 & 0x0f0f0f0f) | ((vh1 << 4) & 0x10101010);
             int v0_1 = ((vl0 >> 4) & 0x0f0f0f0f) | (((vh0 >> 1) << 4) & 0x10101010);
@@ -6155,17 +6154,17 @@ uint64_t gv = __ldg(&d_iq2s_grid[qs[l0 >> 1] | ((qh << (8 - l0)) & 0x300)]);
             float dm = f16_to_f32(*(const uint16_t*)(b + 2));
             const int bq8_offset = 2 * ((iqs / 2) / 4);
             const int w = (iqs / 2) % 4;
-            int vl0 = ld_i32_b2(b + 16 + 16 * bq8_offset, w);
-            int vl1 = ld_i32_b2(b + 16 + 16 * bq8_offset, w + 4);
+            const int* q4p = (const int*)(b + 16 + 16 * bq8_offset); // Q4_K blocks are 144 B: 4-byte aligned
+            int vl0 = q4p[w];
+            int vl1 = q4p[w + 4];
             const uint16_t* sc16 = (const uint16_t*)(b + 4);
             int j = bq8_offset / 2, jm = j & 1;
             uint32_t s0 = sc16[jm], s2 = sc16[jm + 2], s4 = sc16[jm + 4];
             uint32_t hi = (uint32_t)-(int32_t)(j >= 2);
-            uint16_t aux[2];
-            aux[0] = (uint16_t)(((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi));
-            aux[1] = (uint16_t)(((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi));
-            const uint8_t* sc = (const uint8_t*)aux;
-            const uint8_t* mn = sc + 2;
+            uint32_t aux0 = (((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi)) & 0xffffu;
+            uint32_t aux1 = (((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi)) & 0xffffu;
+            const int sc[2] = { (int)(aux0 & 0xffu), (int)(aux0 >> 8) };
+            const int mn[2] = { (int)(aux1 & 0xffu), (int)(aux1 >> 8) };
             int v0_0 = vl0 & 0x0f0f0f0f, v1_0 = vl1 & 0x0f0f0f0f;
             int v0_1 = (vl0 >> 4) & 0x0f0f0f0f, v1_1 = (vl1 >> 4) & 0x0f0f0f0f;
 #pragma unroll
@@ -6194,9 +6193,14 @@ uint64_t gv = __ldg(&d_iq2s_grid[qs[l0 >> 1] | ((qh << (8 - l0)) & 0x300)]);
             float dw = f16_to_f32(*(const uint16_t*)b);
             uint32_t sh = *(const uint16_t*)(b + 2);
             int ls = (int)(((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0x0F) | (((sh >> (2 * ib)) & 3) << 4)) - 32;
+            // IQ4_XS blocks are 136 B: the 16 quant bytes of a sub-block are 8-byte aligned
+            const uint2* qp = (const uint2*)(b + 8 + ib * 16);
+            uint2 qa = qp[0], qb = qp[1];
             int2 v[4];
-#pragma unroll
-            for (int jj = 0; jj < 4; ++jj) v[jj] = table16_lookup(c_kvalues_iq4nl, ld_i32_b2(b + 8, ib * 4 + jj));
+            v[0] = table16_lookup(c_kvalues_iq4nl, (int)qa.x);
+            v[1] = table16_lookup(c_kvalues_iq4nl, (int)qa.y);
+            v[2] = table16_lookup(c_kvalues_iq4nl, (int)qb.x);
+            v[3] = table16_lookup(c_kvalues_iq4nl, (int)qb.y);
 #pragma unroll
             for (int c = 0; c < NCOLS; ++c) {
                 const Q81Block* yc = x_q8 + (size_t)c * x_stride_b + kbx * 8 + ib;
