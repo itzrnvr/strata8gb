@@ -15358,9 +15358,10 @@ mod engine {
             }
         }
         /// Whether the attention path of this visit stores its rows a tile at a time when the batch is longer than
-        /// `ring_hold` (issue #79).  BasinKV's prompt loop is PR #77's (it sizes the ring for the batch instead).
+        /// `ring_hold` (issue #79).  BasinKV tiles in its prompt loop (8 or 64 rows a tile; both of its attention
+        /// forms read the tile's rows back from the ring).
         pub fn ring_tiles(&self) -> bool {
-            matches!(self, Self::Swa { .. } | Self::Zha(_))
+            matches!(self, Self::Swa { .. } | Self::Zha(_) | Self::Basin(_))
         }
     }
 
@@ -18468,7 +18469,12 @@ mod engine {
                     // clamp of 512 that is 387,544 wrong-key reads a batch a visit at --prefill-batch 2048 (74% of
                     // the rows, the most recent 256+ tokens replaced by later ones).  2384 cells at 2048 = 4.8 MiB a
                     // visit for Q8_0 K+V; 848 cells, 1.7 MiB, at the default 512 - unchanged there.
-                    let recent_ring = 256 + blk_size + opts.prefill_batch.clamp(8, 2048) + 16;
+                    // issue #74 (agent-minmax, 4 Dec): one window, the prefill rows of ring_batch() and 16 spare cells
+                    // again.  PR 77 sized it for a whole 2,048-row batch (848 -> 2,384 cells, 25 MiB over the 8 visits,
+                    // about 12 expert slots) because the KV store wrote the batch before any tile attended it.  A tile
+                    // is now stored just before it is attended (issue #79's store, ring_store_deferred below), and
+                    // reads back 256 keys and its own 64: it never meets the ring's wrap.
+                    let recent_ring = 256 + blk_size + ring_batch(opts.prefill_batch) + 16;
                     let visit_host_bytes = (opts.basin_host_mib.max(64) << 20) / n_full_visits;
                     let bytes_per_tok_host = spec.n_kv * 68 * 2;
                     let host_cap_toks = ((visit_host_bytes / bytes_per_tok_host).min(opts.max_context).max(blk_size * 4) / blk_size) * blk_size;
@@ -20699,6 +20705,12 @@ mod engine {
                     let mut t0 = 0usize;
                     while t0 < rows {
                         let chunk_r = (rows - t0).min(if pf_mode == 0 { 8 } else { BASIN_PF_ROWS });
+                        // issue #74 (agent-minmax): a batch longer than the ring keeps intact was normalised without
+                        // being stored (issue #79); this tile's rows go into the ring now, just before both of the
+                        // attention forms below read them back.  Below the hold this is nothing: master's path.
+                        if ring_store_deferred {
+                            launch_kv_store_tile(&self.cu, &self.kernels, self.scratch.d_k.ptr, self.scratch.d_v.ptr, b.d_recent_k.ptr, b.d_recent_v.ptr, n_kv, dim, pos0, t0, chunk_r, b.recent_ring, b.ring_fmt)?;
+                        }
                         let p_start = pos0 + t0;
                         let n_blks_far = (p_start.saturating_sub(256) / b.blk_size).min(b.built_blocks);
                         let q_b = self.scratch.d_q.ptr + (t0 * n_head * dim * 4) as u64;
