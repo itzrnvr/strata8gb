@@ -12995,8 +12995,7 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
     const uint8_t* gs = gsel + ((size_t)g * tiles + tile) * max_groups;
     const int ng = cnts[((size_t)g * tiles + tile) * 2];
     const size_t hs_c = (size_t)rows * (size_t)capc, hs_2 = (size_t)rows * (size_t)max_groups;
-    if (tid == 0 && ng >= 0) {}   
-    return;
+
     const long long lastc = (long long)n_chunks < (long long)nf_last + 1 ? (long long)n_chunks : (long long)nf_last + 1;
     int idx0 = 0;   // the candidates before the step: the gate lists a tile's far chunks ascending
     for (int k = 0; k < ng; ++k) {   // the expanded nodes' unpicked far chunks, from their level-1 summaries
@@ -21041,8 +21040,11 @@ mod engine {
                                     let (mut psc, mut prs, mut ptp) = (pf_m2, pf_rs2, pf_tp2);
                                     let (mut nh_i, mut nkv_i, mut nr_i, mut mc_i) =
                                         (n_head as i32, n_kv as i32, pf_rows as i32, mg as i32);
+                                    // recent = 0 at C * F: a node is far for a row exactly when the row sees it in
+                                    // full, the gate's own rule (with the pass's 256 a node holding a row's recent
+                                    // window was left unscored and read as 0)
                                     let (mut p0_i, mut rc_i, mut c_i, mut qs_f) =
-                                        (pf_p0 as i64, 256i32, (z.csz * fan) as i32, qscale);
+                                        (pf_p0 as i64, 0i32, (z.csz * fan) as i32, qscale);
                                     self.kernels.launch(
                                         &self.cu, self.kernels.zha_pf_score_mma, (pf_tiles as u32, n_kv as u32, 1), (384, 1, 1),
                                         crate::cuda_src::ZPF_SCORE_SMEM_BYTES, self.cu.st_main,
@@ -25680,7 +25682,10 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             std::ptr::copy_nonoverlapping(lvs.as_ptr(), lvs_h as *mut u8, lvs.len());
         }
         // zeroed: a route writes only the picks' slots and the far chunks' scores
-        let st_bytes = [nkv * tiles * max_sel * 64, nkv * tiles * max_sel * 8, nkv * tiles * max_sel * 64, nkv * tiles * max_sel * 8];
+        // a pick stages its C tokens: 64 bytes of codes and 8 of scales a token (the engine's d_zha_pf_kc sizes).  The
+        // first version of this test sized them a token a pick, 64x too small: both routes' staging wrote past them,
+        // and the counts of the gate and the attention kernel's lists were garbage on the card.
+        let st_bytes = [nkv * tiles * max_sel * csz * 64, nkv * tiles * max_sel * csz * 8, nkv * tiles * max_sel * csz * 64, nkv * tiles * max_sel * csz * 8];
         let mk_st = || -> Result<[DevBuf; 4], String> {
             Ok([DevBuf::zero(&cu, st_bytes[0])?, DevBuf::zero(&cu, st_bytes[1])?, DevBuf::zero(&cu, st_bytes[2])?, DevBuf::zero(&cu, st_bytes[3])?])
         };
@@ -25698,10 +25703,10 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             (DevBuf::zero(&cu, nkv * tiles * mg)?, DevBuf::zero(&cu, nkv * tiles * cap * 4)?, DevBuf::zero(&cu, nkv * tiles * capc * 4)?, DevBuf::zero(&cu, nkv * tiles * 2 * 4)?);
 
         // the engine's launches of a pass.  zha_pf_score_mma_kernel serves both levels: the nodes with C * F in place of C
-        let score_chunks = |mut psc: u64, mut prs: u64, mut ptp: u64, kc: u64, ks: u64, bh: u64, mch: i32, cbig: i32| -> Result<(), String> {
+        let score_chunks = |mut psc: u64, mut prs: u64, mut ptp: u64, kc: u64, ks: u64, bh: u64, mch: i32, cbig: i32, rec: i32| -> Result<(), String> {
             let (mut pq, mut pkc, mut pks, mut pbh) = (d_q.ptr, kc, ks, bh);
             let (mut nh_i, mut nkv_i, mut nr_i, mut mc_i) = (nh as i32, nkv as i32, rows as i32, mch);
-            let (mut p0_i, mut rc_i, mut c_i, mut qs_f) = (pos0, recent, cbig, qsc);
+            let (mut p0_i, mut rc_i, mut c_i, mut qs_f) = (pos0, rec, cbig, qsc);
             k.launch(&cu, k.zha_pf_score_mma, (tiles as u32, nkv as u32, 1), (384, 1, 1),
                      crate::cuda_src::ZPF_SCORE_SMEM_BYTES, cu.st_main, &mut [
                 cptr(&mut pq), cptr(&mut pkc), cptr(&mut pks), cptr(&mut pbh),
@@ -25842,11 +25847,13 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         };
 
         // the one-level route
-        score_chunks(s1.ptr, r1.ptr, t1.ptr, d_khc.ptr, d_khs.ptr, d_bhat.ptr, mc as i32, csz as i32)?;
+        score_chunks(s1.ptr, r1.ptr, t1.ptr, d_khc.ptr, d_khs.ptr, d_bhat.ptr, mc as i32, csz as i32, recent)?;
         select_chunks(s1.ptr, t1.ptr, sel1.ptr, cnt1.ptr, msk1.ptr, &st1)?;
         attend_one(s1.ptr, r1.ptr, sel1.ptr, cnt1.ptr, msk1.ptr, &st1, o1.ptr)?;
         // the tree route, every node expanded (K = 100 of 5)
-        score_chunks(s2.ptr, r2.ptr, t2.ptr, d_khc2.ptr, d_khs2.ptr, d_bhat2.ptr, mg as i32, (csz * fan) as i32)?;
+        // recent = 0 at C * F: a node is far for a row exactly when its last key is at or before the row, the gate's own
+        // rule; with the pass's 256 a node that holds the row's recent window was left unscored and read as 0
+        score_chunks(s2.ptr, r2.ptr, t2.ptr, d_khc2.ptr, d_khs2.ptr, d_bhat2.ptr, mg as i32, (csz * fan) as i32, 0i32)?;
         gate(100, 1.0)?;
         show_counts("the gate")?;
         score_list(sc2.ptr, rs2.ptr, tp2.ptr)?;

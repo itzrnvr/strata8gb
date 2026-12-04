@@ -189,8 +189,11 @@ TREE_ROUTE = r"""                            if pf_mma && pf_tree {
                                     let (mut psc, mut prs, mut ptp) = (pf_m2, pf_rs2, pf_tp2);
                                     let (mut nh_i, mut nkv_i, mut nr_i, mut mc_i) =
                                         (n_head as i32, n_kv as i32, pf_rows as i32, mg as i32);
+                                    // recent = 0 at C * F: a node is far for a row exactly when the row sees it in
+                                    // full, the gate's own rule (with the pass's 256 a node holding a row's recent
+                                    // window was left unscored and read as 0)
                                     let (mut p0_i, mut rc_i, mut c_i, mut qs_f) =
-                                        (pf_p0 as i64, 256i32, (z.csz * fan) as i32, qscale);
+                                        (pf_p0 as i64, 0i32, (z.csz * fan) as i32, qscale);
                                     self.kernels.launch(
                                         &self.cu, self.kernels.zha_pf_score_mma, (pf_tiles as u32, n_kv as u32, 1), (384, 1, 1),
                                         crate::cuda_src::ZPF_SCORE_SMEM_BYTES, self.cu.st_main,
