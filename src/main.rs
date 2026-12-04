@@ -7923,7 +7923,7 @@ extern "C" __global__ void ink_qkv_store_tile_kernel(
     int u = (int)blockIdx.y;
     if (u >= rows) return;
     int t = t0 + u;
-    float* head = (is_v ? v : k) + ((size_t)t * n_kv + h) * dim;
+    const float* head = (is_v ? v : k) + ((size_t)t * n_kv + h) * dim;
     void* cache = is_v ? vals_cache : keys_cache;
     long long cell = (ring > 0) ? ((pos0 + t) % ring) : (pos0 + t);
     store_kv_head(head, cache, kv_fmt, cell, n_kv, dim, h, is_v, part);
