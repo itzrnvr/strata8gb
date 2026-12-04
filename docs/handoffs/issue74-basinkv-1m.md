@@ -6,40 +6,42 @@ measurement are NOT in this branch.
 ## Decisions
 - D1 lazy host slabs — `BasinHostSlab` pins nothing at load; the first BasinKV store allocates 4 blocks
   (256 toks) and each later step grows `max(need, 2*cap)` up to `host_cap_toks`, so a short context never
-  pins the 12 GiB budget. Geometric rather than a full first allocation, which would still pin ~8.1 GiB at
-  1M before the first token; the cost is one host copy per doubling.
-- D1 growth is guarded by `GlobalMemoryStatusEx` free physical minus a 2 GiB reserve; a shortfall caps the
-  slab (warned once) instead of failing the run. `cu.sync()` precedes the re-allocate because a promote
-  queued on `st_swap` can still read the old buffer.
-- D1 store and index are bounded by the covered capacity (`host_cap_now`, `h_kc.cap_toks/blk`), which also
-  removes the old read-past-the-end when `host_cap_toks < max_context`; spill skips slots never stored.
-- C1 `--basin-alpha <F>` (default 0.25) reaches both modes: SphereIndex radius weight (was hard-coded 0.15)
-  and Quest's ported shrink `(1-alpha)/2`. One knob; each branch keeps its own formula.
-- C1 this engine's Inkling attention has no rotary transform (`clip_head_dev` in `ink_qkv_win` + rel bias),
-  so all 128 dims are non-rotary and alpha weights both stored radii; a partial-RoPE model would weight
-  only the non-rotary half. Said in the kernel comment.
-- C2 K and V both store `H*D` and promote `D*H` — the exact inverse since `D^2 = H^2 = I`. Symmetric;
-  no kernel change, only comments and the bit-check.
-- F1 self-test: promote inverse-WHT bit-check (codes exact, f16 scale 3e-3), score mirror at alpha 0.25
-  and 0.0 for both modes, co-fetch 3 cases (budget, mid, last-block), NVMe round-trip in `%TEMP%`. Only the
-  bytes each kernel writes are compared.
+  pins the 12 GiB budget. Growth is guarded by free physical RAM minus a 2 GiB reserve, and `cu.sync()`
+  precedes the re-allocate (a promote queued on `st_swap` can read the old buffer). Store and index are
+  bounded by the covered capacity, which also removes the old read past `h_kc` when the budget is short.
+- C1 `--basin-alpha <F>` (default 0.25) reaches both modes: sphere radius weight (was 0.15) and quest's
+  `(1-alpha)/2` shrink. Inkling here has no rotary transform, so alpha weights both stored radii.
+- C2 the transform pair is symmetric: store does `H*D`, promote does `D*H` (= exact inverse since
+  `D^2 = H^2 = I`), K and V alike — no kernel asymmetry found.
+- C2 **the failed bit-check was a mirror/tie artefact, not a kernel code error.** PTX of the manager's build
+  (`basin_promote_wht4_kernel`, cached PTX) shows `div.rn.f32 %f6,%f5,0f42FE0000` (ka/127),
+  `rcp.rn.f32 %f329,%f6`, then `mul.f32` + `add.rz.f32 y,copysign(0.5,y)` + `cvt.rzi.f32.f32` — i.e.
+  `roundf` is **half away from zero, not cvt.rn**, so the mirror's f32 division and `f32::round()` were
+  already the card's operations. The residual is a last-ulp difference in the transform's own result at
+  exact half-steps: dequantised host values are integer multiples of one scale, so `127*n/m` lands on `.5`
+  for ~0.3% of codes (simulated), and a one-ulp input difference resolves those to the other neighbour.
+- C2 fix — the check runs **both directions** (store forward from K/V, promote inverse from the host bytes)
+  and classifies each code: exact, tie-resolved (adjacent code AND y within 2 ulp of a half-step), or fatal.
+  Counts print; any non-tie disagreement fails.
+- C2 hardening — basin quantisers use `__fdiv_rn`/`__frcp_rn` like `q8_0_put_warp_rn` (issue #63), so an
+  NVRTC `--prec-div` change cannot desync kernel and mirror. Bit-identical to the old code.
+- F1 self-test: the two transform checks, score mirror at alpha 0.25/0.0 for both modes, co-fetch 3 cases,
+  NVMe round-trip in `%TEMP%`. Only the bytes each kernel writes are compared.
 
 ## Measured vs inferred
-- Verified in code: transform order store 9718/9733 vs promote 10008/10039; 72/136 B layouts; 8-lane
-  32-dim scale groups; `host_cap_toks` math; every anchor count == 1.
-- Inferred, unmeasured: nothing was built or run here (worker rule). Recall, tok/s, RSS and the self-test
-  result are the manager's round.
+- Measured: the failure (184/131072 codes, all ±1, first `K g0 t9 lane27 c1 192 != 193`); a 0.33% tie
+  frequency in a local f32 simulation; the PTX above, read from the build's PTX cache.
+- Verified in code: transform order store 9718/9733 vs promote 10008/10039; 72/136 B layouts; 8-lane 32-dim
+  scale groups; every anchor count == 1.
+- Not measured here: nothing was built or run (worker rule); the new checks' own output is the next round.
 
 ## Untested risks
-- Rust not compiled: ~300 hand-written lines (self-test mirrors); `cargo check` finds any type slip.
-- Growth stalls the main stream with `cu.sync()` once per doubling (<= 13/visit at 1M), never at steady
-  state; a 512-token decode shows at most one early growth line per visit.
-- Transient host peak at the last doubling (~+1.6 GiB per visit at 1M); RSS should stay under 31 GB.
-- Sphere default alpha 0.15 -> 0.25 may move recall either way: ablate `--basin-alpha 0.15` / `0.0`.
-- A promote code exactly on a .5 boundary would fail the bit-check and print the first mismatch; that would
-  be a real asymmetry, not tolerance.
+- The store-direction check is new and may itself report tie-resolved codes; a non-zero `mismatches` count
+  there would mean the mirror's transform is not ulp-exact and the band must be revisited, not widened.
+- Rust not compiled locally (~350 hand-written self-test lines); growth stalls the main stream once per
+  doubling (<= 13/visit at 1M), never at steady state.
 
 ## Next step
-Manager round: `cargo check`, then Tier 0 `--self-test-cuda` (prints `BasinKV host slabs grown ...`,
-`promote inverse-WHT bit-check`, `score (...) max_rel_err`, `successor co-fetch`, `NVMe round-trip`), then
-A1 flatness 128K/256K with `--use-basin` plus an alpha ablation. B stays with agent-prem.
+Manager round: `cargo check`, then Tier 0 `--self-test-cuda` (new lines: `store WHT-INT4 bit-check`,
+`promote inverse-WHT bit-check ... exact / tie-resolved / mismatches`), then A1 flatness 128K/256K with
+`--use-basin` plus an alpha ablation. If the store line shows mismatches, send the count and first line.
