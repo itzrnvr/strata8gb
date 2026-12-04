@@ -2907,6 +2907,52 @@ extern "C" __global__ void __launch_bounds__(128) q4_gemm_q8(const Q81Block* __r
     }
 }
 
+__device__ __forceinline__ uint32_t q4_pack_h2(float lo, float hi);
+extern "C" __global__ void __launch_bounds__(128) q4_gemm_f16_sk(const float* __restrict__ X, const uint16_t* __restrict__ W,
+                                                        float* __restrict__ P, int T, int N, int K, int ks) {
+    // split K: block z covers K/ks columns and writes its partial to P[z][T][N]
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp = lane >> 2, tig = lane & 3;
+    int n0 = blockIdx.x * 64, m0 = blockIdx.y * 64 + warp * 16;
+    int kper = K / ks, kbeg = blockIdx.z * kper;
+    int ta = m0 + grp, tb = ta + 8;
+    bool va = ta < T, vb = tb < T;
+    const float* xa = X + (size_t)(va ? ta : 0) * K;
+    const float* xb = X + (size_t)(vb ? tb : 0) * K;
+    float acc[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) { acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f; }
+    for (int k0 = kbeg; k0 < kbeg + kper; k0 += 16) {
+        int kc = k0 + tig * 2;
+        uint32_t a0 = va ? q4_pack_h2(xa[kc], xa[kc + 1]) : 0u;
+        uint32_t a1 = vb ? q4_pack_h2(xb[kc], xb[kc + 1]) : 0u;
+        uint32_t a2 = va ? q4_pack_h2(xa[kc + 8], xa[kc + 9]) : 0u;
+        uint32_t a3 = vb ? q4_pack_h2(xb[kc + 8], xb[kc + 9]) : 0u;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int nb_ = n0 + nt * 8 + grp;
+            uint32_t b0 = 0u, b1 = 0u;
+            if (nb_ < N) { const uint32_t* wr = (const uint32_t*)(W + (size_t)nb_ * K + kc); b0 = wr[0]; b1 = wr[4]; }
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+    }
+    float* Y = P + (size_t)blockIdx.z * T * N;
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        int nc = n0 + nt * 8 + tig * 2;
+        if (va) { if (nc < N) Y[(size_t)ta * N + nc] = acc[nt][0]; if (nc + 1 < N) Y[(size_t)ta * N + nc + 1] = acc[nt][1]; }
+        if (vb) { if (nc < N) Y[(size_t)tb * N + nc] = acc[nt][2]; if (nc + 1 < N) Y[(size_t)tb * N + nc + 1] = acc[nt][3]; }
+    }
+}
+
+extern "C" __global__ void q4_sum_parts(const float* __restrict__ P, float* __restrict__ Y, int n, int parts) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float a = 0.0f;
+    for (int z = 0; z < parts; ++z) a += P[(size_t)z * n + i];
+    Y[i] = a;
+}
+
 __device__ __forceinline__ uint32_t q4_pack_h2(float lo, float hi) {
     uint32_t r;
     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
@@ -3056,7 +3102,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize,
 }
 
 enum GMix {
@@ -3151,7 +3197,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -3277,6 +3323,17 @@ impl<'a> Model<'a> {
         if nc >= 16 && envv("QWEN4_NO_GEMM").is_none() {
             if let Some(r) = self.res_gpu.as_ref() {
                 let f = match w.dev_ty { GgmlType::Q8_0 if x_q8 != 0 => Some((r.f.gemm_q8, x_q8)), GgmlType::F16 if x_f32 != 0 => Some((r.f.gemm_f16, x_f32)), _ => None };
+                let nblk = ((w.n_out + 63) / 64) * ((nc + 63) / 64);
+                if matches!(w.dev_ty, GgmlType::F16) && x_f32 != 0 && nblk < 128 && w.n_in >= 2048 {
+                    let mut ks = 8usize;
+                    while ks > 1 && (w.n_in % (ks * 16) != 0 || ks * nc * w.n_out * 4 > r.gate.bytes) { ks /= 2; }
+                    let (mut xp, mut wp, mut pp, mut t, mut n, mut kk, mut kz) = (x_f32, w.dev, r.gate.ptr, nc as i32, w.n_out as i32, w.n_in as i32, ks as i32);
+                    self.rl(r.f.gemm_f16_sk, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 128, &mut [cp(&mut xp), cp(&mut wp), cp(&mut pp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut kz)]);
+                    let tot = nc * w.n_out;
+                    let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                    self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
+                    return;
+                }
                 if let Some((f, x)) = f {
                     let (mut xp, mut wp, mut yp, mut t, mut n, mut kk) = (x, w.dev, y, nc as i32, w.n_out as i32, w.n_in as i32);
                     self.rl(f, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, 1), 128, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk)]);
@@ -3389,6 +3446,16 @@ impl<'a> Model<'a> {
     fn r_hc_mix(&self, r: &Resident, w: &HcW, t: usize) {
         let ne = self.hp.n_embd;
         self.rmv(&w.down, r.xn.ptr, 0, r.lo.ptr, t);
+        if t >= 32 && matches!(w.up.dev_ty, GgmlType::F16) && envv("QWEN4_NO_GEMM").is_none() {
+            // prefill: silu(lo/hc) -> tensor-core up-projection -> gated mean over streams -> Q8_1
+            let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (r.lo.ptr, r.act.ptr, r.inj.ptr, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
+            self.rl(r.f.hc_act, (t as u32, 1, 1), 256, &mut [cp(&mut plo), cp(&mut pact), cp(&mut pinj), cp(&mut nd), cp(&mut nlo), cp(&mut ihc2)]);
+            self.rmv(&w.up, r.act.ptr, 0, r.gate.ptr, t);
+            let (mut pxn2, mut pg, mut pm, mut ine2, mut ihc3) = (r.xn.ptr, r.gate.ptr, r.mixed.ptr, ne as i32, HC as i32);
+            self.rl(r.f.hc_mixout, (t as u32, 1, 1), 256, &mut [cp(&mut pxn2), cp(&mut pg), cp(&mut pm), cp(&mut ine2), cp(&mut ihc3)]);
+            self.rq8(r.mixed.ptr, r.mq8.ptr, ne, t);
+            return;
+        }
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
             (r.lo.ptr, w.down.n_out as i32, w.up.n_in as i32, w.up.dev, r.xn.ptr, r.mixed.ptr, r.mq8.ptr, r.inj.ptr);
         let (mut b0, mut b1, mut b2) = (ne as i32, HC as i32, t as i32);
