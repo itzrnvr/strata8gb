@@ -11,38 +11,40 @@ measurement are NOT in this branch.
   bounded by the covered capacity, which also removes the old read past `h_kc` when the budget is short.
 - C1 `--basin-alpha <F>` (default 0.25) reaches both modes: sphere radius weight (was 0.15) and quest's
   `(1-alpha)/2` shrink. Inkling here has no rotary transform, so alpha weights both stored radii.
-- C2 the transform pair is symmetric: store does `H*D`, promote does `D*H` (= exact inverse since
-  `D^2 = H^2 = I`), K and V alike — no kernel asymmetry found.
-- C2 **the failed bit-check was a mirror/tie artefact, not a kernel code error.** PTX of the manager's build
-  (`basin_promote_wht4_kernel`, cached PTX) shows `div.rn.f32 %f6,%f5,0f42FE0000` (ka/127),
-  `rcp.rn.f32 %f329,%f6`, then `mul.f32` + `add.rz.f32 y,copysign(0.5,y)` + `cvt.rzi.f32.f32` — i.e.
-  `roundf` is **half away from zero, not cvt.rn**, so the mirror's f32 division and `f32::round()` were
-  already the card's operations. The residual is a last-ulp difference in the transform's own result at
-  exact half-steps: dequantised host values are integer multiples of one scale, so `127*n/m` lands on `.5`
-  for ~0.3% of codes (simulated), and a one-ulp input difference resolves those to the other neighbour.
-- C2 fix — the check runs **both directions** (store forward from K/V, promote inverse from the host bytes)
-  and classifies each code: exact, tie-resolved (adjacent code AND y within 2 ulp of a half-step), or fatal.
-  Counts print; any non-tie disagreement fails.
-- C2 hardening — basin quantisers use `__fdiv_rn`/`__frcp_rn` like `q8_0_put_warp_rn` (issue #63), so an
-  NVRTC `--prec-div` change cannot desync kernel and mirror. Bit-identical to the old code.
+- C2 transform pair is symmetric: store does `H*D`, promote does `D*H` (= exact inverse, `D^2 = H^2 = I`),
+  K and V alike — no asymmetry in the kernels.
+- C2 **the residual bit-check failures were a kernel reproducibility defect, localised by the manager's
+  numbers** (`y 63.500019073`, exactly 5 ulp over `.5`): promote's dequant `code * kd` feeds the FIRST
+  butterfly add of the inverse WHT, and ptxas contracts that pair into an FFMA — the PTX carries plain
+  `mul.f32`/`add.f32`, so the fusion happens below PTX and is invisible there. The store direction is
+  immune because its transform inputs are raw loads, which is exactly why its mirror was already exact.
+- C2 fix — `__fmul_rn` on the four dequant products (K and V): `_rn` intrinsics are never merged into an
+  FMA, so the inverse WHT is bit-reproducible and the mirror's single rounded multiply is the card's op.
+- C2 quantiser, PTX-verified and unchanged: `d = __fdiv_rn(ka,127)`, `inv = __frcp_rn(d)`, and `roundf` =
+  `trunc(add.rz(y, copysign(0.5,y)))` — half away from zero, NOT cvt.rn; the mirror's f32 `/` and
+  `f32::round()` are those same operations.
+- C2 check — both directions, every code classified exact / tie-resolved (<= 1 ulp of y) / fatal, counts
+  printed. With the fusion gone the expected tie count is ZERO; any non-zero count means another op has
+  started contracting, and any fatal mismatch fails the round with `y`, `ka`, `inv` and the ulp distance.
 - F1 self-test: the two transform checks, score mirror at alpha 0.25/0.0 for both modes, co-fetch 3 cases,
   NVMe round-trip in `%TEMP%`. Only the bytes each kernel writes are compared.
 
 ## Measured vs inferred
-- Measured: the failure (184/131072 codes, all ±1, first `K g0 t9 lane27 c1 192 != 193`); a 0.33% tie
-  frequency in a local f32 simulation; the PTX above, read from the build's PTX cache.
-- Verified in code: transform order store 9718/9733 vs promote 10008/10039; 72/136 B layouts; 8-lane 32-dim
-  scale groups; every anchor count == 1.
-- Not measured here: nothing was built or run (worker rule); the new checks' own output is the next round.
+- Measured: store mirror 131072/131072 exact; promote before the fix 130888 exact + 182 tie + 2 fatal at
+  5 ulp; a local f32 simulation of the first-stage FFMA moves y by 0 ulp for 84% of values and 1–10 ulp in
+  the tail; the PTX instruction sequence quoted above.
+- Verified in code: transform order store 9718/9733 vs promote 10027/10039; 72/136 B layouts; 8-lane
+  32-dim scale groups; every anchor count == 1.
+- Not measured here: nothing was built or run (worker rule); the new numbers are the next round.
 
 ## Untested risks
-- The store-direction check is new and may itself report tie-resolved codes; a non-zero `mismatches` count
-  there would mean the mirror's transform is not ulp-exact and the band must be revisited, not widened.
 - The first cargo check caught 8 undefined names in the mirror (the four host WHT-INT4 slices, dropped by
-  the C2 rewrite); defined at 23230 from hkc_h/hks_h/hvc_h/hvs_h. Growth stalls the main stream once per
-  doubling (<= 13/visit at 1M), never at steady state.
+  the C2 rewrite); defined at 23230 from hkc_h/hks_h/hvc_h/hvs_h.
+- If any tie-resolved code still appears, another multiply-add has started contracting; the printed count
+  and max ulp say so even when the round is green.
+- Growth stalls the main stream once per doubling (<= 13/visit at 1M), never at steady state.
 
 ## Next step
-Manager round: `cargo check`, then Tier 0 `--self-test-cuda` (new lines: `store WHT-INT4 bit-check`,
-`promote inverse-WHT bit-check ... exact / tie-resolved / mismatches`), then A1 flatness 128K/256K with
-`--use-basin` plus an alpha ablation. If the store line shows mismatches, send the count and first line.
+Manager round: `cargo check`, then Tier 0 `--self-test-cuda` — expect `store WHT-INT4 bit-check: 131072
+codes, 131072 exact, 0 tie-resolved, 0 mismatches` and the same exact counts for promote fmt 2 and fmt 4.
+Then A1 flatness 128K/256K with `--use-basin` plus an alpha ablation.

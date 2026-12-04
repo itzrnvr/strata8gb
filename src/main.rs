@@ -10017,9 +10017,15 @@ basin_promote_wht4_kernel(
             // K: load WHT-INT4 over PCIe UVA -> inverse WHT -> quantize into static GPU slab
             float kd = h_ks[vid];
             uint16_t kw = *(const uint16_t*)(h_kc + vid * 64 + lane * 2);
+            // Issue #74 C2: the dequant products are pinned with __fmul_rn.  These values feed the FIRST
+            // butterfly add of the inverse WHT, and a plain `code * kd` lets ptxas contract the pair into an
+            // FFMA (the PTX carries plain mul.f32/add.f32, so the fusion is below PTX and invisible there).
+            // A fused first stage moves the inverse output by up to ~5 ulp, which flips a Q8 code that lands
+            // on a half-step - the 2 residual self-test mismatches.  _rn intrinsics are never merged into an
+            // FMA, so the host mirror's single rounded multiply is the card's operation again.
             float kv[4] = {
-                (float)((int)(kw & 15u) - 7) * kd, (float)((int)((kw >> 4) & 15u) - 7) * kd,
-                (float)((int)((kw >> 8) & 15u) - 7) * kd, (float)((int)((kw >> 12) & 15u) - 7) * kd,
+                __fmul_rn((float)((int)(kw & 15u) - 7), kd), __fmul_rn((float)((int)((kw >> 4) & 15u) - 7), kd),
+                __fmul_rn((float)((int)((kw >> 8) & 15u) - 7), kd), __fmul_rn((float)((int)((kw >> 12) & 15u) - 7), kd),
             };
             wht128_warp(kv, lane);
             wht_rademacher(kv, lane);
@@ -10048,9 +10054,9 @@ basin_promote_wht4_kernel(
             // V: identical inverse WHT -> static GPU slab
             float vd = h_vs[vid];
             uint16_t vw = *(const uint16_t*)(h_vc + vid * 64 + lane * 2);
-            float vv[4] = {
-                (float)((int)(vw & 15u) - 7) * vd, (float)((int)((vw >> 4) & 15u) - 7) * vd,
-                (float)((int)((vw >> 8) & 15u) - 7) * vd, (float)((int)((vw >> 12) & 15u) - 7) * vd,
+            float vv[4] = { // issue #74 C2: pinned like K, for the same FFMA reason
+                __fmul_rn((float)((int)(vw & 15u) - 7), vd), __fmul_rn((float)((int)((vw >> 4) & 15u) - 7), vd),
+                __fmul_rn((float)((int)((vw >> 8) & 15u) - 7), vd), __fmul_rn((float)((int)((vw >> 12) & 15u) - 7), vd),
             };
             wht128_warp(vv, lane);
             wht_rademacher(vv, lane);
@@ -23208,8 +23214,9 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         // re-quantised ratio 127*n/m lands exactly on a half-step for about 0.3% of codes (measured), and a
         // one-ulp difference in the mirror resolves those to the other neighbour.  A code is therefore accepted
         // when it is EXACT, or when it is the adjacent code AND the mirror's y is within TIE_ULPS ulp of a
-        // half-step (4 ulp of y is 3e-5 of one code step - no real asymmetry fits in that band); every other
-        // disagreement is fatal.  The counts and the worst accepted distance print, so a widening band shows.
+        // half-step (1 ulp of y is 8e-6 of one code step).  Since the promote dequant is pinned with
+        // __fmul_rn the two sides compute the same y, so the expected tie count is ZERO; a non-zero count is
+        // the signal that another op has started contracting.  Every other disagreement is fatal.
         fn ulp_at(a: f32) -> f32 {
             let a = a.abs();
             if !a.is_finite() { return f32::MAX; }
@@ -23218,7 +23225,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             f32::from_bits(n) - a
         }
         fn half_away(y: f32) -> i32 { y.round() as i32 }
-        const TIE_ULPS: f32 = 4.0;
+        const TIE_ULPS: f32 = 1.0;
         fn tie_ulps(y: f32) -> f32 {
             let a = y.abs();
             let f = a - a.floor();
