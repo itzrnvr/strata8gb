@@ -21,8 +21,8 @@ use std::time::Instant;
 const HC: usize = 4;
 
 // coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core]
-static PROF: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
-const PROF_NAMES: [&str; 9] = ["hc_mix", "gdn", "attn", "moe", "moe_upload", "ple", "head", "gdn_recur", "attn_core"];
+static PROF: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+const PROF_NAMES: [&str; 11] = ["hc_mix", "gdn", "attn", "moe", "moe_upload", "ple", "head", "gdn_recur", "attn_core", "miss_memcpy", "miss_dma"];
 fn prof_add(i: usize, t: Instant) {
     PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
 }
@@ -227,6 +227,8 @@ pub struct Gpu {
     hx: SPtr,  // pinned host staging for inputs (GPU_X_FLOATS)
     hy: SPtr,  // pinned host staging for outputs (GPU_Y_FLOATS)
     hstage: usize, // pinned staging for expert uploads (STAGE_BYTES), as an address
+    files: Vec<std::fs::File>, // one handle per pool thread for positional expert reads
+    map_base: usize,           // address of the GGUF mapping, to turn slices into file offsets
 }
 
 const STAGE_BYTES: usize = 160 << 20;
@@ -317,7 +319,7 @@ impl Gpu {
         let (hy, _) = cu.alloc_pinned(GPU_Y_FLOATS * 4)?;
         let (hs, _) = cu.alloc_pinned(STAGE_BYTES)?;
         Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None,
-                  hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize })
+                  hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize, files: Vec::new(), map_base: 0 })
     }
     /// Device copy in F16, used with exact f32 activations (for matrices whose outputs cancel strongly).
     fn upload_f16(&mut self, m: &mut Mat) -> Result<(), String> {
@@ -692,8 +694,14 @@ impl State {
 
 impl<'a> Model<'a> {
     /// Upload every dense (non-expert) matrix to VRAM.
-    pub fn enable_gpu(&mut self, expert_cache_gb: f64, hc_f16: bool) -> Result<(), String> {
+    pub fn enable_gpu(&mut self, expert_cache_gb: f64, hc_f16: bool, path: &Path, map_base: usize) -> Result<(), String> {
         let mut g = Gpu::new()?;
+        if std::env::var("QWEN4_MISS_IO").map(|v| v == "read").unwrap_or(false) {
+            for _ in 0..n_threads() {
+                g.files.push(std::fs::File::open(path).map_err(|e| format!("open for expert reads: {}", e))?);
+            }
+            g.map_base = map_base;
+        }
         for l in self.layers.iter_mut() {
             for m in [&mut l.hc_attn.down, &mut l.hc_attn.up, &mut l.hc_ffn.down, &mut l.hc_ffn.up] {
                 if hc_f16 { g.upload_f16(m)?; } else { g.upload(m)?; }
@@ -1394,7 +1402,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut model = Model::load(&g, &path)?;
     model.dense_attn = dense;
     if use_gpu {
-        model.enable_gpu(cache_gb, hc_f16)?;
+        model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize)?;
         if fast {
             model.enable_resident(max_ctx)?;
         }
@@ -1459,7 +1467,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     eprintln!("[qwen4] decode {} tok in {:.2}s ({:.2} tok/s)", n_done, dt, n_done as f32 / dt.max(1e-6));
     if std::env::var("QWEN4_PROF").is_ok() {
         let tot: u64 = (0..7).map(|i| PROF[i].load(std::sync::atomic::Ordering::Relaxed)).sum();
-        for i in 0..9 {
+        for i in 0..11 {
             let v = PROF[i].load(std::sync::atomic::Ordering::Relaxed);
             eprintln!("[prof] {:11} {:8.1} ms ({:4.1}%)", PROF_NAMES[i], v as f64 / 1e3, 100.0 * v as f64 / tot.max(1) as f64);
         }
@@ -2174,24 +2182,66 @@ impl<'a> Model<'a> {
             let miss_ref = &miss;
             let offs_ref = &offs;
             if !miss.is_empty() {
+                let tm = Instant::now();
+                // split every missing expert into 256 KB pieces so all threads copy, even for one miss
+                const PIECE: usize = 256 << 10;
+                let mut pieces: Vec<(usize, usize, usize)> = Vec::new(); // (src addr, dst offset, len)
+                for (kk, &(s, _)) in miss_ref.iter().enumerate() {
+                    let mut o = offs_ref[kk];
+                    for part in [ex_ref[s].0.data, ex_ref[s].1.data, ex_ref[s].2.data] {
+                        let mut a = 0;
+                        while a < part.len() {
+                            let n = PIECE.min(part.len() - a);
+                            pieces.push((part.as_ptr() as usize + a, o + a, n));
+                            a += n;
+                        }
+                        o += part.len();
+                    }
+                }
+                let pieces_ref = &pieces;
                 par(&|tid| {
+                    if g.files.is_empty() {
+                        let mut i = tid;
+                        while i < pieces_ref.len() {
+                            let (src, dst, n) = pieces_ref[i];
+                            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, (hs.get() as *mut u8).add(dst), n) };
+                            i += nt;
+                        }
+                        return;
+                    }
                     let mut kk = tid;
                     while kk < miss_ref.len() {
                         let s = miss_ref[kk].0;
                         let mut dst = unsafe { (hs.get() as *mut u8).add(offs_ref[kk]) };
                         for part in [ex_ref[s].0.data, ex_ref[s].1.data, ex_ref[s].2.data] {
                             unsafe {
-                                std::ptr::copy_nonoverlapping(part.as_ptr(), dst, part.len());
+                                {
+                                    use std::os::windows::fs::FileExt;
+                                    let off = (part.as_ptr() as usize - g.map_base) as u64;
+                                    let buf = std::slice::from_raw_parts_mut(dst, part.len());
+                                    let mut done = 0;
+                                    while done < buf.len() {
+                                        let n = g.files[tid].seek_read(&mut buf[done..], off + done as u64).expect("expert read");
+                                        assert!(n > 0, "short expert read");
+                                        done += n;
+                                    }
+                                }
                                 dst = dst.add(part.len());
                             }
                         }
                         kk += nt;
                     }
                 });
+                prof_add(9, tm);
+                let td = Instant::now();
                 for (kk, &(s, p)) in miss.iter().enumerate() {
                     let src = unsafe { std::slice::from_raw_parts((g.hstage as *const u8).add(offs[kk]), sz(s)) };
                     g.cu.htod_async(p, src, g.cu.st_main).unwrap();
                 }
+                if std::env::var("QWEN4_PROF").is_ok() {
+                    g.cu.sync().unwrap();
+                }
+                prof_add(10, td);
             }
         }
         prof_add(4, tu);
