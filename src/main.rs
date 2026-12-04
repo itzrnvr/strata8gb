@@ -24661,8 +24661,12 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 for d in [&cm_a, &cm_b] { d.upload_bytes(as_b(&cm0))?; }
                 for d in [&ow_a, &ow_b] { d.upload_bytes(as_b(&ow0))?; }
                 for d in [&hn_a, &hn_b] { d.upload_bytes(as_b(&hn0))?; }
-                let (sk_a, sk_b) = (DevBuf::alloc(&cu, n_kv * WB * bsz * tkb)?, DevBuf::alloc(&cu, n_kv * WB * bsz * tkb)?);
-                let (sv_a, sv_b) = (DevBuf::alloc(&cu, n_kv * WB * bsz * tvb)?, DevBuf::alloc(&cu, n_kv * WB * bsz * tvb)?);
+                // zeroed, not allocated: DevBuf::alloc is not zeroed and a round writes only the promoted slots, so
+                // two fresh buffers differ in every slot neither path touched (the card said 104,448 of 139,264: the
+                // 6 untouched slots of each of the 8 heads). With zeros, a slot one path writes and the other does
+                // not differs too.
+                let (sk_a, sk_b) = (DevBuf::zero(&cu, n_kv * WB * bsz * tkb)?, DevBuf::zero(&cu, n_kv * WB * bsz * tkb)?);
+                let (sv_a, sv_b) = (DevBuf::zero(&cu, n_kv * WB * bsz * tvb)?, DevBuf::zero(&cu, n_kv * WB * bsz * tvb)?);
                 // a negative id is a per-head block (4 or 5): so every head meets the branches from a different hand
                 let sels: [[i32; 7]; 4] = [[0, 2, 3, -1, -1, -1, -1], [3, -1, 5, 6, 7, 8, 0], [9, 10, 1, 2, -1, -1, -1], [11, 12, 13, 14, 15, -1, 6]];
                 let cnts = [3usize, 7, 4, 7];
@@ -24753,8 +24757,9 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 for d in [&cm_a, &cm_b] { d.upload_bytes(as_b(&negm))?; }
                 for d in [&ow_a, &ow_b] { d.upload_bytes(as_b(&nego))?; }
                 for d in [&hn_a, &hn_b] { d.upload_bytes(as_b(&zeros))?; }
-                let (slk_a, slk_b) = (DevBuf::alloc(&cu, n_kv * WB * bsz * tkb)?, DevBuf::alloc(&cu, n_kv * WB * bsz * tkb)?);
-                let (slv_a, slv_b) = (DevBuf::alloc(&cu, n_kv * WB * bsz * tvb)?, DevBuf::alloc(&cu, n_kv * WB * bsz * tvb)?);
+                // zeroed for the same reason as the promote's slabs above
+                let (slk_a, slk_b) = (DevBuf::zero(&cu, n_kv * WB * bsz * tkb)?, DevBuf::zero(&cu, n_kv * WB * bsz * tkb)?);
+                let (slv_a, slv_b) = (DevBuf::zero(&cu, n_kv * WB * bsz * tvb)?, DevBuf::zero(&cu, n_kv * WB * bsz * tvb)?);
                 let si = DevBuf::zero(&cu, n_kv * WB * 4)?;
                 let sn = DevBuf::zero(&cu, n_kv * 4)?;
                 let sc = DevBuf::zero(&cu, n_kv * MB * 4)?;
