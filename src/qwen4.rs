@@ -239,6 +239,8 @@ pub struct ExpertCache {
     map: std::collections::HashMap<(u16, u16), usize>,
     owner: Vec<Option<(u16, u16)>>,
     stamp: Vec<u64>,
+    freq: Vec<u32>,
+    lfu: bool,
     clock: u64,
     pub hits: u64,
     pub misses: u64,
@@ -252,11 +254,20 @@ impl ExpertCache {
         let key = (layer as u16, e as u16);
         if let Some(&s) = self.map.get(&key) {
             self.stamp[s] = self.clock;
+            self.freq[s] = self.freq[s].saturating_add(1);
             self.hits += 1;
             return (self.base + (s * self.slot_bytes) as u64, false);
         }
         self.misses += 1;
-        let s = (0..self.n_slots).min_by_key(|&i| self.stamp[i]).unwrap();
+        let s = if self.lfu {
+            if self.misses % (self.n_slots as u64 * 4) == 0 {
+                self.freq.iter_mut().for_each(|f| *f >>= 1); // ageing
+            }
+            (0..self.n_slots).min_by_key(|&i| (self.freq[i], self.stamp[i])).unwrap()
+        } else {
+            (0..self.n_slots).min_by_key(|&i| self.stamp[i]).unwrap()
+        };
+        self.freq[s] = 1;
         if let Some(old) = self.owner[s].take() {
             self.map.remove(&old);
         }
@@ -718,6 +729,7 @@ impl<'a> Model<'a> {
             g.experts = Some(Mutex::new(ExpertCache {
                 base: mem.ptr, slot_bytes: slot, n_slots,
                 map: std::collections::HashMap::new(), owner: vec![None; n_slots], stamp: vec![0; n_slots], clock: 0,
+                freq: vec![0; n_slots], lfu: std::env::var("QWEN4_EVICT").map(|v| v == "lfu").unwrap_or(false),
                 hits: 0, misses: 0, _mem: mem,
             }));
         }
