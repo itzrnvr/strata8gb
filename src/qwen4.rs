@@ -20,6 +20,13 @@ use std::time::Instant;
 
 const HC: usize = 4;
 
+// coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core]
+static PROF: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+const PROF_NAMES: [&str; 9] = ["hc_mix", "gdn", "attn", "moe", "moe_upload", "ple", "head", "gdn_recur", "attn_core"];
+fn prof_add(i: usize, t: Instant) {
+    PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 // ---------------------------------------------------------------- thread pool
 
 type JobRef = &'static (dyn Fn(usize) + Sync);
@@ -217,7 +224,12 @@ pub struct Gpu {
     keep: Vec<GpuAlloc>,
     pub bytes: usize,
     experts: Option<Mutex<ExpertCache>>,
+    hx: SPtr,  // pinned host staging for inputs (GPU_X_FLOATS)
+    hy: SPtr,  // pinned host staging for outputs (GPU_Y_FLOATS)
+    hstage: usize, // pinned staging for expert uploads (STAGE_BYTES), as an address
 }
+
+const STAGE_BYTES: usize = 160 << 20;
 
 /// LRU cache of routed experts in VRAM. One slot holds one expert's gate, up and down rows.
 pub struct ExpertCache {
@@ -234,6 +246,25 @@ pub struct ExpertCache {
 }
 
 impl ExpertCache {
+    /// Slot pointer for (layer, expert) and whether it must be filled.
+    fn slot(&mut self, layer: usize, e: usize) -> (u64, bool) {
+        self.clock += 1;
+        let key = (layer as u16, e as u16);
+        if let Some(&s) = self.map.get(&key) {
+            self.stamp[s] = self.clock;
+            self.hits += 1;
+            return (self.base + (s * self.slot_bytes) as u64, false);
+        }
+        self.misses += 1;
+        let s = (0..self.n_slots).min_by_key(|&i| self.stamp[i]).unwrap();
+        if let Some(old) = self.owner[s].take() {
+            self.map.remove(&old);
+        }
+        self.owner[s] = Some(key);
+        self.map.insert(key, s);
+        self.stamp[s] = self.clock;
+        (self.base + (s * self.slot_bytes) as u64, true)
+    }
     /// Device pointer of (layer, expert); uploads the three row blocks on a miss.
     fn get(&mut self, cu: &CuContextState, layer: usize, e: usize, parts: [&[u8]; 3]) -> Result<u64, String> {
         self.clock += 1;
@@ -271,7 +302,11 @@ impl Gpu {
         let xf = GpuAlloc::new(&cu, GPU_X_FLOATS * 4)?;
         let xq = GpuAlloc::new(&cu, GPU_X_FLOATS / 32 * 36)?;
         let y = GpuAlloc::new(&cu, GPU_Y_FLOATS * 4)?;
-        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None })
+        let (hx, _) = cu.alloc_pinned(GPU_X_FLOATS * 4)?;
+        let (hy, _) = cu.alloc_pinned(GPU_Y_FLOATS * 4)?;
+        let (hs, _) = cu.alloc_pinned(STAGE_BYTES)?;
+        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None,
+                  hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize })
     }
     /// Device copy in F16, used with exact f32 activations (for matrices whose outputs cancel strongly).
     fn upload_f16(&mut self, m: &mut Mat) -> Result<(), String> {
@@ -309,7 +344,8 @@ fn mv(gpu: Option<&Gpu>, jobs: &[Job]) {
     };
     let (gj, cj): (Vec<&Job>, Vec<&Job>) = jobs.iter().partition(|j| j.w.dev != 0);
     // distinct inputs, staged once
-    let mut stage: Vec<f32> = Vec::new();
+    let mut stage_len = 0usize;
+    let hx = g.hx.get();
     let mut x_off: Vec<usize> = Vec::with_capacity(gj.len());
     let mut seen: Vec<(*const f32, usize, usize, usize)> = Vec::new(); // ptr, len, offset, n_in
     for j in &gj {
@@ -317,17 +353,18 @@ fn mv(gpu: Option<&Gpu>, jobs: &[Job]) {
         let off = match seen.iter().find(|s| s.0 == key.0 && s.1 == key.1) {
             Some(s) => s.2,
             None => {
-                let off = stage.len();
+                let off = stage_len;
                 assert!(j.w.n_in % 32 == 0);
-                stage.extend_from_slice(j.x);
+                assert!(off + j.x.len() <= GPU_X_FLOATS, "gpu x staging overflow");
+                unsafe { std::ptr::copy_nonoverlapping(j.x.as_ptr(), hx.add(off), j.x.len()) };
+                stage_len += j.x.len();
                 seen.push((key.0, key.1, off, j.w.n_in));
                 off
             }
         };
         x_off.push(off);
     }
-    assert!(stage.len() <= GPU_X_FLOATS, "gpu x staging overflow");
-    let sb = unsafe { std::slice::from_raw_parts(stage.as_ptr() as *const u8, stage.len() * 4) };
+    let sb = unsafe { std::slice::from_raw_parts(hx as *const u8, stage_len * 4) };
     g.cu.htod_async(g.xf.ptr, sb, g.cu.st_main).unwrap();
     let st = g.cu.st_main;
     for s in &seen {
@@ -349,16 +386,18 @@ fn mv(gpu: Option<&Gpu>, jobs: &[Job]) {
         yo += j.w.n_out * j.nc;
     }
     assert!(yo <= GPU_Y_FLOATS, "gpu y overflow");
+    let hy = g.hy.get();
+    let ydst = unsafe { std::slice::from_raw_parts_mut(hy as *mut u8, yo * 4) };
+    g.cu.dtoh_async(ydst, g.y.ptr, st).unwrap();
     // CPU share runs while the GPU works
     if !cj.is_empty() {
         let owned: Vec<Job> = cj.iter().map(|j| Job { w: j.w, x: j.x, y: j.y, nc: j.nc }).collect();
         cpu_matvec_multi(&owned);
     }
-    for (j, &o) in gj.iter().zip(&y_off) {
-        let dst = unsafe { std::slice::from_raw_parts_mut(j.y.get() as *mut u8, j.w.n_out * j.nc * 4) };
-        g.cu.dtoh_async(dst, g.y.ptr + (o * 4) as u64, st).unwrap();
-    }
     g.cu.sync().unwrap();
+    for (j, &o) in gj.iter().zip(&y_off) {
+        unsafe { std::ptr::copy_nonoverlapping(hy.add(o), j.y.get(), j.w.n_out * j.nc) };
+    }
 }
 
 // ---------------------------------------------------------------- small ops
@@ -879,6 +918,7 @@ impl<'a> Model<'a> {
         let kc = hp.ssm_conv;
         let scale = 1.0 / (d as f32).sqrt();
         let mut o = vec![0.0; t * nv * d];
+        let tr0 = Instant::now();
         for c in 0..t {
             let xq = &qkvz[c * nq..(c + 1) * nq];
             let bac = &ba[c * nb..(c + 1) * nb];
@@ -935,6 +975,7 @@ impl<'a> Model<'a> {
                 }
             });
         }
+        prof_add(7, tr0);
         let mut y = vec![0.0; t * outw.n_out];
         self.mvb(outw, &o, &mut y, t);
         y
@@ -970,6 +1011,7 @@ impl<'a> Model<'a> {
         self.mvj(&jobs);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0.0; t * nh * hd];
+        let ta0 = Instant::now();
         for c in 0..t {
             let pos = pos0 + c;
             let kc_ = &mut k[c * nkk..(c + 1) * nkk];
@@ -1018,6 +1060,7 @@ impl<'a> Model<'a> {
                 }
             });
         }
+        prof_add(8, ta0);
         let mut y = vec![0.0; t * ow.n_out];
         self.mvb(ow, &out, &mut y, t);
         y
@@ -1046,16 +1089,66 @@ impl<'a> Model<'a> {
         }
         let used: Vec<usize> = (0..nx).filter(|&e| !by_expert[e].is_empty()).collect();
         let mut ex: Vec<(Mat, Mat, Mat)> = used.iter().map(|&e| (l.gate_exps.expert(e, ff), l.up_exps.expert(e, ff), l.down_exps.expert(e, ne))).collect();
+        let tu = Instant::now();
         if let Some((g, c)) = self.gpu.as_ref().and_then(|g| g.experts.as_ref().map(|c| (g, c))) {
             let mut c = c.lock().unwrap();
+            let mut miss: Vec<(usize, u64)> = Vec::new(); // (index into used, device slot)
             for (s, &e) in used.iter().enumerate() {
                 let (gm, um, dm) = &mut ex[s];
-                let p = c.get(&g.cu, il, e, [gm.data, um.data, dm.data]).unwrap();
+                let (p, fill) = c.slot(il, e);
                 gm.dev = p;
                 um.dev = p + gm.data.len() as u64;
                 dm.dev = p + (gm.data.len() + um.data.len()) as u64;
+                if fill {
+                    miss.push((s, p));
+                }
+            }
+            drop(c);
+            // copy the missing experts out of the file mapping in parallel (page faults overlap), then DMA
+            let sz = |s: usize| ex[s].0.data.len() + ex[s].1.data.len() + ex[s].2.data.len();
+            let mut i0 = 0;
+            while i0 < miss.len() {
+                let mut i1 = i0;
+                let mut bytes = 0;
+                while i1 < miss.len() && bytes + sz(miss[i1].0) <= STAGE_BYTES {
+                    bytes += sz(miss[i1].0);
+                    i1 += 1;
+                }
+                let batch = &miss[i0..i1];
+                let mut offs = Vec::with_capacity(batch.len());
+                let mut o = 0;
+                for &(s, _) in batch {
+                    offs.push(o);
+                    o += sz(s);
+                }
+                let hs = SPtr(g.hstage as *mut f32);
+                let nt = n_threads();
+                let ex_ref = &ex;
+                par(&|tid| {
+                    let mut k = tid;
+                    while k < batch.len() {
+                        let s = batch[k].0;
+                        let mut dst = unsafe { (hs.get() as *mut u8).add(offs[k]) };
+                        for part in [ex_ref[s].0.data, ex_ref[s].1.data, ex_ref[s].2.data] {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(part.as_ptr(), dst, part.len());
+                                dst = dst.add(part.len());
+                            }
+                        }
+                        k += nt;
+                    }
+                });
+                for (k, &(s, p)) in batch.iter().enumerate() {
+                    let src = unsafe { std::slice::from_raw_parts((g.hstage as *const u8).add(offs[k]), sz(s)) };
+                    g.cu.htod_async(p, src, g.cu.st_main).unwrap();
+                }
+                if i1 < miss.len() {
+                    g.cu.sync().unwrap(); // staging is reused by the next batch
+                }
+                i0 = i1;
             }
         }
+        prof_add(4, tu);
         // gather each expert's token columns
         let xs: Vec<Vec<f32>> = used.iter().map(|&e| by_expert[e].iter().flat_map(|&(c, _)| cur[c * ne..(c + 1) * ne].iter().cloned()).collect()).collect();
         let mut gu: Vec<(Vec<f32>, Vec<f32>)> = used.iter().map(|&e| (vec![0.0; by_expert[e].len() * ff], vec![0.0; by_expert[e].len() * ff])).collect();
@@ -1120,11 +1213,16 @@ impl<'a> Model<'a> {
         }
         for il in 0..hp.n_layer {
             if Some(il) == hp.ple_layer {
+                let t0 = Instant::now();
                 self.ple_block(st, &mut res, t)?;
+                prof_add(5, t0);
             }
             let l = &self.layers[il];
+            let t0 = Instant::now();
             let (mixed, inject) = self.hc_mix(&res, &l.hc_attn, t);
+            prof_add(0, t0);
             self.tr("attn_in", il, &mixed);
+            let t0 = Instant::now();
             let out = if hp.recr[il] {
                 let gs = st.gdn[il].as_mut().unwrap();
                 self.gdn_block(l, gs, &mixed, t)
@@ -1134,11 +1232,16 @@ impl<'a> Model<'a> {
                 st.kv[il] = kv;
                 y
             };
+            prof_add(if hp.recr[il] { 1 } else { 2 }, t0);
             self.tr(if hp.recr[il] { "gdn_out" } else { "attn_out" }, il, &out);
             self.hc_combine(&mut res, &out, &inject, t);
+            let t0 = Instant::now();
             let (mixed, inject) = self.hc_mix(&res, &l.hc_ffn, t);
+            prof_add(0, t0);
             self.tr("ffn_in", il, &mixed);
+            let t0 = Instant::now();
             let out = self.moe_block(il, l, &mixed, t);
+            prof_add(3, t0);
             self.tr("moe_out", il, &out);
             self.hc_combine(&mut res, &out, &inject, t);
             self.tr("res", il, &res);
@@ -1148,9 +1251,11 @@ impl<'a> Model<'a> {
         if !want_logits {
             return Ok(None);
         }
+        let t0 = Instant::now();
         let (mixed, _) = self.hc_mix(&st.res, &self.head, 1);
         let mut logits = vec![0.0; self.output.n_out];
         self.mvb(&self.output, &mixed, &mut logits, 1);
+        prof_add(6, t0);
         Ok(Some(logits))
     }
 
@@ -1311,6 +1416,13 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     println!();
     let dt = td.elapsed().as_secs_f32();
     eprintln!("[qwen4] decode {} tok in {:.2}s ({:.2} tok/s)", n_done, dt, n_done as f32 / dt.max(1e-6));
+    if std::env::var("QWEN4_PROF").is_ok() {
+        let tot: u64 = (0..7).map(|i| PROF[i].load(std::sync::atomic::Ordering::Relaxed)).sum();
+        for i in 0..9 {
+            let v = PROF[i].load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[prof] {:11} {:8.1} ms ({:4.1}%)", PROF_NAMES[i], v as f64 / 1e3, 100.0 * v as f64 / tot.max(1) as f64);
+        }
+    }
     if let Some(c) = model.gpu.as_ref().and_then(|g| g.experts.as_ref()) {
         let c = c.lock().unwrap();
         eprintln!("[qwen4] expert cache: {} hits, {} misses ({:.1}% hit)", c.hits, c.misses, 100.0 * c.hits as f64 / (c.hits + c.misses).max(1) as f64);
