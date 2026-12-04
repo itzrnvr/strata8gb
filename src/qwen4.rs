@@ -581,6 +581,7 @@ pub struct Model<'a> {
     gpu: Option<Gpu>,
     res_gpu: Option<Resident>,
     pub dense_attn: bool,
+    pub kv_fmt: (i32, i32), // K, V cache formats: 0 f16, 1 fp8, 2 q8_0, 3 q4_0
     force_cpu: std::sync::atomic::AtomicBool,
     trace: Mutex<Option<Vec<(String, Vec<f32>)>>>,
 }
@@ -721,7 +722,7 @@ impl<'a> Model<'a> {
                 })
             }
         };
-        Ok(Self { hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, force_cpu: std::sync::atomic::AtomicBool::new(false), trace: Mutex::new(None) })
+        Ok(Self { hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), trace: Mutex::new(None) })
     }
 }
 
@@ -1063,9 +1064,9 @@ impl<'a> Model<'a> {
                 for (name, f) in [("online", r.f.attn), ("twopass", r.f.attn2p)] {
                     let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (dq.ptr, dqf.ptr, dk.ptr, dv.ptr, sc.ptr, n as i32, dout.ptr);
                     let (mut d0, mut d1, mut d2, mut d3, mut d4) = ((n - tt) as i32, nh as i32, nkv as i32, hd as i32, scale);
-                    let (mut x0, mut x1, mut x2, mut x3, mut x4) = (0u64, 0i32, 0u64, (nh * 2 * hd) as i32, 0u64);
+                    let (mut x0, mut x1, mut x2, mut x3, mut x4, mut x5, mut x6) = (0u64, 0i32, 0u64, (nh * 2 * hd) as i32, 0u64, 0i32, 0i32);
                     self.rl(f, (nh as u32, tt as u32, 1), hd as u32, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6),
-                        cp(&mut d0), cp(&mut d1), cp(&mut d2), cp(&mut d3), cp(&mut d4), cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4)]);
+                        cp(&mut d0), cp(&mut d1), cp(&mut d2), cp(&mut d3), cp(&mut d4), cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut x5), cp(&mut x6)]);
                     let mut got = vec![0u8; tt * nh * hd * 4];
                     g.cu.dtoh(&mut got, dout.ptr)?;
                     let got: Vec<f32> = got.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -1670,6 +1671,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut hc_f16 = true;
     let mut fast = true;
     let mut dense = false;
+    let mut kv_fmt = (0i32, 0i32);
     let mut max_ctx = 16384usize;
     let mut chunk = 512usize;
     let mut i = 0;
@@ -1691,6 +1693,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--fast" => fast = true,
             "--slow" => fast = false,
             "--dense-attn" => dense = true,
+            "--kv" => {
+                kv_fmt = match val()?.as_str() {
+                    "f16" => (0, 0), "fp8" => (1, 1), "q8_0" => (2, 2), "q4_0" => (3, 3), "k8v4" => (2, 3),
+                    other => return Err(format!("--kv {}: use f16, fp8, q8_0, q4_0 or k8v4", other)),
+                }
+            }
             "--ctx" => max_ctx = val()?.parse().map_err(|_| "bad --ctx")?,
             "--chunk" => chunk = val()?.parse().map_err(|_| "bad --chunk")?,
             "--batch" => batch = val()?.parse::<usize>().map_err(|_| "bad --batch")?.clamp(1, 8),
@@ -1714,6 +1722,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let tok = Tokenizer::from_gguf(&g)?;
     let mut model = Model::load(&g, &path)?;
     model.dense_attn = dense;
+    model.kv_fmt = kv_fmt;
     if use_gpu {
         model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize, fast, host_gb)?;
         if fast {
@@ -1825,6 +1834,57 @@ const Q4_CU: &str = r#"
 __device__ __forceinline__ float q4_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float q4_softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
+
+// ---- KV cache formats. A cell head is hd=256 values: f16 512 B, fp8 (E4M3) 256 B, q8_0 8x34 B, q4_0 8x18 B (ggml layouts)
+__device__ __forceinline__ int kv_head_bytes(int fmt, int hd) {
+    return fmt == 0 ? hd * 2 : fmt == 1 ? hd : fmt == 2 ? (hd >> 5) * 34 : (hd >> 5) * 18;
+}
+// write element i (0..hd) of a head; must be called by a full warp holding 32 consecutive elements
+__device__ __forceinline__ void kv_put_warp(int fmt, uint8_t* __restrict__ h, int i, float x) {
+    int lane = i & 31, b = i >> 5;
+    if (fmt == 0) { ((uint16_t*)h)[i] = f32_to_f16(x); return; }
+    if (fmt == 1) { h[i] = e4m3_of(x); return; }
+    if (fmt == 2) {
+        float amax = fabsf(x);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        float d = amax / 127.0f;
+        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint8_t* blk = h + b * 34;
+        blk[2 + lane] = (uint8_t)(int8_t)__float2int_rn(x * id);
+        if (lane == 0) { uint16_t dh = f32_to_f16(d); blk[0] = dh & 0xff; blk[1] = dh >> 8; }
+        return;
+    }
+    // q4_0 (ggml quantize_row_q4_0_ref): d = max / -8 where max is the signed value of largest magnitude
+    float amax = fabsf(x), mx = x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        float oa = __shfl_xor_sync(0xffffffffu, amax, o), om = __shfl_xor_sync(0xffffffffu, mx, o);
+        if (oa > amax || (oa == amax && om < mx)) { amax = oa; mx = om; }
+    }
+    float d = mx / -8.0f;
+    float id = d != 0.0f ? 1.0f / d : 0.0f;
+    int q = min(15, (int)(x * id + 8.5f));
+    int qhi = __shfl_down_sync(0xffffffffu, q, 16);
+    uint8_t* blk = h + b * 18;
+    if (lane < 16) blk[2 + lane] = (uint8_t)(q | (qhi << 4));
+    if (lane == 0) { uint16_t dh = f32_to_f16(d); blk[0] = dh & 0xff; blk[1] = dh >> 8; }
+}
+__device__ __forceinline__ float kv_get(int fmt, const uint8_t* __restrict__ h, int i) {
+    if (fmt == 0) return f16_to_f32(((const uint16_t*)h)[i]);
+    if (fmt == 1) return e4m3_val(h[i]);
+    int b = i >> 5, j = i & 31;
+    if (fmt == 2) {
+        const uint8_t* blk = h + b * 34;
+        float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
+        return d * (float)(int8_t)blk[2 + j];
+    }
+    const uint8_t* blk = h + b * 18;
+    float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
+    int q = j < 16 ? (blk[2 + j] & 15) : (blk[2 + j - 16] >> 4);
+    return d * (float)(q - 8);
+}
+
 // rms-normalise each (token, stream) row and scale by the [hc][ne] gamma
 extern "C" __global__ void q4_hc_norm(const float* __restrict__ res, const float* __restrict__ w,
                                       float* __restrict__ xn, int ne, int hc, float eps) {
@@ -1926,8 +1986,9 @@ extern "C" __global__ void q4_gdn_rec(const float* __restrict__ co, const float*
 extern "C" __global__ void q4_attn_prep(const float* __restrict__ qf, const float* __restrict__ kin,
                                         const float* __restrict__ vin, const float* __restrict__ qn,
                                         const float* __restrict__ kn, float* __restrict__ qbuf,
-                                        uint16_t* __restrict__ kc, uint16_t* __restrict__ vc,
-                                        int pos0, int nh, int nkv, int hd, int n_rot, float base, float eps, int qs, int ks, int vs) {
+                                        uint8_t* __restrict__ kc, uint8_t* __restrict__ vc,
+                                        int pos0, int nh, int nkv, int hd, int n_rot, float base, float eps, int qs, int ks, int vs,
+                                        int kf, int vf) {
     __shared__ float buf[256], part[32];
     int b = blockIdx.x, c = b / (nh + nkv), hh = b % (nh + nkv), i = threadIdx.x, pos = pos0 + c;
     float x = hh < nh ? qf[(size_t)c * qs + hh * 2 * hd + i] : kin[(size_t)c * ks + (hh - nh) * hd + i];
@@ -1947,19 +2008,19 @@ extern "C" __global__ void q4_attn_prep(const float* __restrict__ qf, const floa
         qbuf[((size_t)c * nh + hh) * hd + i] = x;
     } else {
         int kv = hh - nh;
-        size_t o = ((size_t)pos * nkv + kv) * hd + i;
-        kc[o] = f32_to_f16(x);
-        vc[o] = f32_to_f16(vin[(size_t)c * vs + kv * hd + i]);
+        size_t cell = (size_t)pos * nkv + kv;
+        kv_put_warp(kf, kc + cell * kv_head_bytes(kf, hd), i, x);
+        kv_put_warp(vf, vc + cell * kv_head_bytes(vf, hd), i, vin[(size_t)c * vs + kv * hd + i]);
     }
 }
 
 // causal attention for token c over cells 0..pos0+c, sigmoid output gate
 extern "C" __global__ void q4_attn(const float* __restrict__ qbuf, const float* __restrict__ qf,
-                                   const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+                                   const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
                                    float* __restrict__ unused, int max_ctx, float* __restrict__ out,
                                    int pos0, int nh, int nkv, int hd, float scale,
                                    const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt,
-                                   int qfs, Q81Block* __restrict__ oq8) {
+                                   int qfs, Q81Block* __restrict__ oq8, int kf, int vf) {
     // one block per (head, token); single pass with an online softmax over tiles of 256 cells
     __shared__ float q[256], st[256], part[32];
     int h = blockIdx.x, c = blockIdx.y, n = pos0 + c + 1, g = h / (nh / nkv);
@@ -1973,9 +2034,9 @@ extern "C" __global__ void q4_attn(const float* __restrict__ qbuf, const float* 
         int tn = min(256, n - t0);
         for (int tt = warp; tt < tn; tt += nw) {
             int cell = sel ? sel[t0 + tt] : t0 + tt;
-            const uint16_t* kr = kc + ((size_t)cell * nkv + g) * hd;
+            const uint8_t* kr = kc + ((size_t)cell * nkv + g) * kv_head_bytes(kf, hd);
             float a = 0.0f;
-            for (int i = lane; i < hd; i += 32) a += q[i] * f16_to_f32(kr[i]);
+            for (int i = lane; i < hd; i += 32) a += q[i] * kv_get(kf, kr, i);
             a = warp_sum(a);
             if (lane == 0) st[tt] = a * scale;
         }
@@ -1993,7 +2054,7 @@ extern "C" __global__ void q4_attn(const float* __restrict__ qbuf, const float* 
         acc *= corr;
         for (int tt = 0; tt < tn; ++tt) {
             int cell = sel ? sel[t0 + tt] : t0 + tt;
-            acc += st[tt] * f16_to_f32(vc[((size_t)cell * nkv + g) * hd + tid]);
+            acc += st[tt] * kv_get(vf, vc + ((size_t)cell * nkv + g) * kv_head_bytes(vf, hd), tid);
         }
         l = l * corr + ts;
         m = mn;
@@ -2646,10 +2707,13 @@ impl<'a> Model<'a> {
                     st: z(3 * ch * 4)?, s: z(hp.ssm_vheads * d * d * 4)?,
                 },
                 Mixer::Attn { qn, kn, iqn, ikn, .. } => {
-                    let cells = max_ctx * hp.n_head_kv * hp.head_dim * 2;
+                    let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+                    let (kcells, vcells) = (max_ctx * hp.n_head_kv * hb(self.kv_fmt.0), max_ctx * hp.n_head_kv * hb(self.kv_fmt.1));
+                    let cells = kcells.max(vcells);
                     let ib = max_ctx * hp.idx_dim * 4;
-                    kv_bytes += 2 * cells + ib + ib / hp.kpool.max(1);
-                    GMix::Attn { qn: up(qn)?, kn: up(kn)?, kc: z(cells)?, vc: z(cells)?, iqn: up(iqn)?, ikn: up(ikn)?,
+                    kv_bytes += kcells + vcells + ib + ib / hp.kpool.max(1);
+                    let _ = cells;
+                    GMix::Attn { qn: up(qn)?, kn: up(kn)?, kc: z(kcells)?, vc: z(vcells)?, iqn: up(iqn)?, ikn: up(ikn)?,
                                  rk: z(ib)?, pk: z(ib / hp.kpool.max(1) + 16)? }
                 }
             };
@@ -2701,7 +2765,8 @@ impl<'a> Model<'a> {
             out_logits: z(self.output.n_out * 4)?,
             h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32),
         };
-        eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells ({:.2} GB f16 KV)", max_ctx, kv_bytes as f64 / 1e9);
+        let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0"][f as usize];
+        eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells, K {} / V {} ({:.2} GB KV + indexer)", max_ctx, fname(self.kv_fmt.0), fname(self.kv_fmt.1), kv_bytes as f64 / 1e9);
         self.res_gpu = Some(r);
         Ok(())
     }
@@ -2813,9 +2878,9 @@ impl<'a> Model<'a> {
         let voff = koff + (nkv * hd * 4) as u64;
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (r.qf.ptr, r.qf.ptr + koff, r.qf.ptr + voff, qn.ptr, kn.ptr, r.qbuf.ptr, kc.ptr, vc.ptr);
         let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, hp.n_rot as i32, hp.rope_base, hp.eps);
-        let (mut s0q, mut s1q, mut s2q) = (qs as i32, qs as i32, qs as i32);
+        let (mut s0q, mut s1q, mut s2q, mut kf, mut vf) = (qs as i32, qs as i32, qs as i32, self.kv_fmt.0, self.kv_fmt.1);
         self.rl(r.f.attn_prep, ((t * (nh + nkv)) as u32, 1, 1), hd as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
-            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut s0q), cp(&mut s1q), cp(&mut s2q)]);
+            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut s0q), cp(&mut s1q), cp(&mut s2q), cp(&mut kf), cp(&mut vf)]);
         // QSA indexer: always maintained (pooled keys must exist once the context passes top_k), selection only past it
         let (idh, idd, kp) = (hp.idx_heads, hp.idx_dim, hp.kpool);
         let iqs = l.cat_idx.n_out;
@@ -2840,8 +2905,9 @@ impl<'a> Model<'a> {
         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (r.qbuf.ptr, r.qf.ptr, kc.ptr, vc.ptr, r.sc.ptr, r.max_ctx as i32, r.o.ptr);
         let (mut d0, mut d1, mut d2, mut d3, mut d4) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
         let (mut x0, mut x1, mut x2, mut x3, mut x4) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, qs as i32, r.oq8.ptr);
+        let (mut kf2, mut vf2) = (self.kv_fmt.0, self.kv_fmt.1);
         self.rl(r.f.attn, (nh as u32, t as u32, 1), hd as u32, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6),
-            cp(&mut d0), cp(&mut d1), cp(&mut d2), cp(&mut d3), cp(&mut d4), cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4)]);
+            cp(&mut d0), cp(&mut d1), cp(&mut d2), cp(&mut d3), cp(&mut d4), cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut kf2), cp(&mut vf2)]);
         self.rmv(ow, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
         Ok(())
     }
