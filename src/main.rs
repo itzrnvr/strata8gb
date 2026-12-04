@@ -24590,11 +24590,35 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let (sc1, rs1, ids1, cnt1, tp1, out1) = one_level("one-level")?;
         {
             let tb = tree_route("all expanded", 16, 100, 1.0)?;
-            let score_same = bits(&tb.score) == bits(&sc1) && tb.rstar == rs1;
-            let ids_same = tb.ids == ids1 && tb.cnt == cnt1;
+            // The far chunks only (c in 1..n_far): the one-level kernel scores chunk 0 as well, the tree route never
+            // writes a chunk outside its list, and nothing reads chunk 0's score.  The card compared the whole array on
+            // 4 Dec 2026 and said NO with a tail and an attention output identical to the bit.
+            let (mut sc_off, mut sc_first) = (0usize, String::new());
+            for h in 0..nh {
+                for t in 0..rows {
+                    for c in 1..n_far {
+                        let at = (h * rows + t) * mc + c;
+                        if tb.score[at].to_bits() != sc1[at].to_bits() || tb.rstar[at] != rs1[at] {
+                            sc_off += 1;
+                            if sc_first.is_empty() {
+                                sc_first = format!("head {} row {} chunk {}: score {:.9e} against {:.9e}, rstar {} against {}",
+                                    h, t, c, tb.score[at], sc1[at], tb.rstar[at], rs1[at]);
+                            }
+                        }
+                    }
+                }
+            }
+            let score_same = sc_off == 0;
+            // the picks a group's count says were written (DevBuf::alloc is not zeroed past them)
+            let ids_same = tb.cnt == cnt1 && (0..nkv).all(|g| {
+                let n = cnt1[g] as usize;
+                tb.ids[g * max_sel..g * max_sel + n] == ids1[g * max_sel..g * max_sel + n]
+            });
             let (dtp, dout) = (maxd(&tb.tp, &tp1), maxd(&tb.out, &out1));
             let ok = score_same && ids_same && dtp <= 1e-6 && dout <= 1e-6;
-            println!("CUDA ZHA tree route, every node expanded (issue #73): scores and picks identical to the one-level route: {} | tail max |diff| {:.2e}, attention output max |diff| {:.2e} -> {}",
+            println!("CUDA ZHA tree route, every node expanded (issue #73): {} far-chunk scores and rstar differ{} | picks identical: {} | tail max |diff| {:.2e}, attention output max |diff| {:.2e} -> {}",
+                sc_off, if sc_first.is_empty() { String::new() } else { format!(" (first: {})", sc_first) }, if ids_same { "yes" } else { "NO" }, dtp, dout, if ok { "ok" } else { "FAIL" });
+            zterr = zterr || !ok;
                 if score_same && ids_same { "yes" } else { "NO" }, dtp, dout, if ok { "ok" } else { "FAIL" });
             zterr = zterr || !ok;
         }
