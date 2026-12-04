@@ -9534,6 +9534,441 @@ extern "C" __global__ void zha_tree_build_kernel(
     }
 }
 
+// ---- Issue #73: top-down routing, the coarse level for a decode tile (arXiv 2610.42112, III-C) ----
+// A block a KV group (1,024 threads) ranks the complete level-2 nodes for the group's heads and the tile's rows
+// and keeps the best K of them; the level-1 work (scoring, selection, the level-1 tail) then touches only their
+// chunks.  A node's pick value is the port's own level-1 rule one level up: the best over the group's heads and
+// the tile's rows of (the head's node score less that head's best over the nodes it can see) - the reference's
+// joint-group rule (zha_select_tile3_kernel's comb, poly/inkling2_zha.cu:783) - so a node that is some head's best
+// scores 0 and every other node is below it.  K is the paper's top-p over those pick values (III-C: the smallest
+// prefix of the descending order holding p of their mass; p = 1 keeps every node) inside [kmin, kmax].  Kept
+// unconditionally: node 0 (the sink chunk's), the nodes holding a row's recent window (their chunks are read
+// exactly from the ring, so a pruned node's summary must not count them again), and the node still being built
+// (the paper's parentless chunks).  A node a row cannot see in full is not that row's candidate.
+// Out: gsel [n_kv][max_groups] 1 = expanded; glist [n_kv][cap] and cnts[g] the expanded nodes plus the one being
+// built, ascending; clist [n_kv][cap * F] and cnts[n_kv + g] their far chunks 1 .. n_far - 1, ascending.
+extern "C" __global__ void __launch_bounds__(1024)
+zha_tree_gate_dec_kernel(
+    const float* __restrict__ s2, int n_built, int max_groups, int n_head, int n_kv, int rows, long long pos0,
+    int C, int recent, int F, int n_far, int n_chunks, float p, int kmin, int kmax, int cap,
+    uint8_t* __restrict__ gsel, int32_t* __restrict__ glist, int32_t* __restrict__ clist,
+    int32_t* __restrict__ cnts) {
+    __shared__ float jv[1024], top[64], red[32];
+    __shared__ unsigned long long keys[1024];
+    __shared__ int force[1024], cw[33], m_sel, total_s;
+    const int g = (int)blockIdx.x, tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5, nw = (int)blockDim.x >> 5;
+    const int per = n_head / n_kv;
+    if (g >= n_kv || max_groups > 1024 || per * rows > 64 || n_built > max_groups) return;
+    int npow = 2;
+    while (npow < n_built && npow < 1024) npow <<= 1;
+    uint8_t* gs = gsel + (size_t)g * max_groups;
+    int32_t* gl = glist + (size_t)g * cap;
+    int32_t* cl = clist + (size_t)g * cap * F;
+    for (int j = tid; j < max_groups; j += 1024) force[j] = 0;
+    for (int i = tid; i < per * rows; i += 1024) top[i] = -INFINITY;
+    __syncthreads();
+    // the unconditional nodes
+    if (tid == 0) force[0] = 1;
+    if (tid < rows) {
+        const long long own = pos0 + tid;
+        const long long fr = max(1LL, own + 1 - (long long)recent) / C * C;
+        const int j1 = (int)((fr / C) / F), j2 = (int)((own / C) / F);
+        if (j1 < n_built) atomicOr(&force[j1], 1);
+        if (j2 < n_built) atomicOr(&force[j2], 1);
+    }
+    // 1) each (head,row)'s best over the nodes it can see in full: a node is visible when its last key is at or
+    //    before the row (node j covers chunks [j*F, (j+1)*F))
+    for (int i = 0; i < per * rows; ++i) {
+        const int h = g * per + (i % per), t = i / per;
+        const int vb = min(n_built, (int)(((pos0 + t) / C + 1) / F));
+        const float* row = s2 + ((size_t)h * rows + t) * max_groups;
+        float m = -INFINITY;
+        for (int j = 1 + tid; j < vb; j += 1024) m = fmaxf(m, row[j]);
+        m = block_max(m, red);
+        if (tid == 0) top[i] = m;
+        __syncthreads();
+    }
+    // 2) a node's pick value: the best over the (head,row) that see it of its score less that row's best
+    for (int j = tid; j < n_built; j += 1024) jv[j] = -INFINITY;
+    __syncthreads();
+    for (int i = 0; i < per * rows; ++i) {
+        const int t = i / per;
+        const int vb = min(n_built, (int)(((pos0 + t) / C + 1) / F));
+        const float* row = s2 + ((size_t)(g * per + (i % per)) * rows + t) * max_groups;
+        const float tp = top[i];
+        for (int j = 1 + tid; j < vb; j += 1024) jv[j] = fmaxf(jv[j], row[j] - tp);
+    }
+    __syncthreads();
+    // 3) the ranking: one 64-bit key a node - its pick value as a monotone integer, then the node's index
+    //    complemented, so equal values keep the lower node first - sorted descending by a bitonic network
+    for (int j = tid; j < npow; j += 1024) {
+        unsigned long long key = 0ull;
+        if (j >= 1 && j < n_built && !force[j]) {
+            // a float as an unsigned-monotone integer (the keys are compared as unsigned 64-bit)
+            const unsigned b = (unsigned)__float_as_int(jv[j]);
+            const unsigned mono = ((int)b >= 0) ? (b + 0x80000000u) : ~b;
+            key = ((unsigned long long)mono << 32) | (unsigned)(0xffffffffu - (unsigned)j);
+        }
+        keys[j] = key;
+    }
+    __syncthreads();
+    for (int kk = 2; kk <= npow; kk <<= 1)
+        for (int jj = kk >> 1; jj > 0; jj >>= 1) {
+            const int l = tid ^ jj;
+            if (l > tid) {
+                const unsigned long long a = keys[tid], b = keys[l];
+                if (((tid & kk) == 0) != (a > b)) { keys[tid] = b; keys[l] = a; }
+            }
+            __syncthreads();
+        }
+    // 4) how many to keep: top-p over the pick values, inside [kmin, kmax] (thread 0: at most 1,024 steps)
+    if (tid == 0) {
+        int nfree = 0, m_raw = 0;
+        float total = 0.0f, cum = 0.0f;
+        for (int i = 0; i < npow; ++i) {
+            if (keys[i] == 0ull) break;
+            total += expf(jv[(int)(0xffffffffu - (unsigned)keys[i])]);
+            ++nfree;
+        }
+        for (int i = 0; i < nfree; ++i) {
+            cum += expf(jv[(int)(0xffffffffu - (unsigned)keys[i])]);
+            ++m_raw;
+            if (cum >= p * total) break;
+        }
+        m_sel = min(min(nfree, kmax), max(kmin, m_raw));   // kmax is a hard cap: the node list's room is kmax + forced
+    }
+    __syncthreads();
+    for (int j = tid; j < max_groups; j += 1024) gs[j] = (uint8_t)((j < n_built) ? force[j] : 0);
+    __syncthreads();   // the marks below land on other threads' nodes
+    if (tid < m_sel) gs[(int)(0xffffffffu - (unsigned)keys[tid])] = 1;
+    __syncthreads();
+    // 5) the expanded nodes, ascending (a block prefix sum: warp ballots, then the warp counts)
+    {
+        const bool q = (tid < n_built) && (gs[tid] != 0);
+        const unsigned bal = __ballot_sync(0xffffffffu, q);
+        if (lane == 0) cw[w + 1] = (int)__popc(bal);
+        __syncthreads();
+        if (tid == 0) { int acc = 0; for (int k = 0; k < nw; ++k) { acc += cw[k + 1]; cw[k + 1] = acc; } }
+        __syncthreads();
+        if (q) gl[cw[w] + (int)__popc(bal & ((1u << lane) - 1u))] = tid;
+        if (tid == 0) {
+            int cnt = cw[nw];
+            if ((long long)n_built * F < n_chunks && cnt < cap) { gl[cnt] = n_built; ++cnt; }   // the node being built
+            cnts[g] = cnt;
+            total_s = cnt * F;
+        }
+    }
+    __syncthreads();
+    // 6) their far chunks, ascending: the level-1 work list
+    {
+        const int total = total_s;
+        int base = 0;
+        for (int s0 = 0; s0 < total; s0 += 1024) {
+            const int s = s0 + tid;
+            int c = 0;
+            bool far = false;
+            if (s < total) {
+                c = gl[s / F] * F + (s % F);
+                far = (c >= 1) && (c < n_far) && (c < n_chunks);
+            }
+            const unsigned bal = __ballot_sync(0xffffffffu, far);
+            if (lane == 0) cw[w + 1] = (int)__popc(bal);
+            __syncthreads();
+            if (tid == 0) { int acc = 0; for (int k = 0; k < nw; ++k) { acc += cw[k + 1]; cw[k + 1] = acc; } }
+            __syncthreads();
+            if (far) cl[base + cw[w] + (int)__popc(bal & ((1u << lane) - 1u))] = c;
+            base += cw[nw];
+            __syncthreads();
+        }
+        if (tid == 0) cnts[n_kv + g] = base;
+    }
+}
+
+// Issue #73: the level-1 scores of a decode tile's candidate chunks only - zha_score_dec_multi_kernel's
+// arithmetic with the chunk taken from the gate's list instead of being the block's index.  score and rstar keep
+// the chunk-indexed layout ([head][row][max_chunks]), so the tail and the selection read them by chunk as before;
+// a chunk not in the list is never written and never read at level 1.
+extern "C" __global__ void __launch_bounds__(128)
+zha_tree_score1_dec_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ khc, const uint16_t* __restrict__ khs,
+    const float* __restrict__ bhat,
+    const int32_t* __restrict__ clist, const int32_t* __restrict__ cnts, int cap_chunks,
+    int max_chunks, int n_head, int n_kv, int R, int rows, float q_scale,
+    float* __restrict__ score, uint8_t* __restrict__ rstar) {
+    __shared__ float qs[8][3][128];
+    int g = (int)blockIdx.y;
+    int per = n_head / n_kv;
+    const int nc = cnts[n_kv + g];
+    const int32_t* cl = clist + (size_t)g * cap_chunks;
+    int slot = (int)blockIdx.x * 32 + ((int)threadIdx.x >> 2);
+    int r = (int)threadIdx.x & 3;
+    bool live = (slot < nc) && (r < R);
+    int c_safe = live ? cl[slot] : 0;
+    int r_safe = live ? r : 0;
+    int total_q = rows * per * 128;   // no early return: the lanes of a warp all take part in its shuffles below
+    for (int i = (int)threadIdx.x; i < total_q; i += 128) {
+        int d = i & 127;
+        int rem = i >> 7;
+        int p = rem % per;
+        int t = rem / per;
+        qs[t][p][d] = q[((size_t)t * n_head + (size_t)g * per + p) * 128 + d] * q_scale;
+    }
+    __syncthreads();
+    size_t row_id = ((size_t)c_safe * R + r_safe) * n_kv + g;
+    const uint4* cr = (const uint4*)(khc + row_id * 64);
+    uint4 x0 = cr[0], x1 = cr[1], x2 = cr[2], x3 = cr[3];
+    const uint16_t* sc_p = khs + row_id * 4;
+    float ds[4] = { f16_to_f32(sc_p[0]), f16_to_f32(sc_p[1]), f16_to_f32(sc_p[2]), f16_to_f32(sc_p[3]) };
+    float bb = bhat[row_id];
+    uint4 xs[4] = { x0, x1, x2, x3 };
+    for (int t = 0; t < rows; ++t) {
+        float acc[3] = { 0.f, 0.f, 0.f };
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            uint32_t w4[4] = { xs[b].x, xs[b].y, xs[b].z, xs[b].w };
+            float part[3] = { 0.f, 0.f, 0.f };
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t wk = w4[k];
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    int d0 = 32 * b + 8 * k + n;
+                    float a0 = (float)((int)((wk >> (4 * n)) & 15) - 8);
+                    for (int pp = 0; pp < per; ++pp) part[pp] += a0 * qs[t][pp][d0];
+                }
+            }
+            for (int pp = 0; pp < per; ++pp) acc[pp] += part[pp] * ds[b];
+        }
+        for (int pp = 0; pp < per; ++pp) {
+            float v = live ? (acc[pp] + bb) : -INFINITY;
+            int arg = r;
+#pragma unroll
+            for (int o = 1; o < 4; o <<= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, v, o);
+                int oa = __shfl_xor_sync(0xffffffffu, arg, o);
+                if (ov > v || (ov == v && oa < arg)) { v = ov; arg = oa; }
+            }
+            if (live && r == 0) {
+                size_t at = ((size_t)(g * per + pp) * rows + t) * max_chunks + c_safe;
+                score[at] = v;
+                rstar[at] = (uint8_t)arg;
+            }
+        }
+    }
+}
+
+// Issue #73: a decode tile's selection among the candidate chunks - zha_pick_select_dec_multi_kernel with the
+// candidates taken from the gate's list, and the same rule and constants: each (head,row)'s best, the pick value
+// (the best over the group's heads and the tile's rows of a chunk's score less that row's best, +1.0 for a chunk
+// already in the pool), B = min(candidates, the one-level B) where that B is a share of ALL the far chunks so the
+// exact read does not shrink with the pruning, the two-round 1,024-bin histogram, and the slots in ascending chunk
+// index (issue #56).  Out: sel_ids / sel_cnt as before, and tail_mask [n_kv][max_chunks], 1 for every chunk the
+// level-1 tail must skip - the picks, and every far chunk that is not a candidate (its node is estimated at
+// level 2) - 0 for a candidate the exact part does not read.  Dynamic shared memory: cap_chunks floats.
+extern "C" __global__ void __launch_bounds__(1024)
+zha_tree_select_dec_kernel(
+    const float* __restrict__ score, const int32_t* __restrict__ clist, const int32_t* __restrict__ cnts,
+    const int32_t* __restrict__ cmap, int cap_chunks, int n_chunks, int max_chunks, int n_head, int n_kv, int rows,
+    float budget, int min_chunks, int max_sel, float stick,
+    uint8_t* __restrict__ tail_mask, int32_t* __restrict__ sel_ids, int32_t* __restrict__ sel_cnt) {
+    extern __shared__ float tpk[];
+    __shared__ float red[32], top[8][3];
+    __shared__ int hist[1024], sums[32];
+    __shared__ int found, above_s;
+    int g = (int)blockIdx.x, tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5, nt = (int)blockDim.x;
+    int per = n_head / n_kv;
+    const int32_t* cm = cmap + (size_t)g * max_chunks;
+    uint8_t* sm = tail_mask + (size_t)g * max_chunks;
+    int32_t* sids = sel_ids + (size_t)g * max_sel;
+    const int32_t* cl = clist + (size_t)g * cap_chunks;
+    const int nf = cnts[n_kv + g];              // the candidates: far chunks, ascending
+    if (n_chunks <= 0) {
+        if (tid == 0) sel_cnt[g] = 0;
+        return;
+    }
+    for (int c = tid; c < n_chunks; c += nt) sm[c] = 1;   // skipped by the level-1 tail unless it is a candidate
+    if (nf <= 0) {
+        if (tid == 0) sel_cnt[g] = 0;
+        return;
+    }
+    for (int t = 0; t < rows; ++t) {
+        for (int p = 0; p < per; ++p) {
+            const float* sc_hp = score + ((size_t)(g * per + p) * rows + t) * max_chunks;
+            float m = -INFINITY;
+            for (int i = tid; i < nf; i += nt) m = fmaxf(m, sc_hp[cl[i]]);
+            float mv = block_max(m, red);
+            if (tid == 0) top[t][p] = mv;
+        }
+    }
+    __syncthreads();
+
+    float mn = INFINITY, mx = -INFINITY;
+    for (int i = tid; i < nf; i += nt) {
+        const int c = cl[i];
+        float v = -INFINITY;
+        for (int t = 0; t < rows; ++t) {
+            for (int p = 0; p < per; ++p) {
+                float sc_v = score[((size_t)(g * per + p) * rows + t) * max_chunks + c];
+                v = fmaxf(v, sc_v - top[t][p]);
+            }
+        }
+        if (cm[c] >= 0) v += stick;
+        tpk[i] = v;
+        mn = fminf(mn, v);
+        mx = fmaxf(mx, v);
+    }
+    float lo = -block_max(-mn, red);
+    float hi = block_max(mx, red);
+    int b_cap = (max_sel > 1) ? (max_sel - 1) : 0;
+    const int nf_all = n_chunks - 1;   // every far chunk of the tile, candidate or not
+    int B = (nf > 0 && b_cap > 0)
+        ? min(nf, max(min(min(min_chunks, b_cap), nf_all), min(b_cap, (int)lrintf(budget * (float)nf_all))))
+        : 0;
+    float thr = -INFINITY;
+    if (B < nf && hi > lo) {
+        float a = lo, width = (hi - lo) / 1024.0f;
+        bool top_bin = true;
+        float b_end = INFINITY;
+        int need = B;
+        for (int level = 0; level < 2; ++level) {
+            for (int k = tid; k < 1024; k += nt) hist[k] = 0;
+            if (tid == 0) { found = 0; above_s = 0; }
+            __syncthreads();
+            for (int i = tid; i < nf; i += nt) {
+                float v = tpk[i];
+                if (v < a || v >= b_end) continue;
+                int bin = min(1023, max(0, (int)((v - a) / width)));
+                atomicAdd(&hist[bin], 1);
+            }
+            __syncthreads();
+            int v = hist[1023 - tid];
+            for (int o = 1; o < 32; o <<= 1) {
+                int t2 = __shfl_up_sync(0xffffffffu, v, o);
+                if (lane >= o) v += t2;
+            }
+            if (lane == 31) sums[w] = v;
+            __syncthreads();
+            if (w == 0) {
+                int s = sums[lane];
+                for (int o = 1; o < 32; o <<= 1) {
+                    int t2 = __shfl_up_sync(0xffffffffu, s, o);
+                    if (lane >= o) s += t2;
+                }
+                sums[lane] = s;
+            }
+            __syncthreads();
+            int S = v + (w ? sums[w - 1] : 0);
+            int Sabove = S - hist[1023 - tid];
+            if (S >= need && Sabove < need) { found = 1023 - tid; above_s = Sabove; }
+            __syncthreads();
+            int k = found;
+            need -= above_s;
+            a = a + (float)k * width;
+            b_end = (top_bin && k == 1023) ? b_end : (a + width);
+            top_bin = top_bin && (k == 1023);
+            width /= 1024.0f;
+            __syncthreads();
+        }
+        thr = a;
+    }
+
+    if (tid == 0) {
+        sids[0] = 0;
+    }
+    for (int i = tid; i < nf; i += nt) sm[cl[i]] = 0;      // the candidates enter the level-1 tail unless picked
+    __syncthreads();
+
+    if (w == 0) {
+        int total = 1; // slot 0 is the attention sink
+        for (int pass = 0; pass < 2 && total < max_sel; ++pass) {
+            if (pass == 1) __syncwarp();
+            for (int i0 = 0; i0 < nf && total < max_sel; i0 += 32) {
+                int i = i0 + lane;
+                bool q = (i < nf) && (pass ? (tpk[i] == thr && sm[cl[i]] == 0) : (tpk[i] > thr));
+                unsigned bal = __ballot_sync(0xffffffffu, q);
+                int base = total + __popc(bal & ((1u << lane) - 1u));
+                if (q && base < max_sel) {
+                    sm[cl[i]] = 1;
+                    sids[base] = cl[i];
+                }
+                total += __popc(bal);
+            }
+        }
+        if (lane == 0) sel_cnt[g] = min(total, max_sel);
+    }
+}
+
+// Issue #73: a decode tile's level-2 tail - the pruned nodes' estimate, merged into the level-1 part.  Every
+// complete node that the gate did not expand, and whose chunks are all far for the tile (its last chunk is before
+// the first one the ring reads), contributes ONE key: the summary of the reference that scores it best, exactly as
+// zha_tail_dec_multi_kernel estimates an unpicked chunk from its own summary - the reference's tail one level up,
+// and the paper's own proposal for pruned subtrees (VII: "summary-level contributions from pruned subtrees"), so
+// no stretch of the context loses its estimate.  The sums are joined into tail_part[t][h] (128 values, max, sum)
+// with the level-1 part's, in the same online-softmax form zha_exact_dec_multi_kernel reads.
+extern "C" __global__ void __launch_bounds__(128)
+zha_tree_tail_dec_kernel(
+    const float* __restrict__ s2, const uint8_t* __restrict__ rstar2, const uint8_t* __restrict__ gsel,
+    const uint8_t* __restrict__ vhc2, const uint16_t* __restrict__ vhs2,
+    int n_built, int max_groups, int n_far, int n_head, int n_kv, int R, int F, int rows,
+    float* __restrict__ tail_part) {
+    int h = (int)blockIdx.x, t = (int)blockIdx.y;
+    if (h >= n_head || t >= rows) return;
+    int g = h / (n_head / n_kv);
+    int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float* sc_p = s2 + ((size_t)h * rows + t) * max_groups;
+    const uint8_t* rs_p = rstar2 + ((size_t)h * rows + t) * max_groups;
+    const uint8_t* gs = gsel + (size_t)g * max_groups;
+    const int last = n_far / F;   // a node is estimated here only when each of its chunks is far
+
+    float m_w = -INFINITY, l_w = 0.0f;
+    float o_w[4] = { 0.f, 0.f, 0.f, 0.f };
+    for (int j = warp; j < last; j += 4) {
+        if (j >= n_built || gs[j]) continue;
+        float sc = sc_p[j];
+        int r = (int)rs_p[j];
+        size_t row_id = ((size_t)j * R + r) * n_kv + g;
+        float dv = f16_to_f32(vhs2[row_id * 4 + (lane >> 3)]);
+        uint16_t vb2 = *(const uint16_t*)(vhc2 + row_id * 64 + lane * 2);
+        float m_new = fmaxf(m_w, sc);
+        float corr = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new);
+        float pw = expf(sc - m_new);
+        l_w = l_w * corr + pw;
+        o_w[0] = o_w[0] * corr + pw * ((float)((vb2 & 15) - 8) * dv);
+        o_w[1] = o_w[1] * corr + pw * ((float)(((vb2 >> 4) & 15) - 8) * dv);
+        o_w[2] = o_w[2] * corr + pw * ((float)(((vb2 >> 8) & 15) - 8) * dv);
+        o_w[3] = o_w[3] * corr + pw * ((float)((vb2 >> 12) - 8) * dv);
+        m_w = m_new;
+    }
+
+    __shared__ float wm[4], wl[4], wo[4][128];
+    if (lane == 0) { wm[warp] = m_w; wl[warp] = l_w; }
+    for (int k = 0; k < 4; ++k) wo[warp][lane * 4 + k] = o_w[k];
+    __syncthreads();
+    if (warp == 0) {
+        float m2 = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+        float c0 = (wm[0] == -INFINITY) ? 0.f : expf(wm[0] - m2);
+        float c1 = (wm[1] == -INFINITY) ? 0.f : expf(wm[1] - m2);
+        float c2 = (wm[2] == -INFINITY) ? 0.f : expf(wm[2] - m2);
+        float c3 = (wm[3] == -INFINITY) ? 0.f : expf(wm[3] - m2);
+        float z2 = wl[0] * c0 + wl[1] * c1 + wl[2] * c2 + wl[3] * c3;
+        float* dst = tail_part + ((size_t)t * n_head + h) * 130;
+        if (z2 > 0.0f) {
+            const float z1 = dst[129], m1 = dst[128];       // the level-1 part (max is -INFINITY when its sum is 0)
+            const float M = (z1 > 0.0f) ? fmaxf(m1, m2) : m2;
+            const float e1 = (z1 > 0.0f) ? expf(m1 - M) : 0.0f;
+            const float e2 = expf(m2 - M);
+            __syncwarp();   // every lane has read the part's max and sum before lane 0 overwrites them
+            for (int k = 0; k < 4; ++k) {
+                int d = lane * 4 + k;
+                float o2 = wo[0][d] * c0 + wo[1][d] * c1 + wo[2][d] * c2 + wo[3][d] * c3;
+                dst[d] = o2 * e2 + dst[d] * e1;
+            }
+            if (lane == 0) { dst[128] = M; dst[129] = z2 * e2 + z1 * e1; }
+        }
+    }
+}
+
 // 2-level 1024-bin parallel histogram top-B joint group selection (chunk-count agnostic: 2 x 1024 bins of the
 // value range, refined once, so it resolves 1M chunks = 16,384 = ZHA_MAX_CHUNKS exactly as well as 524K; the
 // shared `pk` array is the only chunk-sized part, max_chunks floats, 64 KiB at the cap). Cache stickiness +1.0f.
@@ -12077,6 +12512,10 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
         pub zha_cache_evict_from: CuFunction,
         pub zha_score_dec_multi: CuFunction,
         pub zha_tree_build: CuFunction,
+        pub zha_tree_gate_dec: CuFunction,
+        pub zha_tree_score1_dec: CuFunction,
+        pub zha_tree_select_dec: CuFunction,
+        pub zha_tree_tail_dec: CuFunction,
         pub zha_pick_select_dec_multi: CuFunction,
         pub zha_tail_dec_multi: CuFunction,
         pub zha_exact_dec_multi: CuFunction,
@@ -12241,6 +12680,10 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 zha_cache_evict_from: get_fn("zha_cache_evict_from_kernel")?,
                 zha_score_dec_multi: get_fn("zha_score_dec_multi_kernel")?,
                 zha_tree_build: get_fn("zha_tree_build_kernel")?,
+                zha_tree_gate_dec: get_fn("zha_tree_gate_dec_kernel")?,
+                zha_tree_score1_dec: get_fn("zha_tree_score1_dec_kernel")?,
+                zha_tree_select_dec: get_fn("zha_tree_select_dec_kernel")?,
+                zha_tree_tail_dec: get_fn("zha_tree_tail_dec_kernel")?,
                 zha_pick_select_dec_multi: {
                     let f = get_fn("zha_pick_select_dec_multi_kernel")?;
                     unsafe {
@@ -12933,6 +13376,13 @@ mod engine {
         /// level-2 nodes at the 1M cap).
         pub zha_tree: bool,
         pub zha_tree_g: usize,
+        /// Issue #73 (tree): the gate.  A decode tile expands at most `zha_tree_k` level-2 nodes a KV group
+        /// (STRATA8GB_ZHA_TREE_K, 64 = 1,024 candidate chunks) and at least enough to fill the exact read
+        /// (ceil((max_sel - 1) / zha_tree_g)).  `zha_tree_p` is the paper's top-p over the nodes' pick values -
+        /// the smallest prefix of the descending order holding that share of their mass (arXiv 2610.42112 III-C);
+        /// 1.0 keeps every node up to the cap, i.e. a plain top-K (STRATA8GB_ZHA_TREE_P).
+        pub zha_tree_k: usize,
+        pub zha_tree_p: f32,
         pub gpu_experts_limit: Option<usize>,
         pub expert_swaps: bool,
         pub session_reuse: bool,
@@ -12974,6 +13424,8 @@ mod engine {
                 zha_host_mib: 12288,
                 zha_tree: false,
                 zha_tree_g: 16,
+                zha_tree_k: 64,
+                zha_tree_p: 1.0,
                 gpu_experts_limit: None,
                 expert_swaps: true,
                 session_reuse: true,
@@ -13825,6 +14277,178 @@ mod engine {
     /// staged 4-bit slots a pass needs - n_kv * ZHA_PF_TILES * max_sel chunks - never grow with the context.
     pub const ZHA_PF_ROWS: usize = 256;
     pub const ZHA_PF_TILES: usize = ZHA_PF_ROWS / 64;
+
+    /// Issue #73 (tree): a decode tile is at most 8 rows, and the gate's node list holds the K kept nodes plus
+    /// the unconditional ones - node 0, the (at most four) nodes holding the tile's rows' recent window and own
+    /// chunk, and the node still being built - so `kmax + ZHA_TREE_FORCED` is its room.
+    pub const ZHA_TREE_ROWS: usize = 8;
+    pub const ZHA_TREE_FORCED: usize = 8;
+
+    /// Issue #73 (tree): the tree's shared scratch, one block for every full visit (a decode tile runs a visit at
+    /// a time).  Byte offsets from the block's base; `zha_tree_scratch_layout` is the only place that sizes them.
+    pub struct ZhaTreeScratch {
+        pub bytes: usize,
+        pub cap: usize,      // the node list's room a KV group: kmax + ZHA_TREE_FORCED
+        pub score2: usize,   // [n_head][ZHA_TREE_ROWS][max_groups] f32, a decode tile's level-2 scores
+        pub rstar2: usize,   // [n_head][ZHA_TREE_ROWS][max_groups] u8
+        pub gsel: usize,     // [n_kv][max_groups] u8, 1 = expanded
+        pub glist: usize,    // [n_kv][cap] i32, the expanded nodes plus the one being built, ascending
+        pub clist: usize,    // [n_kv][cap * fan] i32, their far chunks, ascending
+        pub cnts: usize,     // [2 * n_kv] i32: [g] the nodes in the group's list, [n_kv + g] its chunks
+        pub tmask: usize,    // [n_kv][max_chunks] u8, what the level-1 tail skips
+    }
+
+    /// Issue #73 (tree): a decode tile's top-down route - the four launches that stand in for the one-level
+    /// scoring and selection while the second level is on (the pool fill, the level-1 tail and the exact read are
+    /// the same launches as before): the complete level-2 nodes are scored (zha_score_dec_multi_kernel over the
+    /// node rows), zha_tree_gate_dec_kernel keeps the best K for the KV group and lists their far chunks, only
+    /// those are scored at level 1 (zha_tree_score1_dec_kernel), and zha_tree_select_dec_kernel selects among
+    /// them by the one-level rule.  Left behind: sel_ids / sel_cnt for the pool fill and the exact read, and the
+    /// tail mask at `lay.tmask` for the level-1 tail.  The level-2 tail is the separate launch below, after it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn zha_tree_route_dec(
+        cu: &CuContextState,
+        kernels: &CudaKernels,
+        base: CuDevPtr,
+        lay: &ZhaTreeScratch,
+        z: &ZhaLayerCache,
+        q: CuDevPtr,
+        n_far: usize,
+        rows: usize,
+        pos0: usize,
+        n_head: usize,
+        n_kv: usize,
+        qscale: f32,
+        score: CuDevPtr,     // the engine's chunk-indexed [rows][n_head][max_chunks] score and rstar buffers
+        rstar: CuDevPtr,
+        kmax: usize,
+        p: f32,
+    ) -> Result<(), String> {
+        let t = z.tree.as_ref().ok_or("zha_tree_route_dec: the tree level is off")?;
+        let (fan, n_built, max_groups, cap) = (t.fan, t.built_groups, t.max_groups, lay.cap);
+        let (s2, r2) = (base + lay.score2 as u64, base + lay.rstar2 as u64);
+        let (gsel, glist, clist, cnts, tmask) =
+            (base + lay.gsel as u64, base + lay.glist as u64, base + lay.clist as u64, base + lay.cnts as u64, base + lay.tmask as u64);
+        // 1) the level-2 nodes' scores: the chunk kernel over the nodes' rows
+        if n_built > 0 {
+            let (mut pq, mut pkhc, mut pkhs, mut pbh) = (q, t.d_khc.ptr, t.d_khs.ptr, t.d_bhat.ptr);
+            let (mut nc_i, mut mc_i, mut nh_i, mut nkv_i, mut r_i, mut nr_i, mut qs_f, mut psc, mut prs) =
+                (n_built as i32, max_groups as i32, n_head as i32, n_kv as i32, z.rcnt as i32, rows as i32, qscale, s2, r2);
+            kernels.launch(
+                cu, kernels.zha_score_dec_multi, (((n_built + 31) / 32) as u32, n_kv as u32, 1), (128, 1, 1), 0, cu.st_main,
+                &mut [
+                    cptr(&mut pq), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh), cptr(&mut nc_i), cptr(&mut mc_i),
+                    cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut nr_i), cptr(&mut qs_f), cptr(&mut psc),
+                    cptr(&mut prs),
+                ],
+            )?;
+        }
+        // 2) the gate: the K nodes to expand, their chunks
+        {
+            let (mut ps2, mut pgsel, mut pglist, mut pclist, mut pcnts) = (s2, gsel, glist, clist, cnts);
+            let (mut nb_i, mut mg_i, mut nh_i, mut nkv_i, mut nr_i, mut p0_i) =
+                (n_built as i32, max_groups as i32, n_head as i32, n_kv as i32, rows as i32, pos0 as i64);
+            let (mut c_i, mut rec_i, mut fan_i, mut nf_i, mut nch_i, mut p_f) =
+                (z.csz as i32, 256i32, fan as i32, n_far as i32, z.built_chunks as i32, p);
+            let kmin = ((z.max_sel.saturating_sub(1) + fan - 1) / fan).max(1) as i32;   // enough nodes to fill the exact read
+            let (mut kmin_i, mut kmax_i, mut cap_i) = (kmin, kmax as i32, cap as i32);
+            kernels.launch(
+                cu, kernels.zha_tree_gate_dec, (n_kv as u32, 1, 1), (1024, 1, 1), 0, cu.st_main,
+                &mut [
+                    cptr(&mut ps2), cptr(&mut nb_i), cptr(&mut mg_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i),
+                    cptr(&mut p0_i), cptr(&mut c_i), cptr(&mut rec_i), cptr(&mut fan_i), cptr(&mut nf_i), cptr(&mut nch_i),
+                    cptr(&mut p_f), cptr(&mut kmin_i), cptr(&mut kmax_i), cptr(&mut cap_i), cptr(&mut pgsel),
+                    cptr(&mut pglist), cptr(&mut pclist), cptr(&mut pcnts),
+                ],
+            )?;
+        }
+        // 3) only the listed chunks, scored at level 1 into the same chunk-indexed buffers as before
+        {
+            let capc = cap * fan;
+            let (mut pq, mut pkhc, mut pkhs, mut pbh) = (q, z.d_khc.ptr, z.d_khs.ptr, z.d_bhat.ptr);
+            let (mut pcl, mut pcn, mut capc_i, mut mc_i, mut nh_i, mut nkv_i, mut r_i, mut nr_i, mut qs_f, mut psc, mut prs) =
+                (clist, cnts, capc as i32, z.max_chunks as i32, n_head as i32, n_kv as i32, z.rcnt as i32, rows as i32,
+                 qscale, score, rstar);
+            kernels.launch(
+                cu, kernels.zha_tree_score1_dec, (((capc + 31) / 32) as u32, n_kv as u32, 1), (128, 1, 1), 0, cu.st_main,
+                &mut [
+                    cptr(&mut pq), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh), cptr(&mut pcl), cptr(&mut pcn),
+                    cptr(&mut capc_i), cptr(&mut mc_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut nr_i),
+                    cptr(&mut qs_f), cptr(&mut psc), cptr(&mut prs),
+                ],
+            )?;
+        }
+        // 4) the selection among them: the one-level rule and constants (budget 0.04, at least 16, +1.0 in the pool)
+        {
+            let capc = cap * fan;
+            let (mut psc, mut pcl, mut pcn, mut pcm, mut capc_i, mut nch_i, mut mc_i, mut nh_i, mut nkv_i, mut nr_i) =
+                (score, clist, cnts, z.d_cmap.ptr, capc as i32, n_far as i32, z.max_chunks as i32,
+                 n_head as i32, n_kv as i32, rows as i32);
+            let (mut bdg_f, mut mnc_i, mut msl_i, mut stk_f, mut ptm, mut psi, mut pcs) =
+                (0.04f32, 16i32, z.max_sel as i32, 1.0f32, tmask, z.d_sel_ids.ptr, z.d_sel_cnt.ptr);
+            kernels.launch(
+                cu, kernels.zha_tree_select_dec, (n_kv as u32, 1, 1), (1024, 1, 1), (capc * 4) as u32, cu.st_main,
+                &mut [
+                    cptr(&mut psc), cptr(&mut pcl), cptr(&mut pcn), cptr(&mut pcm), cptr(&mut capc_i), cptr(&mut nch_i),
+                    cptr(&mut mc_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut bdg_f), cptr(&mut mnc_i),
+                    cptr(&mut msl_i), cptr(&mut stk_f), cptr(&mut ptm), cptr(&mut psi), cptr(&mut pcs),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Issue #73 (tree): a decode tile's level-2 tail, after zha_tail_dec_multi_kernel wrote the level-1 part:
+    /// every pruned node contributes its summary to that part (zha_tree_tail_dec_kernel).
+    #[allow(clippy::too_many_arguments)]
+    pub fn zha_tree_tail_dec_launch(
+        cu: &CuContextState,
+        kernels: &CudaKernels,
+        base: CuDevPtr,
+        lay: &ZhaTreeScratch,
+        t: &ZhaTreeLevel,
+        rcnt: usize,
+        n_far: usize,
+        rows: usize,
+        n_head: usize,
+        n_kv: usize,
+        tail_part: CuDevPtr,
+    ) -> Result<(), String> {
+        let (mut ps2, mut prs, mut pgsel, mut pvhc, mut pvhs) =
+            (base + lay.score2 as u64, base + lay.rstar2 as u64, base + lay.gsel as u64, t.d_vhc.ptr, t.d_vhs.ptr);
+        let (mut nb_i, mut mg_i, mut nf_i, mut nh_i, mut nkv_i, mut r_i, mut fan_i, mut nr_i, mut ptp) =
+            (t.built_groups as i32, t.max_groups as i32, n_far as i32, n_head as i32, n_kv as i32, rcnt as i32,
+             t.fan as i32, rows as i32, tail_part);
+        kernels.launch(
+            cu, kernels.zha_tree_tail_dec, (n_head as u32, rows as u32, 1), (128, 1, 1), 0, cu.st_main,
+            &mut [
+                cptr(&mut ps2), cptr(&mut prs), cptr(&mut pgsel), cptr(&mut pvhc), cptr(&mut pvhs), cptr(&mut nb_i),
+                cptr(&mut mg_i), cptr(&mut nf_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut fan_i),
+                cptr(&mut nr_i), cptr(&mut ptp),
+            ],
+        )
+    }
+
+    pub fn zha_tree_scratch_layout(n_head: usize, n_kv: usize, max_chunks: usize, max_groups: usize, cap: usize, fan: usize) -> ZhaTreeScratch {
+        let (score2, a) = (0usize, n_head * ZHA_TREE_ROWS * max_groups * 4);
+        let (rstar2, b) = (a, n_head * ZHA_TREE_ROWS * max_groups);
+        let (gsel, c) = (a + b, n_kv * max_groups);
+        let (glist, d) = (a + b + c, n_kv * cap * 4);
+        let (clist, e) = (a + b + c + d, n_kv * cap * fan * 4);
+        let (cnts, f) = (a + b + c + d + e, 2 * n_kv * 4);
+        let tmask = a + b + c + d + e + f;
+        ZhaTreeScratch {
+            bytes: tmask + n_kv * max_chunks,
+            cap,
+            score2,
+            rstar2,
+            gsel,
+            glist,
+            clist,
+            cnts,
+            tmask,
+        }
+    }
 
     pub enum VisitKv {
         Swa {
@@ -16688,6 +17312,8 @@ mod engine {
         pub d_zha_pf_score: Option<GpuAlloc>,
         pub d_zha_pf_rstar: Option<GpuAlloc>,
         pub d_zha_pf_top: Option<GpuAlloc>,
+        // issue #73: the tree's shared scratch (ZhaTreeScratch), under STRATA8GB_ZHA_TREE=1 only
+        pub d_zha_tree: Option<GpuAlloc>,
         pub d_basin_scores: Option<GpuAlloc>,
         // issue #74 (prefill tiles), with --use-basin only: the tile's queries transformed once
         // ([n_kv][BASIN_PF_ROWS * n_head/n_kv][head_dim] f32) with their two half-norms ([..][2]), and the
@@ -17097,6 +17723,13 @@ mod engine {
                     let tree = if opts.zha_tree {
                         let fan = opts.zha_tree_g;
                         let max_groups = max_chunks / fan;
+                        // the gate ranks the nodes with one key a thread of a 1,024-thread block
+                        if max_groups > 1024 {
+                            return Err(format!(
+                                "ZHA tree: {} level-2 nodes at this context ({} chunks / {} a node) is past the gate's 1,024: raise --zha-tree-g",
+                                max_groups, max_chunks, fan,
+                            ));
+                        }
                         Some(ZhaTreeLevel {
                             fan,
                             max_groups,
@@ -17511,6 +18144,13 @@ mod engine {
                 } else { None },
                 d_zha_pf_vs: if zha_enabled {
                     Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * zpf_msel * 64 * 4 * 2)?)
+                } else { None },
+                d_zha_tree: if zha_enabled && opts.zha_tree {
+                    // issue #73: sized by the Zha branch's own chunk and node counts (the reference file's chunk size)
+                    let mc = ((opts.max_context + zha_refs.as_ref().unwrap().chunk_size - 1)
+                        / zha_refs.as_ref().unwrap().chunk_size).clamp(1, ZHA_MAX_CHUNKS);
+                    let (mg, cap) = (mc / opts.zha_tree_g, opts.zha_tree_k + ZHA_TREE_FORCED);
+                    Some(GpuAlloc::zero(&cu, zha_tree_scratch_layout(spec.n_head, spec.n_kv, mc, mg, cap, opts.zha_tree_g).bytes)?)
                 } else { None },
                 d_zha_pf_score: if zha_enabled {
                     Some(GpuAlloc::zero(&cu, spec.n_head * ZHA_PF_ROWS * zpf_chunks * 4)?)
@@ -19418,8 +20058,18 @@ mod engine {
                     // The decode tiles (the reference's answer-token path) and the sparse fallback.
                     let p_zsc = self.scratch.d_zha_score.as_ref().unwrap().ptr;
                     let p_zrs = self.scratch.d_zha_rstar.as_ref().unwrap().ptr;
-                    let p_zsm = self.scratch.d_zha_sel_mask.as_ref().unwrap().ptr;
                     let p_ztp = self.scratch.d_zha_tail_part.as_ref().unwrap().ptr;
+                    // Issue #73 (tree): with the second level on, a decode tile routes top-down (zha_tree_route_dec)
+                    // and the level-1 tail then skips what the gate pruned, so it reads the tree's tail mask instead
+                    // of the selection's.  The tree's scratch is one block whose layout is derived here.
+                    let zha_tree = self.scratch.d_zha_tree.as_ref().map(|blk| {
+                        let t = z.tree.as_ref().unwrap();
+                        (blk.ptr, zha_tree_scratch_layout(n_head, n_kv, z.max_chunks, t.max_groups, self.opts.zha_tree_k + ZHA_TREE_FORCED, t.fan))
+                    });
+                    let p_zsm = match zha_tree.as_ref() {
+                        Some((base, lay)) => base + lay.tmask as u64,
+                        None => self.scratch.d_zha_sel_mask.as_ref().unwrap().ptr,
+                    };
                     // Issue #43: the sparse prompt path, in passes of ZHA_PF_ROWS rows (ZHA_PF_TILES tiles of 64).
                     // Three launches a pass - the queries quantized once, the tile scoring + selection + staging,
                     // then the exact keys, the unselected summaries and the ring joined - instead of the decode
@@ -19689,6 +20339,11 @@ mod engine {
                                 ],
                             )?;
                         } else {
+                            // Issue #73 (tree): with the second level on, launches 1) and 2) below are replaced by the
+                            // top-down route (the level-2 scores, the gate, the listed chunks' level-1 scores and the
+                            // selection among them); 3), 4) and 5) are the same launches either way.  The one-level
+                            // launches keep their place in the file unindented, so this branch stays a pure insertion.
+                            if zha_tree.is_none() {
                             // 1) Multi-row summary scoring (reads khc/khs ONCE across chunk_r rows & GQA heads)
                             let (mut pq, mut pkhc, mut pkhs, mut pbh) = (q_b, z.d_khc.ptr, z.d_khs.ptr, z.d_bhat.ptr);
                             let (mut nc_i, mut mc_i, mut nh_i, mut nkv_i, mut r_i, mut nr_i, mut qs_f, mut psc_o, mut prs_o) =
@@ -19727,6 +20382,13 @@ mod engine {
                                     cptr(&mut stk_f), cptr(&mut psm_o), cptr(&mut psi_o), cptr(&mut pscnt_o),
                                 ],
                             )?;
+                            }
+                            if let Some((base, lay)) = zha_tree.as_ref() {
+                                zha_tree_route_dec(
+                                    &self.cu, &self.kernels, *base, lay, z, q_b, n_ch_far, chunk_r, p_start, n_head, n_kv, qscale,
+                                    p_zsc, p_zrs, self.opts.zha_tree_k, self.opts.zha_tree_p,
+                                )?;
+                            }
                             // 3) Pool fill for cache misses only (zero PCIe traffic on cache hits!)
                             let (mut plkc, mut plks, mut plvc, mut plvs, mut pcm2, mut pow, mut phn, mut psi2, mut psc2, mut ppkc, mut ppks, mut ppvc, mut ppvs) =
                                 (z.h_lkc.dev, z.h_lks.dev, z.h_lvc.dev, z.h_lvs.dev, z.d_cmap.ptr, z.d_owner.ptr, z.d_hand.ptr, z.d_sel_ids.ptr, z.d_sel_cnt.ptr, z.d_pkc.ptr, z.d_pks.ptr, z.d_pvc.ptr, z.d_pvs.ptr);
@@ -19763,6 +20425,13 @@ mod engine {
                                     cptr(&mut nc_t), cptr(&mut mc_t), cptr(&mut nh_t), cptr(&mut nkv_t), cptr(&mut r_t), cptr(&mut nr_t), cptr(&mut ptp_t),
                                 ],
                             )?;
+                            // Issue #73 (tree): the pruned nodes' estimate (their level-2 summaries), merged into the
+                            // level-1 part the launch above wrote - the tail keeps every far chunk's estimate
+                            if let Some(((base, lay), t)) = zha_tree.as_ref().zip(z.tree.as_ref()) {   // both exist together or neither
+                                zha_tree_tail_dec_launch(
+                                    &self.cu, &self.kernels, *base, lay, t, z.rcnt, n_ch_far, chunk_r, n_head, n_kv, p_ztp,
+                                )?;
+                            }
                             // 5) Multi-row exact pool + recent ring attention merged with tail + virtual sink
                             let (mut pq3, mut pr3, mut psk3, mut prb3, mut ppkc3, mut ppks3, mut ppvc3, mut ppvs3) =
                                 (q_b, r_b, sk_b, lw.attn_rel_bias.gpu.ptr, z.d_pkc.ptr, z.d_pks.ptr, z.d_pvc.ptr, z.d_pvs.ptr);
@@ -25278,6 +25947,8 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                 "--zha-host-mib" => cfg.run_opts.zha_host_mib = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-host-mib")?,
                 "--zha-tree" => cfg.run_opts.zha_tree = true,
                 "--zha-tree-g" => cfg.run_opts.zha_tree_g = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-tree-g")?,
+                "--zha-tree-k" => cfg.run_opts.zha_tree_k = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-tree-k")?,
+                "--zha-tree-p" => cfg.run_opts.zha_tree_p = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-tree-p")?,
                 "--use-basin" | "--basinkv" => cfg.run_opts.use_basin = true,
                 "--basin-resident" => cfg.run_opts.basin_resident = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --basin-resident")?,
                 "--basin-host-mib" => cfg.run_opts.basin_host_mib = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --basin-host-mib")?,
@@ -25376,7 +26047,20 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
         if let Some(g) = std::env::var("STRATA8GB_ZHA_TREE_G").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
             cfg.run_opts.zha_tree_g = g;
         }
+        if let Some(k) = std::env::var("STRATA8GB_ZHA_TREE_K").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            cfg.run_opts.zha_tree_k = k;
+        }
+        if let Some(p) = std::env::var("STRATA8GB_ZHA_TREE_P").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
+            cfg.run_opts.zha_tree_p = p;
+        }
         if cfg.run_opts.zha_tree {
+            if cfg.run_opts.zha_tree_k == 0 || cfg.run_opts.zha_tree_k > engine::ZHA_MAX_CHUNKS {
+                return Err(format!("Bad --zha-tree-k {} (expected 1..={})", cfg.run_opts.zha_tree_k, engine::ZHA_MAX_CHUNKS));
+            }
+            let tp = cfg.run_opts.zha_tree_p;
+            if !tp.is_finite() || tp <= 0.0 || tp > 1.0 {
+                return Err(format!("Bad --zha-tree-p {} (expected 0 < p <= 1; 1 = plain top-K)", tp));
+            }
             // The node must be a whole number of chunks and leave the 1M cap addressable: 2 ..= 256.
             if cfg.run_opts.zha_tree_g < 2 || cfg.run_opts.zha_tree_g > 256 {
                 return Err(format!("Bad --zha-tree-g {} (expected 2..=256)", cfg.run_opts.zha_tree_g));
