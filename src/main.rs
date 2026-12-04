@@ -10260,6 +10260,286 @@ basin_attend_slab_kernel(
     }
 }
 
+// ---- Issue #74 prefill tiles (worker bpf-worker): the 64-row chunk's scorer and promote ---------------------------
+// The prefill path runs a chunk of 64 rows through the kernels below instead of eight chunks of 8 through the
+// decode-shaped ones above; eval_rows keeps those for rows <= 8 (decode).  Each pair must leave the RESULT the
+// classic kernel's, bit for bit - --self-test-cuda pins both - and moves only the work:
+//
+// basin_pf_qwht_kernel + basin_pf_score_kernel stand in for basin_score_blocks_kernel.  The classic scorer
+// transforms every query once PER FAR BLOCK (rows x GQA heads x wht_rademacher + wht128_warp for each of the
+// n_blks blocks), so its transform count grows with the SQUARE of the context: 1.6e9 for a 32K prompt, 64x that
+// at 256K.  Here one warp transforms each (row, head) once into d_qw, laid out [kv head][row x head][128] so
+// the scorer indexes it without a division, and a warp keeps EIGHT blocks' centroids in registers and runs
+// their dot products against each query as it arrives: eight independent chains between the shuffles, and a
+// quarter of the query traffic a block at 64 blocks a CTA.  A score is the classic one exactly - the transform
+// is the same two calls on the same q * q_scale and an f32 store is exact; the dot, the two half-norms and the
+// radius term are the same expressions on those values; a max over (row, head) does not depend on its order.
+// Quest scores raw q, so its pass is q * q_scale alone (index_mode == 1) and no norm is written.
+//
+// basin_pf_promote_plan_kernel + basin_pf_promote_copy_kernel stand in for basin_promote_wht4_kernel.  That one
+// gives each kv head a single 128-thread block that walks the missed blocks one after another, a block's 64
+// tokens four warps at a time, every token two DEPENDENT host-memory round trips (K, then V): about 16 x 2 x
+// PCIe latency a missed block, serialized over the misses, with 8 blocks on the whole card.  Here thread 0 of a
+// head runs the SAME placement loop (the clock hand, the keep test, cmap/owner/hand, the same order) and
+// writes the miss list; then a block per (kv head, miss) pulls its whole block in flight: all 32 of a warp's
+// loads are issued before the first transform consumes one.  The slab bytes, cmap, owner and hand are the
+// classic kernel's (the per-token arithmetic below is its code, __fmul_rn pins included).
+#define BASIN_PF_BPW 8   // far blocks a warp scores (8 warps = 64 blocks a CTA) and tokens a warp promotes
+
+// d_qw [kv head][row * per + head][128] f32 and d_qn [...][2] = (|q|_lo, |q|_hi) of one tile.  One warp a (row, head).
+extern "C" __global__ void __launch_bounds__(32)
+basin_pf_qwht_kernel(const float* __restrict__ q, float* __restrict__ d_qw, float* __restrict__ d_qn,
+                     int n_head, int n_kv, int rows, int index_mode, float q_scale) {
+    int wh = (int)blockIdx.x, lane = (int)threadIdx.x & 31;
+    int per = n_head / n_kv;
+    if (per < 1 || wh >= rows * n_head) return;   // warp-uniform
+    int t = wh / n_head, h = wh % n_head, g = h / per;
+    const float* qp = q + ((size_t)t * n_head + h) * 128 + lane * 4;
+    float qv[4] = { qp[0] * q_scale, qp[1] * q_scale, qp[2] * q_scale, qp[3] * q_scale };
+    if (index_mode == 0) {
+        wht_rademacher(qv, lane);
+        wht128_warp(qv, lane);
+        float qss = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3];
+        float n_lo = sqrtf(warp_sum(lane < 16 ? qss : 0.0f));
+        float n_hi = sqrtf(warp_sum(lane >= 16 ? qss : 0.0f));
+        if (lane == 0) {
+            d_qn[((size_t)g * rows * per + t * per + (h - g * per)) * 2] = n_lo;
+            d_qn[((size_t)g * rows * per + t * per + (h - g * per)) * 2 + 1] = n_hi;
+        }
+    }
+    *(float4*)(d_qw + ((size_t)g * rows * per + t * per + (h - g * per)) * 128 + lane * 4) = make_float4(qv[0], qv[1], qv[2], qv[3]);
+}
+
+// Grid (ceil(n_blks / 64), n_kv), block 256 = 8 warps, a warp 8 far blocks.  Writes d_scores[g][blk] exactly as
+// basin_score_blocks_kernel does for the same rows: the max over the tile's (row, head) of dot + alpha * radii
+// (sphere) or q . centre + |q| . half (quest), plus stick for a block already in the slab.
+extern "C" __global__ void __launch_bounds__(256)
+basin_pf_score_kernel(const float* __restrict__ d_qw, const float* __restrict__ d_qn,
+                      const uint8_t* __restrict__ d_idx, const int32_t* __restrict__ cmap,
+                      int n_head, int n_kv, int rows, int n_blks, int max_blks,
+                      int index_mode, float alpha, float stick,
+                      float* __restrict__ d_scores) {
+    int g = (int)blockIdx.y, warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
+    int b0 = ((int)blockIdx.x * 8 + warp) * BASIN_PF_BPW;
+    if (g >= n_kv || b0 >= n_blks) return;   // warp-uniform
+    int per = n_head / n_kv, total = rows * per;
+    float best[BASIN_PF_BPW];
+#pragma unroll
+    for (int i = 0; i < BASIN_PF_BPW; ++i) best[i] = -INFINITY;
+    const float* qb = d_qw + (size_t)g * total * 128 + lane * 4;
+    const float* nb = d_qn + (size_t)g * total * 2;
+    if (index_mode == 0) { // SphereIndex (72 B/blk), in WHT space
+        float cv[BASIN_PF_BPW][4], r_lo[BASIN_PF_BPW], r_hi[BASIN_PF_BPW];
+#pragma unroll
+        for (int i = 0; i < BASIN_PF_BPW; ++i) {
+            int blk = b0 + i;
+            if (blk < n_blks) {
+                const uint8_t* p = d_idx + ((size_t)g * max_blks + blk) * 72;
+                uint16_t cw = *(const uint16_t*)(p + lane * 2);
+                float cd = *(const float*)(p + 64);
+                r_lo[i] = f16_to_f32(*(const uint16_t*)(p + 68));
+                r_hi[i] = f16_to_f32(*(const uint16_t*)(p + 70));
+                cv[i][0] = (float)((int)(cw & 15u) - 7) * cd; cv[i][1] = (float)((int)((cw >> 4) & 15u) - 7) * cd;
+                cv[i][2] = (float)((int)((cw >> 8) & 15u) - 7) * cd; cv[i][3] = (float)((int)((cw >> 12) & 15u) - 7) * cd;
+            }
+        }
+        for (int e = 0; e < total; ++e) {
+            float4 x = *(const float4*)(qb + (size_t)e * 128);
+            float2 nn = *(const float2*)(nb + (size_t)e * 2);
+            float d[BASIN_PF_BPW];
+#pragma unroll
+            for (int i = 0; i < BASIN_PF_BPW; ++i)
+                d[i] = warp_sum(x.x * cv[i][0] + x.y * cv[i][1] + x.z * cv[i][2] + x.w * cv[i][3]);
+#pragma unroll
+            for (int i = 0; i < BASIN_PF_BPW; ++i)
+                if (b0 + i < n_blks) best[i] = fmaxf(best[i], d[i] + alpha * (nn.x * r_lo[i] + nn.y * r_hi[i]));
+        }
+    } else { // Quest Shrunk-Box INT8 (260 B/blk): half-width = (1 - alpha) * (hi - lo) / 2, alpha from --basin-alpha
+        float cen[BASIN_PF_BPW][4], half[BASIN_PF_BPW][4];
+        float shrink = 0.5f * (1.0f - alpha);
+#pragma unroll
+        for (int i = 0; i < BASIN_PF_BPW; ++i) {
+            int blk = b0 + i;
+            if (blk < n_blks) {
+                const uint8_t* p = d_idx + ((size_t)g * max_blks + blk) * 260;
+                float sd = *(const float*)(p + 256);
+                uint32_t umin = *(const uint32_t*)(p + lane * 4);
+                uint32_t umax = *(const uint32_t*)(p + 128 + lane * 4);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    float lo = (float)(int8_t)((umin >> (8 * c)) & 0xffu) * sd;
+                    float hi = (float)(int8_t)((umax >> (8 * c)) & 0xffu) * sd;
+                    cen[i][c] = 0.5f * (lo + hi);
+                    half[i][c] = (hi - lo) * shrink;
+                }
+            }
+        }
+        for (int e = 0; e < total; ++e) {
+            float4 x = *(const float4*)(qb + (size_t)e * 128);
+            float s[BASIN_PF_BPW];
+#pragma unroll
+            for (int i = 0; i < BASIN_PF_BPW; ++i) s[i] = 0.0f;
+            const float qx[4] = { x.x, x.y, x.z, x.w };
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float qv = qx[c];
+#pragma unroll
+                for (int i = 0; i < BASIN_PF_BPW; ++i) s[i] += qv * cen[i][c] + fabsf(qv) * half[i][c];
+            }
+#pragma unroll
+            for (int i = 0; i < BASIN_PF_BPW; ++i)
+                if (b0 + i < n_blks) best[i] = fmaxf(best[i], warp_sum(s[i]));
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int i = 0; i < BASIN_PF_BPW; ++i) {
+            int blk = b0 + i;
+            if (blk < n_blks) {
+                float v = best[i];
+                if (cmap[(size_t)g * max_blks + blk] >= 0) v += stick;
+                d_scores[(size_t)g * max_blks + blk] = v;
+            }
+        }
+    }
+}
+
+// Grid (n_kv).  Thread 0 of a kv head is basin_promote_wht4_kernel's thread 0, loop for loop: every selected
+// block that is not in the slab gets a slot (the clock hand steps over slots the selection still needs),
+// cmap/owner/hand move exactly as there, and the misses land in miss_b / miss_s with their count in n_miss.
+extern "C" __global__ void __launch_bounds__(32)
+basin_pf_promote_plan_kernel(int32_t* __restrict__ cmap, int32_t* __restrict__ owner, int32_t* __restrict__ hand,
+                             const int32_t* __restrict__ sel_ids, const int32_t* __restrict__ sel_cnt,
+                             int32_t* __restrict__ miss_b, int32_t* __restrict__ miss_s, int32_t* __restrict__ n_miss,
+                             int n_kv, int w_blocks, int max_blks) {
+    int g = (int)blockIdx.x;
+    if (g >= n_kv || (int)threadIdx.x != 0) return;
+    int cnt = sel_cnt[g];
+    int nm = 0, hnd = hand[g];
+    for (int k = 0; k < cnt && nm < 128; ++k) {
+        int b = sel_ids[(size_t)g * w_blocks + k];
+        if (cmap[(size_t)g * max_blks + b] < 0) {
+            while (owner[(size_t)g * w_blocks + hnd] >= 0) {
+                int old_b = owner[(size_t)g * w_blocks + hnd];
+                int keep = 0;
+                for (int m = 0; m < cnt; ++m) if (sel_ids[(size_t)g * w_blocks + m] == old_b) { keep = 1; break; }
+                if (!keep) {
+                    cmap[(size_t)g * max_blks + old_b] = -1;
+                    owner[(size_t)g * w_blocks + hnd] = -1;
+                    break;
+                }
+                hnd = (hnd + 1) % w_blocks;
+            }
+            int slot = hnd;
+            owner[(size_t)g * w_blocks + slot] = b;
+            cmap[(size_t)g * max_blks + b] = slot;
+            miss_b[(size_t)g * w_blocks + nm] = b; miss_s[(size_t)g * w_blocks + nm] = slot; ++nm;
+            hnd = (hnd + 1) % w_blocks;
+        }
+    }
+    hand[g] = hnd;
+    n_miss[g] = nm;
+}
+
+// Grid (n_kv, w_blocks): a 256-thread block per (kv head, miss), 8 warps x 8 tokens (B <= 64; the caller keeps the
+// classic kernel otherwise).  Every host read of a warp's tokens is issued before the first transform runs, so
+// the PCIe latency of a block is paid once instead of 16 x 2 times.  t is warp-uniform: the shuffles inside
+// the guard always run on the whole warp.
+extern "C" __global__ void __launch_bounds__(256)
+basin_pf_promote_copy_kernel(const uint8_t* __restrict__ h_kc, const float* __restrict__ h_ks,
+                             const uint8_t* __restrict__ h_vc, const float* __restrict__ h_vs,
+                             const int32_t* __restrict__ miss_b, const int32_t* __restrict__ miss_s,
+                             const int32_t* __restrict__ n_miss,
+                             void* __restrict__ slab_k, void* __restrict__ slab_v,
+                             int n_kv, int B, int w_blocks, int slab_fmt) {
+    int g = (int)blockIdx.x, m = (int)blockIdx.y;
+    int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
+    if (g >= n_kv || m >= n_miss[g]) return;   // uniform for the whole block
+    int b = miss_b[(size_t)g * w_blocks + m], s = miss_s[(size_t)g * w_blocks + m];
+    long long pos0 = (long long)b * B;
+    size_t tok_k_b = (slab_fmt == 4) ? 72 : 136; // 64+8 for Q4_0, 128+8 for Q8_0
+    size_t tok_v_b = (slab_fmt == 4 || slab_fmt == 3) ? 72 : 136;
+    float kd[BASIN_PF_BPW], vd[BASIN_PF_BPW];
+    uint16_t kw[BASIN_PF_BPW], vw[BASIN_PF_BPW];
+#pragma unroll
+    for (int i = 0; i < BASIN_PF_BPW; ++i) {
+        int t = warp + 8 * i;
+        if (t < B) {
+            size_t vid = (size_t)(pos0 + t) * n_kv + g;
+            kd[i] = h_ks[vid];
+            kw[i] = *(const uint16_t*)(h_kc + vid * 64 + lane * 2);
+            vd[i] = h_vs[vid];
+            vw[i] = *(const uint16_t*)(h_vc + vid * 64 + lane * 2);
+        }
+    }
+    asm volatile("" ::: "memory"); // every read above is issued before a transform below consumes one
+#pragma unroll
+    for (int i = 0; i < BASIN_PF_BPW; ++i) {
+        int t = warp + 8 * i;
+        if (t < B) {
+            size_t dst_tok = ((size_t)g * w_blocks + s) * B + t;
+            // K: the WHT-INT4 host values -> inverse WHT -> quantize into the static GPU slab
+            float kv[4] = {
+                __fmul_rn((float)((int)(kw[i] & 15u) - 7), kd[i]), __fmul_rn((float)((int)((kw[i] >> 4) & 15u) - 7), kd[i]),
+                __fmul_rn((float)((int)((kw[i] >> 8) & 15u) - 7), kd[i]), __fmul_rn((float)((int)((kw[i] >> 12) & 15u) - 7), kd[i]),
+            };
+            wht128_warp(kv, lane);
+            wht_rademacher(kv, lane);
+            uint8_t* dst_k = (uint8_t*)slab_k + dst_tok * tok_k_b;
+            // Group of 8 lanes = 32 dims (1 Q8_0 or Q4_0 sub-block!)
+            float ka = fmaxf(fmaxf(fabsf(kv[0]), fabsf(kv[1])), fmaxf(fabsf(kv[2]), fabsf(kv[3])));
+            ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, 1));
+            ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, 2));
+            ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, 4));
+            if (slab_fmt == 4) {
+                float d = ka > 0.0f ? __fdiv_rn(ka, 7.0f) : 1.0f, inv = __frcp_rn(d);
+                uint16_t q4 = (uint16_t)(
+                    (min(14, max(0, (int)roundf(kv[0] * inv) + 7)) << 0) |
+                    (min(14, max(0, (int)roundf(kv[1] * inv) + 7)) << 4) |
+                    (min(14, max(0, (int)roundf(kv[2] * inv) + 7)) << 8) |
+                    (min(14, max(0, (int)roundf(kv[3] * inv) + 7)) << 12));
+                *(uint16_t*)(dst_k + lane * 2) = q4;
+                if ((lane & 7) == 0) ((uint16_t*)(dst_k + 64))[lane >> 3] = f32_to_f16(d);
+            } else {
+                float d = __fdiv_rn(ka, 127.0f), inv = d != 0.0f ? __frcp_rn(d) : 0.0f;
+                int8_t* pk = (int8_t*)dst_k + lane * 4;
+                pk[0] = (int8_t)roundf(kv[0] * inv); pk[1] = (int8_t)roundf(kv[1] * inv);
+                pk[2] = (int8_t)roundf(kv[2] * inv); pk[3] = (int8_t)roundf(kv[3] * inv);
+                if ((lane & 7) == 0) ((uint16_t*)(dst_k + 128))[lane >> 3] = f32_to_f16(d);
+            }
+            // V: identical inverse WHT -> static GPU slab
+            float vv[4] = {
+                __fmul_rn((float)((int)(vw[i] & 15u) - 7), vd[i]), __fmul_rn((float)((int)((vw[i] >> 4) & 15u) - 7), vd[i]),
+                __fmul_rn((float)((int)((vw[i] >> 8) & 15u) - 7), vd[i]), __fmul_rn((float)((int)((vw[i] >> 12) & 15u) - 7), vd[i]),
+            };
+            wht128_warp(vv, lane);
+            wht_rademacher(vv, lane);
+            uint8_t* dst_v = (uint8_t*)slab_v + dst_tok * tok_v_b;
+            float va = fmaxf(fmaxf(fabsf(vv[0]), fabsf(vv[1])), fmaxf(fabsf(vv[2]), fabsf(vv[3])));
+            va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, 1));
+            va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, 2));
+            va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, 4));
+            if (slab_fmt == 4 || slab_fmt == 3) {
+                float d = va > 0.0f ? __fdiv_rn(va, 7.0f) : 1.0f, inv = __frcp_rn(d);
+                uint16_t q4 = (uint16_t)(
+                    (min(14, max(0, (int)roundf(vv[0] * inv) + 7)) << 0) |
+                    (min(14, max(0, (int)roundf(vv[1] * inv) + 7)) << 4) |
+                    (min(14, max(0, (int)roundf(vv[2] * inv) + 7)) << 8) |
+                    (min(14, max(0, (int)roundf(vv[3] * inv) + 7)) << 12));
+                *(uint16_t*)(dst_v + lane * 2) = q4;
+                if ((lane & 7) == 0) ((uint16_t*)(dst_v + 64))[lane >> 3] = f32_to_f16(d);
+            } else {
+                float d = __fdiv_rn(va, 127.0f), inv = d != 0.0f ? __frcp_rn(d) : 0.0f;
+                int8_t* pv = (int8_t*)dst_v + lane * 4;
+                pv[0] = (int8_t)roundf(vv[0] * inv); pv[1] = (int8_t)roundf(vv[1] * inv);
+                pv[2] = (int8_t)roundf(vv[2] * inv); pv[3] = (int8_t)roundf(vv[3] * inv);
+                if ((lane & 7) == 0) ((uint16_t*)(dst_v + 128))[lane >> 3] = f32_to_f16(d);
+            }
+        }
+    }
+}
+#undef BASIN_PF_BPW
+
 // ---- DFlash2 Drafter Kernels (SM80+ INT8 MMA Tensor Core + BF16 KV Ring + Top-K Selection) ----
 __device__ __forceinline__ int df2_u4x4_to_s8x4(uint32_t bytes) {
     int32_t u = (int32_t)(bytes & 0x0f0f0f0fu);
@@ -11726,6 +12006,11 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
         pub basin_select_topk: CuFunction,
         pub basin_promote_wht4: CuFunction,
         pub basin_attend_slab: CuFunction,
+        // issue #74: the prefill tile's scorer and promote (see the kernels, after basin_attend_slab_kernel)
+        pub basin_pf_qwht: CuFunction,
+        pub basin_pf_score: CuFunction,
+        pub basin_pf_promote_plan: CuFunction,
+        pub basin_pf_promote_copy: CuFunction,
         pub df2_q4_tile: CuFunction,
         pub df2_quant_rows: CuFunction,
         pub df2_rms_quant: CuFunction,
@@ -11938,6 +12223,10 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 basin_select_topk: get_fn("basin_select_topk_kernel")?,
                 basin_promote_wht4: get_fn("basin_promote_wht4_kernel")?,
                 basin_attend_slab: get_fn("basin_attend_slab_kernel")?,
+                basin_pf_qwht: get_fn("basin_pf_qwht_kernel")?,
+                basin_pf_score: get_fn("basin_pf_score_kernel")?,
+                basin_pf_promote_plan: get_fn("basin_pf_promote_plan_kernel")?,
+                basin_pf_promote_copy: get_fn("basin_pf_promote_copy_kernel")?,
                 df2_q4_tile: get_fn("df2_q4_tile_kernel")?,
                 df2_quant_rows: get_fn("df2_quant_rows_kernel")?,
                 df2_rms_quant: get_fn("df2_rms_quant_kernel")?,
@@ -13317,6 +13606,36 @@ mod engine {
             packed.extend_from_slice(&self.h_vs.as_slice()[t0 * n_kv * 4..t0 * n_kv * 4 + sb]);
             nvme.write_block(blk - host_cap_blks, &packed)
         }
+    }
+
+    /// Issue #74 (bpf-worker): the query rows of one BasinKV PREFILL tile.  64 = one index block = ZHA's prefill
+    /// tile (ZHA_PF_TILES), so a tile's far selection, like ZHA's, is made for one block of rows.
+    pub const BASIN_PF_ROWS: usize = 64;
+    /// The widest slab, in 64-token blocks, the tile kernels' plan buffers hold: `--basin-resident`'s own clamp
+    /// of w_blocks (4..=128).  A wider slab, or a block size past 64, keeps the classic kernels.
+    pub const BASIN_PF_WMAX: usize = 128;
+
+    /// Issue #74: STRATA8GB_BASIN_PF, read once and named on stderr once.
+    ///   1 (default) = 64-row tiles: the classic scorer and attention, the promote in-stream (thread 0 of a head
+    ///       places the misses, a block a miss pulls them with every host read in flight)
+    ///   0 = the 8-row loop on the classic kernels, the A/B baseline on this binary
+    ///   2 = the tiles on the classic kernels, which is 1 bit for bit: the same scores, the same slab bytes
+    ///   3 = 1 with the queries transformed once (basin_pf_qwht + basin_pf_score instead of basin_score_blocks)
+    /// Anything unparsable is the default.
+    fn basin_pf_mode() -> u8 {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            let v = std::env::var("STRATA8GB_BASIN_PF").ok()
+                .and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(1).min(3);
+            let what = match v {
+                0 => "the 8-row loop on the classic kernels (STRATA8GB_BASIN_PF=0, the A/B baseline)",
+                2 => "the 64-row tiles on the classic kernels (STRATA8GB_BASIN_PF=2; the default, bit for bit)",
+                3 => "the 64-row tiles, the queries transformed once, the promote in-stream (STRATA8GB_BASIN_PF=3, opt-in: its scores are the classic ones only without FMA contraction)",
+                _ => "the 64-row tiles, the classic scorer and attention, the promote in-stream (default; STRATA8GB_BASIN_PF=0 is the 8-row loop, 2 the tiles on the classic kernels, 3 the queries transformed once)",
+            };
+            eprintln!("[strata8gb] BasinKV prefill: {} (issue #74)", what);
+            v
+        })
     }
 
     /// Issue #40: the rows a full-attention layer's Q8_0 ring keeps for the dense prefill kernel, per visit.
@@ -16204,6 +16523,13 @@ mod engine {
         pub d_zha_pf_rstar: Option<GpuAlloc>,
         pub d_zha_pf_top: Option<GpuAlloc>,
         pub d_basin_scores: Option<GpuAlloc>,
+        // issue #74 (prefill tiles), with --use-basin only: the tile's queries transformed once
+        // ([n_kv][BASIN_PF_ROWS * n_head/n_kv][head_dim] f32) with their two half-norms ([..][2]), and the
+        // promote plan's miss lists (n_kv x BASIN_PF_WMAX block ids, as many slots, one count each).
+        // 0.8 MiB in all, none of it per row.
+        pub d_basin_pf_qw: Option<GpuAlloc>,
+        pub d_basin_pf_qn: Option<GpuAlloc>,
+        pub d_basin_pf_miss: Option<GpuAlloc>,
         pub d_w_f16: GpuAlloc,
         pub d_x_f16: GpuAlloc,
         // issue #62: the staging ring is N SINGLE-EXPERT device slots (the reference's ring, prefill.cpp:4730
@@ -16993,6 +17319,15 @@ mod engine {
                 d_basin_scores: if opts.use_basin {
                     let mb = ((opts.max_context + 63) / 64).clamp(1, 16384);
                     Some(GpuAlloc::zero(&cu, spec.n_kv * mb * 4)?)
+                } else { None },
+                d_basin_pf_qw: if opts.use_basin {
+                    Some(GpuAlloc::zero(&cu, BASIN_PF_ROWS * spec.n_head * spec.head_dim * 4)?)
+                } else { None },
+                d_basin_pf_qn: if opts.use_basin {
+                    Some(GpuAlloc::zero(&cu, BASIN_PF_ROWS * spec.n_head * 2 * 4)?)
+                } else { None },
+                d_basin_pf_miss: if opts.use_basin {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * (2 * BASIN_PF_WMAX + 1) * 4)?)
                 } else { None },
                 d_w_f16: GpuAlloc::zero(&cu, 3072 * 2304 * 2)?,
                 d_x_f16: GpuAlloc::zero(&cu, max_rows * 3072 * 2)?,
