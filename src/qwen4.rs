@@ -304,6 +304,7 @@ pub struct CpuMoe {
     ev_ids: usize,   // after the routing ids/activations download
     ev_evict: usize, // after the last table update that evicted a slot: promotion DMAs wait for it
     pending: Mutex<Vec<(usize, usize)>>, // (layer, expert) misses queued for promotion
+    mask: std::sync::atomic::AtomicU32,   // CPU-computed pairs of the current layer, for the fused combine
 }
 
 const STAGE_BYTES: usize = 256 << 20; // two halves, double-buffered
@@ -475,7 +476,7 @@ impl CpuMoe {
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
             cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
             miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
-            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()),
+            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -2850,6 +2851,36 @@ extern "C" __global__ void q4_post_norm(float* __restrict__ res, const float* __
     for (int i = threadIdx.x; i < ne; i += blockDim.x) y[i] = x[i] * inv * w[h * ne + i];
 }
 
+// decode: MoE combine + residual add + next grouped RMSNorm in one kernel; pairs set in `mask` come from the
+// CPU (host-mapped `hout`), the rest from `ed`. One block per (token, stream), 2 elements a thread.
+extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_h(float* __restrict__ res, const float* __restrict__ ed,
+        const float* __restrict__ hout, unsigned mask, const float* __restrict__ wts, int k,
+        const float* __restrict__ dsh, const float* __restrict__ sg, const float* __restrict__ inj,
+        const float* __restrict__ w, float* __restrict__ xn, int ne, int hc, float eps) {
+    __shared__ float part[32];
+    int r = blockIdx.x, c = r / hc, h = r % hc;
+    float ws = 2.0f * q4_sigmoid(inj[r]);
+    float* x = res + (size_t)r * ne;
+    float g = sg[c];
+    const float* src[16];
+    float wj[16];
+    for (int j = 0; j < k; ++j) {
+        int p = c * k + j;
+        src[j] = (((mask >> p) & 1u) ? hout : ed) + (size_t)p * ne;
+        wj[j] = wts[p];
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < ne; i += blockDim.x) {
+        float o = g * dsh[(size_t)c * ne + i];
+        for (int j = 0; j < k; ++j) o += wj[j] * src[j][i];
+        float v = x[i] + o * ws; x[i] = v; ss += v * v;
+    }
+    if (w == nullptr) return;
+    float inv = rsqrtf(block_sum(ss, part) / (float)ne + eps);
+    float* y = xn + (size_t)r * ne;
+    for (int i = threadIdx.x; i < ne; i += blockDim.x) y[i] = x[i] * inv * w[h * ne + i];
+}
+
 // MoE combine (routed experts * weights + gated shared expert) + residual add + next block's grouped RMSNorm
 extern "C" __global__ void q4_moe_post_norm(float* __restrict__ res, const float* __restrict__ ed, const float* __restrict__ wts, int k,
                                             const float* __restrict__ dsh, const float* __restrict__ sg, const float* __restrict__ inj,
@@ -3776,7 +3807,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, gemm_q8r: usize, gemm_q8r_sk: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gemm_q8r: usize, gemm_q8r_sk: usize,
 }
 
 enum GMix {
@@ -3874,7 +3905,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -4194,6 +4225,17 @@ impl<'a> Model<'a> {
     }
 
     fn r_moe_post_norm(&self, r: &Resident, norm: u64, t: usize) {
+        if t <= 2 && envv("QWEN4_UNFUSED").is_none() {
+            // CPU-computed pairs are read from host-mapped memory here: no import kernel, no separate combine
+            let g = self.gpu.as_ref().unwrap();
+            let (hout, mask) = match g.cpu.as_ref() { Some(cm) => (cm.dout, cm.mask.swap(0, std::sync::atomic::Ordering::Relaxed)), None => (0u64, 0u32) };
+            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
+                (r.res.ptr, r.ed.ptr, if hout == 0 { r.ed.ptr } else { hout }, mask, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.inj.ptr, norm, r.xn.ptr);
+            let (mut b0, mut b1, mut b2) = (self.hp.n_embd as i32, HC as i32, self.hp.eps);
+            self.rl(r.f.moe_post_norm_h, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10),
+                cp(&mut b0), cp(&mut b1), cp(&mut b2)]);
+            return;
+        }
         if envv("QWEN4_V1").is_none() && envv("QWEN4_V1COMB").is_none() {
             let ne = self.hp.n_embd;
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6) = (r.ed.ptr, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.out.ptr, ne as i32);
@@ -4779,8 +4821,12 @@ impl<'a> Model<'a> {
                 CPU_HISTN[m].fetch_add(1, Relaxed);
             }
             let mask: u32 = cpu_pairs.iter().fold(0u32, |m, &s| m | (1 << s));
-            let (mut i0, mut i1, mut i2, mut i3) = (cm.dout, r.ed.ptr, mask, ne as i32);
-            self.rl(r.f.import_rows, (2, pairs as u32, 1), 256, &mut [cp(&mut i0), cp(&mut i1), cp(&mut i2), cp(&mut i3)]);
+            if t <= 2 && envv("QWEN4_UNFUSED").is_none() {
+                cm.mask.store(mask, Relaxed); // read by the fused combine (r_moe_post_norm)
+            } else {
+                let (mut i0, mut i1, mut i2, mut i3) = (cm.dout, r.ed.ptr, mask, ne as i32);
+                self.rl(r.f.import_rows, (2, pairs as u32, 1), 256, &mut [cp(&mut i0), cp(&mut i1), cp(&mut i2), cp(&mut i3)]);
+            }
             cm.cpu_experts.fetch_add(cpu_pairs.len() as u64, Relaxed);
             prof_add(9, tc);
             if envv("QWEN4_NO_PROMOTE").is_none() {
