@@ -89,6 +89,27 @@ shared prefix (`cw[0]`, CUDA error 700), and the self-test compared chunk 0's sc
 Still open on issue 73: the prompt path (480 MiB of scratch at 1M), the 592 MiB of level-1 summaries, leaf cache and
 prefetch, retrieval at depth.
 
+## VRAM at the configured context, measured (4 Dec 2026, master `7f480b9`, `scripts/vram_ladder.ps1`)
+
+The KV stores are allocated from `--max-context`, not from the prompt, so one 2K prompt at each context reads the real
+allocation from the engine's load line. Every run under 20 s.
+
+| Context | ZHA KV VRAM | ZHA leaves in host RAM | ZHA expert slots | ZHA 2K prefill | BasinKV KV VRAM | BasinKV expert slots |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4K | 235.3 MiB | 36 MiB | 954 | 2.32 s | 202.7 MiB | 960 |
+| 32K | 395.7 MiB | 288 MiB | 904 | 2.29 s | 204.8 MiB | 960 |
+| 128K | 451.5 MiB | 1,152 MiB | 875 | 2.35 s | 211.9 MiB | 957 |
+| 256K | 526.0 MiB | 2,304 MiB | 837 | 2.32 s | 221.4 MiB | 951 |
+| 512K | 675.0 MiB | 4,608 MiB | 762 | 6.11 s | 240.4 MiB | 946 |
+| 1M | 973.0 MiB | 9,216 MiB | 610 | 6.44 s | 278.4 MiB | 936 |
+
+- ZHA at 1M loads and runs (was a projection before): with the shared prompt scratch, 514.5 MiB, the engine's own total
+  is 1,360 MiB against the target of about 400.
+- The same 2K prompt takes 2.8x longer to prefill at 512K and 1M than below: 344 fewer resident experts at 1M, and
+  every expert that is not on the card is computed on the CPU. A slot is about 2.15 MiB (738 MiB for 344 slots). So the
+  KV VRAM is paid for a second time in CPU work a token.
+- BasinKV pins nothing at load (lazy slabs) and prefills the 2K prompt in 2.56 s at every context.
+
 ## 1M phase progress (4 Dec 2026)
 
 - **#73 ZHA bounded groundwork MERGED** (PR 76, master d3315b5): cap -> ZHA_MAX_CHUNKS=16384 (1M addressing),
