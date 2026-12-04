@@ -27,6 +27,8 @@ fn envv(name: &str) -> Option<&'static str> {
 }
 
 // coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core]
+static CPU_HIST: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static CPU_HISTN: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 static PROF: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 const PROF_NAMES: [&str; 11] = ["hc_mix", "gdn", "attn", "moe", "moe_upload", "ple", "head", "gdn_recur", "attn_core", "miss_memcpy", "miss_dma"];
 static DOWN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -242,6 +244,46 @@ pub struct Gpu {
     hstage: usize, // pinned staging for expert uploads (STAGE_BYTES), as an address
     files: Vec<std::fs::File>, // one handle per pool thread for positional expert reads
     map_base: usize,           // address of the GGUF mapping, to turn slices into file offsets
+    cpu: Option<CpuMoe>,       // hybrid decode MoE: VRAM-missed experts run on the CPU from RAM
+}
+
+const RING: usize = 8; // promotion ring slots (pinned)
+
+#[derive(Clone, Copy)]
+struct RingEnt {
+    st: RingSt,
+    key: (u16, u16),
+    slot: usize,  // cache slot index (reserved)
+    ev: usize,    // CUDA event after the DMA
+    bytes: usize,
+    seq: u64,     // DMA issue order (one stream: completion is in this order)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RingSt {
+    Free,
+    Copying,
+    Dma,
+}
+
+/// Hybrid decode MoE. Routed experts missing from the VRAM cache are computed by `pool` straight from the
+/// GGUF mapping (RAM), overlapped with the GPU's cached experts; a copy thread meanwhile stages missed experts
+/// into a pinned ring, and the main thread DMAs them into reserved cache slots on the copy stream (promotion).
+pub struct CpuMoe {
+    pool: crate::qwen4_cpu::SpinPool,
+    scratch: Mutex<crate::qwen4_cpu::Scratch>,
+    hx: usize,   // pinned: activations of up to 2 tokens
+    hout: usize, // pinned: expert outputs of up to 16 pairs
+    ring: usize, // pinned: RING expert slots
+    slot_bytes: usize,
+    st: Mutex<Vec<RingEnt>>,
+    ready: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>>,
+    inflight: Mutex<std::collections::HashSet<(u16, u16)>>,
+    tx: Mutex<mpsc::Sender<(usize, Vec<(usize, usize)>)>>, // ring index, pieces (src addr, len)
+    pub cpu_experts: std::sync::atomic::AtomicU64,
+    pub promoted: std::sync::atomic::AtomicU64,
+    seq: std::sync::atomic::AtomicU64,
+    miss_cnt: Mutex<(Vec<u8>, u64)>, // per (layer, expert) recent misses, and misses since the last decay
 }
 
 const STAGE_BYTES: usize = 256 << 20; // two halves, double-buffered
@@ -264,6 +306,7 @@ pub struct ExpertCache {
     pub hits: u64,
     pub misses: u64,
     _mem: GpuAlloc,
+    resv: Vec<bool>, // slot reserved for a promotion in flight: never a victim, never a hit
 }
 
 impl ExpertCache {
@@ -282,9 +325,9 @@ impl ExpertCache {
             if self.misses % (self.n_slots as u64 * 4) == 0 {
                 self.freq.iter_mut().for_each(|f| *f >>= 1); // ageing
             }
-            (0..self.n_slots).min_by_key(|&i| (self.freq[i], self.stamp[i])).unwrap()
+            (0..self.n_slots).min_by_key(|&i| (self.resv[i], self.freq[i], self.stamp[i])).unwrap()
         } else {
-            (0..self.n_slots).min_by_key(|&i| self.stamp[i]).unwrap()
+            (0..self.n_slots).min_by_key(|&i| (self.resv[i], self.stamp[i])).unwrap()
         };
         self.freq[s] = 1;
         if let Some(old) = self.owner[s].take() {
@@ -294,6 +337,36 @@ impl ExpertCache {
         self.map.insert(key, s);
         self.stamp[s] = self.clock;
         (self.base + (s * self.slot_bytes) as u64, true)
+    }
+    /// Hit lookup only (counts hits and misses, refreshes the LRU stamp).
+    fn peek(&mut self, layer: usize, e: usize) -> Option<u64> {
+        self.clock += 1;
+        if let Some(&s) = self.map.get(&(layer as u16, e as u16)) {
+            self.stamp[s] = self.clock;
+            self.hits += 1;
+            return Some(self.base + (s * self.slot_bytes) as u64);
+        }
+        self.misses += 1;
+        None
+    }
+    /// Take the least recently used slot for a promotion: its old content stops being visible now.
+    fn reserve(&mut self) -> usize {
+        let s = (0..self.n_slots).min_by_key(|&i| (self.resv[i], self.stamp[i])).unwrap();
+        if let Some(old) = self.owner[s].take() {
+            self.map.remove(&old);
+        }
+        self.resv[s] = true;
+        s
+    }
+    fn commit(&mut self, key: (u16, u16), s: usize) {
+        self.clock += 1;
+        self.resv[s] = false;
+        self.owner[s] = Some(key);
+        self.map.insert(key, s);
+        self.stamp[s] = self.clock;
+    }
+    fn release(&mut self, s: usize) {
+        self.resv[s] = false;
     }
     /// Device pointer of (layer, expert); uploads the three row blocks on a miss.
     fn get(&mut self, cu: &CuContextState, layer: usize, e: usize, parts: [&[u8]; 3]) -> Result<u64, String> {
@@ -335,6 +408,115 @@ pub struct HostTier {
     pub misses: u64,
 }
 
+impl CpuMoe {
+    fn new(g: &Gpu, slot_bytes: usize, ne: usize) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let nt = envv("QWEN4_CPU_THREADS").and_then(|v| v.parse().ok()).unwrap_or(8usize);
+        let (hx, _) = g.cu.alloc_pinned(2 * ne * 4)?;
+        let (hout, _) = g.cu.alloc_pinned(16 * ne * 4)?;
+        let (ring, _) = g.cu.alloc_pinned(RING * slot_bytes)?;
+        let mut ents = Vec::new();
+        for _ in 0..RING {
+            let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
+            unsafe { g.cu.api.ck((g.cu.api.cu_event_create)(&mut ev, 2), "ring event")? }; // 2 = no timing
+            ents.push(RingEnt { st: RingSt::Free, key: (0, 0), slot: 0, ev: ev as usize, bytes: 0, seq: 0 });
+        }
+        let ready: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..RING).map(|_| AtomicBool::new(false)).collect());
+        let (tx, rx) = mpsc::channel::<(usize, Vec<(usize, usize)>)>();
+        let rd = ready.clone();
+        let ring_addr = ring as usize;
+        std::thread::Builder::new().name("q4promote".into()).spawn(move || {
+            while let Ok((idx, pieces)) = rx.recv() {
+                let mut o = ring_addr + idx * slot_bytes;
+                for (src, n) in pieces {
+                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, o as *mut u8, n) };
+                    o += n;
+                }
+                rd[idx].store(true, Ordering::Release);
+            }
+        }).map_err(|e| e.to_string())?;
+        eprintln!("[qwen4] hybrid MoE: VRAM-missed experts on {} CPU threads (AVX2), async promotion ring {} x {:.2} MB", nt, RING, slot_bytes as f64 / 1e6);
+        Ok(Self {
+            pool: crate::qwen4_cpu::SpinPool::new(nt),
+            scratch: Mutex::new(crate::qwen4_cpu::Scratch::new()),
+            hx: hx as usize, hout: hout as usize, ring: ring_addr, slot_bytes,
+            st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
+            cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
+            miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
+        })
+    }
+
+    /// Advance promotions: staged ones get their DMA, finished DMAs become cache hits.
+    fn poll(&self, g: &Gpu, c: &mut ExpertCache) {
+        use std::sync::atomic::Ordering;
+        let mut st = self.st.lock().unwrap();
+        // finished DMAs, oldest first; stop at the first one still running
+        loop {
+            let Some(i) = (0..RING).filter(|&i| st[i].st == RingSt::Dma).min_by_key(|&i| st[i].seq) else { break };
+            let e = st[i];
+            if unsafe { (g.cu.api.cu_event_query)(e.ev as crate::cu::CuEvent) } != 0 {
+                break;
+            }
+            c.commit(e.key, e.slot);
+            self.inflight.lock().unwrap().remove(&e.key);
+            st[i].st = RingSt::Free;
+            self.promoted.fetch_add(1, Ordering::Relaxed);
+        }
+        for i in 0..RING {
+            let e = st[i];
+            if e.st == RingSt::Copying && self.ready[i].load(Ordering::Acquire) {
+                self.ready[i].store(false, Ordering::Relaxed);
+                let src = unsafe { std::slice::from_raw_parts((self.ring + i * self.slot_bytes) as *const u8, e.bytes) };
+                g.cu.htod_async(c.base + (e.slot * c.slot_bytes) as u64, src, g.cu.st_swap).unwrap();
+                unsafe { g.cu.api.ck((g.cu.api.cu_event_record)(e.ev as crate::cu::CuEvent, g.cu.st_swap), "ring rec").unwrap() };
+                st[i].st = RingSt::Dma;
+                st[i].seq = self.seq.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Admission: promote an expert on its `QWEN4_PROMOTE_MIN`-th recent miss (counters halve every 4096 misses).
+    fn admit(&self, layer: usize, e: usize) -> bool {
+        let need = envv("QWEN4_PROMOTE_MIN").and_then(|v| v.parse().ok()).unwrap_or(2u8);
+        let mut mc = self.miss_cnt.lock().unwrap();
+        mc.1 += 1;
+        if mc.1 >= 4096 {
+            mc.1 = 0;
+            mc.0.iter_mut().for_each(|x| *x >>= 1);
+        }
+        let k = (layer.min(63)) * 256 + e;
+        mc.0[k] = mc.0[k].saturating_add(1);
+        mc.0[k] >= need
+    }
+
+    /// Queue (layer, expert) for promotion into VRAM if a ring slot is free.
+    fn request(&self, c: &mut ExpertCache, key: (u16, u16), parts: [&[u8]; 3]) {
+        let mut inf = self.inflight.lock().unwrap();
+        if inf.contains(&key) {
+            return;
+        }
+        let mut st = self.st.lock().unwrap();
+        let Some(i) = (0..RING).find(|&i| st[i].st == RingSt::Free) else { return };
+        let bytes: usize = parts.iter().map(|p| p.len()).sum();
+        let slot = c.reserve();
+        st[i] = RingEnt { st: RingSt::Copying, key, slot, ev: st[i].ev, bytes, seq: 0 };
+        inf.insert(key);
+        let pieces: Vec<(usize, usize)> = parts.iter().map(|p| (p.as_ptr() as usize, p.len())).collect();
+        self.tx.lock().unwrap().send((i, pieces)).unwrap();
+    }
+
+    /// Finish or cancel every promotion (before the cache memory is reused as prefill scratch).
+    fn drain(&self, g: &Gpu, c: &mut ExpertCache) {
+        loop {
+            self.poll(g, c);
+            if self.st.lock().unwrap().iter().all(|e| e.st == RingSt::Free) {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
+}
+
 impl HostTier {
     /// (host address of the slot, whether it must be filled from the file)
     fn slot(&mut self, layer: usize, e: usize) -> (usize, bool) {
@@ -371,7 +553,7 @@ impl Gpu {
         let (hy, _) = cu.alloc_pinned(GPU_Y_FLOATS * 4)?;
         let (hs, _) = cu.alloc_pinned(STAGE_BYTES)?;
         Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None, mtp_experts: None, host_tier: None,
-                  hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize, files: Vec::new(), map_base: 0 })
+                  hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize, files: Vec::new(), map_base: 0, cpu: None })
     }
     /// Device copy in F16, used with exact f32 activations (for matrices whose outputs cancel strongly).
     fn upload_f16(&mut self, m: &mut Mat) -> Result<(), String> {
@@ -801,6 +983,7 @@ impl<'a> Model<'a> {
             self.mtp = None; // no VRAM for layer 40 unless speculative decoding is on
         }
         let mut g = Gpu::new()?;
+        let cpu_on = envv("QWEN4_NO_CPU").is_none();
         if envv("QWEN4_MISS_IO").map(|v| v == "read").unwrap_or(false) {
             for _ in 0..n_threads() {
                 g.files.push(std::fs::File::open(path).map_err(|e| format!("open for expert reads: {}", e))?);
@@ -862,13 +1045,13 @@ impl<'a> Model<'a> {
                 let mem = GpuAlloc::new(&g.cu, mn * ms)?;
                 g.mtp_experts = Some(Mutex::new(ExpertCache {
                     base: mem.ptr, slot_bytes: ms, n_slots: mn, map: std::collections::HashMap::new(), owner: vec![None; mn], stamp: vec![0; mn],
-                    clock: 0, freq: vec![0; mn], lfu: false, hits: 0, misses: 0, _mem: mem,
+                    clock: 0, freq: vec![0; mn], lfu: false, hits: 0, misses: 0, _mem: mem, resv: vec![false; mn],
                 }));
             }
             let n_slots = ((expert_cache_gb * 1e9) as usize / slot).max(self.hp.n_used * 2);
             let mem = GpuAlloc::new(&g.cu, n_slots * slot)?;
             eprintln!("[qwen4] GPU expert cache: {} slots of {:.2} MB ({:.2} GB)", n_slots, slot as f64 / 1e6, (n_slots * slot) as f64 / 1e9);
-            if host_gb > 0.0 {
+            if host_gb > 0.0 && (!cpu_on || envv("QWEN4_HOST_TIER").is_some()) {
                 let slot = if mtp_on { self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).map(|l| (l.gate_exps.rb + l.up_exps.rb) * ff + l.down_exps.rb * ne).max().unwrap() } else { slot };
                 let n2 = (host_gb * 1e9) as usize / slot;
                 let (h, _) = g.cu.alloc_pinned(n2 * slot)?;
@@ -882,8 +1065,40 @@ impl<'a> Model<'a> {
                 base: mem.ptr, slot_bytes: slot, n_slots,
                 map: std::collections::HashMap::new(), owner: vec![None; n_slots], stamp: vec![0; n_slots], clock: 0,
                 freq: vec![0; n_slots], lfu: envv("QWEN4_EVICT").map(|v| v == "lfu").unwrap_or(false),
-                hits: 0, misses: 0, _mem: mem,
+                hits: 0, misses: 0, _mem: mem, resv: vec![false; n_slots],
             }));
+            if cpu_on {
+                g.cpu = Some(CpuMoe::new(&g, slot, ne)?);
+                if envv("QWEN4_NO_PREFAULT").is_none() {
+                    // map every routed-expert page into the working set now: a soft fault per 4 KB page on the
+                    // decode path costs more than the dot products themselves
+                    let tp = Instant::now();
+                    let mut spans: Vec<(usize, usize)> = Vec::new();
+                    for l in &self.layers {
+                        for m in [&l.gate_exps, &l.up_exps, &l.down_exps] {
+                            spans.push((m.data.as_ptr() as usize, m.data.len()));
+                        }
+                    }
+                    let tot: usize = spans.iter().map(|x| x.1).sum();
+                    let nt = n_threads();
+                    let sp = &spans;
+                    let sink = std::sync::atomic::AtomicU64::new(0);
+                    par(&|tid| {
+                        let mut acc = 0u64;
+                        for (k, &(a, n)) in sp.iter().enumerate() {
+                            let (o0, o1) = (n * tid / nt, n * (tid + 1) / nt);
+                            let mut o = o0 & !4095;
+                            while o < o1 {
+                                acc = acc.wrapping_add(unsafe { std::ptr::read_volatile((a + o) as *const u8) } as u64);
+                                o += 4096;
+                            }
+                            let _ = k;
+                        }
+                        sink.fetch_add(acc, std::sync::atomic::Ordering::Relaxed);
+                    });
+                    eprintln!("[qwen4] prefaulted {:.1} GB of routed experts in {:.1}s", tot as f64 / 1e9, tp.elapsed().as_secs_f64());
+                }
+            }
         }
         self.gpu = Some(g);
         Ok(())
@@ -1711,12 +1926,12 @@ impl Rng {
 
 fn sample(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut Rng) -> i32 {
     if temp <= 0.0 {
-        return logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as i32;
+        return logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as i32;
     }
     let mut idx: Vec<usize> = (0..logits.len()).collect();
-    idx.select_nth_unstable_by(top_k.min(logits.len()) - 1, |&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+    idx.select_nth_unstable_by(top_k.min(logits.len()) - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
     idx.truncate(top_k);
-    idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+    idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
     let mx = logits[idx[0]];
     let mut p: Vec<f32> = idx.iter().map(|&i| ((logits[i] - mx) / temp).exp()).collect();
     let s: f32 = p.iter().sum();
@@ -2024,6 +2239,16 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         if let Some(r) = model.res_gpu.as_ref() {
             let (h, t) = (r.pred_hit.load(std::sync::atomic::Ordering::Relaxed), r.pred_tot.load(std::sync::atomic::Ordering::Relaxed));
             if t > 0 { eprintln!("[qwen4] next-layer expert prediction covered {:.1}% of routed experts", 100.0 * h as f64 / t as f64); }
+        }
+        if let Some(cm) = model.gpu.as_ref().and_then(|g| g.cpu.as_ref()) {
+            use std::sync::atomic::Ordering::Relaxed;
+            eprintln!("[qwen4] hybrid MoE: {} expert evaluations on the CPU, {} experts promoted to VRAM", cm.cpu_experts.load(Relaxed), cm.promoted.load(Relaxed));
+            for m in 1..16 {
+                let n = CPU_HISTN[m].load(Relaxed);
+                if n > 0 {
+                    eprintln!("[qwen4]   {} experts/call: {} calls, {:.1} us/call", m, n, CPU_HIST[m].load(Relaxed) as f64 / 1e3 / n as f64);
+                }
+            }
         }
         if let Some(h) = model.gpu.as_ref().and_then(|g| g.host_tier.as_ref()) {
             let h = h.lock().unwrap();
@@ -2693,6 +2918,7 @@ extern "C" __global__ void __launch_bounds__(128) q4_moe_ids4(int ty, const uint
                                                        int x_every, int n_in, int n_out) {
     int pr = blockIdx.y;
     const uint8_t* wp = (const uint8_t*)(uintptr_t)slots[ids[pr]];
+    if (wp == nullptr) return; // expert computed on the CPU (hybrid decode)
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row0 = (blockIdx.x * 4 + warp) * 4;
     if (row0 >= n_out) return;
@@ -3654,7 +3880,9 @@ impl<'a> Model<'a> {
         if nh / nkv == 8 && envv("QWEN4_ATTN_HEAD").is_none() {
             // grouped attention: one K/V read serves the 8 query heads; split the cells over blocks when tokens are few
             let n_cells = if use_sel { r.max_sel } else { pos0 + t };
-            let mut ns = ((n_cells + 255) / 256).min(16).max(1);
+            // decode: ~32 cells a split so both K/V groups fill the SMs (2 blocks of 256 cells left 44 SMs idle)
+            let per = envv("QWEN4_ATTN_PER").and_then(|v| v.parse().ok()).unwrap_or(32usize);
+            let mut ns = ((n_cells + per - 1) / per).min(64).max(1);
             while t * ns > 64 && ns > 1 { ns /= 2; }
             while t * nkv * ns * nh / nkv * (hd + 2) * 4 > r.apart.bytes && ns > 1 { ns /= 2; }
             let (mut g0, mut g1, mut g2, mut g3) = (r.qbuf.ptr, kc.ptr, vc.ptr, r.apart.ptr);
@@ -3715,6 +3943,12 @@ impl<'a> Model<'a> {
                 (r.plog.ptr, hp.n_expert as i32, npred as i32, r.pids.ptr, r.pwts.ptr, ngl.gsh.ptr, r.mixed.ptr, ne as i32, r.psg.ptr);
             self.rl(r.f.route2, (t as u32, 1, 1), hp.n_expert as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
         }
+        let hybrid = t <= 2 && il < hp.n_layer && g.cpu.is_some() && envv("QWEN4_IDS1").is_none()
+            && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty));
+        if hybrid {
+            let cm = g.cpu.as_ref().unwrap();
+            g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(cm.hx as *mut u8, t * ne * 4) }, r.mixed.ptr, g.cu.st_main).unwrap();
+        }
         let hid = r.h_ids.get() as *mut u8;
         g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hid, pairs * 4) }, r.ids.ptr, g.cu.st_main).unwrap();
         if npred > 0 {
@@ -3744,7 +3978,42 @@ impl<'a> Model<'a> {
         // expert device pointers via the VRAM cache (missing ones staged in parallel, then DMA)
         let tu = Instant::now();
         let mut ex: Vec<(Mat, Mat, Mat)> = ids.iter().map(|&e| (l.gate_exps.expert(e, ff), l.up_exps.expert(e, ff), l.down_exps.expert(e, ne))).collect();
-        {
+        let mut cpu_pairs: Vec<usize> = Vec::new();
+        if hybrid {
+            // cached experts run on the GPU; the others on the CPU from RAM, and get queued for promotion
+            let cm = g.cpu.as_ref().unwrap();
+            let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+            cm.poll(g, &mut c);
+            let mut missed: Vec<usize> = Vec::new();
+            for (s, &e) in ids.iter().enumerate() {
+                let mut p = c.peek(il, e);
+                if p.is_none() && envv("QWEN4_FAKE_HIT").is_some() {
+                    p = Some(c.base); // timing only: pretend everything is in VRAM (wrong weights)
+                }
+                let (gm, um, dm) = &mut ex[s];
+                match p {
+                    Some(p) => {
+                        gm.dev = p;
+                        um.dev = p + gm.data.len() as u64;
+                        dm.dev = p + (gm.data.len() + um.data.len()) as u64;
+                    }
+                    None => {
+                        gm.dev = 0;
+                        um.dev = 0;
+                        dm.dev = 0;
+                        cpu_pairs.push(s);
+                        if !missed.contains(&e) {
+                            missed.push(e);
+                        }
+                    }
+                }
+            }
+            if envv("QWEN4_NO_PROMOTE").is_none() {
+                for &e in missed.iter().filter(|&&e| cm.admit(il, e)) {
+                    cm.request(&mut c, (il as u16, e as u16), [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]);
+                }
+            }
+        } else {
             let cache = if il >= hp.n_layer { g.mtp_experts.as_ref().unwrap() } else { g.experts.as_ref().unwrap() };
             let mut c = cache.lock().unwrap();
             let mut miss: Vec<(usize, u64)> = Vec::new();
@@ -3973,6 +4242,30 @@ impl<'a> Model<'a> {
             }
         }
         self.rmv(&l.down_sh, 0, r.eq8.ptr + (pairs * q8b(ff)) as u64, r.dsh.ptr, t);
+        if !cpu_pairs.is_empty() {
+            // the GPU skips these pairs (null slot); their rows of `ed` come from the CPU before the combine
+            let tc = Instant::now();
+            let cm = g.cpu.as_ref().unwrap();
+            let x = unsafe { std::slice::from_raw_parts(cm.hx as *const f32, t * ne) };
+            let list: Vec<crate::qwen4_cpu::CpuExpert> = cpu_pairs.iter().map(|&s| crate::qwen4_cpu::CpuExpert {
+                gate: ex[s].0.data, up: ex[s].1.data, down: ex[s].2.data, tg: ex[s].0.ty, tu: ex[s].1.ty, td: ex[s].2.ty,
+                x: s / k, out: (cm.hout + s * ne * 4) as *mut f32,
+            }).collect();
+            {
+                let mut sc = cm.scratch.lock().unwrap();
+                let t0 = Instant::now();
+                crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
+                let m = list.len().min(15);
+                CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                CPU_HISTN[m].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            for &s in &cpu_pairs {
+                let src = unsafe { std::slice::from_raw_parts((cm.hout + s * ne * 4) as *const u8, ne * 4) };
+                g.cu.htod_async(r.ed.ptr + (s * ne * 4) as u64, src, g.cu.st_main).unwrap();
+            }
+            cm.cpu_experts.fetch_add(cpu_pairs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            prof_add(9, tc);
+        }
         if t >= 64 && r.hpre != 0 && envv("QWEN4_PREFETCH").is_some() {
             let tp = Instant::now();
             self.r_prefetch(r, (il + 1) % self.hp.n_layer);
@@ -4138,6 +4431,11 @@ impl<'a> Model<'a> {
         let hp = &self.hp;
         let (ne, ff, k, nx) = (hp.n_embd, hp.n_ff_exp, hp.n_used, hp.n_expert);
         let hcd = HC * ne;
+        if let Some(cm) = g.cpu.as_ref() {
+            // promotions write into the cache memory, which this prefill uses as scratch
+            let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+            cm.drain(g, &mut c);
+        }
         let sub = r.tb.min(512);
         let api = &g.cu.api;
         // carve the VRAM expert cache: [layer buffer 0][layer buffer 1][res][mq8][inj][ids][wts][sg]
@@ -4434,6 +4732,7 @@ impl<'a> Model<'a> {
         c.map.clear();
         c.owner.iter_mut().for_each(|o| *o = None);
         c.stamp.iter_mut().for_each(|x| *x = 0);
+        c.resv.iter_mut().for_each(|x| *x = false);
         Ok(logits)
     }
 

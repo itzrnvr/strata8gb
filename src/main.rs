@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 // SECTION 1: Win32 Native Primitives, High-Resolution Clock, Memory-Mapped File IO
 // =====================================================================================================================
 // Qwen4-35B-A3B (issue 81): CPU reference ops, wired into the engine in later steps.
+mod qwen4_cpu;
 mod qwen4_gdn;
 mod qwen4_hc;
 mod qwen4_ple;
@@ -303,6 +304,7 @@ mod cu {
         pub cu_event_create: extern "system" fn(*mut CuEvent, c_uint) -> CuResult,
         pub cu_event_record: extern "system" fn(CuEvent, CuStream) -> CuResult,
         pub cu_event_sync: extern "system" fn(CuEvent) -> CuResult,
+        pub cu_event_query: extern "system" fn(CuEvent) -> CuResult,
         pub cu_event_elapsed_time: extern "system" fn(*mut f32, CuEvent, CuEvent) -> CuResult,
         pub cu_event_destroy: extern "system" fn(CuEvent) -> CuResult,
         pub cu_mem_alloc: extern "system" fn(*mut CuDevPtr, usize) -> CuResult,
@@ -463,6 +465,7 @@ mod cu {
                     cu_event_create: std::mem::transmute(win::load_sym(nvcuda, "cuEventCreate")?),
                     cu_event_record: std::mem::transmute(win::load_sym(nvcuda, "cuEventRecord")?),
                     cu_event_sync: std::mem::transmute(win::load_sym(nvcuda, "cuEventSynchronize")?),
+                    cu_event_query: std::mem::transmute(win::load_sym(nvcuda, "cuEventQuery")?),
                     cu_event_elapsed_time: std::mem::transmute(win::load_sym(nvcuda, "cuEventElapsedTime")?),
                     cu_event_destroy: std::mem::transmute(win::load_sym(nvcuda, "cuEventDestroy_v2")?),
                     cu_mem_alloc: std::mem::transmute(win::load_sym(nvcuda, "cuMemAlloc_v2")?),
