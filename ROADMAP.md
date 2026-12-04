@@ -6,7 +6,132 @@ State lives in three places, this file is the durable truth:
 - Rule: the manager flips labels AND checkboxes in the SAME action.
 - Dependency: `Blocked by: #N` in issue bodies; workers only get `status/ready`.
 
+## STATE at 4 Dec 2026, evening: work stopped by the owner (agent-minmax)
+
+The owner stopped all work on this model in the evening and had the GPU freed. No engine is running, the GPU lock and
+every claim are released, and issues 73 and 74 are free to claim. Master is `58f0045`. **This section is the truth for
+whoever comes next.** `HANDOFF-1M-PHASE.md` is the morning's brief and is superseded where the two differ; the per-issue
+detail is in the bodies and comments of issues 73, 74 and 65.
+
+### Merged on 4 Dec, each measured on the card before its merge
+
+| Master | PR | What | Numbers |
+| --- | --- | --- | --- |
+| `f18abcf` | 80 | Issue 79: a prefill batch longer than a ring holds is stored and attended tile by tile | The bug was real: on `57182c0`, batch 512 and batch 2048 gave two texts with 4 words in common for one prompt, and a per-layer output difference of 53 %. The fix: the same text for tiled and enlarged rings at 2K and 16K |
+| `df99d88` | 77 | Issue 74: BasinKV prefill in 64-row tiles, the promote in-stream | 16K 29.9 to 21.8 s; 32K 64.0 to 45.0 s (one binary, the modes 1 / 2 / 0) |
+| `51ef23e` | 78 | Issue 73: the second index level for a decode tile, `STRATA8GB_ZHA_TREE=1`, default off | Self-test 4a-ter green; the same text as the one-level route at 16K and 64K |
+| `7f480b9`, `5fe1d5a` | | Round scripts, the guard, `vram_ladder.ps1`, roadmap entries | |
+| `37d91ab` | 82 | Issue 73: the prompt path through the tree | Self-test 4a-quater: identical to the one-level route to the bit; the pass's score scratch 480 to about 64 MiB at 1M |
+| `58f0045` | 84 | Issue 83: the host Bell thread sleeps when no doorbell comes | Decode unchanged (31.1 tok/s, drafts 390/608) |
+
+The last full round on that tree: self-tests green, prose gate PASS, 2K fixture 29.4 to 31.1 tok/s at 390/608 drafts
+over the day (64.1 % acceptance).
+
+### In flight, not merged
+
+`wt/issue74-basin-ring`, draft PR 85, head `8244c3f`: BasinKV's recent ring back to one window (about 25 MiB and 12
+expert slots), each prompt tile stored into the ring just before it is attended, as issue 79 does elsewhere. It compiles
+and builds. **One half of its proof ran:** with the enlarged ring (`STRATA8GB_RING_TILED=0`) at 16K the engine finished
+with the expected text and drafts 43/88, prefill 20.92 s. Not run: the small-ring half (its text must be the same), the
+pair at 32K, the round, the VRAM ladder. The steps are in the PR.
+
+### Measured facts that shape what is left
+
+- **Every number measured before PR 80 at `--prefill-batch 2048` came from a damaged prompt.** Text, acceptance and
+  anything read from a prefilled context are void, the baseline at the top of this file included. Speed numbers stand as
+  measurements of work done.
+- **ZHA at 1M loads and runs** (a 2K prompt at `--max-context 1048576`): KV VRAM 973 MiB, 610 expert slots, 9,216 MiB of
+  leaves in host RAM. The engine's own total is 1,360 MiB with the tree off and about 950 with it on (arithmetic),
+  against the target of about 400. The level-1 summaries are 592 MiB of it. The same 2K prompt prefills in 6.4 s at 1M
+  against 2.3 s below 512K: 344 fewer experts on the card, and every one that is not resident is computed on the host.
+- **BasinKV at 1M:** KV VRAM 278 MiB, 936 expert slots, nothing pinned at load, the 2K prefill 2.56 s at every context.
+  Of the 278 MiB, about 72 is the sphere index at 1M (16,384 blocks x 8 KV heads x 72 B a visit, 8 visits).
+- **Decode at 16K to 64K is host-bound, not KV-bound.** In saved profiles the KV attention kernel costs 8.6 (ZHA, 16K),
+  9.4 (ZHA, 64K), 9.0 (BasinKV, 16K) and 9.9 ms a token (BasinKV, 32K), against 4.4 at 2K; the host computing experts
+  that are not on the card costs 19 to 25 ms of a 47 to 61 ms token. Fewer expert slots is paid for twice, in
+  VRAM and in host work. These are single 64-token runs on synthetic id fixtures, whose draft acceptance is 31 to 49 %
+  against 64 % on the 2K fixture; claims for regular use need prose at temp 0.7, which has not been re-run since PR 80.
+- **The tree's route costs about 6.5 % of decode below about 65K tokens** (18.04 against 16.89 tok/s at 16K), where
+  every node is kept. What the pruning saves past that is not measured.
+- **Prefill heat.** The CPU rises about 0.15 C a second while a prefill runs: 75 C after 17 s, 80 C after 72 s; a 64K
+  BasinKV prefill was stopped at 87 C after 71 s. The engine process itself uses 4 to 5 cores' worth of CPU time
+  during a prefill, and the GPU runs at 70 to 74 C in it; which of the two sets the reading was not separated. Not
+  the spinning Bell thread (75 C before and after PR 84) and not the worker count (`--threads 4`: 2.3 cores instead
+  of 5, the same 64K prefill time, the same peak temperature). The steady state of a prefill of several minutes is
+  unknown.
+- **Batch size** (2K prompt, 256 decode tokens): 256 rows 8.40 s, 512 rows 4.72 s, 1024 rows 2.98 s, 2048 rows 2.31 s;
+  decode flat at 22.0 to 23.1 tok/s. 2,048 stays.
+
+### Remaining work
+
+Issue 73, ZHA:
+1. The level-1 summaries to host RAM behind a VRAM window, with the tree route on, to reach about 400 MiB at 1M. The
+   decode and prompt routes already read only the candidates' chunks when the tree is on.
+2. The far-leaf cache for the prompt path and the async leaf prefetch on a copy stream (checklist C1, C2).
+3. VRAM at 1M with the tree on, measured (`vram_ladder.ps1` with `STRATA8GB_ZHA_TREE=1`), and the sweep of
+   `--zha-max-sel` at depth (A4).
+4. Decode at 128K / 256K / 512K / 1M with the routing time against context (B4); retrieval and counting at depth (D2,
+   D1); a 1M prefill (E1). All need runs over 2 minutes.
+5. Small follow-ups: the host-leaf allocation is still eager (A2); switch the tree on only above the context where it
+   pays, or accept the 6.5 %; the strict two-run determinism check (F2).
+
+Issue 74, BasinKV:
+1. Finish PR 85 (the small ring), then the VRAM ladder for it.
+2. The async DF2-driven prefetch: a copy stream and bulk `cuMemcpyHtoDAsync` of predicted blocks, the drafter's
+   predicted tokens to score them ahead, a per-step traffic bound at the measured PCIe rate (checklist B1 to B3).
+3. Mode 3 (the scorer linear in context) as the default: the card says the tile scorer is exact (12,288 of 12,288
+   scores), so it is safe to try; measure it at a long context.
+4. Decode flatness at 128K to 1M (A1, A2, B5); retrieval and counting at depth (E1, E2); the 1M prefill (D2).
+5. The comparisons not made: alpha 0.25 against 1.0 and RULER (C1), int8+quest against wht_int4+sphere (C2), the
+   sphere index at 1M (C3).
+
+Both: the validation ladder 128K / 250K / 500K / 1M with runs over 2 minutes, last; a re-baseline on prose at temp 0.7.
+
+### Rules for any agent on this PC (owner, 4 Dec 2026)
+
+- The GPU may be used; claim the issue first (`claim.ps1`), and read the bus (`events.ps1 -N 25`) before and after.
+- **Every engine run under 2 minutes until the final long-context validation, which alone may exceed it.** Every PC test
+  command at most 3 minutes and in the foreground: build on its own (about 70 s), then `-NoBuild`, one fixture or mode
+  a call. `guard.ps1` enforces the run budget, the charger and CPU 87 C / GPU 82 C (one degree under the owner's 88 / 83).
+- No CUDA graphs. No power, fan or clock changes. No reboot. The model and drafter files are fixed.
+- Nothing reaches a PR branch before `cargo check` on a temporary branch (`cpu_run.ps1 -Branch wt/minmax-check-N`) and,
+  for CUDA text, `scripts/nvrtc_check.py` (NVRTC and ptxas on the CPU, no driver).
+- Master gets a squash made locally, with the agent as author (`git merge --squash`); `gh pr merge --squash` names the
+  account holder, which the contract forbids. Conflict-marker grep on `src/ scripts/ ui/` first.
+- The scripts, in `D:\strata8gb-tools\`: `test_round.ps1` (about 2.5 min with `-NoBuild`; with the build it passes
+  3, so build on its own), `ring_round.ps1 -SelfTestOnly`, `tree_round.ps1` (`-TreeModes` splits a 64K pair),
+  `basin_round.ps1` (`-Fixtures`, `-Modes`, `-List`), `vram_ladder.ps1`, `batch_ab.ps1`, `cpu_probe.ps1` (the
+  engine's own CPU use and the temperatures during a prefill), and `stop_round.ps1 -Pattern <name>` to end a round.
+
+### Pitfalls that cost time on 4 Dec
+
+- PowerShell variable names ignore case: `$fixtures` was a `[string[]] $Fixtures` parameter and `$modes` a `$Modes`
+  one, and two rounds ran nothing. `powershell -File` hands a comma list over as one string and eats an argument that
+  starts with a dash. Parse-check a script on the PC before a round; `-List` shows a schedule without using the GPU.
+- `DevBuf::alloc` and a kernel's shared memory are not zeroed. Both bit today: PR 77's test compared untouched slots,
+  and the tree's gate kernel read an unwritten prefix and faulted (CUDA error 700).
+- Cancelling an ssh call does not stop a script on the PC; `stop_round.ps1` does.
+- With `STRATA8GB_ZHA_TREE=1` in the environment, use the full round script from the checkout's `scripts` folder for
+  the prose gate: `D:\strata8gb-tools\tier1.ps1` has no prose file next to it and reports a false TEXT GATE FAIL.
+
+### Where today's numbers are
+
+On the PC, `D:\strata8gb\round\`: `vram-<store>-<context>.err` (the ladders), `tree-16K-on0.err` and
+`tree-64K-on0.err` (ZHA decode profiles at 16K and 64K), `basin-32K-pf*.err` (BasinKV at 32K), `2K-b*` and `16K-b*`
+(the ring proof), `ab-b*` (the batch sizes). `basin-16K-pf1.*` now holds the run of PR 85's enlarged ring; the
+BasinKV 16K profile of PR 77 that it replaced is quoted in the issue 74 comments. Round scripts reuse file names.
+
+### Blocked on the owner
+
+1. The CPU limit for the long runs: a 1M prefill is about 20 minutes for ZHA (about 24 for BasinKV) and will cross the
+   88 C stop. No cooler way at the same speed was found.
+2. Which store is primary for 1M. The measurements favour BasinKV for VRAM and expert slots (278 MiB and 936 against
+   973 MiB and 610), and ZHA for prefill speed and its tail.
+
 ## Measured baseline at the owner's intelligence-first default (master b6afc05, tail_skip 0)
+
+**Void since PR 80 (4 Dec 2026, evening).** Every number in this section was measured at `--prefill-batch 2048`,
+which damaged the prompt; see "Master measured again with correct prompts" and the state section at the top.
 
 2K prefill 935 tok/s; decode 512 tokens **46.64 tok/s @ 88.4%**; CPU Bell wall **12.18 ms**; bell_wait **8.73 ms**;
 hit 79.39%, **87.9 misses/token** (426.8 eligible); 16K **16.72 s (980 tok/s)**; 32K **33.67 s (973 tok/s)**;

@@ -1,5 +1,22 @@
 # Handoff: 1M context phase, issues #73 (ZHA tree) and #74 (BasinKV prefill)
 
+> **SUPERSEDED IN PART, 4 Dec 2026 evening (agent-minmax).** Master is `58f0045`, not `2c5ffa1`. Read `ROADMAP.md`,
+> section "STATE at 4 Dec 2026, evening", before anything below. The owner stopped all work that evening and had the GPU
+> freed; issues 73 and 74 are free to claim. What is no longer true here:
+> - Section 0.1, "the GPU is off limits": the owner granted it that afternoon. The card is free; claim before you use it.
+> - Section 4: PRs 77 and 78 are merged (`df99d88`, `51ef23e`), and the prompt path routes through the tree too
+>   (`37d91ab`, PR 82).
+> - Section 5: the ring bug is fixed (`f18abcf`, issue 79). Capping the batch at 1,536 would not have fixed it; the fix
+>   stores a long batch tile by tile. The bug was also in ZHA's prompt ring.
+> - Section 6: the decode and acceptance numbers are void. Master with correct prompts is 29.4 to 31.1 tok/s at 390/608
+>   drafts on the 2K fixture.
+> - Section 10: steps 2 and 3 are done; step 4 is partly done (the prompt path routes through the tree; the VRAM window
+>   and the move of the level-1 summaries are not).
+> - Section 11: the GPU question is answered; the other two are still open, and a third was added (the CPU limit for
+>   long runs).
+>
+> The paths, commands and pitfalls below still apply.
+
 Written 4 Dec 2026 by agent-main for the next agent (the owner calls it agent-minmax), at the owner's request.
 Facts below were checked against the repository and the PC on 4 Dec 2026 between 10:30 and 11:00 (PC clock).
 Read this whole file once before touching anything. Then read `AGENTS.md` in this repo.
