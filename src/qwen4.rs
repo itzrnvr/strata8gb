@@ -1074,6 +1074,24 @@ impl<'a> Model<'a> {
                     let den: f64 = want.iter().map(|a| (*a as f64).powi(2)).sum();
                     eprintln!("[check] attention n={:4} {:8}: rel err {:.2e}", n, name, (num / den).sqrt());
                 }
+                for ns in [1usize, 4, 16] {
+                    // grouped split attention + merge (qbuf = q, gates from qf, f16 cells)
+                    let part = GpuAlloc::zero(&g.cu, tt * nh * ns * (hd + 2) * 4)?;
+                    let (mut g0, mut g1, mut g2, mut g3) = (dq.ptr, dk.ptr, dv.ptr, part.ptr);
+                    let (mut g4, mut g5, mut g6, mut g7, mut g8) = ((n - tt) as i32, nh as i32, nkv as i32, hd as i32, scale);
+                    let (mut g9, mut g10, mut g11, mut g12, mut g13, mut g14) = (0u64, 0i32, 0u64, 0i32, 0i32, ns as i32);
+                    self.rl(r.f.attn_g, (nkv as u32, tt as u32, ns as u32), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2), cp(&mut g3), cp(&mut g4), cp(&mut g5), cp(&mut g6), cp(&mut g7), cp(&mut g8),
+                        cp(&mut g9), cp(&mut g10), cp(&mut g11), cp(&mut g12), cp(&mut g13), cp(&mut g14)]);
+                    let (mut m0, mut m1, mut m2, mut m3, mut m4) = (part.ptr, dqf.ptr, (nh * 2 * hd) as i32, dout.ptr, 0u64);
+                    let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, ns as i32);
+                    self.rl(r.f.attn_merge, (nh as u32, tt as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
+                    let mut got = vec![0u8; tt * nh * hd * 4];
+                    g.cu.dtoh(&mut got, dout.ptr)?;
+                    let got: Vec<f32> = got.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    let num: f64 = got.iter().zip(&want).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+                    let den: f64 = want.iter().map(|a| (*a as f64).powi(2)).sum();
+                    eprintln!("[check] attention n={:4} grouped split {:2}: rel err {:.2e}", n, ns, (num / den).sqrt());
+                }
             }
         }
         Ok(())
@@ -1672,6 +1690,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut fast = true;
     let mut dense = false;
     let mut kv_fmt = (0i32, 0i32);
+    let mut kv_host = false;
     let mut max_ctx = 16384usize;
     let mut chunk = 512usize;
     let mut i = 0;
@@ -1693,6 +1712,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--fast" => fast = true,
             "--slow" => fast = false,
             "--dense-attn" => dense = true,
+            "--kv-host" => kv_host = true,
             "--kv" => {
                 kv_fmt = match val()?.as_str() {
                     "f16" => (0, 0), "fp8" => (1, 1), "q8_0" => (2, 2), "q4_0" => (3, 3), "k8v4" => (2, 3),
@@ -1726,7 +1746,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     if use_gpu {
         model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize, fast, host_gb)?;
         if fast {
-            model.enable_resident(max_ctx, chunk)?;
+            model.enable_resident(max_ctx, chunk, kv_host)?;
         }
     } else {
         fast = false;
@@ -2106,7 +2126,7 @@ extern "C" __global__ void q4_idx_prep(const float* __restrict__ iqf, const floa
                                        int pos0, int nh, int d, int n_rot, float base, float eps, int iqs, int iks) {
     __shared__ float buf[128], part[32];
     int c = blockIdx.x / (nh + 1), h = blockIdx.x % (nh + 1), i = threadIdx.x, pos = pos0 + c;
-    if (h == nh) { rk[(size_t)pos * d + i] = ikr[(size_t)c * iks + i]; return; }
+    if (h == nh) { rk[(size_t)(pos & 4095) * d + i] = ikr[(size_t)c * iks + i]; return; }   // ring of 4096 raw keys
     float x = iqf[(size_t)c * iqs + h * d + i];
     float ss = block_sum(x * x, part);
     x = x * rsqrtf(ss / (float)d + eps) * qn[i];
@@ -2124,14 +2144,14 @@ extern "C" __global__ void q4_idx_prep(const float* __restrict__ iqf, const floa
 }
 
 // QSA indexer, part 2: pooled key of each block this batch completes: mean -> rms norm -> rope at the first member
-extern "C" __global__ void q4_idx_pool(const float* __restrict__ rk, const float* __restrict__ kn, float* __restrict__ pk,
+extern "C" __global__ void q4_idx_pool(const float* __restrict__ rk, const float* __restrict__ kn, uint16_t* __restrict__ pk,
                                        int pos0, int T, int kp, int d, int n_rot, float base, float eps) {
     __shared__ float buf[128], part[32];
     int c = blockIdx.x, i = threadIdx.x, pos = pos0 + c;
     if ((pos + 1) % kp != 0) return;
     int j = pos / kp, p0 = j * kp;
     float x = 0.0f;
-    for (int m = 0; m < kp; ++m) x += rk[(size_t)(p0 + m) * d + i];
+    for (int m = 0; m < kp; ++m) x += rk[(size_t)((p0 + m) & 4095) * d + i];
     x /= (float)kp;
     float ss = block_sum(x * x, part);
     x = x * rsqrtf(ss / (float)d + eps) * kn[i];
@@ -2145,21 +2165,25 @@ extern "C" __global__ void q4_idx_pool(const float* __restrict__ rk, const float
         sincosf(theta, &sn, &cs);
         x = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
-    pk[(size_t)j * d + i] = x;
+    pk[(size_t)j * d + i] = f32_to_f16(x);
 }
 
 // QSA indexer, part 3: score every visible complete block: sum_h relu(q_h . k_pool) / sqrt(d)
-extern "C" __global__ void q4_idx_score(const float* __restrict__ iq, const float* __restrict__ pk,
+extern "C" __global__ void q4_idx_score(const float* __restrict__ iq, const uint16_t* __restrict__ pk,
                                         float* __restrict__ sc, int max_pools, int pos0, int kp, int nh, int d) {
     int c = blockIdx.y, nv = (pos0 + c + 1) / kp;
     int lane = threadIdx.x & 31, w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (w >= nv) return;
-    const float* k = pk + (size_t)w * d;
+    const uint16_t* k = pk + (size_t)w * d;
+    float kr[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) kr[u] = f16_to_f32(k[lane + 32 * u]);
     float s = 0.0f;
     for (int h = 0; h < nh; ++h) {
         const float* q = iq + ((size_t)c * nh + h) * d;
         float a = 0.0f;
-        for (int i = lane; i < d; i += 32) a += q[i] * k[i];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) a += q[lane + 32 * u] * kr[u];
         a = warp_sum(a);
         s += fmaxf(a, 0.0f);
     }
@@ -2485,6 +2509,93 @@ extern "C" __global__ void __launch_bounds__(128) q4_moe_ids4(int ty, const uint
     for (int r = 0; r < 4; ++r) { float sm = warp_sum(acc[r]); if (lane == 0) y[(size_t)pr * n_out + row0 + r] = sm; }
 }
 
+// GQA attention, split over the cell range: block = (kv group, token, split); the gs query heads of a group share
+// every K/V read (decisive when K/V sit in host RAM). Partials (max, sum, acc) go to `part`; q4_attn_merge finishes.
+#define QA_TILE 64
+extern "C" __global__ void __launch_bounds__(256) q4_attn_g(const float* __restrict__ qbuf, const uint8_t* __restrict__ kc,
+        const uint8_t* __restrict__ vc, float* __restrict__ part, int pos0, int nh, int nkv, int hd, float scale,
+        const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt, int kf, int vf, int nsplit) {
+    __shared__ float q[8][256];
+    __shared__ float st[8][QA_TILE];
+    __shared__ float mh[8], ch[8], sh[8];
+    int g = blockIdx.x, c = blockIdx.y, sp = blockIdx.z, gs = nh / nkv;
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int n = pos0 + c + 1;
+    const int* sel = nullptr;
+    if (selcnt != nullptr && selcnt[c] >= 0) { sel = selc + (size_t)c * max_sel; n = selcnt[c]; }
+    int per = (n + nsplit - 1) / nsplit, b0 = sp * per, b1 = min(n, b0 + per);
+    for (int h = 0; h < gs; ++h) q[h][tid] = qbuf[((size_t)c * nh + g * gs + h) * hd + tid];
+    __syncthreads();
+    int kb = kv_head_bytes(kf, hd), vb = kv_head_bytes(vf, hd);
+    float m[8], l[8], acc[8];
+#pragma unroll
+    for (int h = 0; h < 8; ++h) { m[h] = -INFINITY; l[h] = 0.0f; acc[h] = 0.0f; }
+    for (int t0 = b0; t0 < b1; t0 += QA_TILE) {
+        int tn = min(QA_TILE, b1 - t0);
+        for (int tt = warp; tt < tn; tt += 8) {
+            int cell = sel ? sel[t0 + tt] : t0 + tt;
+            const uint8_t* kr = kc + ((size_t)cell * nkv + g) * kb;
+            float a[8];
+#pragma unroll
+            for (int h = 0; h < 8; ++h) a[h] = 0.0f;
+            for (int i = lane; i < hd; i += 32) {
+                float kv = kv_get(kf, kr, i);
+#pragma unroll
+                for (int h = 0; h < 8; ++h) a[h] += q[h][i] * kv;
+            }
+#pragma unroll
+            for (int h = 0; h < 8; ++h) { float v = warp_sum(a[h]); if (lane == 0) st[h][tt] = v * scale; }
+        }
+        __syncthreads();
+        if (warp < gs) {   // warp h finishes head h's tile statistics
+            int h = warp;
+            float tm = -INFINITY;
+            for (int tt = lane; tt < tn; tt += 32) tm = fmaxf(tm, st[h][tt]);
+            tm = warp_max(tm);
+            float mo = mh[h];
+            float mn = fmaxf(t0 == b0 ? -INFINITY : mo, tm);
+            float ts = 0.0f;
+            for (int tt = lane; tt < tn; tt += 32) { float e = expf(st[h][tt] - mn); st[h][tt] = e; ts += e; }
+            ts = warp_sum(ts);
+            if (lane == 0) { ch[h] = t0 == b0 ? 0.0f : expf(mo - mn); mh[h] = mn; sh[h] = ts; }
+        }
+        __syncthreads();
+        for (int h = 0; h < gs; ++h) { acc[h] *= ch[h]; l[h] = l[h] * ch[h] + sh[h]; }
+        for (int tt = 0; tt < tn; ++tt) {
+            int cell = sel ? sel[t0 + tt] : t0 + tt;
+            float v = kv_get(vf, vc + ((size_t)cell * nkv + g) * vb, tid);
+#pragma unroll
+            for (int h = 0; h < 8; ++h) acc[h] += st[h][tt] * v;
+        }
+        __syncthreads();
+    }
+    // partial record: [token][group][split][head] -> (m, l, acc[hd])
+    for (int h = 0; h < gs; ++h) {
+        float* pr = part + ((((size_t)c * nkv + g) * nsplit + sp) * gs + h) * (hd + 2);
+        if (tid == 0) { pr[0] = b0 < b1 ? mh[h] : -INFINITY; pr[1] = b0 < b1 ? l[h] : 0.0f; }
+        pr[2 + tid] = acc[h];
+    }
+}
+
+extern "C" __global__ void q4_attn_merge(const float* __restrict__ part, const float* __restrict__ qf, int qfs,
+        float* __restrict__ out, Q81Block* __restrict__ oq8, int nh, int nkv, int hd, int nsplit) {
+    int h = blockIdx.x, c = blockIdx.y, tid = threadIdx.x, gs = nh / nkv, g = h / gs, hh = h % gs;
+    float M = -INFINITY;
+    for (int sp = 0; sp < nsplit; ++sp) M = fmaxf(M, part[((((size_t)c * nkv + g) * nsplit + sp) * gs + hh) * (hd + 2)]);
+    float L = 0.0f, A = 0.0f;
+    for (int sp = 0; sp < nsplit; ++sp) {
+        const float* pr = part + ((((size_t)c * nkv + g) * nsplit + sp) * gs + hh) * (hd + 2);
+        if (pr[0] == -INFINITY) continue;
+        float w = expf(pr[0] - M);
+        L += pr[1] * w;
+        A += pr[2 + tid] * w;
+    }
+    float gate = qf[(size_t)c * qfs + h * 2 * hd + hd + tid];
+    float val = A / L * q4_sigmoid(gate);
+    out[((size_t)c * nh + h) * hd + tid] = val;
+    if (oq8 != nullptr) q8_1_put_warp(oq8 + (size_t)c * ((nh * hd) >> 5), h * hd + tid, val);
+}
+
 // softmax over 256 experts, top-8 (ties to the lower id), renormalised; plus the shared-expert gate
 extern "C" __global__ void q4_moe_route(const float* __restrict__ logits, int nx, int k,
                                         int* __restrict__ ids, float* __restrict__ wts,
@@ -2592,7 +2703,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize,
 }
 
 enum GMix {
@@ -2624,7 +2735,7 @@ pub struct Resident {
     pub pred_hit: std::sync::atomic::AtomicU64, pub pred_tot: std::sync::atomic::AtomicU64,
     ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
     pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
-    iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc,
+    iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc, apart: GpuAlloc,
     res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
     qkvz: GpuAlloc, ba: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
@@ -2647,7 +2758,7 @@ fn q8b(n: usize) -> usize {
 }
 
 impl<'a> Model<'a> {
-    pub fn enable_resident(&mut self, max_ctx: usize, tb: usize) -> Result<(), String> {
+    pub fn enable_resident(&mut self, max_ctx: usize, tb: usize, kv_host: bool) -> Result<(), String> {
         let g = self.gpu.as_ref().ok_or("--fast needs the GPU")?;
         let cu = &g.cu;
         let src = format!("{}\n{}\n{}", crate::cuda_src::CUDA_KERNEL_COMMON, crate::cuda_src::CUDA_KERNEL_MMVQ, Q4_CU);
@@ -2682,7 +2793,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -2700,6 +2811,8 @@ impl<'a> Model<'a> {
         }
         let mut layers = Vec::new();
         let mut kv_bytes = 0usize;
+        let mut host_bytes = 0usize;
+        let mut host_kv: Vec<(usize, usize)> = Vec::new();
         for (il, l) in self.layers.iter().enumerate() {
             let mix = match &l.mixer {
                 Mixer::Gdn { conv, dt, a, norm, .. } => GMix::Gdn {
@@ -2710,11 +2823,23 @@ impl<'a> Model<'a> {
                     let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
                     let (kcells, vcells) = (max_ctx * hp.n_head_kv * hb(self.kv_fmt.0), max_ctx * hp.n_head_kv * hb(self.kv_fmt.1));
                     let cells = kcells.max(vcells);
-                    let ib = max_ctx * hp.idx_dim * 4;
-                    kv_bytes += kcells + vcells + ib + ib / hp.kpool.max(1);
+                    let rkb = 4096 * hp.idx_dim * 4;               // ring of raw indexer keys
+                    let pkb = (max_ctx / hp.kpool.max(1) + 1) * hp.idx_dim * 2; // pooled keys, f16
                     let _ = cells;
-                    GMix::Attn { qn: up(qn)?, kn: up(kn)?, kc: z(kcells)?, vc: z(vcells)?, iqn: up(iqn)?, ikn: up(ikn)?,
-                                 rk: z(ib)?, pk: z(ib / hp.kpool.max(1) + 16)? }
+                    let (kc, vc) = if kv_host {
+                        // K/V in pinned host RAM, read by the kernels over PCIe (QSA touches ~2K cells a token)
+                        let (hk, dk) = cu.alloc_pinned(kcells)?;
+                        let (hv, dv) = cu.alloc_pinned(vcells)?;
+                        host_kv.push((hk as usize, hv as usize));
+                        host_bytes += kcells + vcells;
+                        // device-mapped pinned pointers; never freed before exit (cuMemFree on them would just fail)
+                        (GpuAlloc { api: std::sync::Arc::clone(&cu.api), ptr: dk, bytes: kcells }, GpuAlloc { api: std::sync::Arc::clone(&cu.api), ptr: dv, bytes: vcells })
+                    } else {
+                        kv_bytes += kcells + vcells;
+                        (z(kcells)?, z(vcells)?)
+                    };
+                    kv_bytes += rkb + pkb;
+                    GMix::Attn { qn: up(qn)?, kn: up(kn)?, kc, vc, iqn: up(iqn)?, ikn: up(ikn)?, rk: z(rkb)?, pk: z(pkb)? }
                 }
             };
             let _ = il;
@@ -2740,7 +2865,8 @@ impl<'a> Model<'a> {
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
-            isc: z(t * (max_ctx / hp.kpool.max(1) + 1) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
+            isc: z(16 * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
+            apart: z(t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?,
             gate: z(t * hcd * 4)?, mixed: z(t * ne * 4)?, mq8: z(t * q8b(ne))?, out: z(t * ne * 4)?,
             qkvz: z(t * 16384 * 4)?, ba: z(t * 128 * 4)?, co: z(t * ch * 4)?, o: z(t * 8192 * 4)?, oq8: z(t * q8b(8192))?,
@@ -2766,7 +2892,9 @@ impl<'a> Model<'a> {
             h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32),
         };
         let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0"][f as usize];
-        eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells, K {} / V {} ({:.2} GB KV + indexer)", max_ctx, fname(self.kv_fmt.0), fname(self.kv_fmt.1), kv_bytes as f64 / 1e9);
+        eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells, K {} / V {} ({:.2} GB VRAM for KV + indexer, {:.2} GB K/V in pinned host RAM)",
+            max_ctx, fname(self.kv_fmt.0), fname(self.kv_fmt.1), kv_bytes as f64 / 1e9, host_bytes as f64 / 1e9);
+        let _ = host_kv;
         self.res_gpu = Some(r);
         Ok(())
     }
@@ -2897,15 +3025,51 @@ impl<'a> Model<'a> {
         let nv_max = (pos0 + t) / kp;
         let use_sel = nv_max > ntop && !self.dense_attn;
         if use_sel {
-            let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) = (r.iqv.ptr, pk.ptr, r.isc.ptr, max_pools as i32, pos0 as i32, kp as i32, idh as i32, idd as i32);
-            self.rl(r.f.idx_score, (((nv_max * 32 + 255) / 256) as u32, t as u32, 1), 256, &mut [cp(&mut s0), cp(&mut s1), cp(&mut s2), cp(&mut s3), cp(&mut s4), cp(&mut s5), cp(&mut s6), cp(&mut s7)]);
-            let (mut u0, mut u1, mut u2, mut u3, mut u4, mut u5, mut u6, mut u7) = (r.isc.ptr, max_pools as i32, r.selc.ptr, r.max_sel as i32, r.selcnt.ptr, pos0 as i32, kp as i32, ntop as i32);
-            self.rl(r.f.idx_select, (t as u32, 1, 1), 1024, &mut [cp(&mut u0), cp(&mut u1), cp(&mut u2), cp(&mut u3), cp(&mut u4), cp(&mut u5), cp(&mut u6), cp(&mut u7)]);
+            // scores need a [tokens][pools] buffer: work in sub-batches of 16 tokens so it stays small at 1M
+            let mut c0 = 0;
+            while c0 < t {
+                let tn = (t - c0).min(16);
+                let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) =
+                    (r.iqv.ptr + (c0 * idh * idd * 4) as u64, pk.ptr, r.isc.ptr, max_pools as i32, (pos0 + c0) as i32, kp as i32, idh as i32, idd as i32);
+                let nvb = (pos0 + c0 + tn) / kp;
+                self.rl(r.f.idx_score, (((nvb * 32 + 255) / 256) as u32, tn as u32, 1), 256, &mut [cp(&mut s0), cp(&mut s1), cp(&mut s2), cp(&mut s3), cp(&mut s4), cp(&mut s5), cp(&mut s6), cp(&mut s7)]);
+                let (mut u0, mut u1, mut u2, mut u3, mut u4, mut u5, mut u6, mut u7) =
+                    (r.isc.ptr, max_pools as i32, r.selc.ptr + (c0 * r.max_sel * 4) as u64, r.max_sel as i32, r.selcnt.ptr + (c0 * 4) as u64, (pos0 + c0) as i32, kp as i32, ntop as i32);
+                self.rl(r.f.idx_select, (tn as u32, 1, 1), 1024, &mut [cp(&mut u0), cp(&mut u1), cp(&mut u2), cp(&mut u3), cp(&mut u4), cp(&mut u5), cp(&mut u6), cp(&mut u7)]);
+                c0 += tn;
+            }
         }
         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (r.qbuf.ptr, r.qf.ptr, kc.ptr, vc.ptr, r.sc.ptr, r.max_ctx as i32, r.o.ptr);
         let (mut d0, mut d1, mut d2, mut d3, mut d4) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
         let (mut x0, mut x1, mut x2, mut x3, mut x4) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, qs as i32, r.oq8.ptr);
         let (mut kf2, mut vf2) = (self.kv_fmt.0, self.kv_fmt.1);
+        if nh / nkv == 8 && envv("QWEN4_ATTN_HEAD").is_none() {
+            // grouped attention: one K/V read serves the 8 query heads; split the cells over blocks when tokens are few
+            let n_cells = if use_sel { r.max_sel } else { pos0 + t };
+            let mut ns = ((n_cells + 255) / 256).min(16).max(1);
+            while t * ns > 64 && ns > 1 { ns /= 2; }
+            while t * nkv * ns * nh / nkv * (hd + 2) * 4 > r.apart.bytes && ns > 1 { ns /= 2; }
+            let (mut g0, mut g1, mut g2, mut g3) = (r.qbuf.ptr, kc.ptr, vc.ptr, r.apart.ptr);
+            let (mut g4, mut g5, mut g6, mut g7, mut g8) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
+            let (mut g9, mut g10, mut g11, mut g12, mut g13, mut g14) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, kf2, vf2, ns as i32);
+            let gc = 512; // at most this many tokens a launch (the partial buffer holds them)
+            let mut c0 = 0;
+            while c0 < t {
+                let tn = (t - c0).min(gc);
+                let (mut q0, mut p0) = (g0 + (c0 * nh * hd * 4) as u64, g3);
+                let mut pp = (pos0 + c0) as i32;
+                let (mut s9, mut s11) = (g9 + (c0 * r.max_sel * 4) as u64, if use_sel { g11 + (c0 * 4) as u64 } else { 0u64 });
+                self.rl(r.f.attn_g, (nkv as u32, tn as u32, ns as u32), 256, &mut [cp(&mut q0), cp(&mut g1), cp(&mut g2), cp(&mut p0), cp(&mut pp), cp(&mut g5), cp(&mut g6), cp(&mut g7), cp(&mut g8),
+                    cp(&mut s9), cp(&mut g10), cp(&mut s11), cp(&mut g12), cp(&mut g13), cp(&mut g14)]);
+                let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, r.qf.ptr + (c0 * qs * 4) as u64, qs as i32, r.o.ptr + (c0 * nh * hd * 4) as u64, r.oq8.ptr + (c0 * q8b(nh * hd)) as u64);
+                let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, ns as i32);
+                self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
+                c0 += tn;
+            }
+            let _ = (&mut c0, &mut c1, &mut c2, &mut c3, &mut c4, &mut c5, &mut c6, &mut d0, &mut d1, &mut d2, &mut d3, &mut d4, &mut x0, &mut x1, &mut x2, &mut x3, &mut x4);
+            self.rmv(ow, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
+            return Ok(());
+        }
         self.rl(r.f.attn, (nh as u32, t as u32, 1), hd as u32, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6),
             cp(&mut d0), cp(&mut d1), cp(&mut d2), cp(&mut d3), cp(&mut d4), cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut kf2), cp(&mut vf2)]);
         self.rmv(ow, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
