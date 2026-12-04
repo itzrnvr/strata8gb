@@ -256,6 +256,14 @@ test = r'''    // 4a-quater. Issue #73: the prompt path through the tree
             ])?;
             cu.sync().map_err(|e| format!("after zha_pf_attend_tree: {}", e))
         };
+        // a diagnostic: the gate's two counts of every (group, tile) on one line
+        let show_counts = |when: &str| -> Result<(), String> {
+            let c = geti(d_cnts.ptr, nkv * tiles * 2)?;
+            let mut line = String::new();
+            for b in 0..nkv * tiles { line.push_str(&format!("{}/{} ", c[2 * b], c[2 * b + 1])); }
+            println!("CUDA ZHA prompt tree, counts after {}: {}", when, line);
+            Ok(())
+        };
         let far_of = |tt: usize| -> i64 {
             let own = pos0 + tt as i64;
             let fr = std::cmp::max(1, own + 1 - recent as i64) / csz as i64 * csz as i64;
@@ -269,9 +277,13 @@ test = r'''    // 4a-quater. Issue #73: the prompt path through the tree
         // the tree route, every node expanded (K = 100 of 5)
         score_chunks(s2.ptr, r2.ptr, t2.ptr, d_khc2.ptr, d_khs2.ptr, d_bhat2.ptr, mg as i32, (csz * fan) as i32)?;
         gate(100, 1.0)?;
+        show_counts("the gate")?;
         score_list(sc2.ptr, rs2.ptr, tp2.ptr)?;
+        show_counts("the candidates' scores")?;
         select_list(sc2.ptr, tp2.ptr, sel2.ptr, cnt2.ptr, msk2.ptr, &st2)?;
+        show_counts("the pick")?;
         attend_tree(sc2.ptr, rs2.ptr, sel2.ptr, cnt2.ptr, msk2.ptr, &st2, o2.ptr)?;
+        show_counts("the attention")?;
         let (a_sc, a_rs, a_tp) = (getf(s1.ptr, nh * rows * mc)?, getb(r1.ptr, nh * rows * mc)?, getf(t1.ptr, nh * rows)?);
         let (b_sc, b_rs, b_tp) = (getf(sc2.ptr, nh * rows * capc)?, getb(rs2.ptr, nh * rows * capc)?, getf(tp2.ptr, nh * rows)?);
         let g_cnts = geti(d_cnts.ptr, nkv * tiles * 2)?;
@@ -284,8 +296,8 @@ test = r'''    // 4a-quater. Issue #73: the prompt path through the tree
                 let (ng, nc) = (g_cnts[at0] as usize, g_cnts[at0 + 1] as usize);
                 let nf_last = far_of(std::cmp::min(rows, (tile + 1) * 64) - 1);
                 if ng != n_built || nc != nf_last as usize { list_bad += 1; }
-                for j in 0..ng { if g_gl[(g * tiles + tile) * cap + j] != j as i32 { list_bad += 1; } }
-                for i in 0..nc {
+                for j in 0..ng.min(cap) { if g_gl[(g * tiles + tile) * cap + j] != j as i32 { list_bad += 1; } }
+                for i in 0..nc.min(capc) {
                     let c = g_cl[(g * tiles + tile) * capc + i];
                     if c != 1 + i as i32 { list_bad += 1; }
                     for tt in tile * 64..std::cmp::min(rows, (tile + 1) * 64) {
