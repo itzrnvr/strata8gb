@@ -5932,10 +5932,11 @@ __device__ __forceinline__ void mmvq_compute_row_t(
 #pragma unroll
     for (int c = 0; c < NCOLS; ++c) acc[c] = 0.0f;
 
-    if (ty == 0 || ty == 30) {
+    if (ty == 0 || ty == 30 || ty == 1) {
         const float* xf = (const float*)x_act;
         for (int i = lane; i < n_in; i += 32) {
-            float wv = (ty == 0) ? ((const float*)w_row)[i] : bf16_to_f32(((const uint16_t*)w_row)[i]);
+            float wv = (ty == 0) ? ((const float*)w_row)[i]
+                     : (ty == 30) ? bf16_to_f32(((const uint16_t*)w_row)[i]) : f16_to_f32(((const uint16_t*)w_row)[i]);
 #pragma unroll
             for (int c = 0; c < NCOLS; ++c) acc[c] += wv * xf[(size_t)c * n_in + i];
         }
