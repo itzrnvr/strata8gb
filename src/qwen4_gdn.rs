@@ -115,7 +115,7 @@ impl GdnState {
             let mean_square = (out.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / width as f64) as f32;
             let inv = (mean_square + weights.epsilon).sqrt().recip();
             for (lane, y) in out.iter_mut().enumerate() {
-                *y = (*y * inv) * weights.norm[lane] * silu(z[head * width + lane]);
+                *y = (*y * inv) * weights.norm[lane] * sigmoid(z[head * width + lane]); // Qwen4: sigmoid gate (llama.cpp build_norm_gated)
             }
         }
         Ok(output)

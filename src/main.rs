@@ -25,6 +25,7 @@ mod qwen4_gdn;
 mod qwen4_hc;
 mod qwen4_ple;
 mod qwen4_qsa;
+mod qwen4;
 
 mod win {
     use super::*;
@@ -1923,6 +1924,56 @@ mod quant {
                     let o = &mut dst[ib * 32..ib * 32 + 32];
                     for j in 0..32 {
                         o[j] = (b[2 + j] as i8) as f32 * d;
+                    }
+                }
+            }
+            GgmlType::Q4_K => {
+                // ggml block_q4_K: d, dmin (f16), scales[12], qs[128] = 144 bytes
+                for ib in 0..n / 256 {
+                    let b = &src[ib * 144..ib * 144 + 144];
+                    let d = f16_to_f32(rd_u16(b));
+                    let dmin = f16_to_f32(rd_u16(&b[2..4]));
+                    let sc = &b[4..16];
+                    let scale_min = |j: usize| -> (f32, f32) {
+                        if j < 4 {
+                            ((sc[j] & 63) as f32, (sc[j + 4] & 63) as f32)
+                        } else {
+                            (((sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4)) as f32,
+                             ((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)) as f32)
+                        }
+                    };
+                    let qs = &b[16..144];
+                    let o = &mut dst[ib * 256..ib * 256 + 256];
+                    for j in 0..4 {
+                        let (s1, m1) = scale_min(2 * j);
+                        let (s2, m2) = scale_min(2 * j + 1);
+                        let (d1, m1) = (d * s1, dmin * m1);
+                        let (d2, m2) = (d * s2, dmin * m2);
+                        for l in 0..32 {
+                            let q = qs[j * 32 + l];
+                            o[j * 64 + l] = d1 * ((q & 0x0F) as f32) - m1;
+                            o[j * 64 + 32 + l] = d2 * ((q >> 4) as f32) - m2;
+                        }
+                    }
+                }
+            }
+            GgmlType::IQ4_XS => {
+                // ggml block_iq4_xs: d (f16), scales_h (u16), scales_l[4], qs[128] = 136 bytes
+                for ib in 0..n / 256 {
+                    let b = &src[ib * 136..ib * 136 + 136];
+                    let d = f16_to_f32(rd_u16(b));
+                    let sh = rd_u16(&b[2..4]) as u32;
+                    let sl = &b[4..8];
+                    let qs = &b[8..136];
+                    let o = &mut dst[ib * 256..ib * 256 + 256];
+                    for k in 0..8 {
+                        let ls = (((sl[k / 2] >> (4 * (k % 2))) & 0x0F) as u32) | (((sh >> (2 * k)) & 3) << 4);
+                        let dl = d * (ls as i32 - 32) as f32;
+                        for j in 0..16 {
+                            let q = qs[k * 16 + j];
+                            o[k * 32 + j] = dl * KVALUES_IQ4NL[(q & 0x0F) as usize] as f32;
+                            o[k * 32 + 16 + j] = dl * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
+                        }
                     }
                 }
             }
@@ -4410,7 +4461,116 @@ mod tok {
         out
     }
 
+    /// Qwen3.5 / Qwen4 pre-tokenizer (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35):
+    /// (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}
+    /// | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    pub fn qwen35_split(s: &str) -> Vec<&str> {
+        let lm = |ch: char| (ucd_flags(ch) & (F_L | F_M)) != 0;
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < s.len() {
+            let ch0 = s[pos..].chars().next().unwrap();
+            let f0 = ucd_flags(ch0);
+            let next0 = pos + ch0.len_utf8();
+            // Arm 1: contraction
+            if ch0 == '\'' {
+                let t = s[next0..].as_bytes();
+                let lw = |i: usize| t.get(i).map(|b| b.to_ascii_lowercase());
+                let n = match (lw(0), lw(1)) {
+                    (Some(b's'), _) | (Some(b't'), _) | (Some(b'm'), _) | (Some(b'd'), _) => 1,
+                    (Some(b'r'), Some(b'e')) | (Some(b'v'), Some(b'e')) | (Some(b'l'), Some(b'l')) => 2,
+                    _ => 0,
+                };
+                if n > 0 {
+                    out.push(&s[pos..next0 + n]);
+                    pos = next0 + n;
+                    continue;
+                }
+            }
+            // Arm 2: [^\r\n\p{L}\p{N}]? [\p{L}\p{M}]+
+            let run_lm = |from: usize| -> usize {
+                let mut e = from;
+                for ch in s[from..].chars() {
+                    if !lm(ch) { break; }
+                    e += ch.len_utf8();
+                }
+                e
+            };
+            let prefix_ok = ch0 != '\r' && ch0 != '\n' && (f0 & (F_L | F_N)) == 0;
+            if prefix_ok {
+                let e = run_lm(next0);
+                if e > next0 {
+                    out.push(&s[pos..e]);
+                    pos = e;
+                    continue;
+                }
+            }
+            if lm(ch0) {
+                let e = run_lm(pos);
+                out.push(&s[pos..e]);
+                pos = e;
+                continue;
+            }
+            // Arm 3: \p{N} (one digit)
+            if (f0 & F_N) != 0 {
+                out.push(&s[pos..next0]);
+                pos = next0;
+                continue;
+            }
+            // Arm 4: ' '?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+            let other = |ch: char| (ucd_flags(ch) & (F_S | F_L | F_M | F_N)) == 0;
+            let ps = if ch0 == ' ' {
+                s[next0..].chars().next().filter(|&c| other(c)).map(|_| next0)
+            } else if other(ch0) {
+                Some(pos)
+            } else {
+                None
+            };
+            if let Some(ps) = ps {
+                let mut end = ps;
+                for ch in s[ps..].chars() {
+                    if !other(ch) { break; }
+                    end += ch.len_utf8();
+                }
+                for ch in s[end..].chars() {
+                    if ch == '\r' || ch == '\n' { end += 1; } else { break; }
+                }
+                out.push(&s[pos..end]);
+                pos = end;
+                continue;
+            }
+            // Arms 5-7: whitespace
+            if (f0 & F_S) != 0 {
+                let mut ws_end = next0;
+                let mut last_nl_end: Option<usize> = if ch0 == '\r' || ch0 == '\n' { Some(next0) } else { None };
+                let mut prev_ws_end = pos;
+                for ch in s[next0..].chars() {
+                    if (ucd_flags(ch) & F_S) == 0 { break; }
+                    let nxt = ws_end + ch.len_utf8();
+                    if ch == '\r' || ch == '\n' { last_nl_end = Some(nxt); }
+                    prev_ws_end = ws_end;
+                    ws_end = nxt;
+                }
+                if let Some(nl_end) = last_nl_end {
+                    out.push(&s[pos..nl_end]);
+                    pos = nl_end;
+                } else if ws_end < s.len() && prev_ws_end > pos {
+                    out.push(&s[pos..prev_ws_end]);
+                    pos = prev_ws_end;
+                } else {
+                    out.push(&s[pos..ws_end]);
+                    pos = ws_end;
+                }
+                continue;
+            }
+            out.push(&s[pos..next0]);
+            pos = next0;
+        }
+        out
+    }
+
     pub struct Tokenizer {
+        pub qwen35_pre: bool,
         pub tokens: Vec<String>,
         pub token_types: Vec<i32>,
         pub ids: HashMap<String, i32>,
@@ -4505,9 +4665,11 @@ mod tok {
             let eot_id = g.meta.get("tokenizer.ggml.eot_token_id").and_then(|v| v.as_i64()).unwrap_or(eos_id as i64) as i32;
             let pad_id = g.meta.get("tokenizer.ggml.padding_token_id").and_then(|v| v.as_i64()).unwrap_or(199999) as i32;
             let pre = g.meta.get("tokenizer.ggml.pre").and_then(|v| v.as_str()).unwrap_or("inkling2");
-            let ignore_merges = matches!(pre, "inkling2" | "glm4" | "glm5" | "lfm2");
+            let ignore_merges = matches!(pre, "inkling2" | "glm4" | "glm5" | "lfm2" | "qwen4");
+            let qwen35_pre = matches!(pre, "qwen35" | "qwen4");
 
             Ok(Self {
+                qwen35_pre,
                 tokens,
                 token_types,
                 ids,
@@ -4649,7 +4811,8 @@ mod tok {
         }
 
         fn encode_plain(&self, text: &str, out: &mut Vec<i32>) -> Result<(), String> {
-            for p in gpt4o_split(text) {
+            let pieces = if self.qwen35_pre { qwen35_split(text) } else { gpt4o_split(text) };
+            for p in pieces {
                 out.extend(self.bpe_piece(p)?);
             }
             Ok(())
@@ -28943,6 +29106,14 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a == "--qwen4").unwrap_or(false) {
+        // Qwen4-35B-A3B path (issue 81): strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]
+        if let Err(e) = qwen4::cli(&args[2..]) {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
     let cfg = match server::parse_cli(&args) {
         Ok(c) => c,
         Err(e) => {
