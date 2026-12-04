@@ -26,7 +26,7 @@ param(
     [int]$AcceptBase = 48,
     [string]$Owner = 'agent-main',
     [int]$LockMinutes = 25,
-    [int]$RunBudget = 900
+    [int]$RunBudget = 120
 )
 $ErrorActionPreference = 'Continue'
 . D:\strata8gb-tools\bus.ps1
@@ -150,7 +150,7 @@ Check-Preempt
 Write-Output '--- Tier 0: CUDA self-tests ---'
 $t = Cool
 if (-not (Wait-ChargerQuiet -Minutes 5 -TimeoutSec 900)) { Write-Output 'RESULT: CHARGER: power source changes keep coming'; Done 1 }
-$g = Start-Guarded -FilePath $exe -ArgumentList @('--self-test-cuda') -StdOut "$dir\selftest.out" -StdErr "$dir\selftest.err" -BudgetSec 500
+$g = Start-Guarded -FilePath $exe -ArgumentList @('--self-test-cuda') -StdOut "$dir\selftest.out" -StdErr "$dir\selftest.err" -BudgetSec 120
 $st = @(Get-Content "$dir\selftest.out", "$dir\selftest.err" -ErrorAction SilentlyContinue)
 $st | Select-String 'SELF-TESTS|FAILED|panicked' | ForEach-Object { $_.Line }
 if ($g.why -ne '') { Write-Output ("self-test STOPPED by the guard: " + $g.why) }
@@ -162,7 +162,7 @@ Write-Output '--- Tier 1: 2K prefill + prose gate + acceptance parity ---'
 $t = Cool
 if (-not (Wait-ChargerQuiet -Minutes 5 -TimeoutSec 900)) { Write-Output 'RESULT: CHARGER: power source changes keep coming'; Done 1 }
 # tier1.ps1 runs the engine itself: watched as a tree
-$g = Start-Guarded -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'D:\strata8gb\scripts\tier1.ps1') -StdOut "$dir\tier1.out" -StdErr "$dir\tier1.err" -BudgetSec 500
+$g = Start-Guarded -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'D:\strata8gb\scripts\tier1.ps1') -StdOut "$dir\tier1.out" -StdErr "$dir\tier1.err" -BudgetSec 120
 $p1 = @(Get-Content "$dir\tier1.out", "$dir\tier1.err" -ErrorAction SilentlyContinue) | ForEach-Object { "$_" } |
     Where-Object { $_ -match 'prompt=|Prefill total|TEXT GATE|panicked' }
 if ($g.why -ne '') { Write-Output ("tier1 STOPPED by the guard: " + $g.why); Write-Output 'RESULT: TIER 1 STOPPED'; Done 1 }

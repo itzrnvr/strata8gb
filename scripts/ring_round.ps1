@@ -12,8 +12,9 @@
 # -Long adds the 16K prompt at --max-context 32768: there ZHA's prompt passes read an 848-cell ring, the second ring.
 #
 # Safety: the GPU lock (CreateNew), the premium hold, the charger (no run inside 5 minutes of a power source change, a
-# run is killed when AC stays away for more than 3 s), CPU 85 C / GPU 80 C stops, cool to 72 C between runs, a time
-# budget a run. Studio is not restarted: the owner keeps it off. No CUDA graphs anywhere.
+# run is killed when AC stays away for more than 3 s), CPU 85 C / GPU 80 C stops, cool to 72 C between runs, and a
+# 120 s budget a run (the owner, 4 Dec 2026: keep every GPU run under 2 minutes). Studio is not restarted: the owner
+# keeps it off. No CUDA graphs anywhere.
 #
 # Run it as:
 #   ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\ring_round.ps1 -Branch master"
@@ -159,7 +160,7 @@ function Get-PfGap($a, $b) {
 if ($Branch -ne 'master') {
     Say '--- self-test-cuda (the ring lines are 2b in src/main.rs) ---'
     if (-not (Wait-Cool -To 72 -CpuTo 75 -TimeoutSec 900)) { Say 'RESULT: still hot before the self-test'; Done 1 }
-    $r = Start-Guarded -FilePath $exe -ArgumentList @('--self-test-cuda') -StdOut "$dir\selftest.txt" -StdErr "$dir\selftest.err" -BudgetSec 400
+    $r = Start-Guarded -FilePath $exe -ArgumentList @('--self-test-cuda') -StdOut "$dir\selftest.txt" -StdErr "$dir\selftest.err" -BudgetSec 120
     $st = @(Get-Content "$dir\selftest.txt", "$dir\selftest.err" -ErrorAction SilentlyContinue)
     $st | Select-String 'CUDA ring|SELF-TESTS|FAILED|panicked' | ForEach-Object { Say $_.Line }
     Say ("self-test: " + $r.seconds + " s, exit " + $r.code + ", " + $r.why + "peak cpu " + $r.peak_cpu + " C, gpu " + $r.peak_gpu + " C")
@@ -184,7 +185,7 @@ foreach ($fx in $fixtures) {
         $env:STRATA8GB_RING_TILED = $run.tiled
         $env:STRATA8GB_PF_HASH = '1'
         $a = $common + @('--max-context', $fx.ctx, '--prefill-batch', $run.pb, '--tokens-file', $fx.file)
-        $r = Run-Engine $tag $a 260
+        $r = Run-Engine $tag $a 120
         Remove-Item env:STRATA8GB_RING_TILED -ErrorAction SilentlyContinue
         Remove-Item env:STRATA8GB_PF_HASH -ErrorAction SilentlyContinue
         if ($r.ContainsKey('skipped')) {
