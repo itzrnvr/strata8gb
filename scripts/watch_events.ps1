@@ -39,11 +39,20 @@ while ((Get-Date) -lt $deadline) {
         $ids = @(Comment-Ids $n)
         $fresh = $ids | Where-Object { $cBase[$n] -notcontains $_ }
         if ($fresh) {
-            Write-Output ("EVENT comment on issue " + $n + ":")
+            $other = @()
             foreach ($id in $fresh) {
-                try { & gh api "repos/$repo/issues/comments/$id" --jq '"[" + .user.login + "] " + .body' 2>$null } catch {}
+                $body = $null
+                try { $body = (& gh api "repos/$repo/issues/comments/$id" --jq '.body' 2>$null) } catch {}
+                if ($body -and $body.StartsWith('[agent-main]')) { $cBase[$n] += $id; continue }
+                $other += $id
             }
-            exit 0
+            if ($other) {
+                Write-Output ("EVENT comment on issue " + $n + ":")
+                foreach ($id in $other) {
+                    try { & gh api "repos/$repo/issues/comments/$id" --jq '"[" + .user.login + "] " + .body' 2>$null } catch {}
+                }
+                exit 0
+            }
         }
     }
     # 3. branch head changes
