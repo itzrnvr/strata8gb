@@ -16,6 +16,7 @@ param(
     [switch]$NoBuild,
     [string[]]$Fixtures = @('16K', '32K'),
     [switch]$List,
+    [string]$Modes = '',
     [int]$Tokens = 64,
     [string]$Owner = 'agent-minmax',
     [int]$LockMinutes = 25
@@ -111,8 +112,17 @@ $all = @{
 }
 # $sched, not $fixtures: variable names ignore case in PowerShell, so $fixtures would be the [string[]] parameter
 # above, and every fixture would become the text "System.Collections.Hashtable" (4 Dec 2026, a round that ran nothing)
+# -Modes 1 runs the default prefill mode only; empty is every mode of the fixture.  STRATA8GB_RING_TILED in the
+# environment reaches the engine unchanged (set it in cmd before this script).
+$modes = @()
+foreach ($m in $Modes.Split(',')) { if ($m.Trim() -ne '') { $modes += $m.Trim() } }
 $sched = @()
-foreach ($f in $want) { if ($all.ContainsKey($f)) { $sched += $all[$f] } else { Say ("unknown fixture " + $f); Done 1 } }
+foreach ($f in $want) {
+    if (-not $all.ContainsKey($f)) { Say ("unknown fixture " + $f); Done 1 }
+    $item = $all[$f]
+    if ($modes.Count -gt 0) { $item = @{ name = $item.name; ctx = $item.ctx; fx = $item.fx; pf = @($item.pf | Where-Object { $modes -contains $_ }) } }
+    $sched += $item
+}
 Say ("schedule: " + (($sched | ForEach-Object { $_['name'] + ' in modes ' + ($_.pf -join '/') }) -join '; '))
 if ($List) { Done 0 }
 
