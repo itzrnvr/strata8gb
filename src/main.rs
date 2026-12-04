@@ -24291,6 +24291,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut fan_i), cptr(&mut r_i), cptr(&mut g0_i), cptr(&mut nn_i),
                 cptr(&mut mc_i), cptr(&mut mg_i),
             ])?;
+            cu.sync().map_err(|e| format!("after zha_tree_build: {}", e))?;
             cu.sync()?;
             let g2c = getb(d_khc2.ptr, mg * rcnt * nkv * 64)?;
             let g2s = getb(d_khs2.ptr, mg * rcnt * nkv * 8)?;
@@ -24362,7 +24363,8 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut nr_i), cptr(&mut ext_i),
                 cptr(&mut c_i), cptr(&mut p_i), cptr(&mut nc_i), cptr(&mut mc_i), cptr(&mut ms_i),
                 cptr(&mut qs_f), cptr(&mut p0_i), cptr(&mut nr2_i),
-            ])
+            ])?;
+            cu.sync().map_err(|e| format!("after zha_exact_dec_multi: {}", e))
         };
         // the one-level route of a decode tile: today's three launches before the pool fill and the exact read
         let one_level = |tag: &str| -> Result<(Vec<f32>, Vec<u8>, Vec<i32>, Vec<i32>, Vec<f32>, Vec<f32>), String> {
@@ -24382,6 +24384,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut nrw_i), cptr(&mut qs_f), cptr(&mut psc),
                     cptr(&mut prs),
                 ])?;
+            cu.sync().map_err(|e| format!("after zha_score_dec_multi: {}", e))?;
                 let (mut psc_i, mut pcm_i, mut nc_2, mut mc_2, mut nh_2, mut nkv_2, mut nr_2) =
                     (d_score.ptr, d_cmap.ptr, n_far as i32, mc as i32, nh as i32, nkv as i32, rows as i32);
                 let (mut bdg_f, mut minc_i, mut ms_2, mut stk_f, mut psm_o, mut psi_o, mut pscnt_o) =
@@ -24391,6 +24394,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut nkv_2), cptr(&mut nr_2), cptr(&mut bdg_f), cptr(&mut minc_i), cptr(&mut ms_2),
                     cptr(&mut stk_f), cptr(&mut psm_o), cptr(&mut psi_o), cptr(&mut pscnt_o),
                 ])?;
+            cu.sync().map_err(|e| format!("after zha_pick_select_dec_multi: {}", e))?;
                 let (mut psc_t, mut prs_t, mut psm_t, mut pvhc_t, mut pvhs_t) =
                     (d_score.ptr, d_rstar.ptr, d_sm.ptr, d_vhc.ptr, d_vhs.ptr);
                 let (mut nc_t, mut mc_t, mut nh_t, mut nkv_t, mut r_t, mut nr_t, mut ptp_t) =
@@ -24400,6 +24404,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut nc_t), cptr(&mut mc_t), cptr(&mut nh_t), cptr(&mut nkv_t), cptr(&mut r_t), cptr(&mut nr_t),
                     cptr(&mut ptp_t),
                 ])?;
+            cu.sync().map_err(|e| format!("after zha_tail_dec_multi: {}", e))?;
             }
             exact((d_ids.ptr as usize, d_cnt.ptr as usize), d_tp.ptr as usize, d_out.ptr as usize)?;
             cu.sync()?;
@@ -24433,6 +24438,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut nrw_i), cptr(&mut qs_f), cptr(&mut psc),
                     cptr(&mut prs),
                 ])?;
+            cu.sync().map_err(|e| format!("after zha_score_dec_multi: {}", e))?;
             }
             {
                 let kmin = ((max_sel - 1 + fan - 1) / fan).max(1);
@@ -24448,6 +24454,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut p_f), cptr(&mut kmin_i), cptr(&mut kmax_i), cptr(&mut cap_i), cptr(&mut pgsel),
                     cptr(&mut pglist), cptr(&mut pclist), cptr(&mut pcnts),
                 ])?;
+            cu.sync().map_err(|e| format!("after zha_tree_gate_dec: {}", e))?;
             }
             {
                 let capc = cap * fan;
@@ -24459,6 +24466,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut capc_i), cptr(&mut mc_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut nr_i),
                     cptr(&mut qs_f), cptr(&mut psc), cptr(&mut prs),
                 ])?;
+            cu.sync().map_err(|e| format!("after zha_tree_score1_dec: {}", e))?;
             }
             {
                 let capc = cap * fan;
@@ -24471,6 +24479,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut mc_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut bdg_f), cptr(&mut mnc_i),
                     cptr(&mut msl_i), cptr(&mut stk_f), cptr(&mut ptm), cptr(&mut psi), cptr(&mut pcs),
                 ])?;
+            cu.sync().map_err(|e| format!("after zha_tree_select_dec: {}", e))?;
             }
             {
                 let (mut psc_t, mut prs_t, mut psm_t, mut pvhc_t, mut pvhs_t) = (d_score.ptr, d_rstar.ptr, tmask, d_vhc.ptr, d_vhs.ptr);
@@ -24481,6 +24490,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut nc_t), cptr(&mut mc_t), cptr(&mut nh_t), cptr(&mut nkv_t), cptr(&mut r_t), cptr(&mut nr_t),
                     cptr(&mut ptp_t),
                 ])?;
+            cu.sync().map_err(|e| format!("after zha_tail_dec_multi: {}", e))?;
             }
             cu.sync()?;
             let tp_l1 = getf(d_tp.ptr, rows * nh * 130)?;
@@ -24493,6 +24503,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     cptr(&mut mg_i), cptr(&mut nf_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut r_i), cptr(&mut fan_i),
                     cptr(&mut nr_i), cptr(&mut ptp),
                 ])?;
+            cu.sync().map_err(|e| format!("after zha_tree_tail_dec: {}", e))?;
             }
             exact((d_ids.ptr as usize, d_cnt.ptr as usize), d_tp.ptr as usize, d_out.ptr as usize)?;
             cu.sync()?;
