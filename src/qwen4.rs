@@ -2994,6 +2994,97 @@ extern "C" __global__ void __launch_bounds__(128) q4_gemm_f16(const float* __res
     }
 }
 
+// ---- expert GEMM on int8 tensor cores (prefill). Weight 32-blocks unpacked to int8 in registers:
+// Q8_0 / IQ4_XS: value = d_eff * q; Q4_K / Q5_K: value = d_eff * q - m_eff (q unsigned). The min term uses the
+// activation block sum stored in Q8_1.s.
+__device__ __forceinline__ void kq_frag(int ty, const uint8_t* __restrict__ row, int kb, int tig, int& b0, int& b1) {
+    if (ty == 8) { const uint8_t* b = row + (size_t)kb * 34 + 2; b0 = ld_i32_b2(b, tig); b1 = ld_i32_b2(b, tig + 4); return; }
+    int sb = kb >> 3, j = kb & 7;
+    if (ty == 23) {
+        int q = *(const int*)(row + (size_t)sb * 136 + 8 + j * 16 + tig * 4);
+        int2 v = table16_lookup(c_kvalues_iq4nl, q);
+        b0 = v.x; b1 = v.y; return;
+    }
+    if (ty == 12) {
+        const uint8_t* qs = row + (size_t)sb * 144 + 16 + 32 * (j >> 1);
+        int sh = 4 * (j & 1);
+        b0 = (*(const int*)(qs + tig * 4) >> sh) & 0x0F0F0F0F;
+        b1 = (*(const int*)(qs + 16 + tig * 4) >> sh) & 0x0F0F0F0F;
+        return;
+    }
+    // Q5_K
+    const uint8_t* base = row + (size_t)sb * 176;
+    const uint8_t* qs = base + 48 + 32 * (j >> 1);
+    int sh = 4 * (j & 1);
+    int h0 = *(const int*)(base + 16 + tig * 4), h1 = *(const int*)(base + 16 + 16 + tig * 4);
+    b0 = ((*(const int*)(qs + tig * 4) >> sh) & 0x0F0F0F0F) | (((h0 >> j) & 0x01010101) << 4);
+    b1 = ((*(const int*)(qs + 16 + tig * 4) >> sh) & 0x0F0F0F0F) | (((h1 >> j) & 0x01010101) << 4);
+}
+__device__ __forceinline__ void kq_dm(int ty, const uint8_t* __restrict__ row, int kb, float& d, float& m) {
+    if (ty == 8) { d = f16_to_f32(*(const uint16_t*)(row + (size_t)kb * 34)); m = 0.0f; return; }
+    int sb = kb >> 3, j = kb & 7;
+    if (ty == 23) {
+        const uint8_t* b = row + (size_t)sb * 136;
+        int ls = (int)(((b[4 + (j >> 1)] >> (4 * (j & 1))) & 0x0F) | (((*(const uint16_t*)(b + 2) >> (2 * j)) & 3) << 4)) - 32;
+        d = f16_to_f32(*(const uint16_t*)b) * (float)ls; m = 0.0f; return;
+    }
+    const uint8_t* b = row + (size_t)sb * (ty == 12 ? 144 : 176);
+    const uint8_t* sc = b + 4;
+    int s_, mm;
+    if (j < 4) { s_ = sc[j] & 63; mm = sc[j + 4] & 63; }
+    else { s_ = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4); mm = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+    d = f16_to_f32(*(const uint16_t*)b) * (float)s_;
+    m = f16_to_f32(*(const uint16_t*)(b + 2)) * (float)mm;
+}
+
+// Y[seg rows][N] = X[seg rows] . W_e^T for every expert segment e (blockIdx.z); rows of X/Y are sorted by expert
+extern "C" __global__ void __launch_bounds__(128) q4_moe_mma(int ty, const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, int N, int K) {
+    int e = blockIdx.z, cnt = seg_cnt[e];
+    if ((int)blockIdx.y * 64 >= cnt) return;
+    const uint8_t* W = (const uint8_t*)(uintptr_t)slots[e];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp = lane >> 2, tig = lane & 3;
+    int n0 = blockIdx.x * 64, m0 = blockIdx.y * 64 + warp * 16, r0 = seg_start[e];
+    int nkb = K >> 5;
+    size_t rb = type_row_bytes_dev(ty, K);
+    int ta = m0 + grp, tb = ta + 8;
+    bool va = ta < cnt, vb = tb < cnt;
+    const Q81Block* xa = X + (size_t)(r0 + (va ? ta : 0)) * nkb;
+    const Q81Block* xb = X + (size_t)(r0 + (vb ? tb : 0)) * nkb;
+    float acc[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) { acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f; }
+    bool has_min = ty == 12 || ty == 13;
+    for (int kb = 0; kb < nkb; ++kb) {
+        const int* qa = (const int*)xa[kb].qs;
+        const int* qb = (const int*)xb[kb].qs;
+        int a0 = va ? qa[tig] : 0, a1 = vb ? qb[tig] : 0, a2 = va ? qa[tig + 4] : 0, a3 = vb ? qb[tig + 4] : 0;
+        float da = va ? f16_to_f32(xa[kb].d) : 0.0f, db = vb ? f16_to_f32(xb[kb].d) : 0.0f;
+        float sa = va ? f16_to_f32(xa[kb].s) : 0.0f, sbb = vb ? f16_to_f32(xb[kb].s) : 0.0f;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int b0, b1;
+            kq_frag(ty, W + (size_t)(n0 + nt * 8 + grp) * rb, kb, tig, b0, b1);
+            int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+            asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            int nc = n0 + nt * 8 + tig * 2;
+            float d0, m0_, d1, m1_;
+            kq_dm(ty, W + (size_t)nc * rb, kb, d0, m0_);
+            kq_dm(ty, W + (size_t)(nc + 1) * rb, kb, d1, m1_);
+            acc[nt][0] += (float)c0 * da * d0; acc[nt][1] += (float)c1 * da * d1;
+            acc[nt][2] += (float)c2 * db * d0; acc[nt][3] += (float)c3 * db * d1;
+            if (has_min) { acc[nt][0] -= sa * m0_; acc[nt][1] -= sa * m1_; acc[nt][2] -= sbb * m0_; acc[nt][3] -= sbb * m1_; }
+        }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        int nc = n0 + nt * 8 + tig * 2;
+        if (va) { Y[(size_t)(r0 + ta) * N + nc] = acc[nt][0]; Y[(size_t)(r0 + ta) * N + nc + 1] = acc[nt][1]; }
+        if (vb) { Y[(size_t)(r0 + tb) * N + nc] = acc[nt][2]; Y[(size_t)(r0 + tb) * N + nc + 1] = acc[nt][3]; }
+    }
+}
+
 // softmax over 256 experts, top-8 (ties to the lower id), renormalised; plus the shared-expert gate
 extern "C" __global__ void q4_moe_route(const float* __restrict__ logits, int nx, int k,
                                         int* __restrict__ ids, float* __restrict__ wts,
@@ -3102,7 +3193,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize,
 }
 
 enum GMix {
@@ -3197,7 +3288,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -3313,7 +3404,9 @@ impl<'a> Model<'a> {
 
     fn rl(&self, f: usize, grid: (u32, u32, u32), block: u32, params: &mut [*mut c_void]) {
         let g = self.gpu.as_ref().unwrap();
-        g.k.launch(&g.cu, f as crate::cu::CuFunction, grid, (block, 1, 1), 0, g.cu.st_main, params).unwrap();
+        if let Err(e) = g.k.launch(&g.cu, f as crate::cu::CuFunction, grid, (block, 1, 1), 0, g.cu.st_main, params) {
+            panic!("launch failed: {e} grid {grid:?} block {block} nparams {}", params.len());
+        }
     }
 
     /// y[nc][n_out] = W x for nc columns; x is f32 (float weights) or Q8_1 (quantized weights).
@@ -4061,10 +4154,19 @@ impl<'a> Model<'a> {
         let ids_all = carve(PRE_S * k * 4);
         let wts_all = carve(PRE_S * k * 4);
         let sg_all = carve(PRE_S * 4);
+        let pmax = PRE_S * k;
+        let xg_all = carve((pmax + PRE_S) * q8b(ne));
+        let gu_all = carve((pmax + PRE_S) * 2 * ff * 4);
+        let aq_all = carve((pmax + PRE_S) * q8b(ff));
+        let ed_all = carve((pmax + PRE_S) * ne * 4);
+        let out_all = carve(PRE_S * ne * 4);
+        let tab = carve(4096 + (2 * pmax + 1024) * 4); // [u64 shared gate|up, u64 shared down][seg_start 256][seg_cnt 256][sh start, sh cnt][perm][inv]
         if off > cbytes {
             return Err("expert cache too small for layer-major prefill".into());
         }
         // pinned staging for one layer of experts, two halves
+        static TABH: OnceLock<usize> = OnceLock::new();
+        let tabh = *TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_S * 8 + 1024) * 4).unwrap(); h as usize });
         static STAGE: OnceLock<(usize, usize)> = OnceLock::new();
         let (hst, _) = *STAGE.get_or_init(|| { let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (h as usize, d as usize) });
         let parts = |il: usize, e: usize| -> [&[u8]; 3] {
@@ -4187,7 +4289,72 @@ impl<'a> Model<'a> {
                     }
                     g.cu.htod_async(r.d_slots.ptr, unsafe { std::slice::from_raw_parts(hs as *const u8, 3 * nx * 8) }, g.cu.st_main)?;
                     unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, ev_dma[b], 0), "dma join")? };
-                    // ---- phase B: MoE per sub-chunk, experts resident
+                    // ---- phase B: MoE for the whole super-chunk on tensor cores, rows sorted by expert
+                    if envv("QWEN4_MOE_SUB").is_none() {
+                        let pairs = n * k;
+                        let hid = r.h_ids.get() as *mut u8;
+                        let _ = hid;
+                        let th = tabh as *mut u8;
+                        let ids_h = unsafe { (th as *mut i32).add(1024 + 2 * pmax) }; // scratch after the tables
+                        let _ = ids_h;
+                        // ids of every pair (pinned scratch: reuse the tail of tabh is too small -> use a Vec)
+                        let mut ids = vec![0i32; pairs];
+                        g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, pairs * 4) }, ids_all, g.cu.st_main)?;
+                        g.cu.sync()?;
+                        let mut cnt = vec![0i32; nx];
+                        for &e in &ids { cnt[e as usize] += 1; }
+                        let mut start = vec![0i32; nx];
+                        let mut acc = 0;
+                        for e in 0..nx { start[e] = acc; acc += cnt[e]; }
+                        let maxc = *cnt.iter().max().unwrap() as usize;
+                        let mut fill = start.clone();
+                        let perm = unsafe { std::slice::from_raw_parts_mut((th.add(4096) as *mut i32).add(1024), pairs) };
+                        let inv = unsafe { std::slice::from_raw_parts_mut((th.add(4096) as *mut i32).add(1024 + pairs), pairs) };
+                        for (pp, &e) in ids.iter().enumerate() {
+                            let rnk = fill[e as usize] as usize;
+                            fill[e as usize] += 1;
+                            perm[rnk] = (pp / k) as i32;
+                            inv[pp] = rnk as i32;
+                        }
+                        let ints = unsafe { th.add(4096) as *mut i32 };
+                        unsafe {
+                            *(th as *mut u64) = l.cat_sh.dev;
+                            *(th as *mut u64).add(1) = l.down_sh.dev;
+                            std::ptr::copy_nonoverlapping(start.as_ptr(), ints, nx);
+                            std::ptr::copy_nonoverlapping(cnt.as_ptr(), ints.add(256), nx);
+                            *ints.add(512) = pairs as i32;
+                            *ints.add(513) = n as i32;
+                        }
+                        g.cu.htod_async(tab, unsafe { std::slice::from_raw_parts(th, 4096 + (1024 + 2 * pairs) * 4) }, g.cu.st_main)?;
+                        let (d_sl_sh, d_start, d_cnt, d_sh_seg, d_perm, d_inv) =
+                            (tab, tab + 4096, tab + 4096 + 1024, tab + 4096 + 2048, tab + 4096 + 4096, tab + 4096 + 4096 + (pairs * 4) as u64);
+                        // sorted token rows, then the n token rows for the shared expert
+                        let (mut q0, mut q1, mut q2, mut q3) = (mq8_all, d_perm, xg_all, (ne / 32) as i32);
+                        self.rl(r.f.gather_q8, (pairs as u32, 1, 1), 128, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
+                        g.cu.dtod_async(xg_all + (pairs * q8b(ne)) as u64, mq8_all, n * q8b(ne), g.cu.st_main)?;
+                        let mma = |ty: GgmlType, slots: u64, st_: u64, cn: u64, x: u64, y: u64, nn: usize, kk: usize, ny: usize, nz: usize| {
+                            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (ty as i32, slots, st_, cn, x, y, nn as i32, kk as i32);
+                            self.rl(r.f.moe_mma, ((nn / 64) as u32, ny as u32, nz as u32), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+                        };
+                        let w0 = l.gate_exps.expert(0, ff);
+                        let wd = l.down_exps.expert(0, ne);
+                        mma(w0.dev_ty, r.d_slots.ptr, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, (maxc + 63) / 64, nx);
+                        mma(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, xg_all, gu_all, 2 * ff, ne, (n + 63) / 64, 1);
+                        // grid y is limited to 65535 rows: routed rows and shared rows in two launches
+                        let tot_r = pairs + n;
+                        for r0_ in (0..tot_r).step_by(32768) {
+                            let nr_ = (tot_r - r0_).min(32768);
+                            let (mut g0, mut g1, mut g2) = (gu_all + (r0_ * 2 * ff * 4) as u64, ff as i32, aq_all + (r0_ * q8b(ff)) as u64);
+                            self.rl(r.f.silu_q8, ((ff / 256) as u32, nr_ as u32, 1), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2)]);
+                        }
+                        mma(wd.dev_ty, r.d_slots.ptr + (2 * nx * 8) as u64, d_start, d_cnt, aq_all, ed_all, ne, ff, (maxc + 63) / 64, nx);
+                        mma(l.down_sh.dev_ty, d_sl_sh + 8, d_sh_seg, d_sh_seg + 4, aq_all, ed_all, ne, ff, (n + 63) / 64, 1);
+                        let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7) =
+                            (ed_all, d_inv, wts_all, k as i32, ed_all + (pairs * ne * 4) as u64, sg_all, out_all, ne as i32);
+                        self.rl(r.f.combine_perm, (((ne + 255) / 256) as u32, n as u32, 1), 256, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7)]);
+                        let (mut p0, mut p1, mut p2, mut p3, mut p4, mut p5, mut p6, mut p7) = (res_all, out_all, inj_all, 0u64, r.xn.ptr, ne as i32, HC as i32, hp.eps);
+                        self.rl(r.f.post_norm, ((n * HC) as u32, 1, 1), 1024, &mut [cp(&mut p0), cp(&mut p1), cp(&mut p2), cp(&mut p3), cp(&mut p4), cp(&mut p5), cp(&mut p6), cp(&mut p7)]);
+                    } else {
                     let hid = r.h_ids.get() as *mut u8;
                     let w0 = l.gate_exps.expert(0, ff);
                     let wd = l.down_exps.expert(0, ne);
@@ -4245,6 +4412,7 @@ impl<'a> Model<'a> {
                         self.r_post_norm(r, 0, len);
                         g.cu.dtod_async(rs, r.res.ptr, len * hcd * 4, g.cu.st_main)?;
                         c0 += len;
+                    }
                     }
                     unsafe { api.ck((api.cu_event_record)(ev_used[b], g.cu.st_main), "used rec")? };
                 }
