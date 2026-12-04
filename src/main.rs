@@ -9701,7 +9701,11 @@ __device__ __forceinline__ void wht128_warp(float v[4], int lane) {
     for (int c = 0; c < 4; ++c) v[c] *= 0.0883883476f; // 1 / sqrt(128)
 }
 
-// Store K/V rows [pos0..pos0+rows) into pinned host WHT-INT4 (68 B/vec = 64B nibbles + 4B f32 scale)
+// Store K/V rows [pos0..pos0+rows) into pinned host WHT-INT4 (68 B/vec = 64B nibbles + 4B f32 scale).
+// Issue #74 C2: K and V take the SAME transform, forward = H * D (D = wht_rademacher's per-lane +-1 diagonal,
+// H = wht128_warp's orthonormal 128-point Walsh-Hadamard), so both are stored rotated.  The promote kernel undoes
+// it with D * H, the exact inverse: (D H)(H D) = D (H H) D = D^2 = I, H and D both being involutions.  The bit
+// check that pins this down against a CPU mirror is in the BasinKV section of --self-test-cuda.
 extern "C" __global__ void __launch_bounds__(128)
 basin_store_wht4_kernel(
     const float* __restrict__ k, const float* __restrict__ v,
@@ -9723,7 +9727,9 @@ basin_store_wht4_kernel(
     wht128_warp(kv, lane);
     float ka = fmaxf(fmaxf(fabsf(kv[0]), fabsf(kv[1])), fmaxf(fabsf(kv[2]), fabsf(kv[3])));
     ka = warp_max(ka);
-    float kd = ka > 0.0f ? (ka / 7.0f) : 0.0f, kinv = kd > 0.0f ? (1.0f / kd) : 0.0f;
+    // Issue #74 C2: explicit IEEE division/reciprocal, the pattern of q8_0_put_warp_rn (issue #63): the host
+    // mirror in --self-test-cuda reproduces these bit-for-bit, and an NVRTC flag change cannot alter them.
+    float kd = ka > 0.0f ? __fdiv_rn(ka, 7.0f) : 0.0f, kinv = kd > 0.0f ? __frcp_rn(kd) : 0.0f;
     uint16_t kw = (uint16_t)(
         (min(14, max(0, (int)roundf(kv[0] * kinv) + 7)) << 0) |
         (min(14, max(0, (int)roundf(kv[1] * kinv) + 7)) << 4) |
@@ -9738,7 +9744,7 @@ basin_store_wht4_kernel(
     wht128_warp(vv, lane);
     float va = fmaxf(fmaxf(fabsf(vv[0]), fabsf(vv[1])), fmaxf(fabsf(vv[2]), fabsf(vv[3])));
     va = warp_max(va);
-    float vd = va > 0.0f ? (va / 7.0f) : 0.0f, vinv = vd > 0.0f ? (1.0f / vd) : 0.0f;
+    float vd = va > 0.0f ? __fdiv_rn(va, 7.0f) : 0.0f, vinv = vd > 0.0f ? __frcp_rn(vd) : 0.0f; // issue #74 C2, as K
     uint16_t vw = (uint16_t)(
         (min(14, max(0, (int)roundf(vv[0] * vinv) + 7)) << 0) |
         (min(14, max(0, (int)roundf(vv[1] * vinv) + 7)) << 4) |
@@ -9833,6 +9839,14 @@ basin_build_index_kernel(
 }
 
 // Score ALL evicted blocks (up to 16,384 = 1M context!) across rows (1..8) & GQA heads, pick top-K + 1-hop b+1 co-fetch!
+// Issue #74 C1: `alpha` is BasinKV's scoring radius weight (launch page piece 1, "partial-RoPE radius weight",
+// alpha = 0.25), carried by --basin-alpha.  SphereIndex scores in its WHT space as
+//     dot(q, centroid) + alpha * (|q|_lo * r_lo + |q|_hi * r_hi)
+// and the Quest branch shrinks its box half-width to (1 - alpha) * (hi - lo) / 2 (its ported formula).  r_lo and
+// r_hi are the two FP16 radii of the WHT output halves (dims 0..63 / 64..127).  This engine's Inkling attention
+// applies no rotary transform (clip + relative bias only, clip_head_dev in ink_qkv_win), so every dimension counts
+// as non-rotary and alpha weights both radii; with a partial-RoPE model the same knob would weight only the
+// non-rotary half.
 extern "C" __global__ void __launch_bounds__(256)
 basin_score_blocks_kernel(
     const float* __restrict__ q, const uint8_t* __restrict__ d_idx,
@@ -9868,10 +9882,10 @@ basin_score_blocks_kernel(
                 float qss = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3];
                 float n_lo = sqrtf(warp_sum(lane < 16 ? qss : 0.0f));
                 float n_hi = sqrtf(warp_sum(lane >= 16 ? qss : 0.0f));
-                best = fmaxf(best, dot + 0.15f * (n_lo * r_lo + n_hi * r_hi));
+                best = fmaxf(best, dot + alpha * (n_lo * r_lo + n_hi * r_hi));
             }
         }
-    } else { // Quest Shrunk-Box INT8 (alpha = 0.25)
+    } else { // Quest Shrunk-Box INT8: half-width = (1 - alpha) * (hi - lo) / 2, alpha from --basin-alpha
         const uint8_t* p = d_idx + ((size_t)g * max_blks + blk) * 260;
         float sd = *(const float*)(p + 256);
         uint32_t umin = *(const uint32_t*)(p + lane * 4);
@@ -9953,6 +9967,8 @@ basin_select_topk_kernel(
 }
 
 // Clock-evict cold slab slots & promote missed WHT-INT4 host blocks -> inverse-WHT -> static GPU Q8_0/Q4_0 slab!
+// Issue #74 C2: the inverse is H then D (wht128_warp then wht_rademacher), applied to K and V alike - see the
+// store kernel above for why that is the exact inverse of its D-then-H forward.
 extern "C" __global__ void __launch_bounds__(128)
 basin_promote_wht4_kernel(
     const uint8_t* __restrict__ h_kc, const float* __restrict__ h_ks,
@@ -10005,9 +10021,15 @@ basin_promote_wht4_kernel(
             // K: load WHT-INT4 over PCIe UVA -> inverse WHT -> quantize into static GPU slab
             float kd = h_ks[vid];
             uint16_t kw = *(const uint16_t*)(h_kc + vid * 64 + lane * 2);
+            // Issue #74 C2: the dequant products are pinned with __fmul_rn.  These values feed the FIRST
+            // butterfly add of the inverse WHT, and a plain `code * kd` lets ptxas contract the pair into an
+            // FFMA (the PTX carries plain mul.f32/add.f32, so the fusion is below PTX and invisible there).
+            // A fused first stage moves the inverse output by up to ~5 ulp, which flips a Q8 code that lands
+            // on a half-step - the 2 residual self-test mismatches.  _rn intrinsics are never merged into an
+            // FMA, so the host mirror's single rounded multiply is the card's operation again.
             float kv[4] = {
-                (float)((int)(kw & 15u) - 7) * kd, (float)((int)((kw >> 4) & 15u) - 7) * kd,
-                (float)((int)((kw >> 8) & 15u) - 7) * kd, (float)((int)((kw >> 12) & 15u) - 7) * kd,
+                __fmul_rn((float)((int)(kw & 15u) - 7), kd), __fmul_rn((float)((int)((kw >> 4) & 15u) - 7), kd),
+                __fmul_rn((float)((int)((kw >> 8) & 15u) - 7), kd), __fmul_rn((float)((int)((kw >> 12) & 15u) - 7), kd),
             };
             wht128_warp(kv, lane);
             wht_rademacher(kv, lane);
@@ -10018,7 +10040,7 @@ basin_promote_wht4_kernel(
             ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, 2));
             ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, 4));
             if (slab_fmt == 4) {
-                float d = ka > 0.0f ? (ka / 7.0f) : 1.0f, inv = 1.0f / d;
+                float d = ka > 0.0f ? __fdiv_rn(ka, 7.0f) : 1.0f, inv = __frcp_rn(d);
                 uint16_t q4 = (uint16_t)(
                     (min(14, max(0, (int)roundf(kv[0] * inv) + 7)) << 0) |
                     (min(14, max(0, (int)roundf(kv[1] * inv) + 7)) << 4) |
@@ -10027,7 +10049,7 @@ basin_promote_wht4_kernel(
                 *(uint16_t*)(dst_k + lane * 2) = q4;
                 if ((lane & 7) == 0) ((uint16_t*)(dst_k + 64))[lane >> 3] = f32_to_f16(d);
             } else {
-                float d = ka / 127.0f, inv = d != 0.0f ? (1.0f / d) : 0.0f;
+                float d = __fdiv_rn(ka, 127.0f), inv = d != 0.0f ? __frcp_rn(d) : 0.0f;
                 int8_t* pk = (int8_t*)dst_k + lane * 4;
                 pk[0] = (int8_t)roundf(kv[0] * inv); pk[1] = (int8_t)roundf(kv[1] * inv);
                 pk[2] = (int8_t)roundf(kv[2] * inv); pk[3] = (int8_t)roundf(kv[3] * inv);
@@ -10036,9 +10058,9 @@ basin_promote_wht4_kernel(
             // V: identical inverse WHT -> static GPU slab
             float vd = h_vs[vid];
             uint16_t vw = *(const uint16_t*)(h_vc + vid * 64 + lane * 2);
-            float vv[4] = {
-                (float)((int)(vw & 15u) - 7) * vd, (float)((int)((vw >> 4) & 15u) - 7) * vd,
-                (float)((int)((vw >> 8) & 15u) - 7) * vd, (float)((int)((vw >> 12) & 15u) - 7) * vd,
+            float vv[4] = { // issue #74 C2: pinned like K, for the same FFMA reason
+                __fmul_rn((float)((int)(vw & 15u) - 7), vd), __fmul_rn((float)((int)((vw >> 4) & 15u) - 7), vd),
+                __fmul_rn((float)((int)((vw >> 8) & 15u) - 7), vd), __fmul_rn((float)((int)((vw >> 12) & 15u) - 7), vd),
             };
             wht128_warp(vv, lane);
             wht_rademacher(vv, lane);
@@ -10048,7 +10070,7 @@ basin_promote_wht4_kernel(
             va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, 2));
             va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, 4));
             if (slab_fmt == 4 || slab_fmt == 3) {
-                float d = va > 0.0f ? (va / 7.0f) : 1.0f, inv = 1.0f / d;
+                float d = va > 0.0f ? __fdiv_rn(va, 7.0f) : 1.0f, inv = __frcp_rn(d);
                 uint16_t q4 = (uint16_t)(
                     (min(14, max(0, (int)roundf(vv[0] * inv) + 7)) << 0) |
                     (min(14, max(0, (int)roundf(vv[1] * inv) + 7)) << 4) |
@@ -10057,7 +10079,7 @@ basin_promote_wht4_kernel(
                 *(uint16_t*)(dst_v + lane * 2) = q4;
                 if ((lane & 7) == 0) ((uint16_t*)(dst_v + 64))[lane >> 3] = f32_to_f16(d);
             } else {
-                float d = va / 127.0f, inv = d != 0.0f ? (1.0f / d) : 0.0f;
+                float d = __fdiv_rn(va, 127.0f), inv = d != 0.0f ? __frcp_rn(d) : 0.0f;
                 int8_t* pv = (int8_t*)dst_v + lane * 4;
                 pv[0] = (int8_t)roundf(vv[0] * inv); pv[1] = (int8_t)roundf(vv[1] * inv);
                 pv[2] = (int8_t)roundf(vv[2] * inv); pv[3] = (int8_t)roundf(vv[3] * inv);
@@ -12425,6 +12447,10 @@ mod engine {
         pub basin_resident: usize,
         pub basin_host_mib: usize,
         pub basin_index: i32, // -1=auto (quest<=256K, sphere>256K), 0=sphere, 1=quest
+        /// Issue #74 C1: the BasinKV scoring radius weight (launch page piece 1, alpha=0.25). One value for both
+        /// index modes: SphereIndex adds alpha*(|q|_lo*r_lo + |q|_hi*r_hi) to the centroid dot, Quest shrinks its
+        /// box half-width by (1-alpha). Default 0.25 = the paper's tuned value.
+        pub basin_alpha: f32,
         pub basin_nvme: Option<PathBuf>,
     }
 
@@ -12463,6 +12489,7 @@ mod engine {
                 basin_resident: 2048,
                 basin_host_mib: 12288,
                 basin_index: -1,
+                basin_alpha: 0.25,
                 basin_nvme: None,
             }
         }
@@ -12981,21 +13008,77 @@ mod engine {
         }
     }
 
+    /// Issue #74 D1 (paper piece 4, "lazy host slabs"): one BasinKV host slab that is allocated on FIRST
+    /// USE and then grows with the context actually reached, instead of pinning the whole host budget
+    /// (`--basin-host-mib`, 12 GiB by default, ~8.1 GiB at 1M) when the engine loads.  The store, index,
+    /// promote and spill paths address a token through ONE base pointer (`base + (pos*n_kv + g)*vec_bytes`),
+    /// so the four slabs each keep a single linear buffer: growth is a re-allocate plus host-to-host copy.
+    /// That copy is only safe between launches and after a device sync (a promote queued on st_swap may
+    /// still be reading the old buffer), which is why `ensure_host_toks` syncs before it grows.  `cap_toks`
+    /// is the allocated capacity in tokens and is also the bound the store kernel must receive; `max_toks`
+    /// is the logical budget from `host_cap_toks` and is never exceeded.
+    pub struct BasinHostSlab {
+        buf: Option<PinnedAlloc>,
+        pub cap_toks: usize,
+        pub max_toks: usize,
+        pub vec_bytes: usize, // 64 = WHT-INT4 nibble codes, 4 = one f32 scale
+        pub n_kv: usize,
+    }
+
+    impl BasinHostSlab {
+        pub fn lazy(n_kv: usize, max_toks: usize, vec_bytes: usize) -> Self {
+            Self { buf: None, cap_toks: 0, max_toks, vec_bytes, n_kv }
+        }
+        pub fn dev(&self) -> CuDevPtr {
+            self.buf.as_ref().map(|b| b.dev).unwrap_or(0)
+        }
+        pub fn bytes(&self) -> usize {
+            self.buf.as_ref().map(|b| b.bytes).unwrap_or(0)
+        }
+        pub fn bytes_per_tok(&self) -> usize {
+            self.n_kv * self.vec_bytes
+        }
+        /// Grow the buffer to `toks` tokens.  The caller has already chosen the target and checked free RAM.
+        /// Only [0, old cap) holds data, so only that prefix is copied.
+        pub fn grow_to(&mut self, cu: &CuContextState, toks: usize) -> Result<(), String> {
+            let target = toks.min(self.max_toks).max(self.cap_toks);
+            if target <= self.cap_toks { return Ok(()); }
+            let nb = PinnedAlloc::new(cu, target * self.bytes_per_tok())?;
+            if let Some(old) = self.buf.as_ref() {
+                let copy = old.bytes.min(nb.bytes);
+                unsafe { ptr::copy_nonoverlapping(old.host as *const u8, nb.host as *mut u8, copy); }
+            }
+            self.buf = Some(nb);
+            self.cap_toks = target;
+            Ok(())
+        }
+        pub fn as_slice(&self) -> &[u8] {
+            match self.buf.as_ref() {
+                Some(b) => b.as_slice(),
+                None => &[],
+            }
+        }
+    }
+
     pub struct BasinLayerCache {
         pub blk_size: usize,
         pub max_blocks: usize,
         pub w_blocks: usize,
         pub top_k: usize,
         pub index_mode: i32, // 0 = SphereIndex (72B/blk), 1 = Quest Shrunk-Box INT8 (260B/blk)
+        /// Issue #74 C1: radius weight handed to basin_score_blocks_kernel (`--basin-alpha`, default 0.25).
+        pub alpha: f32,
         pub slab_fmt: i32,   // 4 = Q4_0 (72B/vec), 3 = K8V4, 2 = Q8_0 (136B/vec)
         pub ring_fmt: i32,
         pub recent_ring: usize,
         pub host_cap_toks: usize,
         pub built_blocks: usize,
-        pub h_kc: PinnedAlloc,
-        pub h_ks: PinnedAlloc,
-        pub h_vc: PinnedAlloc,
-        pub h_vs: PinnedAlloc,
+        /// Issue #74 D1: set once when the free-RAM guard stops a growth; the warn line prints once.
+        pub host_short: bool,
+        pub h_kc: BasinHostSlab,
+        pub h_ks: BasinHostSlab,
+        pub h_vc: BasinHostSlab,
+        pub h_vs: BasinHostSlab,
         pub nvme: Option<win::NvmeStore>,
         pub d_idx: GpuAlloc,
         pub d_slab_k: GpuAlloc,
@@ -13017,7 +13100,49 @@ mod engine {
                 + self.d_recent_k.bytes + self.d_recent_v.bytes
         }
         pub fn host_bytes(&self) -> usize {
-            self.h_kc.bytes + self.h_ks.bytes + self.h_vc.bytes + self.h_vs.bytes
+            self.h_kc.bytes() + self.h_ks.bytes() + self.h_vc.bytes() + self.h_vs.bytes()
+        }
+        /// Issue #74 D1: cover token positions [0, need_toks) in all four host slabs.  Growth is geometric
+        /// (`max(need, 2*cap)`, at least four blocks) up to `host_cap_toks`, and only when the free physical RAM
+        /// can take the whole step plus a 2 GiB reserve.  Returns the covered capacity, which is also the bound
+        /// the store kernel must receive; it is below `need_toks` only when RAM is short (warned once), and then
+        /// positions past the cap are not stored, exactly like a context past `host_cap_toks` today.
+        pub fn ensure_host_toks(&mut self, cu: &CuContextState, need_toks: usize) -> Result<usize, String> {
+            let cap = self.h_kc.cap_toks;
+            let need = need_toks.min(self.host_cap_toks);
+            if need <= cap { return Ok(cap); }
+            let blk = self.blk_size.max(1);
+            let mut target = ((need + blk - 1) / blk * blk).max(cap.saturating_mul(2)).max(blk * 4).min(self.host_cap_toks);
+            let per_tok = self.h_kc.bytes_per_tok() + self.h_ks.bytes_per_tok()
+                + self.h_vc.bytes_per_tok() + self.h_vs.bytes_per_tok();
+            let add = target.saturating_sub(cap) * per_tok;
+            let have = win::available_ram_bytes() as usize;
+            const RESERVE: usize = 2usize << 30;
+            if have < add + RESERVE {
+                let fit = if have > RESERVE { ((have - RESERVE) / per_tok.max(1) / blk) * blk } else { 0 };
+                if fit <= cap {
+                    if !self.host_short {
+                        self.host_short = true;
+                        eprintln!(
+                            "[strata8gb] WARN BasinKV host slabs capped at {} tokens/visit ({} MiB pinned): free RAM {} MiB cannot take {} MiB more plus a {} MiB reserve. Positions past the cap are not stored.",
+                            cap, self.host_bytes() >> 20, have >> 20, add >> 20, RESERVE >> 20,
+                        );
+                    }
+                    return Ok(cap);
+                }
+                target = fit.min(self.host_cap_toks);
+            }
+            cu.sync()?; // a promote still queued on st_swap may be reading the old buffer
+            self.h_kc.grow_to(cu, target)?;
+            self.h_ks.grow_to(cu, target)?;
+            self.h_vc.grow_to(cu, target)?;
+            self.h_vs.grow_to(cu, target)?;
+            eprintln!(
+                "[strata8gb] BasinKV host slabs grown to {} tokens/visit ({:.1} MiB/visit, {} MiB pinned total, free RAM {} MiB) - lazy allocation, issue #74 D1",
+                self.h_kc.cap_toks, (self.host_bytes() as f64) / (1u64 << 20) as f64,
+                self.host_bytes() >> 20, win::available_ram_bytes() >> 20,
+            );
+            Ok(self.h_kc.cap_toks)
         }
         pub fn reset(&mut self, cu: &CuContextState) -> Result<(), String> {
             let neg1 = vec![-1i32; self.d_cmap.bytes / 4];
@@ -13058,6 +13183,10 @@ mod engine {
             let n_vecs = self.blk_size * n_kv;
             let cb = n_vecs * 64;
             let sb = n_vecs * 4;
+            // Issue #74 D1: a lazily grown slab can be shorter than the logical budget when the free-RAM guard
+            // capped it.  A ring slot past the allocated capacity was never stored, so there is nothing to copy
+            // out; skipping it keeps the slice below in bounds.
+            if t0 * n_kv * 64 + cb > self.h_kc.bytes() { return Ok(()); }
             let mut packed = Vec::with_capacity(2 * (cb + sb));
             packed.extend_from_slice(&self.h_kc.as_slice()[t0 * n_kv * 64..t0 * n_kv * 64 + cb]);
             packed.extend_from_slice(&self.h_ks.as_slice()[t0 * n_kv * 4..t0 * n_kv * 4 + sb]);
@@ -16210,10 +16339,14 @@ mod engine {
                     let visit_host_bytes = (opts.basin_host_mib.max(64) << 20) / n_full_visits;
                     let bytes_per_tok_host = spec.n_kv * 68 * 2;
                     let host_cap_toks = ((visit_host_bytes / bytes_per_tok_host).min(opts.max_context).max(blk_size * 4) / blk_size) * blk_size;
-                    let h_kc = PinnedAlloc::new(&cu, host_cap_toks * spec.n_kv * 64)?;
-                    let h_ks = PinnedAlloc::new(&cu, host_cap_toks * spec.n_kv * 4)?;
-                    let h_vc = PinnedAlloc::new(&cu, host_cap_toks * spec.n_kv * 64)?;
-                    let h_vs = PinnedAlloc::new(&cu, host_cap_toks * spec.n_kv * 4)?;
+                    // Issue #74 D1: lazy host slabs.  Nothing is pinned here; the four slabs take their first
+                    // allocation at the first BasinKV store and then grow geometrically with the context
+                    // (ensure_host_toks), so a 1M run does not pin ~8.1 GiB before the first token and a
+                    // short-context run pins only what it reaches.  host_cap_toks stays the logical budget.
+                    let h_kc = BasinHostSlab::lazy(spec.n_kv, host_cap_toks, 64);
+                    let h_ks = BasinHostSlab::lazy(spec.n_kv, host_cap_toks, 4);
+                    let h_vc = BasinHostSlab::lazy(spec.n_kv, host_cap_toks, 64);
+                    let h_vs = BasinHostSlab::lazy(spec.n_kv, host_cap_toks, 4);
                     let nvme = if let Some(ref np) = opts.basin_nvme {
                         let p = PathBuf::from(format!("{}.v{}", np.display(), full_v_ord));
                         Some(win::NvmeStore::create(&p, blk_size * bytes_per_tok_host)?)
@@ -16230,8 +16363,9 @@ mod engine {
                     let d_recent_k = GpuAlloc::zero(&cu, recent_ring * ring_fmt_enum.k_row_bytes(spec.n_kv, spec.head_dim))?;
                     let d_recent_v = GpuAlloc::zero(&cu, recent_ring * ring_fmt_enum.v_row_bytes(spec.n_kv, spec.head_dim))?;
                     let mut bc = BasinLayerCache {
-                        blk_size, max_blocks, w_blocks, top_k, index_mode, slab_fmt,
+                        blk_size, max_blocks, w_blocks, top_k, index_mode, alpha: opts.basin_alpha, slab_fmt,
                         ring_fmt: ring_fmt_enum as i32, recent_ring, host_cap_toks, built_blocks: 0,
+                        host_short: false,
                         h_kc, h_ks, h_vc, h_vs, nvme, d_idx, d_slab_k, d_slab_v, d_cmap, d_owner, d_hand,
                         d_sel_ids, d_sel_cnt, d_recent_k, d_recent_v,
                     };
@@ -18239,7 +18373,10 @@ mod engine {
                 // 4) Attention (SWA / FullDense / ZHA / BasinKV)
                 let mut zha_built_needed = false;
                 if let VisitKv::Basin(ref mut b) = self.kvs[v_idx] {
-                    // 1) Store [pos0..pos0+rows) into pinned host WHT-INT4 (and spill old blocks to NVMe if wrapped)
+                    // 1) Store [pos0..pos0+rows) into pinned host WHT-INT4 (and spill old blocks to NVMe if wrapped).
+                    //    Issue #74 D1: the host slabs are lazy; this is their first use at short context and
+                    //    every growth step after it (geometric, RAM-guarded, bounded by host_cap_toks).
+                    let host_cap_now = b.ensure_host_toks(&self.cu, pos0 + rows)?;
                     if b.nvme.is_some() {
                         let first_blk = pos0 / b.blk_size;
                         let last_blk = (pos0 + rows - 1) / b.blk_size;
@@ -18248,21 +18385,27 @@ mod engine {
                         }
                     }
                     {
-                        let total_w = rows * n_kv;
-                        let (mut pk, mut pv, mut phkc, mut phks, mut phvc, mut phvs) =
-                            (self.scratch.d_k.ptr, self.scratch.d_v.ptr, b.h_kc.dev, b.h_ks.dev, b.h_vc.dev, b.h_vs.dev);
-                        let (mut nkv_i, mut p0_i, mut nr_i, mut hcap_i) = (n_kv as i32, pos0 as i64, rows as i32, b.host_cap_toks as i64);
-                        self.kernels.launch(
-                            &self.cu, self.kernels.basin_store_wht4, (((total_w + 3) / 4) as u32, 1, 1),
-                            (128, 1, 1), 0, self.cu.st_main,
-                            &mut [cptr(&mut pk), cptr(&mut pv), cptr(&mut phkc), cptr(&mut phks), cptr(&mut phvc), cptr(&mut phvs), cptr(&mut nkv_i), cptr(&mut p0_i), cptr(&mut nr_i), cptr(&mut hcap_i)],
-                        )?;
+                        // D1: never store past the covered capacity; the kernel bounds by hcap as well.
+                        let store_rows = rows.min(host_cap_now.saturating_sub(pos0));
+                        if store_rows > 0 {
+                            let total_w = store_rows * n_kv;
+                            let (mut pk, mut pv, mut phkc, mut phks, mut phvc, mut phvs) =
+                                (self.scratch.d_k.ptr, self.scratch.d_v.ptr, b.h_kc.dev(), b.h_ks.dev(), b.h_vc.dev(), b.h_vs.dev());
+                            let (mut nkv_i, mut p0_i, mut nr_i, mut hcap_i) = (n_kv as i32, pos0 as i64, store_rows as i32, host_cap_now as i64);
+                            self.kernels.launch(
+                                &self.cu, self.kernels.basin_store_wht4, (((total_w + 3) / 4) as u32, 1, 1),
+                                (128, 1, 1), 0, self.cu.st_main,
+                                &mut [cptr(&mut pk), cptr(&mut pv), cptr(&mut phkc), cptr(&mut phks), cptr(&mut phvc), cptr(&mut phvs), cptr(&mut nkv_i), cptr(&mut p0_i), cptr(&mut nr_i), cptr(&mut hcap_i)],
+                            )?;
+                        }
                     }
                     // 2) Build Quest/Sphere GPU index for newly sealed 64-token blocks
-                    let target_blks = ((pos0 + rows) / b.blk_size).min(b.max_blocks);
+                    //    Issue #74 D1: bounded by the host capacity actually covered, so a short (RAM-capped)
+                    //    slab is never read past its end and no block is indexed before it was stored.
+                    let target_blks = ((pos0 + rows) / b.blk_size).min(b.max_blocks).min(b.h_kc.cap_toks / b.blk_size);
                     if target_blks > b.built_blocks {
                         let new_b = target_blks - b.built_blocks;
-                        let (mut phkc, mut phks, mut pidx) = (b.h_kc.dev, b.h_ks.dev, b.d_idx.ptr);
+                        let (mut phkc, mut phks, mut pidx) = (b.h_kc.dev(), b.h_ks.dev(), b.d_idx.ptr);
                         let (mut nkv_i, mut bsz_i, mut b0_i, mut nb_i, mut mb_i, mut im_i) =
                             (n_kv as i32, b.blk_size as i32, b.built_blocks as i32, new_b as i32, b.max_blocks as i32, b.index_mode);
                         self.kernels.launch(
@@ -18295,7 +18438,7 @@ mod engine {
                         } else {
                             let (mut pq, mut pidx, mut pcm) = (q_b, b.d_idx.ptr, b.d_cmap.ptr);
                             let (mut nh_i, mut nkv_i, mut nr_i, mut nb_i, mut mb_i, mut im_i, mut qs_f, mut al_f, mut st_f, mut psc_o) =
-                                (n_head as i32, n_kv as i32, chunk_r as i32, n_blks_far as i32, b.max_blocks as i32, b.index_mode, qscale, 0.25f32, 1.0f32, p_bsc);
+                                (n_head as i32, n_kv as i32, chunk_r as i32, n_blks_far as i32, b.max_blocks as i32, b.index_mode, qscale, b.alpha, 1.0f32, p_bsc);
                             self.kernels.launch(
                                 &self.cu, self.kernels.basin_score_blocks, (((n_blks_far + 7) / 8) as u32, n_kv as u32, 1), (256, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut pq), cptr(&mut pidx), cptr(&mut pcm), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut nb_i), cptr(&mut mb_i), cptr(&mut im_i), cptr(&mut qs_f), cptr(&mut al_f), cptr(&mut st_f), cptr(&mut psc_o)],
@@ -18312,7 +18455,7 @@ mod engine {
                                 self.cu.api.ck((self.cu.api.cu_stream_wait_event)(self.cu.st_swap, self.cu.ev_swap, 0), "ev_bsw1")?;
                             }
                             let (mut phkc, mut phks, mut phvc, mut phvs, mut pcm2, mut pow, mut phn, mut psi2, mut psc2, mut psk, mut psv) =
-                                (b.h_kc.dev, b.h_ks.dev, b.h_vc.dev, b.h_vs.dev, b.d_cmap.ptr, b.d_owner.ptr, b.d_hand.ptr, b.d_sel_ids.ptr, b.d_sel_cnt.ptr, b.d_slab_k.ptr, b.d_slab_v.ptr);
+                                (b.h_kc.dev(), b.h_ks.dev(), b.h_vc.dev(), b.h_vs.dev(), b.d_cmap.ptr, b.d_owner.ptr, b.d_hand.ptr, b.d_sel_ids.ptr, b.d_sel_cnt.ptr, b.d_slab_k.ptr, b.d_slab_v.ptr);
                             let (mut nkv_p, mut bsz_p, mut wb_p, mut mb_p, mut sf_p) = (n_kv as i32, b.blk_size as i32, b.w_blocks as i32, b.max_blocks as i32, b.slab_fmt);
                             self.kernels.launch(
                                 &self.cu, self.kernels.basin_promote_wht4, (n_kv as u32, 1, 1), (128, 1, 1), 0, self.cu.st_swap,
@@ -22940,6 +23083,81 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         let n_blks = n_tok / bsz; // 2 sealed blocks (128 tok) + 12 recent tail
         let ring = 128usize;
         let qsc = 1.0f32 / (hd as f32).sqrt();
+        // Issue #74 C2: CPU mirrors of the card's WHT-INT4 transform pair and of the two scoring criteria.
+        // wht128_cpu repeats wht128_warp's butterfly order (32 lanes x 4 registers: the 4-point lane-local pass,
+        // then the five shfl_xor stages) and wht_rademacher_cpu its per-lane +-1 diagonal, so a correct inverse
+        // reproduces the card's codes exactly, not approximately.
+        fn wht128_cpu(v: &mut [f32; 128]) {
+            for lane in 0..32usize {
+                let (x0, x1, x2, x3) = (v[lane * 4], v[lane * 4 + 1], v[lane * 4 + 2], v[lane * 4 + 3]);
+                let (a0, a1, a2, a3) = (x0 + x1, x0 - x1, x2 + x3, x2 - x3);
+                v[lane * 4] = a0 + a2;
+                v[lane * 4 + 1] = a1 + a3;
+                v[lane * 4 + 2] = a0 - a2;
+                v[lane * 4 + 3] = a1 - a3;
+            }
+            let mut step = 1usize;
+            while step < 32 {
+                let mut nv = [0.0f32; 128];
+                for lane in 0..32usize {
+                    let pr = lane ^ step;
+                    for c in 0..4 {
+                        let (x, o) = (v[lane * 4 + c], v[pr * 4 + c]);
+                        nv[lane * 4 + c] = if lane & step != 0 { o - x } else { x + o };
+                    }
+                }
+                v.copy_from_slice(&nv);
+                step <<= 1;
+            }
+            for i in 0..128 { v[i] *= 0.0883883476f32; }
+        }
+        fn wht_rademacher_cpu(v: &mut [f32; 128]) {
+            for lane in 0..32usize {
+                let m = 0x6A09E667u32 ^ ((lane as u32).wrapping_mul(0x9E3779B9u32));
+                for c in 0..4 {
+                    if (m >> c) & 1 == 1 { v[lane * 4 + c] = -v[lane * 4 + c]; }
+                }
+            }
+        }
+        // SphereIndex score for one (kv head, block): dot in WHT space + alpha * (|q|_lo*r_lo + |q|_hi*r_hi),
+        // the max over the head's per-query heads taken by the caller, exactly as basin_score_blocks_kernel does.
+        fn sphere_score_cpu(qp: &[f32], idx: &[u8], g: usize, b: usize, max_blks: usize, qsc: f32, alpha: f32) -> f32 {
+            let p = &idx[(g * max_blks + b) * 72..];
+            let cd = f32::from_le_bytes([p[64], p[65], p[66], p[67]]);
+            let r_lo = quant::f16_to_f32(u16::from_le_bytes([p[68], p[69]]));
+            let r_hi = quant::f16_to_f32(u16::from_le_bytes([p[70], p[71]]));
+            let mut qv = [0.0f32; 128];
+            let mut cv = [0.0f32; 128];
+            for lane in 0..32usize {
+                let w = u16::from_le_bytes([p[lane * 2], p[lane * 2 + 1]]);
+                for c in 0..4 {
+                    qv[lane * 4 + c] = qp[lane * 4 + c] * qsc;
+                    cv[lane * 4 + c] = (((((w >> (4 * c)) & 15) as i32) - 7) as f32) * cd;
+                }
+            }
+            wht_rademacher_cpu(&mut qv);
+            wht128_cpu(&mut qv);
+            let (mut dot, mut lo, mut hi) = (0.0f32, 0.0f32, 0.0f32);
+            for i in 0..128 {
+                dot += qv[i] * cv[i];
+                if i < 64 { lo += qv[i] * qv[i]; } else { hi += qv[i] * qv[i]; }
+            }
+            dot + alpha * (lo.sqrt() * r_lo + hi.sqrt() * r_hi)
+        }
+        // Quest Shrunk-Box INT8 score: q . centre + |q| . half, half = (hi - lo) * (1 - alpha) / 2.
+        fn quest_score_cpu(qp: &[f32], idx: &[u8], g: usize, b: usize, max_blks: usize, qsc: f32, alpha: f32) -> f32 {
+            let p = &idx[(g * max_blks + b) * 260..];
+            let sd = f32::from_le_bytes([p[256], p[257], p[258], p[259]]);
+            let shrink = 0.5f32 * (1.0f32 - alpha);
+            let mut s = 0.0f32;
+            for i in 0..128 {
+                let lo = (p[i] as i8) as f32 * sd;
+                let hi = (p[128 + i] as i8) as f32 * sd;
+                let q = qp[i] * qsc;
+                s += q * (0.5f32 * (lo + hi)) + q.abs() * ((hi - lo) * shrink);
+            }
+            s
+        }
         let (hkc_h, hkc_d) = cu.alloc_pinned(256 * n_kv * 64)?;
         let (hks_h, hks_d) = cu.alloc_pinned(256 * n_kv * 4)?;
         let (hvc_h, hvc_d) = cu.alloc_pinned(256 * n_kv * 64)?;
@@ -23047,6 +23265,39 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     (d_sc.ptr, n_kv as i32, n_blks as i32, max_blks as i32, 2i32, w_blks as i32, d_si.ptr, d_sn.ptr);
                 k.launch(&cu, k.basin_select_topk, (n_kv as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut psc_i), cptr(&mut nkv_2), cptr(&mut nb_2), cptr(&mut mb_2), cptr(&mut tk_i), cptr(&mut wb_i), cptr(&mut psi_o), cptr(&mut pscnt_o)])?;
             }
+            // Issue #74 C1/F1(b): scoring sanity against the CPU mirror at two alphas - a stale constant, or an
+            // alpha that never reaches the kernel, cannot pass this.
+            {
+                let idx_i = d_idx.download_i32(d_idx.bytes / 4)?;
+                let idx_b = unsafe { std::slice::from_raw_parts(idx_i.as_ptr() as *const u8, d_idx.bytes) };
+                let qg = d_q.download_f32(n_head * hd)?;
+                for alpha_t in [0.25f32, 0.0f32] {
+                    let (mut pq, mut pidx, mut pcm, mut nh_i, mut nkv_i, mut nr_i, mut nb_i, mut mb_i, mut im_i, mut qs_f, mut al_f, mut st_f, mut psc_o) =
+                        (d_q.ptr, d_idx.ptr, d_cm.ptr, n_head as i32, n_kv as i32, 1i32, n_blks as i32, max_blks as i32, imode, qsc, alpha_t, 0.0f32, d_sc.ptr);
+                    k.launch(&cu, k.basin_score_blocks, (1, n_kv as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut pq), cptr(&mut pidx), cptr(&mut pcm), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut nb_i), cptr(&mut mb_i), cptr(&mut im_i), cptr(&mut qs_f), cptr(&mut al_f), cptr(&mut st_f), cptr(&mut psc_o)])?;
+                    cu.sync()?;
+                    let got_sc = d_sc.download_f32(n_kv * max_blks)?;
+                    let mut err = 0.0f32;
+                    for g in 0..n_kv {
+                        for b in 0..n_blks {
+                            let mut best = f32::NEG_INFINITY;
+                            for hp in 0..(n_head / n_kv) {
+                                let h = g * (n_head / n_kv) + hp;
+                                let qp = &qg[h * hd..(h + 1) * hd];
+                                let s = if imode == 0 {
+                                    sphere_score_cpu(qp, idx_b, g, b, max_blks, qsc, alpha_t)
+                                } else {
+                                    quest_score_cpu(qp, idx_b, g, b, max_blks, qsc, alpha_t)
+                                };
+                                best = best.max(s);
+                            }
+                            err = err.max((got_sc[g * max_blks + b] - best).abs() / best.abs().max(1.0));
+                        }
+                    }
+                    println!("CUDA BasinKV score ({} index, alpha {:.2}): max_rel_err={:.6}", iname, alpha_t, err);
+                    if err > 2e-3 { return Err(format!("BasinKV score mirror ({} index, alpha {}) off by {}", iname, alpha_t, err)); }
+                }
+            }
             {
                 let (mut phkc, mut phks, mut phvc, mut phvs, mut pcm, mut pow, mut phn, mut psi, mut psc, mut psk, mut psv) =
                     (hkc_d, hks_d, hvc_d, hvs_d, d_cm.ptr, d_ow.ptr, d_hn.ptr, d_si.ptr, d_sn.ptr, d_sk_sl.ptr, d_sv_sl.ptr);
@@ -23070,6 +23321,257 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             for i in 0..got.len() { berr = berr.max((got[i] - cpu_ref[i]).abs()); }
             println!("CUDA BasinKV WHT-INT4 ({} + {} slab): max_err={:.5}", iname, sname, berr);
             if berr > tol { return Err(format!("BasinKV ({}/{}) mismatch {} > {}", iname, sname, berr, tol)); }
+        }
+
+        // Issue #74 C2: the transform pair, BOTH directions, against a CPU mirror of the card's arithmetic.
+        // The Q8_0 / Q4_0 re-quantiser is PTX-verified identical on the two sides: d = div.rn(ka, 127),
+        // inv = rcp.rn(d), and `roundf` compiles to trunc(add.rz(y, copysign(0.5f, y))) - half away from zero,
+        // NOT cvt.rn - so the mirror's f32 division and f32::round() are the same operations (PTX of
+        // basin_promote_wht4_kernel, lines BB69_19..BB69_21).  What is NOT bit-reproducible is the last ulp of
+        // the transform's own result: the dequantised host values are integer multiples of one scale, so the
+        // re-quantised ratio 127*n/m lands exactly on a half-step for about 0.3% of codes (measured), and a
+        // one-ulp difference in the mirror resolves those to the other neighbour.  A code is therefore accepted
+        // when it is EXACT, or when it is the adjacent code AND the mirror's y is within TIE_ULPS ulp of a
+        // half-step (1 ulp of y is 8e-6 of one code step).  Since the promote dequant is pinned with
+        // __fmul_rn the two sides compute the same y, so the expected tie count is ZERO; a non-zero count is
+        // the signal that another op has started contracting.  Every other disagreement is fatal.
+        fn ulp_at(a: f32) -> f32 {
+            let a = a.abs();
+            if !a.is_finite() { return f32::MAX; }
+            let b = a.to_bits();
+            let n = if b < 0x7f80_0000 { b + 1 } else { b };
+            f32::from_bits(n) - a
+        }
+        fn half_away(y: f32) -> i32 { y.round() as i32 }
+        const TIE_ULPS: f32 = 1.0;
+        fn tie_ulps(y: f32) -> f32 {
+            let a = y.abs();
+            let f = a - a.floor();
+            (f - 0.5f32).abs() / ulp_at(a).max(f32::MIN_POSITIVE)
+        }
+        // Host side of the four pinned WHT-INT4 slabs the store kernel wrote (256 tokens of capacity, 140
+        // stored): the promote launch above reads the same memory through the device aliases
+        // hkc_d / hks_d / hvc_d / hvs_d, so both mirror loops below compare against these byte slices.
+        let kc = unsafe { std::slice::from_raw_parts(hkc_h as *const u8, 256 * n_kv * 64) };
+        let ks = unsafe { std::slice::from_raw_parts(hks_h as *const f32, 256 * n_kv) };
+        let vc = unsafe { std::slice::from_raw_parts(hvc_h as *const u8, 256 * n_kv * 64) };
+        let vs = unsafe { std::slice::from_raw_parts(hvs_h as *const f32, 256 * n_kv) };
+        // (a) forward half: the store kernel's WHT-INT4 from the original K/V, codes and f32 scale.
+        {
+            let (mut n, mut exact, mut ties, mut mism, mut worst_tie) = (0usize, 0usize, 0usize, 0usize, 0.0f32);
+            let mut first = String::new();
+            for (tag, src, codes_h, scales_h) in [("K", &k_all, kc, ks), ("V", &v_all, vc, vs)] {
+                for g in 0..n_kv {
+                    for t in 0..bsz {
+                        let vid = t * n_kv + g;
+                        let mut x = [0.0f32; 128];
+                        for c in 0..hd { x[c] = src[(t * n_kv + g) * hd + c]; }
+                        wht_rademacher_cpu(&mut x);
+                        wht128_cpu(&mut x);
+                        let mut ka = 0.0f32;
+                        for c in 0..128 { ka = ka.max(x[c].abs()); }
+                        let d = if ka > 0.0f32 { ka / 7.0f32 } else { 0.0f32 };
+                        let inv = if d > 0.0f32 { 1.0f32 / d } else { 0.0f32 };
+                        if scales_h[vid].to_bits() != d.to_bits() {
+                            mism += 1;
+                            if first.is_empty() { first = format!("{} g{} t{} store scale {:08x} != {:08x}", tag, g, t, scales_h[vid].to_bits(), d.to_bits()); }
+                        }
+                        for lane in 0..32usize {
+                            let w = u16::from_le_bytes([codes_h[vid * 64 + lane * 2], codes_h[vid * 64 + lane * 2 + 1]]);
+                            for c in 0..4 {
+                                let y = x[lane * 4 + c] * inv;
+                                let want = (half_away(y) + 7).clamp(0, 14);
+                                let got = ((w >> (4 * c)) & 15) as i32;
+                                n += 1;
+                                if got == want {
+                                    exact += 1;
+                                } else if (got - want).abs() == 1 && tie_ulps(y) <= TIE_ULPS {
+                                    ties += 1;
+                                    worst_tie = worst_tie.max(tie_ulps(y));
+                                } else {
+                                    mism += 1;
+                                    if first.is_empty() {
+                                        first = format!("{} g{} t{} lane{} c{} store code {} != {} (y {:.9}, {:.1} ulp from .5)", tag, g, t, lane, c, got, want, y, tie_ulps(y));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!("CUDA BasinKV store WHT-INT4 bit-check (K+V): {} codes, {} exact, {} tie-resolved (max {:.1} ulp), {} mismatches", n, exact, ties, worst_tie, mism);
+            if mism > 0 { return Err(format!("BasinKV store bit-check failed: {} mismatches, first {}", mism, first)); }
+        }
+        // (b) inverse half: promote's D*H from the host WHT-INT4 bytes into the Q8_0 / Q4_0 slab, K and V.
+        {
+            for sfmt in [2i32, 4i32] {
+                let tok_kb = if sfmt == 4 { 72usize } else { 136usize };
+                let tok_vb = if sfmt == 4 || sfmt == 3 { 72usize } else { 136usize };
+                let so: usize = if sfmt == 4 { 64 } else { 128 };
+                let d_slk = DevBuf::zero(&cu, n_kv * w_blks * bsz * tok_kb)?;
+                let d_slv = DevBuf::zero(&cu, n_kv * w_blks * bsz * tok_vb)?;
+                let negm = vec![-1i32; n_kv * max_blks];
+                let d_cm2 = DevBuf::alloc(&cu, n_kv * max_blks * 4)?;
+                d_cm2.upload_bytes(unsafe { std::slice::from_raw_parts(negm.as_ptr() as *const u8, n_kv * max_blks * 4) })?;
+                let nego = vec![-1i32; n_kv * w_blks];
+                let d_ow2 = DevBuf::alloc(&cu, n_kv * w_blks * 4)?;
+                d_ow2.upload_bytes(unsafe { std::slice::from_raw_parts(nego.as_ptr() as *const u8, n_kv * w_blks * 4) })?;
+                let d_hn2 = DevBuf::zero(&cu, n_kv * 4)?;
+                let si_rows = vec![0i32; n_kv * w_blks]; // block 0 in slot 0 for every kv head
+                let d_si2 = DevBuf::alloc(&cu, n_kv * w_blks * 4)?;
+                d_si2.upload_bytes(unsafe { std::slice::from_raw_parts(si_rows.as_ptr() as *const u8, n_kv * w_blks * 4) })?;
+                let sn_rows = vec![1i32; n_kv];
+                let d_sn2 = DevBuf::alloc(&cu, n_kv * 4)?;
+                d_sn2.upload_bytes(unsafe { std::slice::from_raw_parts(sn_rows.as_ptr() as *const u8, n_kv * 4) })?;
+                {
+                    let (mut phkc, mut phks, mut phvc, mut phvs, mut pcm, mut pow, mut phn, mut psi, mut psc, mut psk, mut psv) =
+                        (hkc_d, hks_d, hvc_d, hvs_d, d_cm2.ptr, d_ow2.ptr, d_hn2.ptr, d_si2.ptr, d_sn2.ptr, d_slk.ptr, d_slv.ptr);
+                    let (mut nkv_p, mut bsz_p, mut wb_p, mut mb_p, mut sf_p) = (n_kv as i32, bsz as i32, w_blks as i32, max_blks as i32, sfmt);
+                    k.launch(&cu, k.basin_promote_wht4, (n_kv as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut phkc), cptr(&mut phks), cptr(&mut phvc), cptr(&mut phvs), cptr(&mut pcm), cptr(&mut pow), cptr(&mut phn), cptr(&mut psi), cptr(&mut psc), cptr(&mut psk), cptr(&mut psv), cptr(&mut nkv_p), cptr(&mut bsz_p), cptr(&mut wb_p), cptr(&mut mb_p), cptr(&mut sf_p)])?;
+                }
+                cu.sync()?;
+                let slk_v = d_slk.download_i32((n_kv * w_blks * bsz * tok_kb) / 4)?;
+                let slk = unsafe { std::slice::from_raw_parts(slk_v.as_ptr() as *const u8, slk_v.len() * 4) };
+                let slv_v = d_slv.download_i32((n_kv * w_blks * bsz * tok_vb) / 4)?;
+                let slv = unsafe { std::slice::from_raw_parts(slv_v.as_ptr() as *const u8, slv_v.len() * 4) };
+                let (mut n, mut exact, mut ties, mut mism, mut worst_tie) = (0usize, 0usize, 0usize, 0usize, 0.0f32);
+                let mut first = String::new();
+                for (is_v, codes, scales, slab, tokb) in [(0usize, kc, ks, slk, tok_kb), (1usize, vc, vs, slv, tok_vb)] {
+                    for g in 0..n_kv {
+                        for t in 0..bsz {
+                            let tag = if is_v == 1 { "V" } else { "K" };
+                            let vid = t * n_kv + g;
+                            let d0 = scales[vid];
+                            let mut x = [0.0f32; 128];
+                            for lane in 0..32usize {
+                                let w = u16::from_le_bytes([codes[vid * 64 + lane * 2], codes[vid * 64 + lane * 2 + 1]]);
+                                for c in 0..4 { x[lane * 4 + c] = ((((w >> (4 * c)) & 15) as i32) - 7) as f32 * d0; }
+                            }
+                            wht128_cpu(&mut x);
+                            wht_rademacher_cpu(&mut x);
+                            let base = (g * w_blks) * bsz * tokb + t * tokb;
+                            for lane in 0..32usize {
+                                let grp = lane >> 3;
+                                let mut ka = 0.0f32;
+                                for l in (grp * 8)..(grp * 8 + 8) {
+                                    for c in 0..4 { ka = ka.max(x[l * 4 + c].abs()); }
+                                }
+                                let (dd, inv) = if sfmt == 4 {
+                                    let d = if ka > 0.0f32 { ka / 7.0f32 } else { 1.0f32 };
+                                    (d, 1.0f32 / d)
+                                } else {
+                                    let d = ka / 127.0f32;
+                                    (d, if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 })
+                                };
+                                let gs = u16::from_le_bytes([slab[base + so + grp * 2], slab[base + so + grp * 2 + 1]]);
+                                let ws = quant::f32_to_f16_rne(dd);
+                                // The slab's f16 scale is derived from a value that itself may sit 1 ulp away;
+                                // 3e-3 relative (about two f16 ulps) keeps that from failing the round.
+                                let gsf = quant::f16_to_f32(gs);
+                                let wsf = quant::f16_to_f32(ws);
+                                if (gsf - wsf).abs() > 3e-3 * wsf.abs().max(1e-6) {
+                                    mism += 1;
+                                    if first.is_empty() { first = format!("{} g{} t{} lane{} scale {} != {}", tag, g, t, lane, gs, ws); }
+                                }
+                                for c in 0..4 {
+                                    let y = x[lane * 4 + c] * inv;
+                                    let want = if sfmt == 4 { (half_away(y) + 7).clamp(0, 14) } else { half_away(y) };
+                                    let got = if sfmt == 4 {
+                                        let w = u16::from_le_bytes([slab[base + lane * 2], slab[base + lane * 2 + 1]]);
+                                        ((w >> (4 * c)) & 15) as i32
+                                    } else {
+                                        slab[base + lane * 4 + c] as i8 as i32
+                                    };
+                                    n += 1;
+                                    if got == want {
+                                        exact += 1;
+                                    } else if (got - want).abs() == 1 && tie_ulps(y) <= TIE_ULPS {
+                                        ties += 1;
+                                        worst_tie = worst_tie.max(tie_ulps(y));
+                                    } else {
+                                        mism += 1;
+                                        if first.is_empty() {
+                                            first = format!("{} g{} t{} lane{} c{} code {} != {} (y {:.9}, ka {:.9}, inv {:.9}, {:.1} ulp from .5)", tag, g, t, lane, c, got, want, y, ka, inv, tie_ulps(y));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                println!("CUDA BasinKV promote inverse-WHT bit-check (slab_fmt {}): {} codes, {} exact, {} tie-resolved (max {:.1} ulp), {} mismatches", sfmt, n, exact, ties, worst_tie, mism);
+                if mism > 0 { return Err(format!("BasinKV promote bit-check (fmt {}) failed: {} mismatches, first {}", sfmt, mism, first)); }
+            }
+        }
+        // Issue #74 F1(c): the 1-hop successor co-fetch (b+1) - with its top-k budget and end-of-range guards.
+        {
+            let wb = w_blks as i32;
+            let nb = 8i32;
+            let mb = 8i32;
+            // Each case pins one branch of the rule: budget headroom (the b+1 hop fires), budget exhausted
+            // (no hop), the last block (nothing to hop to), and a successor already selected (no duplicate).
+            // The four expectations are a transcription of the kernel's own loop, checked on the host.
+            let cases: [(Vec<f32>, i32, Vec<i32>); 4] = [
+                (vec![-1.0, -0.5, -2.0, 9.0, 3.0, 1.0, -3.0, -4.0], 4, vec![0, 3, 4, 5]),
+                (vec![-1.0, -0.5, -2.0, 9.0, 3.0, 1.0, -3.0, -4.0], 2, vec![0, 3]),
+                (vec![-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 9.0], 2, vec![0, 7]),
+                (vec![-1.0, -1.0, -1.0, 5.0, 9.0, 1.0, -1.0, -1.0], 4, vec![0, 4, 5, 3]),
+            ];
+            for (ci, (sc_in, tk, want)) in cases.iter().enumerate() {
+                // basin_select_topk_kernel reads its own max_blks-float slice per KV head (`float* sc =
+                // d_scores + (size_t)g * max_blks;`, main.rs:9923), exactly as the live path sizes
+                // d_basin_scores (n_kv * max_blocks, main.rs:16747).  The synthetic scores therefore have to be
+                // replicated for every head: an 8-float buffer left heads 1..7 reading past its end, which is
+                // why head 1 answered [0,2,3,4] from whatever memory followed.  The expectation below is the
+                // kernel's own top-k + co-fetch rule and does not depend on the scorer or the dequant.
+                if sc_in.len() != mb as usize {
+                    return Err(format!("co-fetch case {}: {} scores for max_blks {}", ci, sc_in.len(), mb));
+                }
+                let d_sc2 = DevBuf::alloc(&cu, n_kv * mb as usize * 4)?;
+                let mut sc_all = Vec::with_capacity(n_kv * mb as usize);
+                for _ in 0..n_kv { sc_all.extend_from_slice(sc_in); }
+                d_sc2.upload_f32(&sc_all)?;
+                let ids0 = vec![0i32; n_kv * w_blks];
+                let d_ids = DevBuf::alloc(&cu, n_kv * w_blks * 4)?;
+                d_ids.upload_bytes(unsafe { std::slice::from_raw_parts(ids0.as_ptr() as *const u8, n_kv * w_blks * 4) })?;
+                let cnt0 = vec![0i32; n_kv];
+                let d_cnt = DevBuf::alloc(&cu, n_kv * 4)?;
+                d_cnt.upload_bytes(unsafe { std::slice::from_raw_parts(cnt0.as_ptr() as *const u8, n_kv * 4) })?;
+                {
+                    let (mut psc, mut nkv_2, mut nb_2, mut mb_2, mut tk_i, mut wb_i, mut psi_o, mut pscnt_o) =
+                        (d_sc2.ptr, n_kv as i32, nb, mb, *tk, wb, d_ids.ptr, d_cnt.ptr);
+                    k.launch(&cu, k.basin_select_topk, (n_kv as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut psc), cptr(&mut nkv_2), cptr(&mut nb_2), cptr(&mut mb_2), cptr(&mut tk_i), cptr(&mut wb_i), cptr(&mut psi_o), cptr(&mut pscnt_o)])?;
+                }
+                cu.sync()?;
+                let ids = d_ids.download_i32(n_kv * w_blks)?;
+                let cnts = d_cnt.download_i32(n_kv)?;
+                for g in 0..n_kv {
+                    let n = cnts[g].max(0) as usize;
+                    if n > w_blks { return Err(format!("co-fetch case {} head {}: cnt {} > W {}", ci, g, n, w_blks)); }
+                    let got = &ids[g * w_blks..g * w_blks + n];
+                    if got != want.as_slice() { return Err(format!("co-fetch case {} head {}: {:?} != {:?}", ci, g, got, want)); }
+                }
+            }
+            println!("CUDA BasinKV successor co-fetch (b+1): 4 cases OK (budget, last-block, successor already selected)");
+        }
+
+        // Issue #74 F1(d): the NVMe spill store's write/read round-trip.
+        {
+            let path = std::env::temp_dir().join(format!("strata8gb_basin_selftest_{}.nvme", std::process::id()));
+            let bb = 64usize;
+            let mut st = win::NvmeStore::create(&path, bb)?;
+            let b0: Vec<u8> = (0..bb).map(|i| (i as u8).wrapping_mul(7).wrapping_add(3)).collect();
+            let b1: Vec<u8> = (0..bb).map(|i| (i as u8).wrapping_mul(11).wrapping_add(5)).collect();
+            st.write_block(0, &b0)?;
+            st.write_block(1, &b1)?;
+            let mut rd = vec![0xa5u8; bb];
+            st.read_block(1, &mut rd)?;
+            if rd != b1 { return Err("BasinKV NVMe round-trip: block 1 mismatch".to_string()); }
+            st.read_block(0, &mut rd)?;
+            if rd != b0 { return Err("BasinKV NVMe round-trip: block 0 mismatch".to_string()); }
+            drop(st);
+            let _ = std::fs::remove_file(&path);
+            println!("CUDA BasinKV NVMe round-trip: 2 x {} B blocks OK", bb);
         }
         cu.free_pinned(hkc_h); cu.free_pinned(hks_h); cu.free_pinned(hvc_h); cu.free_pinned(hvs_h);
     }
@@ -23175,6 +23677,7 @@ mod server {
              \x20 --basin-resident <N>        Fixed GPU resident KV tokens per full-attn head (default 2048)\n\
              \x20 --basin-host-mib <N>        Pinned host RAM budget MiB for BasinKV WHT-INT4 (default 12288)\n\
              \x20 --basin-index <quest|sphere> BasinKV GPU block index mode (default auto: quest<=256K, sphere>256K)\n\
+             \x20 --basin-alpha <F>          BasinKV scoring radius weight alpha, 0..1 (default 0.25, issue #74 C1)\n\
              \x20 --basin-nvme <PATH>         Optional NVMe spill file prefix for blocks past --basin-host-mib\n\
              \x20 --kv <fp16|fp8|q8_0|k8v4|q4_0>  KV cache format (default q8_0)\n\
 Part (B1) — BasinKV 1M-Context Host/NVMe Offload: CUDA Megakernels + Win32 NVMe Backing File
@@ -23301,6 +23804,13 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                         "auto" => -1,
                         _ => return Err(format!("Bad --basin-index '{}' (expected quest|sphere|auto)", v)),
                     };
+                }
+                "--basin-alpha" => {
+                    let v: f32 = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --basin-alpha")?;
+                    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                        return Err(format!("Bad --basin-alpha '{}' (expected 0.0..=1.0, default 0.25)", v));
+                    }
+                    cfg.run_opts.basin_alpha = v;
                 }
                 "--basin-nvme" => cfg.run_opts.basin_nvme = Some(PathBuf::from(next_val(args, &mut i, a)?)),
                 "--kv" => cfg.run_opts.kv_fmt = engine::KvFmt::parse(&next_val(args, &mut i, a)?)?,
