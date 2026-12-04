@@ -28,6 +28,25 @@ cores: basin prefill speed (fused block-sparse prefill), async DF2 prefetch (abs
 Both bounded groundwork branches MERGED + GPU-verified: ZHA PR 76 (d3315b5), BasinKV PR 75 (5115dc5, incl. a
 real FFMA-contraction kernel defect found by the bit-check and fixed with __fmul_rn).
 
+## Ring overwrite fixed (4 Dec 2026, PR 80, issue 79)
+
+At `--prefill-batch 2048` every prefill batch wrapped over its own first rows in the KV rings: the sliding-window ring
+(16 visits, holds 529 rows) and ZHA's prompt ring (8 visits, holds 530 rows), so 1,519 of 2,048 rows a batch attended
+overwritten keys in all 24 layers. Measured on master `57182c0`, one 2K prompt, greedy: batch 512 and batch 2,048 gave
+texts with 4 words in common and a per-layer output differing by 53 %. BasinKV's ring is the third case (PR 77 sizes it
+for the batch).
+Fix: the ring store split from the row work (`ink_qkv_kv_norm_kernel`, `ink_qkv_store_tile_kernel`); a batch longer than
+its ring's hold is stored and attended tile by tile. No VRAM. Below the hold it is the old path, launch for launch.
+Measured on the fix (GPU): self-test ring lines 0 / 0 / 1,083 (the wrap itself); tiled against enlarged rings the same
+text bit for bit at 2K and at 16K; batch 512 against 2,048 agrees per layer to 0.4 % (2K) and 0.24 % (16K).
+**Every number measured before this merge at `--prefill-batch 2048` came from a damaged prompt**: text, acceptance and
+anything read from a prefilled context. Speed numbers stand as measurements of work done. The baseline above
+(46.64 tok/s at 88.4 %) is among them until it is measured again.
+Also seen, with `STRATA8GB_PF_HASH=1` (not a benchmark): batch 2,048 leaves 175 fewer expert slots than 512 (954 against
+1,129 at ctx 4096, 904 against 1,079 at ctx 32768) because the prefill scratch is sized by the batch.
+Tooling: `scripts/guard.ps1` around every engine run in `test_round.ps1` (charger, temperatures, a 120 s budget);
+`scripts/nvrtc_check.py` (NVRTC and ptxas on the CPU, no driver); `scripts/launch_check.py`; `scripts/tree_check.ps1`.
+
 ## 1M phase progress (4 Dec 2026)
 
 - **#73 ZHA bounded groundwork MERGED** (PR 76, master d3315b5): cap -> ZHA_MAX_CHUNKS=16384 (1M addressing),
