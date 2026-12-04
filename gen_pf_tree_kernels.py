@@ -181,6 +181,7 @@ tail_new = """    const int32_t* gl = glist + ((size_t)g * tiles + tile) * cap;
     const uint8_t* gs = gsel + ((size_t)g * tiles + tile) * max_groups;
     const int ng = cnts[((size_t)g * tiles + tile) * 2];
     const size_t hs_c = (size_t)rows * (size_t)capc, hs_2 = (size_t)rows * (size_t)max_groups;
+__BISECT_RING__
     const long long lastc = (long long)n_chunks < (long long)nf_last + 1 ? (long long)n_chunks : (long long)nf_last + 1;
     int idx0 = 0;   // the candidates before the step: the gate lists a tile's far chunks ascending
     for (int k = 0; k < ng; ++k) {   // the expanded nodes' unpicked far chunks, from their level-1 summaries
@@ -221,13 +222,14 @@ tail_new = """    const int32_t* gl = glist + ((size_t)g * tiles + tile) * cap;
       }
     }
     const int nv = min(n_built, (int)((pos_hi / C + 1) / F));   // the complete nodes the tile's last row sees in full
+__BISECT_L1__
     for (int j0 = 0; j0 < nv; j0 += ZPF_CPT) {   // the pruned nodes, each ONE key: its level-2 summary at its best reference
         const int je = min(ZPF_CPT, nv - j0);
         for (int i = tid; i < 64 * 16; i += ZPF_WARPS * 32) {
             const int rr = i >> 4, d = 8 * (i & 15);
             const int j = j0 + (rr >> 2), rf = rr & 3;
             uint4 x = make_uint4(0u, 0u, 0u, 0u);
-            if (j >= 1 && j < j0 + je && !gs[j]) x = zpf_codes8(vhc2, vhs2, ((size_t)j * 4 + rf) * n_kv + g, d);
+            if (j >= 1 && j - j0 < je && !gs[j]) x = zpf_codes8(vhc2, vhs2, ((size_t)j * 4 + rf) * n_kv + g, d);
             *(uint4*)&vs[rr][d] = x;
         }
         __syncthreads();
@@ -235,7 +237,7 @@ tail_new = """    const int32_t* gl = glist + ((size_t)g * tiles + tile) * cap;
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
             const int col = 8 * n + 2 * tig, j = j0 + (col >> 2), r0 = col & 3;
-            const bool live = j >= 1 && j < j0 + je && !gs[j];
+            const bool live = j >= 1 && j - j0 < je && !gs[j];
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 float v0 = -INFINITY, v1 = -INFINITY;
@@ -255,6 +257,12 @@ tail_new = """    const int32_t* gl = glist + ((size_t)g * tiles + tile) * cap;
     }
 """
 at = at[:a0] + tail_new + at[a1:]
+# the bisect markers leave no trace unless the environment asks (a temporary build for the card, never committed)
+import os
+bis = os.environ.get('PF_TREE_BISECT', '')
+at = at.replace('__BISECT_RING__', '    if (tid == 0 && ng >= 0) {}   \n    return;' if bis == 'ring' else '')
+at = at.replace('__BISECT_L1__', '    return;' if bis == 'l1' else '')
+assert '__BISECT_' not in at
 
 header = """// ---- Issue #73: the prompt path through the tree ------------------------------------------------------
 // Under STRATA8GB_ZHA_TREE=1 a prompt pass routes top-down the way a decode tile does.  Its level-2 nodes are scored by
