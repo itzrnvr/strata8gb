@@ -11,6 +11,7 @@
 param(
     [string]$Branch = 'wt/issue73-zha-tree',
     [string[]]$Prompts = @('16K', '64K'),
+    [string]$TreeModes = '0,1',
     [int]$Tokens = 64,
     [string]$Owner = 'agent-minmax',
     [int]$LockMinutes = 25,
@@ -93,12 +94,15 @@ $fixtures = @{
     '32K' = @{ ctx = '65536'; fx = 'D:\perf500k\fixtures\ids32k.txt' }
     '64K' = @{ ctx = '73728'; fx = $fx64 }
 }
+# powershell -File hands "0,1" over as one string.  One mode a call keeps a 64K pair under the 3-minute command limit.
+$tmodes = @()
+foreach ($m in $TreeModes.Split(',')) { if ($m.Trim() -ne '') { $tmodes += $m.Trim() } }
 $bad = 0
 $rows = @()
 $hashes = @{}
 foreach ($name in $Prompts) {
     $fx = $fixtures[$name]
-    foreach ($tree in @('0', '1')) {
+    foreach ($tree in $tmodes) {
         $h = Premium-Holder
         if ($h) { Say "PREEMPTED by premium hold ($h)"; Done 1 }
         $tag = "tree-$name-on$tree"
@@ -119,9 +123,8 @@ foreach ($name in $Prompts) {
         $text = ((($tl -join ' ') -replace '\s+', ' ').Trim())
         $sha = [System.Security.Cryptography.SHA256]::Create()
         $hashes[$tag] = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text)) | ForEach-Object { $_.ToString('x2') }) -join '')
-        $on = @(Get-Content "$dir\$tag.err" -ErrorAction SilentlyContinue | Select-String 'ZHA tree' | Select-Object -First 1)
-        $onLine = ''
-        if ($on.Count -gt 0) { $onLine = $on[0].Line.Trim(); if ($onLine.Length -gt 130) { $onLine = $onLine.Substring(0, 130) } }
+        $on = @(Get-Content "$dir\$tag.err" -ErrorAction SilentlyContinue | Select-String 'ZHA tree \(issue|through the tree' | Select-Object -First 2 | ForEach-Object { $l = $_.Line.Trim(); if ($l.Length -gt 100) { $l.Substring(0, 100) } else { $l } })
+        $onLine = ($on -join ' && ')
         Say ("$tag :: prefill $pf ms, decode $tok tok/s over $Tokens tokens, drafts $acc, GPU experts $slots :: " + $r.seconds + " s, peak cpu " + $r.peak_cpu + " C, gpu " + $r.peak_gpu + " C, min clock " + $r.min_clock + " MHz, ac drops " + $r.ac_drops + $(if ($r.why -ne '') { ' STOPPED: ' + $r.why } else { '' }))
         Say ("$tag :: text " + $hashes[$tag].Substring(0, 16) + ": " + $text.Substring(0, [Math]::Min(90, $text.Length)) + "   [" + $onLine + "]")
         if ($r.why -ne '' -or $pf -eq '?' -or $tok -eq '?') { $bad++ }
