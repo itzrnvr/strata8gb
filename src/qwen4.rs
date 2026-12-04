@@ -1897,6 +1897,8 @@ pub struct Resident {
     // emb, key, value, pg, pmv, norm_key, norm_query, norm_conv, conv_w, hist, emb_host_unused
     out_logits: GpuAlloc,
     h_ids: SPtr, // pinned: ids (as i32 bits) then wts
+    h_slots: usize, // pinned u64 [3][n_expert]: gate, up, down device pointers of the resident experts
+    d_slots: GpuAlloc,
     h_logits: SPtr,
     h_res: SPtr,
 }
@@ -1970,6 +1972,7 @@ impl<'a> Model<'a> {
             None => None,
         };
         let (hids, _) = cu.alloc_pinned(pairs * 8)?;
+        let (hsl, _) = cu.alloc_pinned(3 * hp.n_expert * 8)?;
         let (hlog, _) = cu.alloc_pinned(self.output.n_out * 4)?;
         let (hres, _) = cu.alloc_pinned(t * hcd * 4)?;
         let r = Resident {
@@ -1987,7 +1990,7 @@ impl<'a> Model<'a> {
             gs: z(t * ff * 4)?, us: z(t * ff * 4)?, ash: z(t * ff * 4)?, ashq8: z(t * q8b(ff))?, dsh: z(t * ne * 4)?,
             ple,
             out_logits: z(self.output.n_out * 4)?,
-            h_ids: SPtr(hids as *mut f32), h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32),
+            h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32),
         };
         eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells ({:.2} GB f16 KV)", max_ctx, kv_bytes as f64 / 1e9);
         self.res_gpu = Some(r);
@@ -2180,13 +2183,25 @@ impl<'a> Model<'a> {
             }
         }
         prof_add(4, tu);
-        // routed experts, one launch per (token, slot) pair
-        let q8row = q8b(ne) as u64;
-        for p in 0..pairs {
-            let c = p / k;
-            self.rmv(&ex[p].0, 0, r.mq8.ptr + c as u64 * q8row, r.ge.ptr + (p * ff * 4) as u64, 1);
-            self.rmv(&ex[p].1, 0, r.mq8.ptr + c as u64 * q8row, r.ue.ptr + (p * ff * 4) as u64, 1);
+        // routed experts: one grouped launch each for gate, up and down (engine moe_ids_mmvq over the pair ids)
+        let nx = hp.n_expert;
+        let hs = r.h_slots as *mut u64;
+        for (p, &e) in ids.iter().enumerate() {
+            unsafe {
+                *hs.add(e) = ex[p].0.dev;
+                *hs.add(nx + e) = ex[p].1.dev;
+                *hs.add(2 * nx + e) = ex[p].2.dev;
+            }
         }
+        g.cu.htod_async(r.d_slots.ptr, unsafe { std::slice::from_raw_parts(hs as *const u8, 3 * nx * 8) }, g.cu.st_main).unwrap();
+        let grouped = |which: usize, w: &Mat, x: u64, y: u64, every: usize| {
+            let (mut ty, mut sl, mut idp, mut xp, mut yp) = (w.dev_ty as i32, r.d_slots.ptr + (which * nx * 8) as u64, r.ids.ptr, x, y);
+            let (mut xe, mut cnt, mut ni, mut no, mut nxx, mut zm) = (every as i32, pairs as i32, w.n_in as i32, w.n_out as i32, nx as i32, 0i32);
+            g.k.launch(&g.cu, g.k.moe_ids_mmvq, (((w.n_out + 3) / 4) as u32, pairs as u32, 1), (128, 1, 1), 0, g.cu.st_main,
+                &mut [cp(&mut ty), cp(&mut sl), cp(&mut idp), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut cnt), cp(&mut ni), cp(&mut no), cp(&mut nxx), cp(&mut zm)]).unwrap();
+        };
+        grouped(0, &ex[0].0, r.mq8.ptr, r.ge.ptr, k);
+        grouped(1, &ex[0].1, r.mq8.ptr, r.ue.ptr, k);
         let n1 = pairs * ff;
         let (mut g0, mut g1, mut g2, mut g3) = (r.ge.ptr, r.ue.ptr, r.eact.ptr, n1 as i32);
         self.rl(r.f.silu_mul, (((n1 + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2), cp(&mut g3)]);
@@ -2195,10 +2210,7 @@ impl<'a> Model<'a> {
         self.rl(r.f.silu_mul, (((n2 + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut h0), cp(&mut h1), cp(&mut h2), cp(&mut h3)]);
         self.rq8(r.eact.ptr, r.eq8.ptr, ff, pairs);
         self.rq8(r.ash.ptr, r.ashq8.ptr, ff, t);
-        let q8ff = q8b(ff) as u64;
-        for p in 0..pairs {
-            self.rmv(&ex[p].2, 0, r.eq8.ptr + p as u64 * q8ff, r.ed.ptr + (p * ne * 4) as u64, 1);
-        }
+        grouped(2, &ex[0].2, r.eq8.ptr, r.ed.ptr, 1);
         self.rmv(&l.down_sh, r.ash.ptr, r.ashq8.ptr, r.dsh.ptr, t);
         let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6) = (r.ed.ptr, r.wts.ptr, k as i32, r.dsh.ptr, r.sg.ptr, r.out.ptr, ne as i32);
         self.rl(r.f.moe_combine, (t as u32, 1, 1), 256, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6)]);
