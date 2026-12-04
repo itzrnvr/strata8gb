@@ -261,7 +261,7 @@ fn half(bits: u16) -> f32 {
 }
 
 #[cfg(windows)]
-pub use windows_io::{PleIoOptions, PleIoStats, PleReader};
+pub use windows_io::{ensure_sidecar, PleIoOptions, PleIoStats, PleReader};
 
 #[cfg(windows)]
 mod windows_io {
@@ -380,6 +380,112 @@ mod windows_io {
             // before the slot is submitted again.
             Ok(&unsafe { &*self.buffer.get() }.0[..bytes as usize])
         }
+    }
+
+    /// The PLE table as its own file next to the GGUF (created once, verified on every open). Direct reads of a
+    /// file that is also memory-mapped are serialised by NTFS (16 random 4 KB reads: 1.55 ms instead of 0.31 ms),
+    /// and the engine maps the GGUF for its weights. Returns None when there is not enough disk space.
+    pub fn ensure_sidecar(gguf: &Path, offset: u64, len: u64) -> io::Result<Option<std::path::PathBuf>> {
+        use std::os::windows::fs::{FileExt, OpenOptionsExt};
+        const CHUNK: usize = 8 << 20;
+        let name = format!("{}.ple-{}-{}.bin", gguf.file_name().and_then(|n| n.to_str()).unwrap_or("model"), offset, len);
+        let side = gguf.with_file_name(name);
+        let padded = (len + PAGE as u64 - 1) / PAGE as u64 * PAGE as u64;
+        let mut buf = vec![0u8; CHUNK + 2 * PAGE];
+        let a0 = (PAGE - buf.as_ptr() as usize % PAGE) % PAGE;
+        let src = OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(gguf)?;
+        // read [off, off + n) of the GGUF into `out` with aligned direct reads
+        let mut read_src = |off: u64, out: &mut [u8], buf: &mut Vec<u8>| -> io::Result<()> {
+            let n = out.len();
+            let base = off / PAGE as u64 * PAGE as u64;
+            let skip = (off - base) as usize;
+            let want = (skip + n + PAGE - 1) / PAGE * PAGE;
+            let b = &mut buf[a0..a0 + want];
+            let mut got = 0;
+            while got < want {
+                let r = src.seek_read(&mut b[got..], base + got as u64)?;
+                if r == 0 { break; }
+                got += r;
+            }
+            if got < skip + n { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short GGUF read")); }
+            out.copy_from_slice(&b[skip..skip + n]);
+            Ok(())
+        };
+        let verify = |side: &Path, read_src: &mut dyn FnMut(u64, &mut [u8], &mut Vec<u8>) -> io::Result<()>, buf: &mut Vec<u8>| -> io::Result<bool> {
+            let f = match OpenOptions::new().read(true).open(side) { Ok(f) => f, Err(_) => return Ok(false) };
+            if f.metadata()?.len() != padded { return Ok(false); }
+            let n = (1u64 << 20).min(len) as usize;
+            let mut a = vec![0u8; n];
+            let mut b = vec![0u8; n];
+            for at in [0u64, len - n as u64, len / 2] {
+                read_src(offset + at, &mut a, buf)?;
+                f.seek_read(&mut b, at)?;
+                if a != b { return Ok(false); }
+            }
+            Ok(true)
+        };
+        if verify(&side, &mut read_src, &mut buf)? {
+            return Ok(Some(side));
+        }
+        // free space: keep 4 GB spare
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        }
+        let dir = gguf.parent().unwrap_or(Path::new("."));
+        let wdir: Vec<u16> = dir.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        let (mut avail, mut tot, mut fr) = (0u64, 0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(wdir.as_ptr(), &mut avail, &mut tot, &mut fr) } == 0 || avail < padded + (4u64 << 30) {
+            return Ok(None);
+        }
+        let tmp = side.with_extension("tmp");
+        let t0 = std::time::Instant::now();
+        {
+            let dst = OpenOptions::new().write(true).create(true).truncate(true)
+                .custom_flags(FILE_FLAG_NO_BUFFERING | 0x8000_0000 /* WRITE_THROUGH */).open(&tmp)?;
+            let mut out = vec![0u8; CHUNK + PAGE];
+            let o0 = (PAGE - out.as_ptr() as usize % PAGE) % PAGE;
+            let mut at = 0u64;
+            while at < len {
+                let n = (CHUNK as u64).min(len - at) as usize;
+                let w = (n + PAGE - 1) / PAGE * PAGE;
+                let ob = &mut out[o0..o0 + w];
+                ob[n..].fill(0);
+                read_src(offset + at, &mut ob[..n], &mut buf)?;
+                let mut put = 0;
+                while put < w {
+                    put += dst.seek_write(&ob[put..], at + put as u64)?;
+                }
+                at += n as u64;
+            }
+        }
+        std::fs::rename(&tmp, &side)?;
+        eprintln!("[qwen4] PLE table copied to {} ({:.1} GB in {:.1}s)", side.display(), len as f64 / 1e9, t0.elapsed().as_secs_f64());
+        if !verify(&side, &mut read_src, &mut buf)? {
+            return Err(invalid("PLE sidecar verification failed"));
+        }
+        Ok(Some(side))
+    }
+
+    /// Raw overlapped direct-I/O latency: `batches` rounds of `qd` random 4 KB page reads; mean microseconds a round.
+    pub fn bench_raw(path: &Path, batches: usize, qd: usize) -> io::Result<f64> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING).open(path)?;
+        let pages = f.metadata()?.len() / PAGE as u64;
+        let h = f.as_raw_handle() as usize;
+        let slots: Vec<Slot> = (0..qd).map(|_| Slot::new()).collect::<io::Result<_>>()?;
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let t0 = std::time::Instant::now();
+        for _ in 0..batches {
+            for sl in &slots {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                sl.submit(h, (x % pages) * PAGE as u64)?;
+            }
+            for sl in &slots {
+                sl.complete(h)?;
+            }
+        }
+        Ok(t0.elapsed().as_secs_f64() * 1e6 / batches as f64)
     }
 
     /// Queue depth limits per-batch outstanding I/O. The packed-row cache is
@@ -682,6 +788,23 @@ mod windows_io {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore]
+    #[cfg(windows)]
+    fn bench_ple_raw_io() {
+        let p = std::env::var("PLE_BENCH_FILE").expect("PLE_BENCH_FILE");
+        for qd in [1usize, 16] {
+            let us = super::windows_io::bench_raw(std::path::Path::new(&p), 200, qd).unwrap();
+            println!("raw direct io: qd {:3}: {:8.1} us a round, {:6.1} us a page", qd, us, us / qd as f64);
+        }
+        // the same with the whole file mapped (as the engine has it), then with the mapping touched
+        let g = crate::gguf::GgufFile::open(std::path::Path::new(&p)).unwrap();
+        for qd in [1usize, 16] {
+            let us = super::windows_io::bench_raw(std::path::Path::new(&p), 200, qd).unwrap();
+            println!("mapped     io: qd {:3}: {:8.1} us a round, {:6.1} us a page", qd, us, us / qd as f64);
+        }
+        drop(g);
+    }
     use super::*;
 
     #[test]

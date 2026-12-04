@@ -31,6 +31,8 @@ static CPU_HIST: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic
 static CPU_HISTN: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 static PROF: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 const PROF_NAMES: [&str; 11] = ["hc_mix", "gdn", "attn", "moe", "moe_upload", "ple", "head", "gdn_recur", "attn_core", "miss_memcpy", "miss_dma"];
+static PLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PLE_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DOWN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DOWN_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn prof_add(i: usize, t: Instant) {
@@ -294,6 +296,7 @@ pub struct CpuMoe {
     dirty: std::sync::atomic::AtomicBool, // the cache changed outside the hybrid path: rebuild the table
     ev_ids: usize,   // after the routing ids/activations download
     ev_evict: usize, // after the last table update that evicted a slot: promotion DMAs wait for it
+    pending: Mutex<Vec<(usize, usize)>>, // (layer, expert) misses queued for promotion
 }
 
 const STAGE_BYTES: usize = 256 << 20; // two halves, double-buffered
@@ -465,7 +468,7 @@ impl CpuMoe {
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
             cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
             miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
-            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict,
+            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()),
         })
     }
 
@@ -979,8 +982,17 @@ impl<'a> Model<'a> {
                 )
                 .map_err(|e| format!("PLE hash: {}", e))?;
                 let fmt = crate::qwen4_ple::PleFormat::from_ggml_type(ti.ty as u32).map_err(|e| e.to_string())?;
-                let reader = crate::qwen4_ple::PleReader::open(path, (g.data_start + ti.offset) as u64, rows, ti.dims[0], fmt)
-                    .map_err(|e| format!("PLE reader: {}", e))?;
+                let (t_off, t_len) = ((g.data_start + ti.offset) as u64, rows * fmt.row_bytes(ti.dims[0]).map_err(|e| e.to_string())? as u64);
+                let side = if envv("QWEN4_PLE_SIDECAR").map(|v| v == "0").unwrap_or(false) { None } else {
+                    crate::qwen4_ple::ensure_sidecar(path, t_off, t_len).map_err(|e| format!("PLE sidecar: {}", e))?
+                };
+                let reader = match side.as_ref() {
+                    Some(sp) => crate::qwen4_ple::PleReader::open(sp, 0, rows, ti.dims[0], fmt),
+                    None => crate::qwen4_ple::PleReader::open(path, t_off, rows, ti.dims[0], fmt),
+                }.map_err(|e| format!("PLE reader: {}", e))?;
+                if let Some(sp) = side.as_ref() {
+                    eprintln!("[qwen4] PLE rows read from {} (unmapped file: parallel direct reads)", sp.display());
+                }
                 let p = |s: &str| format!("blk.{}.{}", il, s);
                 Some(PleW {
                     hash,
@@ -1988,14 +2000,40 @@ impl Rng {
     }
 }
 
+/// Indices of the k largest logits, sorted descending. Exact: only logits within `w` of the max can be in the top k
+/// when at least k of them are; otherwise widen, and finally fall back to a full selection (248K entries cost ~1 ms).
+fn top_k_idx(logits: &[f32], top_k: usize) -> Vec<usize> {
+    let k = top_k.min(logits.len()).max(1);
+    let m = logits.iter().fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a });
+    let mut idx: Vec<usize> = Vec::new();
+    for w in [8.0f32, 24.0] {
+        idx.clear();
+        let th = m - w;
+        for (i, &v) in logits.iter().enumerate() {
+            if v >= th {
+                idx.push(i);
+            }
+        }
+        if idx.len() >= k {
+            break;
+        }
+    }
+    if idx.len() < k || !m.is_finite() {
+        idx = (0..logits.len()).collect();
+    }
+    if idx.len() > k {
+        idx.select_nth_unstable_by(k - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
+        idx.truncate(k);
+    }
+    idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    idx
+}
+
 fn sample(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut Rng) -> i32 {
     if temp <= 0.0 {
         return logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as i32;
     }
-    let mut idx: Vec<usize> = (0..logits.len()).collect();
-    idx.select_nth_unstable_by(top_k.min(logits.len()) - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
-    idx.truncate(top_k);
-    idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    let idx = top_k_idx(logits, top_k);
     let mx = logits[idx[0]];
     let mut p: Vec<f32> = idx.iter().map(|&i| ((logits[i] - mx) / temp).exp()).collect();
     let s: f32 = p.iter().sum();
@@ -2029,10 +2067,7 @@ fn spec_accept(logits: &[f32], d: i32, temp: f32, rng: &mut Rng) -> (bool, i32) 
         return (y == d, y);
     }
     let top_k = 20usize;
-    let mut idx: Vec<usize> = (0..logits.len()).collect();
-    idx.select_nth_unstable_by(top_k - 1, |&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
-    idx.truncate(top_k);
-    idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+    let mut idx = top_k_idx(logits, top_k);
     let mx = logits[idx[0]];
     let mut pr: Vec<f32> = idx.iter().map(|&i| ((logits[i] - mx) / temp).exp()).collect();
     let sm: f32 = pr.iter().sum();
@@ -2197,6 +2232,27 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
     }
     let mut rng = Rng(0x9e3779b97f4a7c15);
+    // keep the SSD out of its low-power states while decoding: PLE rows are ~16 random 4 KB reads per token and a
+    // drive that dozes between tokens answers them in ~1.8 ms instead of ~0.1 ms
+    let ssd_awake = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(model.ple.is_some() && envv("QWEN4_NO_SSD_AWAKE").is_none()));
+    if ssd_awake.load(std::sync::atomic::Ordering::Relaxed) {
+        let flag = ssd_awake.clone();
+        let p2 = path.clone();
+        let us: u64 = envv("QWEN4_SSD_US").and_then(|v| v.parse().ok()).unwrap_or(300);
+        std::thread::Builder::new().name("ssdawake".into()).spawn(move || {
+            use std::os::windows::fs::{FileExt, OpenOptionsExt};
+            let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(0x2000_0000).open(&p2) else { return };
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0) / 4096;
+            let mut buf = vec![0u8; 8192];
+            let off = (4096 - (buf.as_ptr() as usize % 4096)) % 4096;
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            while flag.load(std::sync::atomic::Ordering::Relaxed) && len > 0 {
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                let _ = f.seek_read(&mut buf[off..off + 4096], (x % len) * 4096);
+                std::thread::sleep(std::time::Duration::from_micros(us));
+            }
+        }).ok();
+    }
     let td = Instant::now();
     let mut bytes: Vec<u8> = Vec::new();
     let mut printed = 0usize;
@@ -2260,6 +2316,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             accepted, drafted, 100.0 * accepted as f64 / drafted.max(1) as f64, 1e3 * t_verify / drafted.max(1) as f64, 1e3 * t_draft / drafted.max(1) as f64);
     }
     for _ in 0..if use_mtp { 0 } else { n_gen } {
+        let th = Instant::now();
         let id = sample(&logits, temp, 20, 0.95, &mut rng);
         if stop.contains(&id) {
             break;
@@ -2278,11 +2335,18 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             eprintln!("[qwen4] tokens {}..{}: {:.2} tok/s", n_done - 100, n_done, 100.0 / now.duration_since(from).as_secs_f32());
             *l = Some(now);
         }
+        prof_add(6, th);
         logits = if fast { model.step_fast(&mut st, &[id], true)?.unwrap() } else { model.step(&mut st, id, true)?.unwrap() };
     }
     println!();
+    ssd_awake.store(false, std::sync::atomic::Ordering::Relaxed);
     let dt = td.elapsed().as_secs_f32();
     eprintln!("[qwen4] decode {} tok in {:.2}s ({:.2} tok/s)", n_done, dt, n_done as f32 / dt.max(1e-6));
+    if let Some(p) = model.ple.as_ref() {
+        let n = PLE_N.load(std::sync::atomic::Ordering::Relaxed).max(1);
+        let st = p.reader.lock().unwrap().stats();
+        eprintln!("[qwen4] PLE decode gathers: {:.0} us average over {}; reader {:?}", PLE_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / n as f64, n, st);
+    }
     if DOWN_N.load(std::sync::atomic::Ordering::Relaxed) > 0 {
         eprintln!("[qwen4] in-run routed down kernel: {:.1} us average over {} launches",
             DOWN_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / DOWN_N.load(std::sync::atomic::Ordering::Relaxed) as f64, DOWN_N.load(std::sync::atomic::Ordering::Relaxed));
@@ -3777,7 +3841,9 @@ impl<'a> Model<'a> {
         self.rmv(&self.output, r.mixed.ptr, r.mq8.ptr, r.out_logits.ptr, nl);
         let hl = r.h_logits.get();
         g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, nl * n * 4) }, r.out_logits.ptr, g.cu.st_main)?;
+        let tw = Instant::now();
         g.cu.sync()?;
+        prof_add(2, tw);
         let mut v = vec![0.0f32; nl * n];
         unsafe { std::ptr::copy_nonoverlapping(hl, v.as_mut_ptr(), nl * n) };
         Ok(Some(v))
@@ -4381,15 +4447,15 @@ impl<'a> Model<'a> {
         let (ne, ff, k, nx) = (hp.n_embd, hp.n_ff_exp, hp.n_used, hp.n_expert);
         let pairs = t * k;
         cm.tabk.store(r.f.tab_set, Relaxed);
-        {
+        if cm.dirty.swap(false, Relaxed) {
+            // promotions in flight point at slots the rebuild may no longer know about: let them land first
             let mut c = g.experts.as_ref().unwrap().lock().unwrap();
-            if cm.dirty.swap(false, Relaxed) {
-                // promotions in flight point at slots the rebuild may no longer know about: let them land first
-                cm.drain(g, &mut c);
-                cm.tab_rebuild(g, &c);
-            }
-            cm.poll(g, &mut c);
+            cm.drain(g, &mut c);
+            cm.tab_rebuild(g, &c);
         }
+        // the table as this layer's kernels will see it (bookkeeping below may change the mirror meanwhile)
+        let mut snap = [0u64; 256];
+        unsafe { std::ptr::copy_nonoverlapping((cm.htab as *const u64).add(il * 256), snap.as_mut_ptr(), 256) };
         self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, t);
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
             (r.logits.ptr, nx as i32, k as i32, r.ids.ptr, r.wts.ptr, gl.gsh.ptr, r.mixed.ptr, ne as i32, r.sg.ptr);
@@ -4417,6 +4483,16 @@ impl<'a> Model<'a> {
         self.rl(r.f.silu_q8, ((ff / 256) as u32, (pairs + t) as u32, 1), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2)]);
         ids4(ty_d, r.eq8.ptr, r.ed.ptr, 1, ff, ne, down_off);
         self.rmv(&l.down_sh, 0, r.eq8.ptr + (pairs * q8b(ff)) as u64, r.dsh.ptr, t);
+        // promotion bookkeeping while the GPU works: finished DMAs become table entries, queued misses get slots
+        {
+            let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+            cm.poll(g, &mut c);
+            let pend: Vec<(usize, usize)> = std::mem::take(&mut *cm.pending.lock().unwrap());
+            for (pl, e) in pend {
+                let lp = &self.layers[pl];
+                cm.request(g, &mut c, (pl as u16, e as u16), [lp.gate_exps.expert(e, ff).data, lp.up_exps.expert(e, ff).data, lp.down_exps.expert(e, ne).data]);
+            }
+        }
         // host: which pairs the table did not have (the GPU skipped them)
         let tu = Instant::now();
         unsafe { api.ck((api.cu_event_sync)(cm.ev_ids as crate::cu::CuEvent), "ids wait").unwrap() };
@@ -4427,7 +4503,7 @@ impl<'a> Model<'a> {
             let mut c = g.experts.as_ref().unwrap().lock().unwrap();
             for (s, &e) in ids.iter().enumerate() {
                 let _ = c.peek(il, e); // LRU stamp and hit statistics
-                if cm.tab_get(il, e) == 0 {
+                if snap[e] == 0 {
                     cpu_pairs.push(s);
                     if !missed.contains(&e) {
                         missed.push(e);
@@ -4459,9 +4535,10 @@ impl<'a> Model<'a> {
             cm.cpu_experts.fetch_add(cpu_pairs.len() as u64, Relaxed);
             prof_add(9, tc);
             if envv("QWEN4_NO_PROMOTE").is_none() {
-                let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+                // queued: the slot reservation and its table write happen at the next layer, off the critical path
+                let mut pend = cm.pending.lock().unwrap();
                 for &e in missed.iter().filter(|&&e| cm.admit(il, e)) {
-                    cm.request(g, &mut c, (il as u16, e as u16), [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]);
+                    pend.push((il, e));
                 }
             }
         }
@@ -4983,7 +5060,12 @@ impl<'a> Model<'a> {
             p.hash.rows(tokens[at], &tokens[at.saturating_sub(hl)..at], &mut rows[c * nh..(c + 1) * nh]).map_err(|e| e.to_string())?;
         }
         let mut e = vec![0.0f32; t * nh * self.hp.ple_dim];
+        let tg = Instant::now();
         p.reader.lock().unwrap().gather(&rows, &mut e).map_err(|e| format!("PLE gather: {}", e))?;
+        if t <= 2 {
+            PLE_US.fetch_add(tg.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            PLE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(e)
     }
 
