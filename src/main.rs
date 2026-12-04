@@ -24619,8 +24619,6 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             println!("CUDA ZHA tree route, every node expanded (issue #73): {} far-chunk scores and rstar differ{} | picks identical: {} | tail max |diff| {:.2e}, attention output max |diff| {:.2e} -> {}",
                 sc_off, if sc_first.is_empty() { String::new() } else { format!(" (first: {})", sc_first) }, if ids_same { "yes" } else { "NO" }, dtp, dout, if ok { "ok" } else { "FAIL" });
             zterr = zterr || !ok;
-                if score_same && ids_same { "yes" } else { "NO" }, dtp, dout, if ok { "ok" } else { "FAIL" });
-            zterr = zterr || !ok;
         }
 
         // (c) K = 4 of 7 free nodes, (d) the paper's top-p: the gate, the picks and the tail mask with tolerance 0
