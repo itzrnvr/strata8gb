@@ -16,6 +16,24 @@ Against skip 5 on the same tree: decode 56.10 -> 46.64 (-17%), CPU 7.50 -> 12.18
 master at the same default. Merge blocked on separating the path effect (54.0 vs 88.4% acceptance) from the kernel
 cost (~1.1 ms/token, recoverable by the lane split). Review comment posted on PR 66.
 
+## 1M phase progress (4 Dec 2026)
+
+- **#73 ZHA bounded groundwork MERGED** (PR 76, master d3315b5): cap -> ZHA_MAX_CHUNKS=16384 (1M addressing),
+  host budget + load refusal, VRAM projection, depth self-tests. GPU self-test ALL PASSED incl. deep #56
+  nf=16383 selecting slot 16000. ZHA 1M VRAM = 1359 MiB (960 over the ~400 target); one-level tail latency
+  grows linearly. Hard core B (tree) + C (leaf cache/prefetch) remains, escalated.
+- **#74 BasinKV bounded** (PR 75): lazy host slabs VERIFIED working (grow on demand, free-RAM guard, fixed a
+  pre-existing OOB read), alpha 0.25, WHT-INT4 K+V inverse verified, KV VRAM 182.3 MiB at ctx 73728 (bounded).
+  GPU self-test: score sphere/quest alpha 0.25+0.0 = 0 err PASS, WHT-INT4 PASS; ONE failure = promote
+  inverse-WHT bit-check fmt2 (Q8_0 slab) 184/32768 off-by-one = a rounding tie in the test mirror vs kernel
+  cvt.rn. Worker fixing the mirror. Merge pending the fix.
+- **THERMAL BLOCKER (hardware):** the PC heat-soaked to CPU 96C idle for hours; fanctl commands manual 100%
+  but no cooling effect (fan actuation/firmware issue, owner domain; right/GPU fan parked). After cooling
+  restored, sustained GPU loads still throttle (32K clk 1515->1200) or abort (64K GPU 80C). The flatness crux
+  and 1M measurement need sustained GPU which the parked GPU fan + chassis soak prevent. Short bursts work.
+  Measurement lesson: read engine metrics from STDERR (eprintln), not stdout; stop Studio before building
+  (exe lock); cool targets must be realistic for a parked GPU fan (GPU idle ~67, abort 80 not 60).
+
 ## 1M context phase (owner-directed, 4 Dec 2026): issues #73 (ZHA) and #74 (BasinKV)
 
 The owner opened a 1M-context phase. Two self-contained escalated issues, each with papers + reference code +
