@@ -26,8 +26,11 @@ measurement are NOT in this branch.
 - C2 check — both directions, every code classified exact / tie-resolved (<= 1 ulp of y) / fatal, counts
   printed. With the fusion gone the expected tie count is ZERO; any non-zero count means another op has
   started contracting, and any fatal mismatch fails the round with `y`, `ka`, `inv` and the ulp distance.
-- F1 self-test: the two transform checks, score mirror at alpha 0.25/0.0 for both modes, co-fetch 3 cases,
+- F1 self-test: the two transform checks, score mirror at alpha 0.25/0.0 for both modes, co-fetch 4 cases,
   NVMe round-trip in `%TEMP%`. Only the bytes each kernel writes are compared.
+- F1 co-fetch test feeds synthetic scores, one `max_blks` slice PER KV HEAD (`select_topk` indexes
+  `d_scores + g*max_blks`, 9923), and pins four branches: budget headroom -> `[0,3,4,5]`, budget spent ->
+  `[0,3]`, last block -> `[0,7]`, successor already selected -> `[0,4,5,3]` (transcribed from the kernel).
 
 ## Measured vs inferred
 - Measured: store mirror 131072/131072 exact; promote before the fix 130888 exact + 182 tie + 2 fatal at
@@ -38,8 +41,9 @@ measurement are NOT in this branch.
 - Not measured here: nothing was built or run (worker rule); the new numbers are the next round.
 
 ## Untested risks
-- The first cargo check caught 8 undefined names in the mirror (the four host WHT-INT4 slices, dropped by
-  the C2 rewrite); defined at 23230 from hkc_h/hks_h/hvc_h/hvs_h.
+- Test-side defects the rounds caught (kernel was right both times): 8 undefined names in the mirror (the
+  four host WHT-INT4 slices, dropped by the C2 rewrite, restored at 23230), and an 8-float score buffer
+  where `select_topk` reads one slice per head (a head read past its end; now replicated per head).
 - If any tie-resolved code still appears, another multiply-add has started contracting; the printed count
   and max ulp say so even when the round is green.
 - Growth stalls the main stream once per doubling (<= 13/visit at 1M), never at steady state.

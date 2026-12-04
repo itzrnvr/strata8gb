@@ -23390,14 +23390,29 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             let wb = w_blks as i32;
             let nb = 8i32;
             let mb = 8i32;
-            let cases: [(Vec<f32>, i32, Vec<i32>); 3] = [
+            // Each case pins one branch of the rule: budget headroom (the b+1 hop fires), budget exhausted
+            // (no hop), the last block (nothing to hop to), and a successor already selected (no duplicate).
+            // The four expectations are a transcription of the kernel's own loop, checked on the host.
+            let cases: [(Vec<f32>, i32, Vec<i32>); 4] = [
                 (vec![-1.0, -0.5, -2.0, 9.0, 3.0, 1.0, -3.0, -4.0], 4, vec![0, 3, 4, 5]),
                 (vec![-1.0, -0.5, -2.0, 9.0, 3.0, 1.0, -3.0, -4.0], 2, vec![0, 3]),
                 (vec![-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 9.0], 2, vec![0, 7]),
+                (vec![-1.0, -1.0, -1.0, 5.0, 9.0, 1.0, -1.0, -1.0], 4, vec![0, 4, 5, 3]),
             ];
             for (ci, (sc_in, tk, want)) in cases.iter().enumerate() {
-                let d_sc2 = DevBuf::alloc(&cu, 8 * 4)?;
-                d_sc2.upload_f32(sc_in)?;
+                // basin_select_topk_kernel reads its own max_blks-float slice per KV head (`float* sc =
+                // d_scores + (size_t)g * max_blks;`, main.rs:9923), exactly as the live path sizes
+                // d_basin_scores (n_kv * max_blocks, main.rs:16747).  The synthetic scores therefore have to be
+                // replicated for every head: an 8-float buffer left heads 1..7 reading past its end, which is
+                // why head 1 answered [0,2,3,4] from whatever memory followed.  The expectation below is the
+                // kernel's own top-k + co-fetch rule and does not depend on the scorer or the dequant.
+                if sc_in.len() != mb as usize {
+                    return Err(format!("co-fetch case {}: {} scores for max_blks {}", ci, sc_in.len(), mb));
+                }
+                let d_sc2 = DevBuf::alloc(&cu, n_kv * mb as usize * 4)?;
+                let mut sc_all = Vec::with_capacity(n_kv * mb as usize);
+                for _ in 0..n_kv { sc_all.extend_from_slice(sc_in); }
+                d_sc2.upload_f32(&sc_all)?;
                 let ids0 = vec![0i32; n_kv * w_blks];
                 let d_ids = DevBuf::alloc(&cu, n_kv * w_blks * 4)?;
                 d_ids.upload_bytes(unsafe { std::slice::from_raw_parts(ids0.as_ptr() as *const u8, n_kv * w_blks * 4) })?;
@@ -23419,7 +23434,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                     if got != want.as_slice() { return Err(format!("co-fetch case {} head {}: {:?} != {:?}", ci, g, got, want)); }
                 }
             }
-            println!("CUDA BasinKV successor co-fetch (b+1): 3 cases OK (budget + last-block boundary)");
+            println!("CUDA BasinKV successor co-fetch (b+1): 4 cases OK (budget, last-block, successor already selected)");
         }
 
         // Issue #74 F1(d): the NVMe spill store's write/read round-trip.
