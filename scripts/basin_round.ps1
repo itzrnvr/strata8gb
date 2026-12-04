@@ -114,13 +114,16 @@ $all = @{
 # above, and every fixture would become the text "System.Collections.Hashtable" (4 Dec 2026, a round that ran nothing)
 # -Modes 1 runs the default prefill mode only; empty is every mode of the fixture.  STRATA8GB_RING_TILED in the
 # environment reaches the engine unchanged (set it in cmd before this script).
-$modes = @()
-foreach ($m in $Modes.Split(',')) { if ($m.Trim() -ne '') { $modes += $m.Trim() } }
+# $pfWanted, not $modes: variable names ignore case in PowerShell, so $modes would be the [string] parameter above
+# and `@().Split(',')` on the empty list handed back one empty word that matched no mode (4 Dec 2026, two rounds that
+# ran nothing)
+$pfWanted = @()
+foreach ($m in $Modes.Split(',')) { if ($m.Trim() -ne '') { $pfWanted += $m.Trim() } }
 $sched = @()
 foreach ($f in $want) {
     if (-not $all.ContainsKey($f)) { Say ("unknown fixture " + $f); Done 1 }
     $item = $all[$f]
-    if ($modes.Count -gt 0) { $item = @{ name = $item.name; ctx = $item.ctx; fx = $item.fx; pf = @($item.pf | Where-Object { $modes -contains $_ }) } }
+    if ($pfWanted.Count -gt 0) { $item = @{ name = $item.name; ctx = $item.ctx; fx = $item.fx; pf = @($item.pf | Where-Object { $pfWanted -contains $_ }) } }
     $sched += $item
 }
 Say ("schedule: " + (($sched | ForEach-Object { $_['name'] + ' in modes ' + ($_.pf -join '/') }) -join '; '))
