@@ -231,7 +231,10 @@ pub struct Gpu {
     map_base: usize,           // address of the GGUF mapping, to turn slices into file offsets
 }
 
-const STAGE_BYTES: usize = 160 << 20;
+const STAGE_BYTES: usize = 256 << 20; // two halves, double-buffered
+// engine MoeGpuGroups: n_groups, eid[256], cnt[256], slot[256][8], row[256][8]
+const GRP_BYTES: usize = 4 + 256 * 4 * 2 + 256 * 8 * 4 * 2;
+const MAX_GRP: usize = 8;
 
 /// LRU cache of routed experts in VRAM. One slot holds one expert's gate, up and down rows.
 pub struct ExpertCache {
@@ -764,6 +767,60 @@ impl<'a> Model<'a> {
                 let num: f64 = yc.iter().zip(&yg).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
                 let den: f64 = yc.iter().map(|a| (*a as f64).powi(2)).sum();
                 eprintln!("[check] layer {:2} {} {:?}: rel err {:.4}  cpu[0..3] {:?} gpu[0..3] {:?}", il, name, m.ty, (num / den.max(1e-30)).sqrt(), &yc[..3], &yg[..3]);
+            }
+        }
+        if let Some(r) = self.res_gpu.as_ref() {
+            // attention kernels vs an exact CPU softmax over n cells (f16 K/V as stored)
+            let (nh, nkv, hd) = (self.hp.n_head, self.hp.n_head_kv, self.hp.head_dim);
+            for &n in &[200usize, 300, 700] {
+                let mut rng = Rng(99 + n as u64);
+                let kf: Vec<f32> = (0..n * nkv * hd).map(|_| (rng.next() * 2.0 - 1.0) * 3.0).collect();
+                let vf: Vec<f32> = (0..n * nkv * hd).map(|_| rng.next() * 2.0 - 1.0).collect();
+                let tt = 8usize;
+                let q: Vec<f32> = (0..tt * nh * hd).map(|_| rng.next() * 2.0 - 1.0).collect();
+                let qf: Vec<f32> = (0..tt * nh * 2 * hd).map(|i| if (i / hd) % 2 == 1 { 3.0 } else { 0.0 }).collect();
+                let kh: Vec<u16> = kf.iter().map(|v| quant::f32_to_f16_rne(*v)).collect();
+                let vh: Vec<u16> = vf.iter().map(|v| quant::f32_to_f16_rne(*v)).collect();
+                let k16: Vec<f32> = kh.iter().map(|h| quant::f16_to_f32(*h)).collect();
+                let v16: Vec<f32> = vh.iter().map(|h| quant::f16_to_f32(*h)).collect();
+                let b = |v: &[u16]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }.to_vec();
+                let bf = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }.to_vec();
+                let dk = GpuAlloc::from_bytes(&g.cu, &b(&kh))?;
+                let dv = GpuAlloc::from_bytes(&g.cu, &b(&vh))?;
+                let dq = GpuAlloc::from_bytes(&g.cu, &bf(&q))?;
+                let dqf = GpuAlloc::from_bytes(&g.cu, &bf(&qf))?;
+                let sc = GpuAlloc::new(&g.cu, tt * nh * n * 4)?;
+                let dout = GpuAlloc::new(&g.cu, tt * nh * hd * 4)?;
+                let scale = 1.0 / (hd as f32).sqrt();
+                let mut want = vec![0.0f32; tt * nh * hd];
+                for cc in 0..tt {
+                let ncell = n - tt + cc + 1;
+                for h in 0..nh {
+                    let gk = h / (nh / nkv);
+                    let qo = (cc * nh + h) * hd;
+                    let sc: Vec<f64> = (0..ncell).map(|t| (0..hd).map(|i| q[qo + i] as f64 * k16[(t * nkv + gk) * hd + i] as f64).sum::<f64>() * scale as f64).collect();
+                    let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let e: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
+                    let z: f64 = e.iter().sum();
+                    for i in 0..hd {
+                        let a: f64 = (0..ncell).map(|t| e[t] * v16[(t * nkv + gk) * hd + i] as f64).sum::<f64>() / z;
+                        want[qo + i] = (a / (1.0 + (-3.0f64).exp())) as f32;
+                    }
+                }
+                }
+                for (name, f) in [("online", r.f.attn), ("twopass", r.f.attn2p)] {
+                    let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (dq.ptr, dqf.ptr, dk.ptr, dv.ptr, sc.ptr, n as i32, dout.ptr);
+                    let (mut d0, mut d1, mut d2, mut d3, mut d4) = ((n - tt) as i32, nh as i32, nkv as i32, hd as i32, scale);
+                    let (mut x0, mut x1, mut x2) = (0u64, 0i32, 0u64);
+                    self.rl(f, (nh as u32, tt as u32, 1), hd as u32, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6),
+                        cp(&mut d0), cp(&mut d1), cp(&mut d2), cp(&mut d3), cp(&mut d4), cp(&mut x0), cp(&mut x1), cp(&mut x2)]);
+                    let mut got = vec![0u8; tt * nh * hd * 4];
+                    g.cu.dtoh(&mut got, dout.ptr)?;
+                    let got: Vec<f32> = got.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    let num: f64 = got.iter().zip(&want).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+                    let den: f64 = want.iter().map(|a| (*a as f64).powi(2)).sum();
+                    eprintln!("[check] attention n={:4} {:8}: rel err {:.2e}", n, name, (num / den).sqrt());
+                }
             }
         }
         Ok(())
@@ -1361,6 +1418,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut fast = true;
     let mut dense = false;
     let mut max_ctx = 16384usize;
+    let mut chunk = 256usize;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -1381,6 +1439,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--slow" => fast = false,
             "--dense-attn" => dense = true,
             "--ctx" => max_ctx = val()?.parse().map_err(|_| "bad --ctx")?,
+            "--chunk" => chunk = val()?.parse().map_err(|_| "bad --chunk")?,
             "--batch" => batch = val()?.parse::<usize>().map_err(|_| "bad --batch")?.clamp(1, 8),
             "--expert-cache-gb" => cache_gb = val()?.parse().map_err(|_| "bad --expert-cache-gb")?,
             "-n" | "--n-predict" => n_gen = val()?.parse().map_err(|_| "bad -n")?,
@@ -1404,7 +1463,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     if use_gpu {
         model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize)?;
         if fast {
-            model.enable_resident(max_ctx)?;
+            model.enable_resident(max_ctx, chunk)?;
         }
     } else {
         fast = false;
@@ -1429,7 +1488,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut st = State::new(&model);
     let tp = Instant::now();
     let mut logits = None;
-    let chunks: Vec<&[i32]> = ids.chunks(batch).collect();
+    let chunks: Vec<&[i32]> = ids.chunks(if fast { chunk.max(1) } else { batch }).collect();
     for (k, ch) in chunks.iter().enumerate() {
         logits = if fast { model.step_fast(&mut st, ch, k + 1 == chunks.len())? } else { model.step_batch(&mut st, ch, k + 1 == chunks.len())? };
     }
@@ -1617,6 +1676,54 @@ extern "C" __global__ void q4_attn_prep(const float* __restrict__ qf, const floa
 
 // causal attention for token c over cells 0..pos0+c, sigmoid output gate
 extern "C" __global__ void q4_attn(const float* __restrict__ qbuf, const float* __restrict__ qf,
+                                   const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
+                                   float* __restrict__ unused, int max_ctx, float* __restrict__ out,
+                                   int pos0, int nh, int nkv, int hd, float scale,
+                                   const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt) {
+    // one block per (head, token); single pass with an online softmax over tiles of 256 cells
+    __shared__ float q[256], st[256], part[32];
+    int h = blockIdx.x, c = blockIdx.y, n = pos0 + c + 1, g = h / (nh / nkv);
+    const int* sel = nullptr;
+    if (selcnt != nullptr && selcnt[c] >= 0) { sel = selc + (size_t)c * max_sel; n = selcnt[c]; }
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    q[tid] = qbuf[((size_t)c * nh + h) * hd + tid];
+    __syncthreads();
+    float m = -INFINITY, l = 0.0f, acc = 0.0f;
+    for (int t0 = 0; t0 < n; t0 += 256) {
+        int tn = min(256, n - t0);
+        for (int tt = warp; tt < tn; tt += nw) {
+            int cell = sel ? sel[t0 + tt] : t0 + tt;
+            const uint16_t* kr = kc + ((size_t)cell * nkv + g) * hd;
+            float a = 0.0f;
+            for (int i = lane; i < hd; i += 32) a += q[i] * f16_to_f32(kr[i]);
+            a = warp_sum(a);
+            if (lane == 0) st[tt] = a * scale;
+        }
+        __syncthreads();
+        float tm = -INFINITY;
+        for (int tt = tid; tt < tn; tt += blockDim.x) tm = fmaxf(tm, st[tt]);
+        tm = block_max(tm, part);
+        float mn = fmaxf(m, tm);
+        float corr = expf(m - mn);
+        for (int tt = tid; tt < tn; tt += blockDim.x) st[tt] = expf(st[tt] - mn);
+        __syncthreads();
+        float ts = 0.0f;
+        for (int tt = tid; tt < tn; tt += blockDim.x) ts += st[tt];
+        ts = block_sum(ts, part);
+        acc *= corr;
+        for (int tt = 0; tt < tn; ++tt) {
+            int cell = sel ? sel[t0 + tt] : t0 + tt;
+            acc += st[tt] * f16_to_f32(vc[((size_t)cell * nkv + g) * hd + tid]);
+        }
+        l = l * corr + ts;
+        m = mn;
+        __syncthreads();
+    }
+    float gate = qf[((size_t)c * nh + h) * 2 * hd + hd + tid];
+    out[((size_t)c * nh + h) * hd + tid] = acc / l * q4_sigmoid(gate);
+}
+
+extern "C" __global__ void q4_attn2p(const float* __restrict__ qbuf, const float* __restrict__ qf,
                                    const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
                                    float* __restrict__ sc, int max_ctx, float* __restrict__ out,
                                    int pos0, int nh, int nkv, int hd, float scale,
@@ -1881,7 +1988,7 @@ extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __
 struct Fns {
     hc_norm: usize, hc_act: usize, hc_mixout: usize, hc_post: usize,
     gdn_conv: usize, gdn_l2: usize, gdn_rec: usize,
-    attn_prep: usize, attn: usize, idx_prep: usize, idx_pool: usize, idx_score: usize, idx_select: usize,
+    attn_prep: usize, attn: usize, attn2p: usize, idx_prep: usize, idx_pool: usize, idx_score: usize, idx_select: usize,
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
 }
@@ -1905,6 +2012,9 @@ pub struct Resident {
     head_norm: GpuAlloc,
     max_ctx: usize,
     max_sel: usize,
+    tb: usize,
+    grp: GpuAlloc,
+    h_grp: usize,
     iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc,
     res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
@@ -1928,7 +2038,7 @@ fn q8b(n: usize) -> usize {
 }
 
 impl<'a> Model<'a> {
-    pub fn enable_resident(&mut self, max_ctx: usize) -> Result<(), String> {
+    pub fn enable_resident(&mut self, max_ctx: usize, tb: usize) -> Result<(), String> {
         let g = self.gpu.as_ref().ok_or("--fast needs the GPU")?;
         let cu = &g.cu;
         let src = format!("{}\n{}", crate::cuda_src::CUDA_KERNEL_COMMON, Q4_CU);
@@ -1945,7 +2055,7 @@ impl<'a> Model<'a> {
         let f = Fns {
             hc_norm: get("q4_hc_norm")?, hc_act: get("q4_hc_act")?, hc_mixout: get("q4_hc_mixout")?, hc_post: get("q4_hc_post")?,
             gdn_conv: get("q4_gdn_conv")?, gdn_l2: get("q4_gdn_l2")?, gdn_rec: get("q4_gdn_rec")?,
-            attn_prep: get("q4_attn_prep")?, attn: get("q4_attn")?,
+            attn_prep: get("q4_attn_prep")?, attn: get("q4_attn")?, attn2p: get("q4_attn2p")?,
             idx_prep: get("q4_idx_prep")?, idx_pool: get("q4_idx_pool")?, idx_score: get("q4_idx_score")?, idx_select: get("q4_idx_select")?,
             moe_route: get("q4_moe_route")?, silu_mul: get("q4_silu_mul")?, moe_combine: get("q4_moe_combine")?,
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
@@ -1979,7 +2089,7 @@ impl<'a> Model<'a> {
             let _ = il;
             layers.push(GLayer { hc_attn_norm: up(&l.hc_attn.norm)?, hc_ffn_norm: up(&l.hc_ffn.norm)?, gsh: up(&l.gate_inp_sh)?, mix });
         }
-        let t = 8usize;
+        let t = tb.max(8);
         let pairs = t * hp.n_used;
         let ff = hp.n_ff_exp;
         let ple = match &self.ple {
@@ -2004,7 +2114,8 @@ impl<'a> Model<'a> {
             gate: z(t * hcd * 4)?, mixed: z(t * ne * 4)?, mq8: z(t * q8b(ne))?, out: z(t * ne * 4)?,
             qkvz: z(t * 16384 * 4)?, ba: z(t * 128 * 4)?, co: z(t * ch * 4)?, o: z(t * 8192 * 4)?, oq8: z(t * q8b(8192))?,
             qf: z(t * 2 * hp.n_head * hp.head_dim * 4)?, kk: z(t * 1024 * 4)?, vv: z(t * 1024 * 4)?,
-            qbuf: z(t * hp.n_head * hp.head_dim * 4)?, sc: z(t * hp.n_head * max_ctx * 4)?,
+            qbuf: z(t * hp.n_head * hp.head_dim * 4)?, sc: z(if std::env::var("QWEN4_ATTN2P").is_ok() || std::env::var("QWEN4_SCBIG").is_ok() { 8 * hp.n_head * max_ctx * 4 } else { 16 })?, tb: t,
+            grp: z(GRP_BYTES * MAX_GRP)?, h_grp: { let (h, _) = cu.alloc_pinned(GRP_BYTES * MAX_GRP)?; h as usize },
             logits: z(t * hp.n_expert * 4)?, ids: z(pairs * 4)?, wts: z(pairs * 4)?, sg: z(t * 4)?,
             ge: z(pairs * ff * 4)?, ue: z(pairs * ff * 4)?, eact: z(pairs * ff * 4)?, eq8: z(pairs * q8b(ff))?, ed: z(pairs * ne * 4)?,
             gs: z(t * ff * 4)?, us: z(t * ff * 4)?, ash: z(t * ff * 4)?, ashq8: z(t * q8b(ff))?, dsh: z(t * ne * 4)?,
@@ -2025,12 +2136,20 @@ impl<'a> Model<'a> {
     /// y[nc][n_out] = W x for nc columns; x is f32 (float weights) or Q8_1 (quantized weights).
     fn rmv(&self, w: &Mat, x_f32: u64, x_q8: u64, y: u64, nc: usize) {
         let g = self.gpu.as_ref().unwrap();
-        assert!(w.dev != 0 && nc >= 1 && nc <= 8);
+        assert!(w.dev != 0 && nc >= 1);
         let float_in = matches!(w.dev_ty, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16);
-        let (mut ty, mut wp, mut xp, mut yp) = (w.dev_ty as i32, w.dev, if float_in { x_f32 } else { x_q8 }, y);
-        let (mut ni, mut no, mut ncc) = (w.n_in as i32, w.n_out as i32, nc as i32);
-        g.k.launch(&g.cu, g.k.mmvq, (((w.n_out + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, g.cu.st_main,
-            &mut [cp(&mut ty), cp(&mut wp), cp(&mut xp), cp(&mut yp), cp(&mut ni), cp(&mut no), cp(&mut ncc)]).unwrap();
+        let xs = if float_in { (w.n_in * 4) as u64 } else { q8b(w.n_in) as u64 };
+        let mut c0 = 0;
+        while c0 < nc {
+            let n = (nc - c0).min(8);
+            let (mut ty, mut wp) = (w.dev_ty as i32, w.dev);
+            let mut xp = (if float_in { x_f32 } else { x_q8 }) + c0 as u64 * xs;
+            let mut yp = y + (c0 * w.n_out * 4) as u64;
+            let (mut ni, mut no, mut ncc) = (w.n_in as i32, w.n_out as i32, n as i32);
+            g.k.launch(&g.cu, g.k.mmvq, (((w.n_out + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, g.cu.st_main,
+                &mut [cp(&mut ty), cp(&mut wp), cp(&mut xp), cp(&mut yp), cp(&mut ni), cp(&mut no), cp(&mut ncc)]).unwrap();
+            c0 += n;
+        }
     }
 
     fn rq8(&self, x: u64, q: u64, n_in: usize, rows: usize) {
@@ -2121,8 +2240,30 @@ impl<'a> Model<'a> {
         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (r.qbuf.ptr, r.qf.ptr, kc.ptr, vc.ptr, r.sc.ptr, r.max_ctx as i32, r.o.ptr);
         let (mut d0, mut d1, mut d2, mut d3, mut d4) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
         let (mut x0, mut x1, mut x2) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 });
-        self.rl(r.f.attn, (nh as u32, t as u32, 1), hd as u32, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6),
+        let af = if std::env::var("QWEN4_ATTN2P").is_ok() { assert!(t <= 8); r.f.attn2p } else { r.f.attn };
+        self.rl(af, (nh as u32, t as u32, 1), hd as u32, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6),
             cp(&mut d0), cp(&mut d1), cp(&mut d2), cp(&mut d3), cp(&mut d4), cp(&mut x0), cp(&mut x1), cp(&mut x2)]);
+        if std::env::var("QWEN4_ATTNDIFF").is_ok() && t <= 8 {
+            let g = self.gpu.as_ref().unwrap();
+            let n_out = t * nh * hd;
+            let mut a = vec![0u8; n_out * 4];
+            g.cu.dtoh(&mut a, r.o.ptr)?;
+            let tmp = GpuAlloc::new(&g.cu, n_out * 4)?;
+            let scb = GpuAlloc::new(&g.cu, t * nh * r.max_ctx * 4)?;
+            let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (r.qbuf.ptr, r.qf.ptr, kc.ptr, vc.ptr, scb.ptr, r.max_ctx as i32, tmp.ptr);
+            let (mut d0, mut d1, mut d2, mut d3, mut d4) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
+            let (mut x0, mut x1, mut x2) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 });
+            self.rl(r.f.attn2p, (nh as u32, t as u32, 1), hd as u32, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6),
+                cp(&mut d0), cp(&mut d1), cp(&mut d2), cp(&mut d3), cp(&mut d4), cp(&mut x0), cp(&mut x1), cp(&mut x2)]);
+            let mut b = vec![0u8; n_out * 4];
+            g.cu.dtoh(&mut b, tmp.ptr)?;
+            let fa: Vec<f32> = a.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let fb: Vec<f32> = b.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let num: f64 = fa.iter().zip(&fb).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+            let den: f64 = fb.iter().map(|y| (*y as f64).powi(2)).sum();
+            let nan = fa.iter().filter(|v| !v.is_finite()).count() + fb.iter().filter(|v| !v.is_finite()).count();
+            eprintln!("[attndiff] pos0 {:5} t {} rel {:.2e} nonfinite {}", pos0, t, (num / den.max(1e-30)).sqrt(), nan);
+        }
         self.rq8(r.o.ptr, r.oq8.ptr, nh * hd, t);
         self.rmv(ow, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
         Ok(())
@@ -2169,19 +2310,34 @@ impl<'a> Model<'a> {
             }
             drop(c);
             let sz = |s: usize| ex[s].0.data.len() + ex[s].1.data.len() + ex[s].2.data.len();
-            let mut offs = Vec::with_capacity(miss.len());
-            let mut o = 0;
-            for &(s, _) in &miss {
+            let half = STAGE_BYTES / 2;
+            let mut i0 = 0;
+            let mut hb = 0usize; // staging half in use
+            while i0 < miss.len() {
+            let mut i1 = i0;
+            let mut tot = 0;
+            while i1 < miss.len() && tot + sz(miss[i1].0) <= half {
+                tot += sz(miss[i1].0);
+                i1 += 1;
+            }
+            assert!(i1 > i0, "expert larger than half the staging buffer");
+            let batch: Vec<(usize, u64)> = miss[i0..i1].to_vec();
+            let mut offs = Vec::with_capacity(batch.len());
+            let mut o = hb * half;
+            for &(s, _) in &batch {
                 offs.push(o);
                 o += sz(s);
             }
-            assert!(o <= STAGE_BYTES);
+            if i0 > 0 && hb == 0 {
+                g.cu.sync().unwrap(); // the DMA two batches back read this half
+            }
             let hs = SPtr(g.hstage as *mut f32);
             let nt = n_threads();
             let ex_ref = &ex;
-            let miss_ref = &miss;
+            let miss_ref = &batch;
             let offs_ref = &offs;
-            if !miss.is_empty() {
+            let miss = &batch;
+            {
                 let tm = Instant::now();
                 // split every missing expert into 256 KB pieces so all threads copy, even for one miss
                 const PIECE: usize = 256 << 10;
@@ -2243,6 +2399,10 @@ impl<'a> Model<'a> {
                 }
                 prof_add(10, td);
             }
+            if hb == 1 && i1 < miss.len() { /* next batch reuses half 0: synced at its start */ }
+            hb ^= 1;
+            i0 = i1;
+            }
         }
         prof_add(4, tu);
         // routed experts: one grouped launch each for gate, up and down (engine moe_ids_mmvq over the pair ids)
@@ -2262,8 +2422,23 @@ impl<'a> Model<'a> {
             g.k.launch(&g.cu, g.k.moe_ids_mmvq, (((w.n_out + 3) / 4) as u32, pairs as u32, 1), (128, 1, 1), 0, g.cu.st_main,
                 &mut [cp(&mut ty), cp(&mut sl), cp(&mut idp), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut cnt), cp(&mut ni), cp(&mut no), cp(&mut nxx), cp(&mut zm)]).unwrap();
         };
-        grouped(0, &ex[0].0, r.mq8.ptr, r.ge.ptr, k);
-        grouped(1, &ex[0].1, r.mq8.ptr, r.ue.ptr, k);
+        // big chunks: groups of up to 8 pairs per expert, weights read once per group
+        let ngroups_launch = if t > 8 { self.r_groups(r, &ids, k) } else { 0 };
+        let grouped_big = |which: usize, w: &Mat, x: u64, y: u64, is_down: bool| {
+            for gi in 0..ngroups_launch {
+                let (mut ty, mut sl, mut gp, mut xp, mut yp) = (w.dev_ty as i32, r.d_slots.ptr + (which * nx * 8) as u64, r.grp.ptr + (gi * GRP_BYTES) as u64, x, y);
+                let (mut ni, mut no, mut dn) = (w.n_in as i32, w.n_out as i32, is_down as i32);
+                g.k.launch(&g.cu, g.k.moe_grouped_mmvq, (((w.n_out + 3) / 4) as u32, 256, 1), (128, 1, 1), 0, g.cu.st_main,
+                    &mut [cp(&mut ty), cp(&mut sl), cp(&mut gp), cp(&mut xp), cp(&mut yp), cp(&mut ni), cp(&mut no), cp(&mut dn)]).unwrap();
+            }
+        };
+        if t > 8 {
+            grouped_big(0, &ex[0].0, r.mq8.ptr, r.ge.ptr, false);
+            grouped_big(1, &ex[0].1, r.mq8.ptr, r.ue.ptr, false);
+        } else {
+            grouped(0, &ex[0].0, r.mq8.ptr, r.ge.ptr, k);
+            grouped(1, &ex[0].1, r.mq8.ptr, r.ue.ptr, k);
+        }
         let n1 = pairs * ff;
         let (mut g0, mut g1, mut g2, mut g3) = (r.ge.ptr, r.ue.ptr, r.eact.ptr, n1 as i32);
         self.rl(r.f.silu_mul, (((n1 + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2), cp(&mut g3)]);
@@ -2272,10 +2447,52 @@ impl<'a> Model<'a> {
         self.rl(r.f.silu_mul, (((n2 + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut h0), cp(&mut h1), cp(&mut h2), cp(&mut h3)]);
         self.rq8(r.eact.ptr, r.eq8.ptr, ff, pairs);
         self.rq8(r.ash.ptr, r.ashq8.ptr, ff, t);
-        grouped(2, &ex[0].2, r.eq8.ptr, r.ed.ptr, 1);
+        if t > 8 {
+            grouped_big(2, &ex[0].2, r.eq8.ptr, r.ed.ptr, true);
+        } else {
+            grouped(2, &ex[0].2, r.eq8.ptr, r.ed.ptr, 1);
+        }
         self.rmv(&l.down_sh, r.ash.ptr, r.ashq8.ptr, r.dsh.ptr, t);
         let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6) = (r.ed.ptr, r.wts.ptr, k as i32, r.dsh.ptr, r.sg.ptr, r.out.ptr, ne as i32);
         self.rl(r.f.moe_combine, (t as u32, 1, 1), 256, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6)]);
+    }
+
+    /// Fill MoeGpuGroups structs (pinned), upload them; returns how many structs to launch.
+    fn r_groups(&self, r: &Resident, ids: &[usize], k: usize) -> usize {
+        let g = self.gpu.as_ref().unwrap();
+        let nx = self.hp.n_expert;
+        let mut by: Vec<Vec<usize>> = vec![Vec::new(); nx];
+        for (p, &e) in ids.iter().enumerate() {
+            by[e].push(p);
+        }
+        let base = r.h_grp as *mut u8;
+        let mut gi = 0usize; // struct index
+        let mut ng = 0usize; // groups in the current struct
+        let put = |gi: usize, ng: usize, e: usize, list: &[usize]| unsafe {
+            let st = base.add(gi * GRP_BYTES) as *mut i32;
+            *st.add(1 + ng) = e as i32;                       // eid
+            *st.add(1 + 256 + ng) = list.len() as i32;        // cnt
+            for (j, &p) in list.iter().enumerate() {
+                *st.add(1 + 512 + ng * 8 + j) = p as i32;           // slot (pair)
+                *st.add(1 + 512 + 2048 + ng * 8 + j) = (p / k) as i32; // row (token)
+            }
+        };
+        for e in 0..nx {
+            for chunk in by[e].chunks(8) {
+                if ng == 256 {
+                    unsafe { *(base.add(gi * GRP_BYTES) as *mut i32) = 256 };
+                    gi += 1;
+                    ng = 0;
+                    assert!(gi < MAX_GRP, "too many expert groups");
+                }
+                put(gi, ng, e, chunk);
+                ng += 1;
+            }
+        }
+        unsafe { *(base.add(gi * GRP_BYTES) as *mut i32) = ng as i32 };
+        let n = gi + 1;
+        g.cu.htod_async(r.grp.ptr, unsafe { std::slice::from_raw_parts(base, n * GRP_BYTES) }, g.cu.st_main).unwrap();
+        n
     }
 
     fn r_ple(&self, r: &Resident, st: &State, t: usize) -> Result<(), String> {
@@ -2317,7 +2534,7 @@ impl<'a> Model<'a> {
         let ne = hp.n_embd;
         let hcd = HC * ne;
         let t = toks.len();
-        assert!(t >= 1 && t <= 8);
+        assert!(t >= 1 && t <= r.tb);
         st.tokens.extend_from_slice(toks);
         let hres = r.h_res.get();
         let mut emb = vec![0.0; ne];
