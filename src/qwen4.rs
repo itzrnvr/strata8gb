@@ -5041,6 +5041,9 @@ impl<'a> Model<'a> {
         let ev_dma = [ev(()), ev(())];
         let ev_used = [ev(()), ev(())];
         let mut logits = None;
+        // routed-expert use of the last prompt tokens, per (layer, expert): the warm set for decode
+        const WARM_W: usize = 1024;
+        let hot = Mutex::new(vec![0u32; hp.n_layer * nx]);
         std::thread::scope(|sc| -> Result<(), String> {
             // helper: copy every expert of a requested layer into the staging half (layer % 2)
             let (req_tx, req_rx) = mpsc::channel::<usize>();
@@ -5165,6 +5168,11 @@ impl<'a> Model<'a> {
                         let mut ids = vec![0i32; pairs];
                         g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, pairs * 4) }, ids_all, g.cu.st_main)?;
                         g.cu.sync()?;
+                        if c_start + n >= toks.len().saturating_sub(WARM_W) {
+                            let mut h = hot.lock().unwrap();
+                            let from = (toks.len().saturating_sub(WARM_W)).saturating_sub(c_start).min(n);
+                            for &e in &ids[from * k..] { h[il * nx + e as usize] += 1; }
+                        }
                         let mut cnt = vec![0i32; nx];
                         for &e in &ids { cnt[e as usize] += 1; }
                         let mut start = vec![0i32; nx];
@@ -5301,6 +5309,64 @@ impl<'a> Model<'a> {
         c.resv.iter_mut().for_each(|x| *x = false);
         if let Some(cm) = g.cpu.as_ref() {
             cm.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if envv("QWEN4_NO_WARM").is_none() {
+            // warm start: the experts the last prompt tokens used most go straight back into VRAM (decode would
+            // otherwise start from an empty cache and run most experts on the CPU for its first ~100 tokens)
+            let tw = Instant::now();
+            let h = hot.into_inner().unwrap();
+            let mut cand: Vec<(u32, usize, usize)> = (0..hp.n_layer * nx).filter(|&i| h[i] > 0).map(|i| (h[i], i / nx, i % nx)).collect();
+            cand.sort_by(|a, b| b.0.cmp(&a.0));
+            cand.truncate(c.n_slots);
+            let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); hp.n_layer];
+            for &(_, il, e) in &cand { by_layer[il].push(e); }
+            let mut half = 0usize;
+            let mut bytes = 0usize;
+            for il in 0..hp.n_layer {
+                if by_layer[il].is_empty() { continue; }
+                let base = hst + half * lay_bytes;
+                unsafe { api.ck((api.cu_event_sync)(ev_dma[half]), "warm half")? };
+                let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
+                let mut dsts: Vec<(u64, usize, usize)> = Vec::new(); // (cache slot, staging offset, bytes)
+                let mut o = 0usize;
+                for &e in &by_layer[il] {
+                    let (p, _) = c.slot(il, e);
+                    let pr = parts(il, e);
+                    let mut d = o;
+                    for part in pr {
+                        let mut a = 0;
+                        while a < part.len() {
+                            let m = (256usize << 10).min(part.len() - a);
+                            pieces.push((part.as_ptr() as usize + a, base + d + a, m));
+                            a += m;
+                        }
+                        d += part.len();
+                    }
+                    dsts.push((p, o, d - o));
+                    o = d;
+                }
+                let nt = n_threads();
+                let pr = &pieces;
+                par(&|tid| {
+                    let mut i = tid;
+                    while i < pr.len() {
+                        let (src, dst, m) = pr[i];
+                        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, m) };
+                        i += nt;
+                    }
+                });
+                for &(p, so, m) in &dsts {
+                    g.cu.htod_async(p, unsafe { std::slice::from_raw_parts((base + so) as *const u8, m) }, g.cu.st_swap)?;
+                    bytes += m;
+                }
+                unsafe { api.ck((api.cu_event_record)(ev_dma[half], g.cu.st_swap), "warm rec")? };
+                half ^= 1;
+            }
+            for e in ev_dma { unsafe { api.ck((api.cu_event_sync)(e), "warm done")? }; }
+            c.hits = 0;
+            c.misses = 0;
+            eprintln!("[qwen4] warm start: {} experts ({:.2} GB) used by the last {} prompt tokens back in VRAM in {:.2}s",
+                cand.len(), bytes as f64 / 1e9, WARM_W.min(toks.len()), tw.elapsed().as_secs_f64());
         }
         Ok(logits)
     }
