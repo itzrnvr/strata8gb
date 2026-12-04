@@ -12682,7 +12682,26 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 zha_tree_build: get_fn("zha_tree_build_kernel")?,
                 zha_tree_gate_dec: get_fn("zha_tree_gate_dec_kernel")?,
                 zha_tree_score1_dec: get_fn("zha_tree_score1_dec_kernel")?,
-                zha_tree_select_dec: get_fn("zha_tree_select_dec_kernel")?,
+                zha_tree_select_dec: {
+                    // issue #73 (agent-minmax): its dynamic shared memory is the candidates' scores, 4 B each, up to
+                    // (K + 8) * G of them - 64 KiB at the limit the option check allows, so it needs the opt-in size
+                    // exactly as zha_pick_select_dec_multi does.  Without it every launch above 48 KiB is refused.
+                    let f = get_fn("zha_tree_select_dec_kernel")?;
+                    unsafe {
+                        let rc = (cu.api.cu_func_set_attribute)(
+                            f,
+                            crate::cu::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            crate::engine::ZHA_SEL_SMEM_BYTES as i32,
+                        );
+                        if rc != 0 {
+                            eprintln!(
+                                "[strata8gb] zha_tree_select_dec: cuFuncSetAttribute({} bytes) failed, CUDA error {}: a launch above 48 KiB of shared memory will be refused",
+                                crate::engine::ZHA_SEL_SMEM_BYTES, rc
+                            );
+                        }
+                    }
+                    f
+                },
                 zha_tree_tail_dec: get_fn("zha_tree_tail_dec_kernel")?,
                 zha_pick_select_dec_multi: {
                     let f = get_fn("zha_pick_select_dec_multi_kernel")?;
@@ -26682,6 +26701,16 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
             // The node must be a whole number of chunks and leave the 1M cap addressable: 2 ..= 256.
             if cfg.run_opts.zha_tree_g < 2 || cfg.run_opts.zha_tree_g > 256 {
                 return Err(format!("Bad --zha-tree-g {} (expected 2..=256)", cfg.run_opts.zha_tree_g));
+            }
+            // issue #73 (agent-minmax): the selection keeps the scores of the (K + 8) * G candidate chunks in one
+            // block's dynamic shared memory, 4 B each.  Its opt-in size is 64 KiB, so that product is at most 16,384;
+            // past it every launch was refused by the driver (CUDA error 1) with nothing pointing at the cause.
+            let cand = (cfg.run_opts.zha_tree_k + engine::ZHA_TREE_FORCED) * cfg.run_opts.zha_tree_g;
+            if cand > engine::ZHA_MAX_CHUNKS {
+                return Err(format!(
+                    "Bad --zha-tree-k {} with --zha-tree-g {}: the selection holds (K + {}) * G = {} candidates in shared memory, at most {}; lower one of them",
+                    cfg.run_opts.zha_tree_k, cfg.run_opts.zha_tree_g, engine::ZHA_TREE_FORCED, cand, engine::ZHA_MAX_CHUNKS
+                ));
             }
             if cfg.zha.is_none() {
                 return Err("--zha-tree needs the ZHA index: pass --use-zha or --zha <PATH>".to_string());
