@@ -12431,6 +12431,661 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
     }
 }
 
+// ---- Issue #73: the prompt path through the tree ------------------------------------------------------
+// Under STRATA8GB_ZHA_TREE=1 a prompt pass routes top-down the way a decode tile does.  Its level-2 nodes are scored by
+// the one-level score kernel run on the node summaries with C * F in place of C (a node is a super-chunk of F chunks);
+// each 64-row tile's gate (zha_pf_gate_kernel) keeps the best K nodes; and only their chunks are scored, picked and read
+// at level 1 (zha_pf_score_list_mma_kernel, zha_pf_select_list_kernel, copies of the one-level kernels with the chunk
+// taken from the gate's list).  The tail of zha_pf_attend_tree_mma_kernel takes each expanded node's unpicked chunks
+// from their level-1 summaries, one 16-chunk step a node, and each pruned node as ONE key: its level-2 summary with its
+// best reference.  With F = 16 and every node expanded the kernels take the one-level route's steps in its order, and a
+// step whose 16 columns are all masked is an exact no-op in zpf_tile_update (its factor is expf(0), its weights
+// expf(-INFINITY)), so the route IS the one-level route, bit for bit.
+// The pass's level-1 score and rstar buffers are indexed by CANDIDATE, the gate's chunk list, with stride capc =
+// cap * F: (K + forced) x F chunks a row instead of every chunk of the context.
+// Grid (n_kv, tiles).  A prompt tile's gate: zha_tree_gate_dec_kernel's rule for the 64 rows of one tile of a pass.  A
+// node's pick value is the one-level prompt selection's own rule one level up (zha_pf_select_kernel's comb,
+// poly/inkling2_zha.cu:783): the best over the tile's (head,row) that see the node in full of its level-2 score less
+// that row's best over the nodes it sees.  K is the paper's top-p over those pick values inside [kmin, kmax].  Kept
+// unconditionally: node 0 (the sink chunk's), the nodes holding a row's recent window or own chunk (those chunks are read
+// exactly from the ring, so a pruned node's summary must not count them), and the node still being built (it has no
+// summary: its far chunks are candidates).  The candidates are the expanded nodes' far chunks 1..nf_last, where nf_last
+// is the tile's last row's far count (it has the most).
+// Out, per (KV group, tile): gsel [max_groups] 1 = expanded; glist [cap] the expanded nodes ascending plus the one being
+// built; clist [cap * F] their far chunks ascending; cnts [2] the two counts.
+extern "C" __global__ void __launch_bounds__(1024)
+zha_pf_gate_kernel(
+    const float* __restrict__ s2, int n_built, int max_groups, int n_head, int n_kv, int pass_rows, long long pos0,
+    int C, int recent, int F, int n_chunks, float p, int kmin, int kmax, int cap, int tiles,
+    uint8_t* __restrict__ gsel, int32_t* __restrict__ glist, int32_t* __restrict__ clist,
+    int32_t* __restrict__ cnts) {
+    __shared__ float jv[1024], top[192], red[32];
+    __shared__ unsigned long long keys[1024];
+    __shared__ int force[1024], cw[33], m_sel, total_s;
+    // cw[0] is the empty prefix of warp 0 and thread 0 writes it before both prefix sums (steps 5 and 6): shared
+    // memory is not zeroed, and the card took the gate's first run with CUDA error 700 while it was left to chance.
+    const int g = (int)blockIdx.x, tile = (int)blockIdx.y, tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5, nw = (int)blockDim.x >> 5;
+    const int per = n_head / n_kv;
+    const int t0 = tile * 64, rt = min(64, pass_rows - t0);   // the tile's row count of the pass
+    if (g >= n_kv || rt <= 0 || max_groups > 1024 || per * 64 > 192 || n_built > max_groups) return;
+    int npow = 2;
+    while (npow < n_built && npow < 1024) npow <<= 1;
+    uint8_t* gs = gsel + ((size_t)g * tiles + tile) * max_groups;
+    int32_t* gl = glist + ((size_t)g * tiles + tile) * cap;
+    int32_t* cl = clist + ((size_t)g * tiles + tile) * cap * F;
+    int32_t* cn = cnts + ((size_t)g * tiles + tile) * 2;
+    long long frl;
+    const int nf_last = zha_pf_far(pos0 + t0 + rt - 1, C, recent, &frl);   // the tile's last row: the most far chunks
+    for (int j = tid; j < max_groups; j += 1024) force[j] = 0;
+    for (int i = tid; i < per * rt; i += 1024) top[i] = -INFINITY;
+    __syncthreads();
+    // the unconditional nodes
+    if (tid == 0) force[0] = 1;
+    if (tid < rt) {
+        const long long own = pos0 + t0 + tid;
+        const long long fr = max(1LL, own + 1 - (long long)recent) / C * C;
+        const int j1 = (int)((fr / C) / F), j2 = (int)((own / C) / F);
+        if (j1 < n_built) atomicOr(&force[j1], 1);
+        if (j2 < n_built) atomicOr(&force[j2], 1);
+    }
+    // 1) each (head,row)'s best over the nodes it can see in full: a node is visible when its last key is at or
+    //    before the row (node j covers chunks [j*F, (j+1)*F))
+    for (int i = 0; i < per * rt; ++i) {
+        const int h = g * per + (i % per), t = t0 + i / per;
+        const int vb = min(n_built, (int)(((pos0 + t) / C + 1) / F));
+        const float* row = s2 + ((size_t)h * pass_rows + t) * max_groups;
+        float m = -INFINITY;
+        for (int j = 1 + tid; j < vb; j += 1024) m = fmaxf(m, row[j]);
+        m = block_max(m, red);
+        if (tid == 0) top[i] = m;
+        __syncthreads();
+    }
+    // 2) a node's pick value: the best over the (head,row) that see it of its score less that row's best
+    for (int j = tid; j < n_built; j += 1024) jv[j] = -INFINITY;
+    __syncthreads();
+    for (int i = 0; i < per * rt; ++i) {
+        const int t = t0 + i / per;
+        const int vb = min(n_built, (int)(((pos0 + t) / C + 1) / F));
+        const float* row = s2 + ((size_t)(g * per + (i % per)) * pass_rows + t) * max_groups;
+        const float tp = top[i];
+        for (int j = 1 + tid; j < vb; j += 1024) jv[j] = fmaxf(jv[j], row[j] - tp);
+    }
+    __syncthreads();
+    // 3) the ranking: one 64-bit key a node - its pick value as a monotone integer, then the node's index
+    //    complemented, so equal values keep the lower node first - sorted descending by a bitonic network
+    for (int j = tid; j < npow; j += 1024) {
+        unsigned long long key = 0ull;
+        if (j >= 1 && j < n_built && !force[j]) {
+            // a float as an unsigned-monotone integer (the keys are compared as unsigned 64-bit)
+            const unsigned b = (unsigned)__float_as_int(jv[j]);
+            const unsigned mono = ((int)b >= 0) ? (b + 0x80000000u) : ~b;
+            key = ((unsigned long long)mono << 32) | (unsigned)(0xffffffffu - (unsigned)j);
+        }
+        keys[j] = key;
+    }
+    __syncthreads();
+    for (int kk = 2; kk <= npow; kk <<= 1)
+        for (int jj = kk >> 1; jj > 0; jj >>= 1) {
+            const int l = tid ^ jj;
+            if (l > tid) {
+                const unsigned long long a = keys[tid], b = keys[l];
+                if (((tid & kk) == 0) != (a > b)) { keys[tid] = b; keys[l] = a; }
+            }
+            __syncthreads();
+        }
+    // 4) how many to keep: top-p over the pick values, inside [kmin, kmax] (thread 0: at most 1,024 steps)
+    if (tid == 0) {
+        int nfree = 0, m_raw = 0;
+        float total = 0.0f, cum = 0.0f;
+        for (int i = 0; i < npow; ++i) {
+            if (keys[i] == 0ull) break;
+            total += expf(jv[(int)(0xffffffffu - (unsigned)keys[i])]);
+            ++nfree;
+        }
+        for (int i = 0; i < nfree; ++i) {
+            cum += expf(jv[(int)(0xffffffffu - (unsigned)keys[i])]);
+            ++m_raw;
+            if (cum >= p * total) break;
+        }
+        m_sel = min(min(nfree, kmax), max(kmin, m_raw));   // kmax is a hard cap: the node list's room is kmax + forced
+    }
+    __syncthreads();
+    for (int j = tid; j < max_groups; j += 1024) gs[j] = (uint8_t)((j < n_built) ? force[j] : 0);
+    __syncthreads();   // the marks below land on other threads' nodes
+    if (tid < m_sel) gs[(int)(0xffffffffu - (unsigned)keys[tid])] = 1;
+    __syncthreads();
+    // 5) the expanded nodes, ascending (a block prefix sum: warp ballots, then the warp counts)
+    {
+        const bool q = (tid < n_built) && (gs[tid] != 0);
+        const unsigned bal = __ballot_sync(0xffffffffu, q);
+        if (lane == 0) cw[w + 1] = (int)__popc(bal);
+        __syncthreads();
+        if (tid == 0) { cw[0] = 0; int acc = 0; for (int k = 0; k < nw; ++k) { acc += cw[k + 1]; cw[k + 1] = acc; } }
+        __syncthreads();
+        if (q) gl[cw[w] + (int)__popc(bal & ((1u << lane) - 1u))] = tid;
+        if (tid == 0) {
+            int cnt = cw[nw];
+            if ((long long)n_built * F < n_chunks && cnt < cap) { gl[cnt] = n_built; ++cnt; }   // the node being built
+            cn[0] = cnt;
+            total_s = cnt * F;
+        }
+    }
+    __syncthreads();
+    // 6) their far chunks, ascending: the level-1 work list
+    {
+        const int total = total_s;
+        int base = 0;
+        for (int s0 = 0; s0 < total; s0 += 1024) {
+            const int s = s0 + tid;
+            int c = 0;
+            bool far = false;
+            if (s < total) {
+                c = gl[s / F] * F + (s % F);
+                far = (c >= 1) && (c <= nf_last) && (c < n_chunks);
+            }
+            const unsigned bal = __ballot_sync(0xffffffffu, far);
+            if (lane == 0) cw[w + 1] = (int)__popc(bal);
+            __syncthreads();
+            if (tid == 0) { cw[0] = 0; int acc = 0; for (int k = 0; k < nw; ++k) { acc += cw[k + 1]; cw[k + 1] = acc; } }
+            __syncthreads();
+            if (far) cl[base + cw[w] + (int)__popc(bal & ((1u << lane) - 1u))] = c;
+            base += cw[nw];
+            __syncthreads();
+        }
+        if (tid == 0) cn[1] = base;
+    }
+}
+
+
+// A prompt tile's level-1 scores for the gate's candidate chunks only: zha_pf_score_mma_kernel with the chunk taken
+// from the gate's list (a node's own F chunks at a time), and score and rstar written by candidate instead of by chunk.
+// `top` is each (head,row)'s best over the candidates, which is its best over its far chunks whenever nothing is
+// pruned, as the one-level selection's pick values need.
+extern "C" __global__ void __launch_bounds__(ZPF_WARPS * 32)
+zha_pf_score_list_mma_kernel(const float* __restrict__ q, const uint8_t* __restrict__ khc,
+                        const uint16_t* __restrict__ khs, const float* __restrict__ bhat,
+                        const int32_t* __restrict__ glist, const int32_t* __restrict__ cnts,
+                        float* __restrict__ score, uint8_t* __restrict__ rstar, float* __restrict__ top,
+                        int n_head, int n_kv, int rows, int capc, long long pos0, int recent, int C,
+                        int F, int n_chunks, int cap, int tiles, float q_scale) {
+    extern __shared__ __align__(16) uint8_t zpf_sc[];
+    uint16_t(*ks)[ZPF_ROW] = (uint16_t(*)[ZPF_ROW])zpf_sc;                                   // 64 * 136 * 2
+    float(*sbuf)[ZPF_TOK][ZPF_CPT] = (float(*)[ZPF_TOK][ZPF_CPT])(zpf_sc + 17408);            // 3 * 64 * 16 * 4
+    uint8_t(*rbuf)[ZPF_TOK][ZPF_CPT] = (uint8_t(*)[ZPF_TOK][ZPF_CPT])(zpf_sc + 17408 + 12288);   // 3 * 64 * 16
+    float* bs = (float*)(zpf_sc + 17408 + 12288 + 3072);                                     // 64 * 4
+    const int g = (int)blockIdx.y, tile = (int)blockIdx.x, t0 = tile * ZPF_TOK;
+    const int tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5;
+    if (t0 >= rows || g >= n_kv) return;
+    const int per = n_head / n_kv;
+    if (per != 3) return;   // the 12 warps are the group's 3 heads' 4 bands (the host gates this too)
+    const int p = w % per, sub = w / per, head = g * per + p;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int tok[2] = {t0 + 16 * sub + gid, t0 + 16 * sub + gid + 8};
+    uint32_t qa[8][4];   // the block's 16 queries a lane, 8 k-blocks of 16 values, rounded to halves once (17xx)
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int hi = 0; hi < 2; ++hi) {
+                float2 x = make_float2(0.0f, 0.0f);
+                if (tok[i] < rows)
+                    x = *(const float2*)(q + ((size_t)tok[i] * n_head + head) * 128 + 16 * k + 8 * hi + 2 * tig);
+                qa[k][i + 2 * hi] = ink_tc_h2(x.x * q_scale, x.y * q_scale);
+            }
+    int nf[2];
+    long long fr[2], frl;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        fr[i] = 0;
+        nf[i] = (tok[i] < rows) ? zha_pf_far(pos0 + tok[i], C, recent, &fr[i]) : 0;
+    }
+    const int rt = min(ZPF_TOK, rows - t0);
+    const int nf1 = zha_pf_far(pos0 + t0 + rt - 1, C, recent, &frl);   // the tile's last row: the most far chunks
+    const size_t hs_p = (size_t)rows * (size_t)capc;                // a head's scores in the pass's buffer, by candidate
+    float tmax[2] = {-INFINITY, -INFINITY};
+    const int32_t* gl = glist + ((size_t)g * tiles + tile) * cap;
+    const int ng = cnts[((size_t)g * tiles + tile) * 2];
+    const long long lastc = (long long)n_chunks < (long long)nf1 + 1 ? (long long)n_chunks : (long long)nf1 + 1;
+    int idx0 = 0;   // the candidates before the step: the gate lists a tile's far chunks ascending
+    for (int k = 0; k < ng; ++k) {
+      for (int c0 = gl[k] * F; c0 < gl[k] * F + F; c0 += ZPF_CPT) {   // the expanded nodes' chunks, a node's own 16
+        const int ce = (int)min((long long)ZPF_CPT, min((long long)(gl[k] * F + F), lastc) - c0);
+        const int first = c0 >= 1 ? c0 : 1;   // the step's first far chunk: chunk 0 is the sink's
+        if (ce <= 0 || first >= c0 + ce) continue;
+        const int nr = ce * 4;   // chunks and summary rows this tile holds
+        for (int i = tid; i < 64 * 16; i += ZPF_WARPS * 32) {
+            const int r = i >> 4, d = 8 * (i & 15);
+            uint4 x = make_uint4(0u, 0u, 0u, 0u);
+            if (r < nr) x = zpf_codes8(khc, khs, ((size_t)(c0 * 4 + r)) * n_kv + g, d);
+            *(uint4*)&ks[r][d] = x;
+        }
+        for (int i = tid; i < 64; i += ZPF_WARPS * 32) bs[i] = (i < nr) ? bhat[(size_t)(c0 * 4 + i) * n_kv + g] : 0.0f;
+        __syncthreads();
+        float s[8][4];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; k += 2) {
+                uint32_t b[4];
+                ink_tc_ldsm4(b, &ks[8 * n + (lane & 7)][16 * k + 8 * (lane >> 3)]);
+                ink_tc_mma(s[n], qa[k], b);
+                ink_tc_mma(s[n], qa[k + 1], b + 2);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {   // column 8 n + 2 tig + (0,1) is (chunk c0 + column / 4, reference column % 4)
+            float best[8];
+            int arg[8];
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const int col = 8 * n + 2 * tig;
+                const float v0 = s[n][2 * i] + bs[col], v1 = s[n][2 * i + 1] + bs[col + 1];
+                best[n] = v1 > v0 ? v1 : v0;
+                arg[n] = v1 > v0 ? col + 1 : col;
+                const float ob = __shfl_xor_sync(0xffffffffu, best[n], 1);   // the two lanes of a chunk
+                const int oa = __shfl_xor_sync(0xffffffffu, arg[n], 1);
+                if (ob > best[n] || (ob == best[n] && oa < arg[n])) { best[n] = ob; arg[n] = oa; }
+            }
+            if (tok[i] >= rows || (tig & 1) != 0) continue;
+            for (int n = 0; n < 8; ++n) {
+                const int c = c0 + (8 * n + 2 * tig) / 4;
+                if (c >= c0 + ce) continue;
+                const bool farc = c >= 1 && c <= nf[i];
+                sbuf[p][tok[i] - t0][c - c0] = farc ? best[n] : -INFINITY;
+                rbuf[p][tok[i] - t0][c - c0] = farc ? (uint8_t)(arg[n] & 3) : (uint8_t)0;
+                if (farc) tmax[i] = fmaxf(tmax[i], best[n]);
+            }
+        }
+        __syncthreads();
+        const int tn = rt;
+        for (int i = tid; i < 3 * ZPF_TOK * ZPF_CPT; i += ZPF_WARPS * 32) {   // the tile out, a (head,row) row of 16
+            const int cc = i & 15, tt = (i >> 4) & 63, pp = i >> 10;
+            if (cc >= ce || cc < first - c0 || tt >= tn) continue;
+            const size_t at = (size_t)(g * per + pp) * hs_p + (size_t)(t0 + tt) * capc + idx0 + (cc - (first - c0));
+            score[at] = sbuf[pp][tt][cc];
+            rstar[at] = rbuf[pp][tt][cc];
+        }
+        __syncthreads();
+        idx0 += ce - (first - c0);
+      }
+    }
+    for (int i = 0; i < 2; ++i) {
+        const float mv = fmaxf(tmax[i], __shfl_xor_sync(0xffffffffu, tmax[i], 2));   // lanes tig 0 and 2 split the tile
+        if (tok[i] < rows && tig == 0) top[(size_t)(g * per + p) * rows + tok[i]] = mv;
+    }
+}
+
+
+// A prompt tile's top-B selection and staging among the gate's candidates: zha_pf_select_kernel with the candidates
+// taken from the list (the pick values by candidate index); B, the mask and the staged leaves as there.
+extern "C" __global__ void __launch_bounds__(1024)
+zha_pf_select_list_kernel(const float* __restrict__ score, const float* __restrict__ top,
+                     const uint8_t* __restrict__ lkc, const uint16_t* __restrict__ lks,
+                     const uint8_t* __restrict__ lvc, const uint16_t* __restrict__ lvs,
+                     int32_t* __restrict__ sel_ids, int32_t* __restrict__ sel_cnt, uint8_t* __restrict__ sel_mask,
+                     uint8_t* __restrict__ skc, uint16_t* __restrict__ sks,
+                     uint8_t* __restrict__ svc, uint16_t* __restrict__ svs,
+                     int n_kv, int C, int rows, int tiles, int max_chunks, long long pos0, int recent,
+                     float budget, int min_chunks, int max_sel,
+                     const int32_t* __restrict__ clist, const int32_t* __restrict__ cnts, int cap, int capc, int F) {
+    extern __shared__ float comb[];
+    __shared__ float tp[3][64];
+    __shared__ int nfs[64];
+    __shared__ float wv[32];
+    __shared__ int wi[32];
+    const int g = (int)blockIdx.y, tile = (int)blockIdx.x, tid = (int)threadIdx.x;
+    const int wrp = tid >> 5, lane = tid & 31;
+    const int t0 = tile * 64;
+    if (g >= n_kv || t0 >= rows) return;
+    const int rt = min(64, rows - t0);
+    if (tid < 64) {
+        long long fr;
+        nfs[tid] = (tid < rt) ? zha_pf_far(pos0 + t0 + tid, C, recent, &fr) : 0;
+    }
+    for (int i = tid; i < 3 * 64; i += 1024) {
+        const int p = i % 3, t = i / 3;
+        tp[p][t] = (t < rt) ? top[(size_t)(g * 3 + p) * rows + t0 + t] : -INFINITY;
+    }
+    __syncthreads();
+    const int nf1 = nfs[rt - 1];
+    for (int c = tid; c < capc; c += 1024) comb[c] = -INFINITY;
+    __syncthreads();
+    const size_t hs_p = (size_t)rows * (size_t)capc;
+    const int nc = cnts[((size_t)g * tiles + tile) * 2 + 1];
+    const int32_t* cl = clist + ((size_t)g * tiles + tile) * cap * F;
+    for (int i = tid; i < nc; i += 1024) {   // a thread a candidate, every (head,row) of the tile in turn
+        const int c = cl[i];
+        float v = -INFINITY;
+        for (int t = 0; t < rt; ++t) {
+            if (c > nfs[t]) continue;   // the candidates ascend: the rest are not far for this row
+            float pk = -INFINITY;
+            for (int p = 0; p < 3; ++p)
+                pk = fmaxf(pk, score[(size_t)(g * 3 + p) * hs_p + (size_t)(t0 + t) * capc + i] - tp[p][t]);
+            v = fmaxf(v, pk);
+        }
+        comb[i] = v;
+    }
+    __syncthreads();
+    const size_t sel_base = ((size_t)g * tiles + tile) * (size_t)max_sel;
+    const size_t msk_base = ((size_t)g * tiles + tile) * (size_t)max_chunks;
+    // the B best, chunk 0 the sink always first (zha_cap_sel, poly/inkling2_zha.cu:303)
+    int bcap = min(max_sel - 1, max_chunks - 1);
+    int nb = 0;
+    if (nf1 > 0 && bcap > 0) {
+        nb = max(min_chunks, (int)lrintf(budget * (float)nf1));
+        nb = min(nb, bcap);
+        nb = min(nb, nf1);
+    }
+    int cnt = 0;
+    if (nf1 > 0) {
+        if (tid == 0) sel_ids[sel_base] = 0;
+        cnt = 1 + nb;
+        for (int k = 0; k < nb; ++k) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+            for (int c = tid; c < nc; c += 1024) {
+                const float v = comb[c];
+                if (v > bv || (v == bv && c < bi)) { bv = v; bi = c; }
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) { wv[wrp] = bv; wi[wrp] = bi; }
+            __syncthreads();
+            if (tid == 0) {
+                float v = -INFINITY;
+                int ix = 0x7fffffff;
+                for (int q = 0; q < 32; ++q)
+                    if (wv[q] > v || (wv[q] == v && wi[q] < ix)) { v = wv[q]; ix = wi[q]; }
+                if (ix >= 0 && ix < nc) comb[ix] = -INFINITY;
+                sel_ids[sel_base + 1 + k] = (ix < nc) ? cl[ix] : 0x7fffffff;
+            }
+            __syncthreads();
+        }
+    }
+    if (tid == 0) sel_cnt[g * tiles + tile] = cnt;
+    for (int c = tid; c < max_chunks; c += 1024) sel_mask[msk_base + c] = 0;
+    __syncthreads();
+    for (int j = tid; j < cnt; j += 1024) {
+        const int cid = sel_ids[sel_base + j];
+        if (cid >= 0 && cid < max_chunks) sel_mask[msk_base + cid] = 1;
+    }
+    __syncthreads();
+    // the picked chunks' 4-bit leaves from pinned host memory into their staged slot (zha_gather_kernel, :520)
+    for (int i = tid; i < cnt * C; i += 1024) {
+        const int j = i / C, tt = i - j * C;
+        const int cid = sel_ids[sel_base + j];
+        if (cid < 0 || cid >= max_chunks) continue;
+        const long long p = (long long)cid * C + tt;
+        const size_t slot = (((size_t)g * tiles + tile) * (size_t)max_sel + j) * (size_t)C + tt;
+        const uint8_t* hk = lkc + ((size_t)p * n_kv + g) * (size_t)64;
+        const uint8_t* hv = lvc + ((size_t)p * n_kv + g) * (size_t)64;
+        uint8_t* dk = skc + slot * (size_t)64;
+        uint8_t* dv = svc + slot * (size_t)64;
+        for (int x = 0; x < 4; ++x) {
+            ((uint4*)dk)[x] = ((const uint4*)hk)[x];
+            ((uint4*)dv)[x] = ((const uint4*)hv)[x];
+        }
+        const uint16_t* ks = lks + ((size_t)p * n_kv + g) * 4;
+        const uint16_t* vs = lvs + ((size_t)p * n_kv + g) * 4;
+        for (int x = 0; x < 4; ++x) { sks[slot * 4 + x] = ks[x]; svs[slot * 4 + x] = vs[x]; }
+    }
+}
+
+
+// A prompt tile's attention under the tree: zha_pf_attend_mma_kernel for the picks and the recent keys, and the tail
+// on two levels as the header of this section says.
+extern "C" __global__ void __launch_bounds__(ZPF_WARPS * 32)
+zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restrict__ r, const float* __restrict__ sink,
+                         const float* __restrict__ rel_bias,
+                         const uint8_t* __restrict__ skc, const uint16_t* __restrict__ sks,
+                         const uint8_t* __restrict__ svc, const uint16_t* __restrict__ svs,
+                         const void* __restrict__ recent_k, const void* __restrict__ recent_v, int ring_slots,
+                         const float* __restrict__ score, const uint8_t* __restrict__ rstar,
+                         const uint8_t* __restrict__ vhc, const uint16_t* __restrict__ vhs,
+                         const int32_t* __restrict__ sel_ids, const int32_t* __restrict__ sel_cnt,
+                         const uint8_t* __restrict__ sel_mask, float* __restrict__ out,
+                         int n_head, int n_kv, int rows, int C, int tiles, int max_chunks, int max_sel,
+                         long long pos0, int recent, int extent, float q_scale,
+                         const float* __restrict__ score2, const uint8_t* __restrict__ rstar2,
+                         const uint8_t* __restrict__ vhc2, const uint16_t* __restrict__ vhs2,
+                         const uint8_t* __restrict__ gsel, const int32_t* __restrict__ glist,
+                         const int32_t* __restrict__ clist, const int32_t* __restrict__ cnts,
+                         int n_built, int max_groups, int cap, int capc, int F, int n_chunks) {
+    extern __shared__ __align__(16) uint8_t zpf_at[];
+    uint16_t(*ks)[ZPF_ROW] = (uint16_t(*)[ZPF_ROW])zpf_at;                       // 64 * 136 * 2
+    uint16_t(*vs)[ZPF_ROW] = (uint16_t(*)[ZPF_ROW])(zpf_at + 17408);             // 64 * 136 * 2
+    float(*rs)[3][ZPF_NR] = (float(*)[3][ZPF_NR])(zpf_at + 34816);               // 64 * 3 * 16 * 4
+    const int g = (int)blockIdx.y, tile = (int)blockIdx.x, t0 = tile * ZPF_TOK;
+    const int tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5;
+    if (t0 >= rows || g >= n_kv) return;
+    const int per = n_head / n_kv;
+    if (per != 3) return;
+    const int p = w % per, sub = w / per, head = g * per + p;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int tok[2] = {t0 + 16 * sub + gid, t0 + 16 * sub + gid + 8};
+    for (int i = tid; i < ZPF_TOK * 3 * ZPF_NR; i += ZPF_WARPS * 32) {   // the block's r, [row][head of 3][16]
+        const int tt = t0 + i / (3 * ZPF_NR);
+        rs[i / (3 * ZPF_NR)][(i / ZPF_NR) % 3][i % ZPF_NR] =
+            tt < rows ? r[((size_t)tt * n_head + g * 3 + (i / ZPF_NR) % 3) * ZPF_NR + i % ZPF_NR] : 0.0f;
+    }
+    uint32_t qa[8][4];
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int hi = 0; hi < 2; ++hi) {
+                float2 x = make_float2(0.0f, 0.0f);
+                if (tok[i] < rows)
+                    x = *(const float2*)(q + ((size_t)tok[i] * n_head + head) * 128 + 16 * k + 8 * hi + 2 * tig);
+                qa[k][i + 2 * hi] = ink_tc_h2(x.x * q_scale, x.y * q_scale);
+            }
+    float skv[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) skv[i] = tok[i] < rows ? sink[(size_t)tok[i] * n_head + head] : 0.0f;
+    long long own[2], fr[2];
+    int nf[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        own[i] = pos0 + tok[i];
+        fr[i] = 0;
+        nf[i] = (tok[i] < rows) ? zha_pf_far(own[i], C, recent, &fr[i]) : 0;
+    }
+    const int t_last = min(t0 + ZPF_TOK, rows) - 1;
+    long long fr_first, fr_last;
+    zha_pf_far(pos0 + t0, C, recent, &fr_first);
+    const int nf_last = zha_pf_far(pos0 + t_last, C, recent, &fr_last);
+    const long long pos_hi = pos0 + t_last;
+    float o[16][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    __syncthreads();
+    // an exact 64-key tile of the block's shared keys: QK on the tensor cores, the tile's window and the bias by
+    // distance per (row,key), one softmax update, its values
+    const auto exact_tile = [&](const int c, const bool ring) {
+        float s[8][4];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; k += 2) {
+                uint32_t b[4];
+                ink_tc_ldsm4(b, &ks[8 * n + (lane & 7)][16 * k + 8 * (lane >> 3)]);
+                ink_tc_mma(s[n], qa[k], b);
+                ink_tc_mma(s[n], qa[k + 1], b + 2);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            float rw[ZPF_NR];
+            const float* rp = &rs[16 * sub + gid + 8 * i][p][0];
+#pragma unroll
+            for (int qq = 0; qq < ZPF_NR; ++qq) rw[qq] = rp[qq];
+#pragma unroll
+            for (int n = 0; n < 8; ++n)
+#pragma unroll
+                for (int j = 2 * i; j < 2 * i + 2; ++j) {
+                    const long long key = (long long)c * C + 8 * n + 2 * tig + (j & 1);
+                    // the leaves hold keys below the ring's window, the ring holds its own: a key is read once
+                    const bool ok = tok[i] < rows && key <= own[i] && (ring ? key >= fr[i] : key < fr[i]);
+                    float v = -INFINITY;
+                    if (ok) {
+                        v = s[n][j];
+                        const long long dd = own[i] - key;
+                        if (dd < extent) {
+                            float add = 0.0f;
+#pragma unroll
+                            for (int qq = 0; qq < ZPF_NR / 4; ++qq) {
+                                const float4 c4 = *(const float4*)(rel_bias + (size_t)dd * ZPF_NR + 4 * qq);
+                                add += c4.x * rw[4 * qq];
+                                add += c4.y * rw[4 * qq + 1];
+                                add += c4.z * rw[4 * qq + 2];
+                                add += c4.w * rw[4 * qq + 3];
+                            }
+                            v += add;
+                        }
+                    }
+                    s[n][j] = v;
+                }
+        }
+        zpf_tile_update(s, o, m, l, vs, lane);
+    };
+    const size_t sel_base = ((size_t)g * tiles + tile) * (size_t)max_sel;
+    const int cnt = sel_cnt[g * tiles + tile];
+    const uint8_t* msk = sel_mask + ((size_t)g * tiles + tile) * (size_t)max_chunks;
+    for (int j = 0; j < cnt && j < max_sel; ++j) {   // the tile's picks, exact from the staged 4-bit leaves
+        const int c = sel_ids[sel_base + j];
+        if (c < 0 || (long long)c * C >= fr_last) continue;   // past the block's window: the ring reads it
+        const size_t slot = ((size_t)g * tiles + tile) * (size_t)max_sel + (size_t)j;   // zha_pf_select's slot
+        const size_t row0 = slot * (size_t)C;
+        for (int i = tid; i < 64 * 16; i += ZPF_WARPS * 32) {
+            const int kx = i >> 4, d = 8 * (i & 15);
+            const size_t row = row0 + (size_t)kx;
+            *(uint4*)&ks[kx][d] = zpf_codes8(skc, sks, row, d);
+            *(uint4*)&vs[kx][d] = zpf_codes8(svc, svs, row, d);
+        }
+        __syncthreads();
+        exact_tile(c, false);
+        __syncthreads();
+    }
+    const int c_lo = (int)(fr_first / C), c_hi = (int)(pos_hi / C);
+    for (int c = c_lo; c <= c_hi; ++c) {   // the recent keys, exact from the Q8_0 ring
+        for (int i = tid; i < 64 * 16; i += ZPF_WARPS * 32) {
+            const int kx = i >> 4, d = 8 * (i & 15);
+            const long long kp = (long long)c * C + kx;
+            uint4 kh = make_uint4(0u, 0u, 0u, 0u), vh = make_uint4(0u, 0u, 0u, 0u);
+            if (kp <= pos_hi) {
+                const long long cell = kp % (long long)ring_slots;
+                kh = zpf_ring8(recent_k, n_kv, g, cell, d);
+                vh = zpf_ring8(recent_v, n_kv, g, cell, d);
+            }
+            *(uint4*)&ks[kx][d] = kh;
+            *(uint4*)&vs[kx][d] = vh;
+        }
+        __syncthreads();
+        exact_tile(c, true);
+        __syncthreads();
+    }
+    const int32_t* gl = glist + ((size_t)g * tiles + tile) * cap;
+    const uint8_t* gs = gsel + ((size_t)g * tiles + tile) * max_groups;
+    const int ng = cnts[((size_t)g * tiles + tile) * 2];
+    const size_t hs_c = (size_t)rows * (size_t)capc, hs_2 = (size_t)rows * (size_t)max_groups;
+    const long long lastc = (long long)n_chunks < (long long)nf_last + 1 ? (long long)n_chunks : (long long)nf_last + 1;
+    int idx0 = 0;   // the candidates before the step: the gate lists a tile's far chunks ascending
+    for (int k = 0; k < ng; ++k) {   // the expanded nodes' unpicked far chunks, from their level-1 summaries
+      for (int c0 = gl[k] * F; c0 < gl[k] * F + F; c0 += ZPF_CPT) {
+        const int ce = (int)min((long long)ZPF_CPT, min((long long)(gl[k] * F + F), lastc) - c0);
+        const int first = c0 >= 1 ? c0 : 1;
+        if (ce <= 0) continue;
+        for (int i = tid; i < 64 * 16; i += ZPF_WARPS * 32) {
+            const int rr = i >> 4, d = 8 * (i & 15);
+            const int cc = c0 + (rr >> 2), rf = rr & 3;
+            uint4 x = make_uint4(0u, 0u, 0u, 0u);
+            if (cc >= 1 && cc < c0 + ce) x = zpf_codes8(vhc, vhs, ((size_t)cc * 4 + rf) * n_kv + g, d);
+            *(uint4*)&vs[rr][d] = x;
+        }
+        __syncthreads();
+        float s[8][4];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            const int col = 8 * n + 2 * tig, cc = c0 + (col >> 2), r0 = col & 3;
+            const bool in_tile = cc >= first && cc < c0 + ce;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                float v0 = -INFINITY, v1 = -INFINITY;
+                if (in_tile && tok[i] < rows && cc <= nf[i] && !msk[cc]) {
+                    const size_t at = (size_t)(g * 3 + p) * hs_c + (size_t)tok[i] * capc + idx0 + (cc - first);
+                    const float sv = score[at];
+                    const int rr = (int)rstar[at];
+                    if (rr == r0) v0 = sv;
+                    if (rr == r0 + 1) v1 = sv;
+                }
+                s[n][2 * i] = v0;
+                s[n][2 * i + 1] = v1;
+            }
+        }
+        zpf_tile_update(s, o, m, l, vs, lane);
+        __syncthreads();
+        idx0 += ce - (first - c0);
+      }
+    }
+    const int nv = min(n_built, (int)((pos_hi / C + 1) / F));   // the complete nodes the tile's last row sees in full
+    for (int j0 = 0; j0 < nv; j0 += ZPF_CPT) {   // the pruned nodes, each ONE key: its level-2 summary at its best reference
+        const int je = min(ZPF_CPT, nv - j0);
+        for (int i = tid; i < 64 * 16; i += ZPF_WARPS * 32) {
+            const int rr = i >> 4, d = 8 * (i & 15);
+            const int j = j0 + (rr >> 2), rf = rr & 3;
+            uint4 x = make_uint4(0u, 0u, 0u, 0u);
+            if (j >= 1 && j < j0 + je && !gs[j]) x = zpf_codes8(vhc2, vhs2, ((size_t)j * 4 + rf) * n_kv + g, d);
+            *(uint4*)&vs[rr][d] = x;
+        }
+        __syncthreads();
+        float s[8][4];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            const int col = 8 * n + 2 * tig, j = j0 + (col >> 2), r0 = col & 3;
+            const bool live = j >= 1 && j < j0 + je && !gs[j];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                float v0 = -INFINITY, v1 = -INFINITY;
+                if (live && tok[i] < rows) {   // a node that is not far for the row scores -INFINITY in the pass's buffer
+                    const size_t at = (size_t)(g * 3 + p) * hs_2 + (size_t)tok[i] * max_groups + j;
+                    const float sv = score2[at];
+                    const int rr = (int)rstar2[at];
+                    if (rr == r0) v0 = sv;
+                    if (rr == r0 + 1) v1 = sv;
+                }
+                s[n][2 * i] = v0;
+                s[n][2 * i + 1] = v1;
+            }
+        }
+        zpf_tile_update(s, o, m, l, vs, lane);
+        __syncthreads();
+    }
+    // the join: the row's sums against its sink's logit (zha_join_group_kernel, poly/inkling2_zha.cu:1433-1446)
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+        if (tok[i] >= rows) continue;
+        const float M = fmaxf(m[i], skv[i]);
+        const float corr = m[i] == -INFINITY ? 0.0f : expf(m[i] - M);
+        const float Z = l[i] * corr + expf(skv[i] - M);
+        const float inv = Z > 0.0f ? 1.0f / Z : 0.0f;
+        const size_t at = ((size_t)tok[i] * n_head + head) * 128 + 2 * tig;
+#pragma unroll
+        for (int n = 0; n < 16; ++n)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) out[at + 8 * n + e] = o[n][2 * i + e] * corr * inv;
+    }
+}
+
+
 "#;
 
     // ink_flash_tc_kernel's shared memory (issue #34), the kernel's own INK_TC_SMEM: keys and values of both
@@ -12527,6 +13182,10 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
         pub zha_pf_score_mma: CuFunction,
         pub zha_pf_select: CuFunction,
         pub zha_pf_attend_mma: CuFunction,
+        pub zha_pf_gate: CuFunction,          // issue #73: the prompt path through the tree
+        pub zha_pf_score_list: CuFunction,
+        pub zha_pf_select_list: CuFunction,
+        pub zha_pf_attend_tree: CuFunction,
         pub basin_store_wht4: CuFunction,
         pub basin_build_index: CuFunction,
         pub basin_score_blocks: CuFunction,
@@ -12759,6 +13418,33 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 zha_pf_attend_mma: {
                     // ZPF_ATTEND_SMEM_BYTES: the tile's keys and values and the block's r
                     let f = get_fn("zha_pf_attend_mma_kernel")?;
+                    unsafe {
+                        let _ = (cu.api.cu_func_set_attribute)(
+                            f,
+                            crate::cu::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            65536,
+                        );
+                    }
+                    f
+                },
+                zha_pf_gate: get_fn("zha_pf_gate_kernel")?,
+                zha_pf_score_list: get_fn("zha_pf_score_list_mma_kernel")?,
+                zha_pf_select_list: {
+                    // its dynamic shared memory is the candidates' pick values, capc floats: up to 64 KiB at the
+                    // limit the option check allows, so it has the opt-in size like zha_tree_select_dec
+                    let f = get_fn("zha_pf_select_list_kernel")?;
+                    unsafe {
+                        let _ = (cu.api.cu_func_set_attribute)(
+                            f,
+                            crate::cu::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            crate::engine::ZHA_SEL_SMEM_BYTES as i32,
+                        );
+                    }
+                    f
+                },
+                zha_pf_attend_tree: {
+                    // ZPF_ATTEND_SMEM_BYTES, as the one-level attention kernel
+                    let f = get_fn("zha_pf_attend_tree_mma_kernel")?;
                     unsafe {
                         let _ = (cu.api.cu_func_set_attribute)(
                             f,
@@ -17471,6 +18157,14 @@ mod engine {
         pub d_zha_pf_score: Option<GpuAlloc>,
         pub d_zha_pf_rstar: Option<GpuAlloc>,
         pub d_zha_pf_top: Option<GpuAlloc>,
+        // issue #73 (the prompt path through the tree), allocated when the tree is on
+        pub d_zha_pf_score2: Option<GpuAlloc>,  // [n_head][ZHA_PF_ROWS][max_groups] f32, a pass's level-2 scores
+        pub d_zha_pf_rstar2: Option<GpuAlloc>, // the same, u8
+        pub d_zha_pf_top2: Option<GpuAlloc>,   // [n_head][ZHA_PF_ROWS] f32
+        pub d_zha_pf_gsel: Option<GpuAlloc>,   // [n_kv][ZHA_PF_TILES][max_groups] u8, 1 = expanded
+        pub d_zha_pf_glist: Option<GpuAlloc>,  // [n_kv][ZHA_PF_TILES][cap] i32, the expanded nodes a tile
+        pub d_zha_pf_clist: Option<GpuAlloc>,  // [n_kv][ZHA_PF_TILES][cap * fan] i32, their far chunks
+        pub d_zha_pf_cnts: Option<GpuAlloc>,   // [n_kv][ZHA_PF_TILES][2] i32, the two counts
         // issue #73: the tree's shared scratch (ZhaTreeScratch), under STRATA8GB_ZHA_TREE=1 only
         pub d_zha_tree: Option<GpuAlloc>,
         pub d_basin_scores: Option<GpuAlloc>,
@@ -17889,15 +18583,18 @@ mod engine {
                                 max_groups, max_chunks, fan,
                             ));
                         }
+                        // issue #73: 16 nodes of room at least, because the prompt path's level-2 score kernel walks
+                        // 16 nodes a step and reads the rows of a step up to the last far node's
+                        let node_rows = max_groups.max(16) * rcnt * spec.n_kv;
                         Some(ZhaTreeLevel {
                             fan,
                             max_groups,
                             built_groups: 0,
-                            d_khc: GpuAlloc::zero(&cu, max_groups * rcnt * spec.n_kv * (spec.head_dim / 2))?,
-                            d_khs: GpuAlloc::zero(&cu, max_groups * rcnt * spec.n_kv * 4 * 2)?,
-                            d_vhc: GpuAlloc::zero(&cu, max_groups * rcnt * spec.n_kv * (spec.head_dim / 2))?,
-                            d_vhs: GpuAlloc::zero(&cu, max_groups * rcnt * spec.n_kv * 4 * 2)?,
-                            d_bhat: GpuAlloc::zero(&cu, max_groups * rcnt * spec.n_kv * 4)?,
+                            d_khc: GpuAlloc::zero(&cu, node_rows * (spec.head_dim / 2))?,
+                            d_khs: GpuAlloc::zero(&cu, node_rows * 4 * 2)?,
+                            d_vhc: GpuAlloc::zero(&cu, node_rows * (spec.head_dim / 2))?,
+                            d_vhs: GpuAlloc::zero(&cu, node_rows * 4 * 2)?,
+                            d_bhat: GpuAlloc::zero(&cu, node_rows * 4)?,
                         })
                     } else {
                         None
@@ -18069,6 +18766,14 @@ mod engine {
             // issue #43: the sparse prompt path's selection width and its chunk room, the two sizes its scratch reads
             let zpf_msel = opts.zha_max_sel.clamp(1, 64);
             let zpf_chunks = ((opts.max_context + 63) / 64).clamp(1, ZHA_MAX_CHUNKS);
+            // issue #73 (the prompt path through the tree): with the tree on, the pass's level-1 score and rstar
+            // are indexed by candidate (the gate's chunk list), (K + forced) x F chunks a row, not every chunk of
+            // the context: 1,152 against 16,384 at 1M, 36 MiB against 503.
+            let zha_pf_tree = zha_enabled && opts.zha_tree;
+            let zpf_mg = (zpf_chunks / opts.zha_tree_g).max(1);
+            let zpf_cap = opts.zha_tree_k + ZHA_TREE_FORCED;
+            let zpf_capc = zpf_cap * opts.zha_tree_g;
+            let zpf_score_stride = if zha_pf_tree { zpf_capc } else { zpf_chunks };
             // issue #51: the staging window's width.  A window is the unit the stager fills (host -> pinned), the
             // copy stream DMA's (pinned -> device ring) and one visit's compute walks.  issue #62 decoupled the
             // ring from it: the device ring is ring_depth windows of single-expert slots, so the window width sets
@@ -18312,13 +19017,34 @@ mod engine {
                     Some(GpuAlloc::zero(&cu, zha_tree_scratch_layout(spec.n_head, spec.n_kv, mc, mg, cap, opts.zha_tree_g).bytes)?)
                 } else { None },
                 d_zha_pf_score: if zha_enabled {
-                    Some(GpuAlloc::zero(&cu, spec.n_head * ZHA_PF_ROWS * zpf_chunks * 4)?)
+                    Some(GpuAlloc::zero(&cu, spec.n_head * ZHA_PF_ROWS * zpf_score_stride * 4)?)
                 } else { None },
                 d_zha_pf_rstar: if zha_enabled {
-                    Some(GpuAlloc::zero(&cu, spec.n_head * ZHA_PF_ROWS * zpf_chunks)?)
+                    Some(GpuAlloc::zero(&cu, spec.n_head * ZHA_PF_ROWS * zpf_score_stride)?)
                 } else { None },
                 d_zha_pf_top: if zha_enabled {
                     Some(GpuAlloc::zero(&cu, spec.n_head * ZHA_PF_ROWS * 4)?)
+                } else { None },
+                d_zha_pf_score2: if zha_pf_tree {
+                    Some(GpuAlloc::zero(&cu, spec.n_head * ZHA_PF_ROWS * zpf_mg * 4)?)
+                } else { None },
+                d_zha_pf_rstar2: if zha_pf_tree {
+                    Some(GpuAlloc::zero(&cu, spec.n_head * ZHA_PF_ROWS * zpf_mg)?)
+                } else { None },
+                d_zha_pf_top2: if zha_pf_tree {
+                    Some(GpuAlloc::zero(&cu, spec.n_head * ZHA_PF_ROWS * 4)?)
+                } else { None },
+                d_zha_pf_gsel: if zha_pf_tree {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * zpf_mg)?)
+                } else { None },
+                d_zha_pf_glist: if zha_pf_tree {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * zpf_cap * 4)?)
+                } else { None },
+                d_zha_pf_clist: if zha_pf_tree {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * zpf_capc * 4)?)
+                } else { None },
+                d_zha_pf_cnts: if zha_pf_tree {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * ZHA_PF_TILES * 2 * 4)?)
                 } else { None },
                 d_basin_scores: if opts.use_basin {
                     let mb = ((opts.max_context + 63) / 64).clamp(1, 16384);
@@ -20258,6 +20984,17 @@ mod engine {
                         // issue #73: max_chunks floats - 64 KiB at the 1M cap, exactly the attribute zha_pf_score_sel
                         // is given, so the clamp and this bound must stay the same constant.
                         let pf_smem = (z.max_chunks * 4).min(ZHA_SEL_SMEM_BYTES as usize) as u32;
+                        // issue #73: with the tree on the pass routes top-down (the header of the prompt-path tree kernels)
+                        let pf_tree = z.tree.is_some();
+                        let (pf_m2, pf_rs2, pf_tp2, pf_gsel, pf_glist, pf_clist, pf_cnts) = (
+                            self.scratch.d_zha_pf_score2.as_ref().map(|a| a.ptr).unwrap_or(0),
+                            self.scratch.d_zha_pf_rstar2.as_ref().map(|a| a.ptr).unwrap_or(0),
+                            self.scratch.d_zha_pf_top2.as_ref().map(|a| a.ptr).unwrap_or(0),
+                            self.scratch.d_zha_pf_gsel.as_ref().map(|a| a.ptr).unwrap_or(0),
+                            self.scratch.d_zha_pf_glist.as_ref().map(|a| a.ptr).unwrap_or(0),
+                            self.scratch.d_zha_pf_clist.as_ref().map(|a| a.ptr).unwrap_or(0),
+                            self.scratch.d_zha_pf_cnts.as_ref().map(|a| a.ptr).unwrap_or(0),
+                        );
                         let pf_skip = std::env::var("STRATA8GB_PF_SKIP").unwrap_or_default();
                         // issue #43 iteration 2: R = 4 and a 16-value relative bias are the reference's own
                         // requirements (poly/inkling2_zha.cu:2419); with both the pass runs its tensor-core form
@@ -20285,7 +21022,139 @@ mod engine {
                                 }
                                 launch_kv_store_tile(&self.cu, &self.kernels, self.scratch.d_k.ptr, self.scratch.d_v.ptr, z.d_recent_k.ptr, z.d_recent_v.ptr, n_kv, dim, pos0, pf_t0, pf_rows, z.recent_ring, KvFmt::Q8_0 as i32)?;
                             }
-                            if pf_mma {
+                            if pf_mma && pf_tree {
+                                // issue #73: the pass routes top-down (the header of the prompt-path tree kernels):
+                                // 1) its level-2 scores, the one-level score kernel on the node summaries with C * F in
+                                // place of C; 2) each tile's gate; 3) the candidates' level-1 scores; 4) the pick among
+                                // them; 5) the attention, its tail on both levels.  With every node expanded this is the
+                                // one-level route bit for bit (the self-test, 4a-quater).
+                                let t = z.tree.as_ref().ok_or("ZHA prompt tree: the tree level is off")?;
+                                let (fan, n_built, mg) = (t.fan, t.built_groups, t.max_groups);
+                                let pf_cap = self.opts.zha_tree_k + ZHA_TREE_FORCED;
+                                let pf_capc = pf_cap * fan;
+                                {
+                                    let (mut pq, mut pkhc, mut pkhs, mut pbh) =
+                                        (self.scratch.d_q.ptr + (pf_t0 * n_head * dim * 4) as u64, t.d_khc.ptr, t.d_khs.ptr, t.d_bhat.ptr);
+                                    let (mut psc, mut prs, mut ptp) = (pf_m2, pf_rs2, pf_tp2);
+                                    let (mut nh_i, mut nkv_i, mut nr_i, mut mc_i) =
+                                        (n_head as i32, n_kv as i32, pf_rows as i32, mg as i32);
+                                    let (mut p0_i, mut rc_i, mut c_i, mut qs_f) =
+                                        (pf_p0 as i64, 256i32, (z.csz * fan) as i32, qscale);
+                                    self.kernels.launch(
+                                        &self.cu, self.kernels.zha_pf_score_mma, (pf_tiles as u32, n_kv as u32, 1), (384, 1, 1),
+                                        crate::cuda_src::ZPF_SCORE_SMEM_BYTES, self.cu.st_main,
+                                        &mut [
+                                            cptr(&mut pq), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh),
+                                            cptr(&mut psc), cptr(&mut prs), cptr(&mut ptp),
+                                            cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut mc_i),
+                                            cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut c_i), cptr(&mut qs_f),
+                                        ],
+                                    )?;
+                                }
+                                {
+                                    let kmin = ((pf_msel - 1 + fan - 1) / fan).max(1);
+                                    let (mut ps2, mut pgsel, mut pglist, mut pclist, mut pcnts) = (pf_m2, pf_gsel, pf_glist, pf_clist, pf_cnts);
+                                    let (mut nb_i, mut mg_i, mut nh_i, mut nkv_i, mut npr_i, mut p0_i) =
+                                        (n_built as i32, mg as i32, n_head as i32, n_kv as i32, pf_rows as i32, pf_p0 as i64);
+                                    let (mut c_i, mut rec_i, mut fan_i, mut nch_i, mut p_f) =
+                                        (z.csz as i32, 256i32, fan as i32, z.built_chunks as i32, self.opts.zha_tree_p);
+                                    let (mut kmin_i, mut kmax_i, mut cap_i, mut tl_i) =
+                                        (kmin as i32, self.opts.zha_tree_k as i32, pf_cap as i32, pf_tiles as i32);
+                                    self.kernels.launch(
+                                        &self.cu, self.kernels.zha_pf_gate, (n_kv as u32, pf_tiles as u32, 1), (1024, 1, 1),
+                                        0, self.cu.st_main,
+                                        &mut [
+                                            cptr(&mut ps2), cptr(&mut nb_i), cptr(&mut mg_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut npr_i),
+                                            cptr(&mut p0_i), cptr(&mut c_i), cptr(&mut rec_i), cptr(&mut fan_i), cptr(&mut nch_i), cptr(&mut p_f),
+                                            cptr(&mut kmin_i), cptr(&mut kmax_i), cptr(&mut cap_i), cptr(&mut tl_i),
+                                            cptr(&mut pgsel), cptr(&mut pglist), cptr(&mut pclist), cptr(&mut pcnts),
+                                        ],
+                                    )?;
+                                }
+                                {
+                                    let (mut pq, mut pkhc, mut pkhs, mut pbh) =
+                                        (self.scratch.d_q.ptr + (pf_t0 * n_head * dim * 4) as u64, z.d_khc.ptr, z.d_khs.ptr, z.d_bhat.ptr);
+                                    let (mut pgl, mut pcn, mut psc, mut prs, mut ptp) = (pf_glist, pf_cnts, pf_m, pf_rs, pf_tp);
+                                    let (mut nh_i, mut nkv_i, mut nr_i, mut capc_i) =
+                                        (n_head as i32, n_kv as i32, pf_rows as i32, pf_capc as i32);
+                                    let (mut p0_i, mut rc_i, mut c_i, mut f_i) = (pf_p0 as i64, 256i32, z.csz as i32, fan as i32);
+                                    let (mut nch_i, mut cap_i, mut tl_i, mut qs_f) =
+                                        (z.built_chunks as i32, pf_cap as i32, pf_tiles as i32, qscale);
+                                    self.kernels.launch(
+                                        &self.cu, self.kernels.zha_pf_score_list, (pf_tiles as u32, n_kv as u32, 1), (384, 1, 1),
+                                        crate::cuda_src::ZPF_SCORE_SMEM_BYTES, self.cu.st_main,
+                                        &mut [
+                                            cptr(&mut pq), cptr(&mut pkhc), cptr(&mut pkhs), cptr(&mut pbh),
+                                            cptr(&mut pgl), cptr(&mut pcn),
+                                            cptr(&mut psc), cptr(&mut prs), cptr(&mut ptp),
+                                            cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut capc_i),
+                                            cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut c_i), cptr(&mut f_i),
+                                            cptr(&mut nch_i), cptr(&mut cap_i), cptr(&mut tl_i), cptr(&mut qs_f),
+                                        ],
+                                    )?;
+                                }
+                                {
+                                    let (mut psc, mut ptp) = (pf_m, pf_tp);
+                                    let (mut plkc, mut plks, mut plvc, mut plvs) = (z.h_lkc.dev, z.h_lks.dev, z.h_lvc.dev, z.h_lvs.dev);
+                                    let (mut psi, mut pcnt, mut psm) = (pf_sel, pf_cnt, pf_mask);
+                                    let (mut pkc, mut pks, mut pvc, mut pvs) = (pf_kc, pf_ks, pf_vc, pf_vs);
+                                    let (mut nkv_i, mut c_i, mut nr_i, mut tl_i, mut mc_i) =
+                                        (n_kv as i32, z.csz as i32, pf_rows as i32, pf_tiles as i32, z.max_chunks as i32);
+                                    let (mut p0_i, mut rc_i, mut bg_f, mut mnc_i, mut ms_i) =
+                                        (pf_p0 as i64, 256i32, 0.04f32, 16i32, pf_msel as i32);
+                                    let (mut pcl, mut pcn, mut cap_i, mut capc_i, mut f_i) =
+                                        (pf_clist, pf_cnts, pf_cap as i32, pf_capc as i32, fan as i32);
+                                    self.kernels.launch(
+                                        &self.cu, self.kernels.zha_pf_select_list, (pf_tiles as u32, n_kv as u32, 1), (1024, 1, 1),
+                                        (pf_capc * 4) as u32, self.cu.st_main,
+                                        &mut [
+                                            cptr(&mut psc), cptr(&mut ptp),
+                                            cptr(&mut plkc), cptr(&mut plks), cptr(&mut plvc), cptr(&mut plvs),
+                                            cptr(&mut psi), cptr(&mut pcnt), cptr(&mut psm),
+                                            cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                                            cptr(&mut nkv_i), cptr(&mut c_i), cptr(&mut nr_i), cptr(&mut tl_i), cptr(&mut mc_i),
+                                            cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut bg_f), cptr(&mut mnc_i), cptr(&mut ms_i),
+                                            cptr(&mut pcl), cptr(&mut pcn), cptr(&mut cap_i), cptr(&mut capc_i), cptr(&mut f_i),
+                                        ],
+                                    )?;
+                                }
+                                {
+                                    let (mut pq, mut pr, mut psk, mut prb) =
+                                        (self.scratch.d_q.ptr + (pf_t0 * n_head * dim * 4) as u64,
+                                         self.scratch.d_rel.ptr + (pf_t0 * n_head * n_rel * 4) as u64,
+                                         self.scratch.d_sink.ptr + (pf_t0 * n_head * 4) as u64, lw.attn_rel_bias.gpu.ptr);
+                                    let (mut pkc, mut pks, mut pvc, mut pvs) = (pf_kc, pf_ks, pf_vc, pf_vs);
+                                    let (mut prk, mut prv, mut ring_i) = (z.d_recent_k.ptr, z.d_recent_v.ptr, z.recent_ring as i32);
+                                    let (mut psc, mut prs, mut pvhc, mut pvhs) = (pf_m, pf_rs, z.d_vhc.ptr, z.d_vhs.ptr);
+                                    let (mut psi, mut pcnt, mut psm, mut po) = (pf_sel, pf_cnt, pf_mask, self.scratch.d_attn_o.ptr + (pf_t0 * n_head * dim * 4) as u64);
+                                    let (mut nh_i, mut nkv_i, mut nr_i, mut c_i, mut tl_i) =
+                                        (n_head as i32, n_kv as i32, pf_rows as i32, z.csz as i32, pf_tiles as i32);
+                                    let (mut mc_i, mut ms_i, mut p0_i, mut rc_i, mut ext_i, mut qs_f) =
+                                        (z.max_chunks as i32, pf_msel as i32, pf_p0 as i64, 256i32, extent as i32, qscale);
+                                    let (mut psc2, mut prs2, mut pvh2, mut pvs2, mut pgs, mut pgl, mut pcl, mut pcn) =
+                                        (pf_m2, pf_rs2, t.d_vhc.ptr, t.d_vhs.ptr, pf_gsel, pf_glist, pf_clist, pf_cnts);
+                                    let (mut nb_i, mut mg_i, mut cap_i, mut capc_i, mut f_i, mut nch_i) =
+                                        (n_built as i32, mg as i32, pf_cap as i32, pf_capc as i32, fan as i32, z.built_chunks as i32);
+                                    self.kernels.launch(
+                                        &self.cu, self.kernels.zha_pf_attend_tree, (pf_tiles as u32, n_kv as u32, 1), (384, 1, 1),
+                                        crate::cuda_src::ZPF_ATTEND_SMEM_BYTES, self.cu.st_main,
+                                        &mut [
+                                            cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
+                                            cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                                            cptr(&mut prk), cptr(&mut prv), cptr(&mut ring_i),
+                                            cptr(&mut psc), cptr(&mut prs), cptr(&mut pvhc), cptr(&mut pvhs),
+                                            cptr(&mut psi), cptr(&mut pcnt), cptr(&mut psm), cptr(&mut po),
+                                            cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut c_i),
+                                            cptr(&mut tl_i), cptr(&mut mc_i), cptr(&mut ms_i),
+                                            cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut ext_i), cptr(&mut qs_f),
+                                            cptr(&mut psc2), cptr(&mut prs2), cptr(&mut pvh2), cptr(&mut pvs2),
+                                            cptr(&mut pgs), cptr(&mut pgl), cptr(&mut pcl), cptr(&mut pcn),
+                                            cptr(&mut nb_i), cptr(&mut mg_i), cptr(&mut cap_i), cptr(&mut capc_i),
+                                            cptr(&mut f_i), cptr(&mut nch_i),
+                                        ],
+                                    )?;
+                                }
+                            } else if pf_mma {
                                 // 1) the pass's chunk scores, one walk over the summaries on the tensor cores
                                 // (zha_score_kernel, poly/inkling2_zha.cu:1763; rstar and top with it)
                                 {
@@ -24704,6 +25573,360 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
         if zterr {
             return Err("ZHA tree (issue #73) self-test failed".to_string());
         }
+    }
+
+    // 4a-quater. Issue #73: the prompt path through the tree
+    // ---------------------------------------------------------------------------------
+    // A 256-row pass over 80 built chunks (5 complete nodes of 16) run by the one-level prompt route and by the tree
+    // route with every node expanded, on the same summaries, leaves, ring, q, r and sink.  With F = 16 the tree route
+    // takes the one-level route's steps in its order, so the far chunks' level-1 scores and best references, each
+    // (head,row)'s best, the picks, the mask, the staged leaves and the attention output must be the same bit for bit.
+    // Then K = 1 of the free nodes: the route runs with pruning, its lists stay inside their room, its output is
+    // finite; the printed difference is the pruning's own error, not a defect.
+    if zr.chunk_size == 64 && zr.refs_per_head == 4 {
+        let (nh, nkv, hd, nrel, extent) = (24usize, 8usize, 128usize, 16usize, 1024usize);
+        let (csz, rcnt) = (zr.chunk_size, zr.refs_per_head);
+        let (rows, built, mc, mg) = (256usize, 80usize, 128usize, 16usize);
+        let (fan, recent, max_sel, min_chunks, budget) = (16usize, 256i32, 16usize, 16usize, 0.04f32);
+        let (pos0, ring) = (5_000i64, 640usize);
+        let tiles = (rows + 63) / 64;
+        let n_built = built / fan;
+        let qsc = 1.0f32 / (hd as f32).sqrt();
+        let cap = 100 + engine::ZHA_TREE_FORCED;
+        let capc = cap * fan;
+        fn lcg2(s: &mut u32) -> u32 { *s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); *s }
+        let mut seed = 0x8765_4321u32;
+        let mut rnd_f = |s: &mut u32| -> f32 { ((lcg2(s) >> 8) & 0xffff) as f32 / 32768.0 - 1.0 };
+        let up = |b: &[u8]| -> Result<DevBuf, String> { let d = DevBuf::alloc(&cu, b.len())?; d.upload_bytes(b)?; Ok(d) };
+        let u16b = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let getb = |ptr: u64, n: usize| -> Result<Vec<u8>, String> { let mut v = vec![0u8; n]; cu.dtoh(&mut v, ptr)?; Ok(v) };
+        let getf = |ptr: u64, n: usize| -> Result<Vec<f32>, String> { let mut v = vec![0f32; n]; cu.dtoh(unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) }, ptr)?; Ok(v) };
+        let geti = |ptr: u64, n: usize| -> Result<Vec<i32>, String> { let mut v = vec![0i32; n]; cu.dtoh(unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) }, ptr)?; Ok(v) };
+        // pseudo-random summaries in the summaries' own format, and the reference queries the nodes merge them with
+        let nrows_s = mc * rcnt * nkv;
+        let (mut khc, mut khs, mut vhc, mut vhs, mut bhat) =
+            (vec![0u8; nrows_s * 64], vec![0u16; nrows_s * 4], vec![0u8; nrows_s * 64], vec![0u16; nrows_s * 4], vec![0f32; nrows_s]);
+        for i in 0..nrows_s {
+            for j in 0..64 { khc[i * 64 + j] = (lcg2(&mut seed) >> 13) as u8; vhc[i * 64 + j] = (lcg2(&mut seed) >> 13) as u8; }
+            for j in 0..4 {
+                khs[i * 4 + j] = quant::f32_to_f16(0.02 + 0.05 * ((lcg2(&mut seed) >> 9) & 63) as f32 / 63.0);
+                vhs[i * 4 + j] = quant::f32_to_f16(0.02 + 0.05 * ((lcg2(&mut seed) >> 9) & 63) as f32 / 63.0);
+            }
+            bhat[i] = rnd_f(&mut seed) * 2.0;
+        }
+        let mut refs = vec![0f32; nkv * rcnt * hd];
+        for x in refs.iter_mut() { *x = rnd_f(&mut seed) * 0.6; }
+        let (d_khc, d_khs, d_vhc, d_vhs, d_bhat, d_refs) =
+            (up(&khc)?, up(&u16b(&khs))?, up(&vhc)?, up(&u16b(&vhs))?, up(&f32b(&bhat))?, up(&f32b(&refs))?);
+        // the nodes, built by the engine's own kernel (its merge is 4a-ter's (a))
+        let nn = mg * rcnt * nkv;
+        let (d_khc2, d_khs2, d_vhc2, d_vhs2, d_bhat2) =
+            (DevBuf::zero(&cu, nn * 64)?, DevBuf::zero(&cu, nn * 8)?, DevBuf::zero(&cu, nn * 64)?, DevBuf::zero(&cu, nn * 8)?, DevBuf::zero(&cu, nn * 4)?);
+        {
+            let (mut pkc, mut pks, mut pvc, mut pvs, mut pbh, mut pre) =
+                (d_khc.ptr, d_khs.ptr, d_vhc.ptr, d_vhs.ptr, d_bhat.ptr, d_refs.ptr);
+            let (mut pk2, mut ps2, mut pv2, mut pvs2, mut pb2) = (d_khc2.ptr, d_khs2.ptr, d_vhc2.ptr, d_vhs2.ptr, d_bhat2.ptr);
+            let (mut nkv_i, mut hd_i, mut fan_i, mut r_i, mut g0_i, mut nn_i, mut mc_i, mut mg_i) =
+                (nkv as i32, hd as i32, fan as i32, rcnt as i32, 0i32, n_built as i32, mc as i32, mg as i32);
+            k.launch(&cu, k.zha_tree_build, (n_built as u32, nkv as u32, 1), (128, 1, 1), (fan * rcnt * 4) as u32, cu.st_main, &mut [
+                cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs), cptr(&mut pbh), cptr(&mut pre),
+                cptr(&mut pk2), cptr(&mut ps2), cptr(&mut pv2), cptr(&mut pvs2), cptr(&mut pb2),
+                cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut fan_i), cptr(&mut r_i), cptr(&mut g0_i), cptr(&mut nn_i),
+                cptr(&mut mc_i), cptr(&mut mg_i),
+            ])?;
+            cu.sync().map_err(|e| format!("after zha_tree_build: {}", e))?;
+        }
+        // the pass's queries, relative biases and sinks; the ring (Q8_0 rows); the leaves of every built token
+        let mut q = vec![0f32; rows * nh * hd];
+        let mut rel = vec![0f32; rows * nh * nrel];
+        let mut sink = vec![0f32; rows * nh];
+        let mut rb = vec![0f32; extent * nrel];
+        for x in q.iter_mut() { *x = rnd_f(&mut seed) * 0.7; }
+        for x in rel.iter_mut() { *x = rnd_f(&mut seed) * 0.3; }
+        for x in sink.iter_mut() { *x = rnd_f(&mut seed) * 0.05; }
+        for x in rb.iter_mut() { *x = rnd_f(&mut seed) * 0.2; }
+        let (d_q, d_rel, d_sink, d_rb) = (up(&f32b(&q))?, up(&f32b(&rel))?, up(&f32b(&sink))?, up(&f32b(&rb))?);
+        let rk_b = nkv * 128 + nkv * 8;
+        let mut rkb = vec![0u8; ring * rk_b];
+        for c in 0..ring {
+            for i in 0..nkv * 128 { rkb[c * rk_b + i] = (lcg2(&mut seed) >> 24) as u8; }
+            for i in 0..nkv * 4 { rkb[c * rk_b + nkv * 128 + i * 2..c * rk_b + nkv * 128 + i * 2 + 2].copy_from_slice(&quant::f32_to_f16(0.01).to_le_bytes()); }
+        }
+        let (d_rk, d_rv) = (up(&rkb)?, up(&rkb)?);
+        let tokn = built * csz;
+        let mut lkc = vec![0u8; tokn * nkv * 64];
+        let mut lks = vec![0u8; tokn * nkv * 8];
+        let mut lvc = vec![0u8; tokn * nkv * 64];
+        let mut lvs = vec![0u8; tokn * nkv * 8];
+        for t in 0..tokn * nkv {
+            for j in 0..64 { lkc[t * 64 + j] = (lcg2(&mut seed) >> 13) as u8; lvc[t * 64 + j] = (lcg2(&mut seed) >> 13) as u8; }
+            for j in 0..4 {
+                lks[t * 8 + j * 2..t * 8 + j * 2 + 2].copy_from_slice(&quant::f32_to_f16(0.03 + 0.04 * j as f32).to_le_bytes());
+                lvs[t * 8 + j * 2..t * 8 + j * 2 + 2].copy_from_slice(&quant::f32_to_f16(0.03 + 0.04 * j as f32).to_le_bytes());
+            }
+        }
+        let (lk_h, lk_d) = cu.alloc_pinned(lkc.len())?;
+        let (lks_h, lks_d) = cu.alloc_pinned(lks.len())?;
+        let (lvc_h, lvc_d) = cu.alloc_pinned(lvc.len())?;
+        let (lvs_h, lvs_d) = cu.alloc_pinned(lvs.len())?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(lkc.as_ptr(), lk_h as *mut u8, lkc.len());
+            std::ptr::copy_nonoverlapping(lks.as_ptr(), lks_h as *mut u8, lks.len());
+            std::ptr::copy_nonoverlapping(lvc.as_ptr(), lvc_h as *mut u8, lvc.len());
+            std::ptr::copy_nonoverlapping(lvs.as_ptr(), lvs_h as *mut u8, lvs.len());
+        }
+        // zeroed: a route writes only the picks' slots and the far chunks' scores
+        let st_bytes = [nkv * tiles * max_sel * 64, nkv * tiles * max_sel * 8, nkv * tiles * max_sel * 64, nkv * tiles * max_sel * 8];
+        let mk_st = || -> Result<[DevBuf; 4], String> {
+            Ok([DevBuf::zero(&cu, st_bytes[0])?, DevBuf::zero(&cu, st_bytes[1])?, DevBuf::zero(&cu, st_bytes[2])?, DevBuf::zero(&cu, st_bytes[3])?])
+        };
+        let (s1, r1, t1) = (DevBuf::zero(&cu, nh * rows * mc * 4)?, DevBuf::zero(&cu, nh * rows * mc)?, DevBuf::zero(&cu, nh * rows * 4)?);
+        let (sel1, cnt1, msk1) = (DevBuf::zero(&cu, nkv * tiles * max_sel * 4)?, DevBuf::zero(&cu, nkv * tiles * 4)?, DevBuf::zero(&cu, nkv * tiles * mc)?);
+        let (st1, o1) = (mk_st()?, DevBuf::zero(&cu, rows * nh * hd * 4)?);
+        let (s2, r2, t2) = (DevBuf::zero(&cu, nh * rows * mg * 4)?, DevBuf::zero(&cu, nh * rows * mg)?, DevBuf::zero(&cu, nh * rows * 4)?);
+        let (sc2, rs2, tp2) = (DevBuf::zero(&cu, nh * rows * capc * 4)?, DevBuf::zero(&cu, nh * rows * capc)?, DevBuf::zero(&cu, nh * rows * 4)?);
+        let (sel2, cnt2, msk2) = (DevBuf::zero(&cu, nkv * tiles * max_sel * 4)?, DevBuf::zero(&cu, nkv * tiles * 4)?, DevBuf::zero(&cu, nkv * tiles * mc)?);
+        let (st2, o2) = (mk_st()?, DevBuf::zero(&cu, rows * nh * hd * 4)?);
+        let (sc3, rs3, tp3) = (DevBuf::zero(&cu, nh * rows * capc * 4)?, DevBuf::zero(&cu, nh * rows * capc)?, DevBuf::zero(&cu, nh * rows * 4)?);
+        let (sel3, cnt3, msk3) = (DevBuf::zero(&cu, nkv * tiles * max_sel * 4)?, DevBuf::zero(&cu, nkv * tiles * 4)?, DevBuf::zero(&cu, nkv * tiles * mc)?);
+        let (st3, o3) = (mk_st()?, DevBuf::zero(&cu, rows * nh * hd * 4)?);
+        let (d_gsel, d_glist, d_clist, d_cnts) =
+            (DevBuf::zero(&cu, nkv * tiles * mg)?, DevBuf::zero(&cu, nkv * tiles * cap * 4)?, DevBuf::zero(&cu, nkv * tiles * capc * 4)?, DevBuf::zero(&cu, nkv * tiles * 2 * 4)?);
+
+        // the engine's launches of a pass.  zha_pf_score_mma_kernel serves both levels: the nodes with C * F in place of C
+        let score_chunks = |mut psc: u64, mut prs: u64, mut ptp: u64, kc: u64, ks: u64, bh: u64, mch: i32, cbig: i32| -> Result<(), String> {
+            let (mut pq, mut pkc, mut pks, mut pbh) = (d_q.ptr, kc, ks, bh);
+            let (mut nh_i, mut nkv_i, mut nr_i, mut mc_i) = (nh as i32, nkv as i32, rows as i32, mch);
+            let (mut p0_i, mut rc_i, mut c_i, mut qs_f) = (pos0, recent, cbig, qsc);
+            k.launch(&cu, k.zha_pf_score_mma, (tiles as u32, nkv as u32, 1), (384, 1, 1),
+                     crate::cuda_src::ZPF_SCORE_SMEM_BYTES, cu.st_main, &mut [
+                cptr(&mut pq), cptr(&mut pkc), cptr(&mut pks), cptr(&mut pbh),
+                cptr(&mut psc), cptr(&mut prs), cptr(&mut ptp),
+                cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut mc_i),
+                cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut c_i), cptr(&mut qs_f),
+            ])?;
+            cu.sync().map_err(|e| format!("after zha_pf_score_mma: {}", e))
+        };
+        let score_list = |mut psc: u64, mut prs: u64, mut ptp: u64| -> Result<(), String> {
+            let (mut pq, mut pkc, mut pks, mut pbh) = (d_q.ptr, d_khc.ptr, d_khs.ptr, d_bhat.ptr);
+            let (mut pgl, mut pcn) = (d_glist.ptr, d_cnts.ptr);
+            let (mut nh_i, mut nkv_i, mut nr_i, mut capc_i) = (nh as i32, nkv as i32, rows as i32, capc as i32);
+            let (mut p0_i, mut rc_i, mut c_i, mut f_i) = (pos0, recent, csz as i32, fan as i32);
+            let (mut nch_i, mut cap_i, mut tl_i, mut qs_f) = (built as i32, cap as i32, tiles as i32, qsc);
+            k.launch(&cu, k.zha_pf_score_list, (tiles as u32, nkv as u32, 1), (384, 1, 1),
+                     crate::cuda_src::ZPF_SCORE_SMEM_BYTES, cu.st_main, &mut [
+                cptr(&mut pq), cptr(&mut pkc), cptr(&mut pks), cptr(&mut pbh),
+                cptr(&mut pgl), cptr(&mut pcn),
+                cptr(&mut psc), cptr(&mut prs), cptr(&mut ptp),
+                cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut capc_i),
+                cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut c_i), cptr(&mut f_i),
+                cptr(&mut nch_i), cptr(&mut cap_i), cptr(&mut tl_i), cptr(&mut qs_f),
+            ])?;
+            cu.sync().map_err(|e| format!("after zha_pf_score_list: {}", e))
+        };
+        let gate = |kmax: usize, pp: f32| -> Result<(), String> {
+            let kmin = ((max_sel - 1 + fan - 1) / fan).max(1);
+            let (mut ps2, mut pgsel, mut pglist, mut pclist, mut pcnts) = (s2.ptr, d_gsel.ptr, d_glist.ptr, d_clist.ptr, d_cnts.ptr);
+            let (mut nb_i, mut mg_i, mut nh_i, mut nkv_i, mut npr_i, mut p0_i) =
+                (n_built as i32, mg as i32, nh as i32, nkv as i32, rows as i32, pos0);
+            let (mut c_i, mut rec_i, mut fan_i, mut nch_i, mut p_f) = (csz as i32, recent, fan as i32, built as i32, pp);
+            let (mut kmin_i, mut kmax_i, mut cap_i, mut tl_i) = (kmin as i32, kmax as i32, cap as i32, tiles as i32);
+            k.launch(&cu, k.zha_pf_gate, (nkv as u32, tiles as u32, 1), (1024, 1, 1), 0, cu.st_main, &mut [
+                cptr(&mut ps2), cptr(&mut nb_i), cptr(&mut mg_i), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut npr_i),
+                cptr(&mut p0_i), cptr(&mut c_i), cptr(&mut rec_i), cptr(&mut fan_i), cptr(&mut nch_i), cptr(&mut p_f),
+                cptr(&mut kmin_i), cptr(&mut kmax_i), cptr(&mut cap_i), cptr(&mut tl_i),
+                cptr(&mut pgsel), cptr(&mut pglist), cptr(&mut pclist), cptr(&mut pcnts),
+            ])?;
+            cu.sync().map_err(|e| format!("after zha_pf_gate: {}", e))
+        };
+        let select_chunks = |psc: u64, ptp: u64, psi: u64, pcnt: u64, psm: u64, sk: &[DevBuf; 4]| -> Result<(), String> {
+            let (mut psc, mut ptp) = (psc, ptp);
+            let (mut plkc, mut plks, mut plvc, mut plvs) = (lk_d, lks_d, lvc_d, lvs_d);
+            let (mut psi, mut pcnt, mut psm) = (psi, pcnt, psm);
+            let (mut pkc, mut pks, mut pvc, mut pvs) = (sk[0].ptr, sk[1].ptr, sk[2].ptr, sk[3].ptr);
+            let (mut nkv_i, mut c_i, mut nr_i, mut tl_i, mut mc_i) = (nkv as i32, csz as i32, rows as i32, tiles as i32, mc as i32);
+            let (mut p0_i, mut rc_i, mut bg_f, mut mnc_i, mut ms_i) = (pos0, recent, budget, min_chunks as i32, max_sel as i32);
+            k.launch(&cu, k.zha_pf_select, (tiles as u32, nkv as u32, 1), (1024, 1, 1), (mc * 4) as u32, cu.st_main, &mut [
+                cptr(&mut psc), cptr(&mut ptp),
+                cptr(&mut plkc), cptr(&mut plks), cptr(&mut plvc), cptr(&mut plvs),
+                cptr(&mut psi), cptr(&mut pcnt), cptr(&mut psm),
+                cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                cptr(&mut nkv_i), cptr(&mut c_i), cptr(&mut nr_i), cptr(&mut tl_i), cptr(&mut mc_i),
+                cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut bg_f), cptr(&mut mnc_i), cptr(&mut ms_i),
+            ])?;
+            cu.sync().map_err(|e| format!("after zha_pf_select: {}", e))
+        };
+        let select_list = |psc: u64, ptp: u64, psi: u64, pcnt: u64, psm: u64, sk: &[DevBuf; 4]| -> Result<(), String> {
+            let (mut psc, mut ptp) = (psc, ptp);
+            let (mut plkc, mut plks, mut plvc, mut plvs) = (lk_d, lks_d, lvc_d, lvs_d);
+            let (mut psi, mut pcnt, mut psm) = (psi, pcnt, psm);
+            let (mut pkc, mut pks, mut pvc, mut pvs) = (sk[0].ptr, sk[1].ptr, sk[2].ptr, sk[3].ptr);
+            let (mut nkv_i, mut c_i, mut nr_i, mut tl_i, mut mc_i) = (nkv as i32, csz as i32, rows as i32, tiles as i32, mc as i32);
+            let (mut p0_i, mut rc_i, mut bg_f, mut mnc_i, mut ms_i) = (pos0, recent, budget, min_chunks as i32, max_sel as i32);
+            let (mut pcl, mut pcn, mut cap_i, mut capc_i, mut f_i) = (d_clist.ptr, d_cnts.ptr, cap as i32, capc as i32, fan as i32);
+            k.launch(&cu, k.zha_pf_select_list, (tiles as u32, nkv as u32, 1), (1024, 1, 1), (capc * 4) as u32, cu.st_main, &mut [
+                cptr(&mut psc), cptr(&mut ptp),
+                cptr(&mut plkc), cptr(&mut plks), cptr(&mut plvc), cptr(&mut plvs),
+                cptr(&mut psi), cptr(&mut pcnt), cptr(&mut psm),
+                cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                cptr(&mut nkv_i), cptr(&mut c_i), cptr(&mut nr_i), cptr(&mut tl_i), cptr(&mut mc_i),
+                cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut bg_f), cptr(&mut mnc_i), cptr(&mut ms_i),
+                cptr(&mut pcl), cptr(&mut pcn), cptr(&mut cap_i), cptr(&mut capc_i), cptr(&mut f_i),
+            ])?;
+            cu.sync().map_err(|e| format!("after zha_pf_select_list: {}", e))
+        };
+        let attend_one = |mut psc: u64, mut prs: u64, mut psi: u64, mut pcnt: u64, mut psm: u64, sk: &[DevBuf; 4], mut po: u64| -> Result<(), String> {
+            let (mut pq, mut pr, mut psk, mut prb) = (d_q.ptr, d_rel.ptr, d_sink.ptr, d_rb.ptr);
+            let (mut pkc, mut pks, mut pvc, mut pvs) = (sk[0].ptr, sk[1].ptr, sk[2].ptr, sk[3].ptr);
+            let (mut prk, mut prv, mut ring_i) = (d_rk.ptr, d_rv.ptr, ring as i32);
+            let (mut pvhc, mut pvhs) = (d_vhc.ptr, d_vhs.ptr);
+            let (mut nh_i, mut nkv_i, mut nr_i, mut c_i, mut tl_i) = (nh as i32, nkv as i32, rows as i32, csz as i32, tiles as i32);
+            let (mut mc_i, mut ms_i, mut p0_i, mut rc_i, mut ext_i, mut qs_f) = (mc as i32, max_sel as i32, pos0, recent, extent as i32, qsc);
+            k.launch(&cu, k.zha_pf_attend_mma, (tiles as u32, nkv as u32, 1), (384, 1, 1),
+                     crate::cuda_src::ZPF_ATTEND_SMEM_BYTES, cu.st_main, &mut [
+                cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
+                cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                cptr(&mut prk), cptr(&mut prv), cptr(&mut ring_i),
+                cptr(&mut psc), cptr(&mut prs), cptr(&mut pvhc), cptr(&mut pvhs),
+                cptr(&mut psi), cptr(&mut pcnt), cptr(&mut psm), cptr(&mut po),
+                cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut c_i),
+                cptr(&mut tl_i), cptr(&mut mc_i), cptr(&mut ms_i),
+                cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut ext_i), cptr(&mut qs_f),
+            ])?;
+            cu.sync().map_err(|e| format!("after zha_pf_attend_mma: {}", e))
+        };
+        let attend_tree = |mut psc: u64, mut prs: u64, mut psi: u64, mut pcnt: u64, mut psm: u64, sk: &[DevBuf; 4], mut po: u64| -> Result<(), String> {
+            let (mut pq, mut pr, mut psk, mut prb) = (d_q.ptr, d_rel.ptr, d_sink.ptr, d_rb.ptr);
+            let (mut pkc, mut pks, mut pvc, mut pvs) = (sk[0].ptr, sk[1].ptr, sk[2].ptr, sk[3].ptr);
+            let (mut prk, mut prv, mut ring_i) = (d_rk.ptr, d_rv.ptr, ring as i32);
+            let (mut pvhc, mut pvhs) = (d_vhc.ptr, d_vhs.ptr);
+            let (mut nh_i, mut nkv_i, mut nr_i, mut c_i, mut tl_i) = (nh as i32, nkv as i32, rows as i32, csz as i32, tiles as i32);
+            let (mut mc_i, mut ms_i, mut p0_i, mut rc_i, mut ext_i, mut qs_f) = (mc as i32, max_sel as i32, pos0, recent, extent as i32, qsc);
+            let (mut psc2, mut prs2, mut pvh2, mut pvs2, mut pgs, mut pgl, mut pcl, mut pcn) =
+                (s2.ptr, r2.ptr, d_vhc2.ptr, d_vhs2.ptr, d_gsel.ptr, d_glist.ptr, d_clist.ptr, d_cnts.ptr);
+            let (mut nb_i, mut mg_i, mut cap_i, mut capc_i, mut f_i, mut nch_i) =
+                (n_built as i32, mg as i32, cap as i32, capc as i32, fan as i32, built as i32);
+            k.launch(&cu, k.zha_pf_attend_tree, (tiles as u32, nkv as u32, 1), (384, 1, 1),
+                     crate::cuda_src::ZPF_ATTEND_SMEM_BYTES, cu.st_main, &mut [
+                cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
+                cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs),
+                cptr(&mut prk), cptr(&mut prv), cptr(&mut ring_i),
+                cptr(&mut psc), cptr(&mut prs), cptr(&mut pvhc), cptr(&mut pvhs),
+                cptr(&mut psi), cptr(&mut pcnt), cptr(&mut psm), cptr(&mut po),
+                cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut c_i),
+                cptr(&mut tl_i), cptr(&mut mc_i), cptr(&mut ms_i),
+                cptr(&mut p0_i), cptr(&mut rc_i), cptr(&mut ext_i), cptr(&mut qs_f),
+                cptr(&mut psc2), cptr(&mut prs2), cptr(&mut pvh2), cptr(&mut pvs2),
+                cptr(&mut pgs), cptr(&mut pgl), cptr(&mut pcl), cptr(&mut pcn),
+                cptr(&mut nb_i), cptr(&mut mg_i), cptr(&mut cap_i), cptr(&mut capc_i),
+                cptr(&mut f_i), cptr(&mut nch_i),
+            ])?;
+            cu.sync().map_err(|e| format!("after zha_pf_attend_tree: {}", e))
+        };
+        let far_of = |tt: usize| -> i64 {
+            let own = pos0 + tt as i64;
+            let fr = std::cmp::max(1, own + 1 - recent as i64) / csz as i64 * csz as i64;
+            fr / csz as i64 - 1
+        };
+
+        // the one-level route
+        score_chunks(s1.ptr, r1.ptr, t1.ptr, d_khc.ptr, d_khs.ptr, d_bhat.ptr, mc as i32, csz as i32)?;
+        select_chunks(s1.ptr, t1.ptr, sel1.ptr, cnt1.ptr, msk1.ptr, &st1)?;
+        attend_one(s1.ptr, r1.ptr, sel1.ptr, cnt1.ptr, msk1.ptr, &st1, o1.ptr)?;
+        // the tree route, every node expanded (K = 100 of 5)
+        score_chunks(s2.ptr, r2.ptr, t2.ptr, d_khc2.ptr, d_khs2.ptr, d_bhat2.ptr, mg as i32, (csz * fan) as i32)?;
+        gate(100, 1.0)?;
+        score_list(sc2.ptr, rs2.ptr, tp2.ptr)?;
+        select_list(sc2.ptr, tp2.ptr, sel2.ptr, cnt2.ptr, msk2.ptr, &st2)?;
+        attend_tree(sc2.ptr, rs2.ptr, sel2.ptr, cnt2.ptr, msk2.ptr, &st2, o2.ptr)?;
+        let (a_sc, a_rs, a_tp) = (getf(s1.ptr, nh * rows * mc)?, getb(r1.ptr, nh * rows * mc)?, getf(t1.ptr, nh * rows)?);
+        let (b_sc, b_rs, b_tp) = (getf(sc2.ptr, nh * rows * capc)?, getb(rs2.ptr, nh * rows * capc)?, getf(tp2.ptr, nh * rows)?);
+        let g_cnts = geti(d_cnts.ptr, nkv * tiles * 2)?;
+        let g_cl = geti(d_clist.ptr, nkv * tiles * capc)?;
+        let g_gl = geti(d_glist.ptr, nkv * tiles * cap)?;
+        let (mut sc_off, mut sc_n, mut sc_first, mut list_bad) = (0usize, 0usize, String::new(), 0usize);
+        for g in 0..nkv {
+            for tile in 0..tiles {
+                let at0 = (g * tiles + tile) * 2;
+                let (ng, nc) = (g_cnts[at0] as usize, g_cnts[at0 + 1] as usize);
+                let nf_last = far_of(std::cmp::min(rows, (tile + 1) * 64) - 1);
+                if ng != n_built || nc != nf_last as usize { list_bad += 1; }
+                for j in 0..ng { if g_gl[(g * tiles + tile) * cap + j] != j as i32 { list_bad += 1; } }
+                for i in 0..nc {
+                    let c = g_cl[(g * tiles + tile) * capc + i];
+                    if c != 1 + i as i32 { list_bad += 1; }
+                    for tt in tile * 64..std::cmp::min(rows, (tile + 1) * 64) {
+                        if (c as i64) > far_of(tt) { continue; }
+                        for p in 0..3 {
+                            let h = g * 3 + p;
+                            let (x, y) = (a_sc[(h * rows + tt) * mc + c as usize], b_sc[(h * rows + tt) * capc + i]);
+                            let (xr, yr) = (a_rs[(h * rows + tt) * mc + c as usize], b_rs[(h * rows + tt) * capc + i]);
+                            sc_n += 1;
+                            if x.to_bits() != y.to_bits() || xr != yr {
+                                sc_off += 1;
+                                if sc_first.is_empty() { sc_first = format!("head {} row {} chunk {}: {:.9e} against {:.9e}, rstar {} against {}", h, tt, c, y, x, yr, xr); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let top_same = (0..nh * rows).all(|i| a_tp[i].to_bits() == b_tp[i].to_bits());
+        let (i1, c1, i2, c2) = (geti(sel1.ptr, nkv * tiles * max_sel)?, geti(cnt1.ptr, nkv * tiles)?, geti(sel2.ptr, nkv * tiles * max_sel)?, geti(cnt2.ptr, nkv * tiles)?);
+        let mut picks_bad = 0usize;
+        for gt in 0..nkv * tiles {
+            let (n1, n2) = (c1[gt] as usize, c2[gt] as usize);
+            if n1 != n2 || n1 > max_sel || i1[gt * max_sel..gt * max_sel + n1] != i2[gt * max_sel..gt * max_sel + n2] { picks_bad += 1; }
+        }
+        let mask_same = getb(msk1.ptr, nkv * tiles * mc)? == getb(msk2.ptr, nkv * tiles * mc)?;
+        let staged_same = (0..4).all(|j| getb(st1[j].ptr, st1[j].bytes).unwrap_or_default() == getb(st2[j].ptr, st2[j].bytes).unwrap_or_default());
+        let (oa, ob) = (getf(o1.ptr, rows * nh * hd)?, getf(o2.ptr, rows * nh * hd)?);
+        let mut dout = 0.0f32;
+        let mut out_bits_same = true;
+        for i in 0..oa.len() {
+            dout = dout.max((oa[i] - ob[i]).abs());
+            if oa[i].to_bits() != ob[i].to_bits() { out_bits_same = false; }
+        }
+        let ok1 = sc_off == 0 && list_bad == 0 && top_same && picks_bad == 0 && mask_same && staged_same && out_bits_same;
+        println!("CUDA ZHA prompt tree (issue #73), every node expanded: {} nodes, {} rows, {} tiles: far-chunk scores and rstar identical: {} ({} of {} differ{}); lists as expected: {}; best references identical: {}; picks, mask, staged leaves identical: {}; attention output identical to the bit: {} -> {}",
+            n_built, rows, tiles, if sc_off == 0 { "yes" } else { "NO" }, sc_off, sc_n,
+            if sc_first.is_empty() { String::new() } else { format!(" (first: {})", sc_first) },
+            if list_bad == 0 { "yes" } else { "NO" }, if top_same { "yes" } else { "NO" },
+            if picks_bad == 0 && mask_same && staged_same { "yes" } else { "NO" }, if out_bits_same { "yes" } else { "NO" },
+            if ok1 { "ok" } else { "FAIL" });
+
+        // the tree route with pruning: K = 1 of the free nodes
+        gate(1, 1.0)?;
+        score_list(sc3.ptr, rs3.ptr, tp3.ptr)?;
+        select_list(sc3.ptr, tp3.ptr, sel3.ptr, cnt3.ptr, msk3.ptr, &st3)?;
+        attend_tree(sc3.ptr, rs3.ptr, sel3.ptr, cnt3.ptr, msk3.ptr, &st3, o3.ptr)?;
+        let (g_cnts, g_cl) = (geti(d_cnts.ptr, nkv * tiles * 2)?, geti(d_clist.ptr, nkv * tiles * capc)?);
+        let (mut ng_lo, mut ng_hi, mut nc_lo, mut nc_hi, mut nf_lo, mut nf_hi, mut room_bad) = (cap, 0usize, capc, 0usize, built, 0usize, 0usize);
+        for g in 0..nkv {
+            for tile in 0..tiles {
+                let at0 = (g * tiles + tile) * 2;
+                let (ng, nc) = (g_cnts[at0] as usize, g_cnts[at0 + 1] as usize);
+                let nf_last = far_of(std::cmp::min(rows, (tile + 1) * 64) - 1) as usize;
+                ng_lo = ng_lo.min(ng); ng_hi = ng_hi.max(ng); nc_lo = nc_lo.min(nc); nc_hi = nc_hi.max(nc);
+                nf_lo = nf_lo.min(nf_last); nf_hi = nf_hi.max(nf_last);
+                if ng == 0 || ng > cap || nc == 0 || nc > capc { room_bad += 1; }
+                for i in 0..nc { let c = g_cl[(g * tiles + tile) * capc + i]; if c < 1 || c > nf_last as i32 || (i > 0 && c <= g_cl[(g * tiles + tile) * capc + i - 1]) { room_bad += 1; } }
+            }
+        }
+        let oc = getf(o3.ptr, rows * nh * hd)?;
+        let finite = oc.iter().all(|x| x.is_finite());
+        let mut dprune = 0.0f32;
+        for i in 0..oc.len() { dprune = dprune.max((oc[i] - oa[i]).abs()); }
+        let ok2 = room_bad == 0 && finite && nc_hi < nf_hi;
+        println!("CUDA ZHA prompt tree (issue #73), K = 1 of the free nodes: {} to {} nodes expanded of {}, {} to {} candidates of {} to {} far chunks a tile; lists inside their room and ascending: {}; output finite: {}; max |pruned - one level| {:.3} (the pruning's own error) -> {}",
+            ng_lo, ng_hi, n_built, nc_lo, nc_hi, nf_lo, nf_hi, if room_bad == 0 { "yes" } else { "NO" }, if finite { "yes" } else { "NO" }, dprune,
+            if ok2 { "ok" } else { "FAIL" });
+        cu.free_pinned(lk_h);
+        cu.free_pinned(lks_h);
+        cu.free_pinned(lvc_h);
+        cu.free_pinned(lvs_h);
+        if !(ok1 && ok2) { return Err("ZHA prompt tree (issue #73) self-test failed".to_string()); }
     }
 
     // 4b. Issue #43: the sparse prompt path - tile summary scoring, top-B selection, staged exact keys
