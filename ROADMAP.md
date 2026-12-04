@@ -16,6 +16,18 @@ Against skip 5 on the same tree: decode 56.10 -> 46.64 (-17%), CPU 7.50 -> 12.18
 master at the same default. Merge blocked on separating the path effect (54.0 vs 88.4% acceptance) from the kernel
 cost (~1.1 ms/token, recoverable by the lane split). Review comment posted on PR 66.
 
+## 1M FLATNESS CRUX ANSWERED (4 Dec 2026, master 5115dc5)
+
+BasinKV-sphere decode (throttled, clk 1230/1170): **32K 38.78 tok/s, 64K 38.35 tok/s — FLAT (1.1% drop)**.
+KV VRAM **bounded ~182 MiB** (181.7 -> 182.3), slots 972. The OasisKV fixed-working-set design works on this
+card: decode cost does not grow with context. **Async prefetch (B) is NOT needed for flatness** — only for
+absolute speed. **Weakness = PREFILL**: basin 61 s at 32K vs ZHA ~35 s, linear (132 s at 64K). Remaining hard
+cores: basin prefill speed (fused block-sparse prefill), async DF2 prefetch (absolute decode speed), ZHA tree
+(for ZHA's 1M VRAM). 1M measurement thermally infeasible sustained (1M prefill ~30 min linear, parked GPU fan);
+128K+ not run (thermal risk). 1M decode flatness extrapolates as a design property from 32K->64K.
+Both bounded groundwork branches MERGED + GPU-verified: ZHA PR 76 (d3315b5), BasinKV PR 75 (5115dc5, incl. a
+real FFMA-contraction kernel defect found by the bit-check and fixed with __fmul_rn).
+
 ## 1M phase progress (4 Dec 2026)
 
 - **#73 ZHA bounded groundwork MERGED** (PR 76, master d3315b5): cap -> ZHA_MAX_CHUNKS=16384 (1M addressing),
