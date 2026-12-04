@@ -46,7 +46,8 @@ foreach ($r in $runs) {
            '--vram-reserve-mib', '96', '--prefill-batch', '2048', '--no-think',
            '--max-new', $MaxNew, '--max-context', $r.ctx, '--tokens-file', $r.fx, '--profile')
     $out = 'D:\strata8gb\vb_' + $r.name + '.txt'
-    $p = Start-Process -FilePath $exe -ArgumentList $a -RedirectStandardOutput $out -RedirectStandardError 'D:\strata8gb\vb_err.txt' -PassThru -NoNewWindow
+    $errf = 'D:\strata8gb\vb_err_' + $r.name + '.txt'
+    $p = Start-Process -FilePath $exe -ArgumentList $a -RedirectStandardOutput $out -RedirectStandardError $errf -PassThru -NoNewWindow
     $sw = [System.Diagnostics.Stopwatch]::StartNew(); $prevC = $start[0]; $fast = 0; $ab = ''; $minClk = 9999; $maxC = 0; $maxG = 0
     while (-not $p.HasExited) {
         Start-Sleep -Seconds $PollSec; $t = TG; $sec = [int]$sw.Elapsed.TotalSeconds
@@ -58,7 +59,7 @@ foreach ($r in $runs) {
         if ($sec -ge $RunBudgetSec) { $ab = "BUDGET"; break }
     }
     if ($ab) { if (-not $p.HasExited) { $p.Kill() }; Write-Output ('ABORT ' + $r.name + ': ' + $ab + " maxcpu=$maxC maxgpu=$maxG minclk=$minClk"); continue }
-    $p.WaitForExit(); $txt = Get-Content $out -Raw
+    $p.WaitForExit(); $txt = (Get-Content $out -Raw) + "`n" + (Get-Content $errf -Raw)
     $tok = '?'; $pf = '?'; $kv = '?'; $slots = '?'
     if ($txt -match '\(([\d.]+) tok/s\)') { $tok = $Matches[1] }
     if ($txt -match 'prefill=([\d.]+)ms') { $pf = $Matches[1] }
