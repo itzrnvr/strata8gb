@@ -7864,6 +7864,71 @@ extern "C" __global__ void ink_qkv_kvstate_kernel(
     }
 }
 
+// ---- Issue #79: the ring store, its own launch (prefill rows > 8). ----
+// ink_qkv_kv_big_kernel does three things to a row: the ShortConv, the V rms or K clip, and the store into the KV ring.
+// A prefill batch stores every row before any of them is attended, and a ring holds one window plus 512 rows
+// (the sliding-window ring is spec.swa + clamp(prefill_batch, 8, 512) + 16 cells), so a 2,048-row batch wrapped over its
+// own first 1,519 rows: they attended the keys of the batch's last rows.  A ZHA prompt pass reads its last 256 keys from
+// an 848-cell ring the same way.
+// The row work now runs for the whole batch (ink_qkv_kv_norm_kernel: the first half of ink_qkv_kv_big_kernel, verbatim)
+// and the store is issued by the attention path for the rows it is about to attend (ink_qkv_store_tile_kernel: its last
+// two lines), a tile at a time, each tile small enough that its rows and the keys they read back never share a cell.
+// Same helpers, same one-element-per-thread 128-thread mapping (which is what keeps block_sum's summation tree), same
+// order of work inside a row, so every stored byte is the one ink_qkv_kv_big_kernel wrote.  The host stores a batch that
+// fits the ring with ink_qkv_kv_big_kernel as before.
+extern "C" __global__ void ink_qkv_kv_norm_kernel(
+    const float* __restrict__ kraw, const float* __restrict__ vraw,
+    float* __restrict__ k, float* __restrict__ v,
+    float* __restrict__ kstate, float* __restrict__ vstate,
+    const float* __restrict__ kw, const float* __restrict__ vw,
+    const float* __restrict__ kdyn, const float* __restrict__ vdyn,
+    int n_kv, int dim, int taps, float qk_thr, float eps, float k_norm, float v_norm,
+    long long pos0, int rows) {
+    __shared__ float part[8];
+    int b = (int)blockIdx.x;
+    if (b >= 2 * n_kv) return;
+    int is_v = b >= n_kv;
+    int h = is_v ? (b - n_kv) : b;
+    int t = (int)blockIdx.y;
+    if (t >= rows) return;
+    int i = (int)threadIdx.x;
+    int channels = n_kv * dim;
+    const float* x = is_v ? vraw : kraw;
+    float* st = is_v ? vstate : kstate;
+    const float* cw = is_v ? vw : kw;
+    const float* dyn = is_v ? vdyn : kdyn;
+    float* out = is_v ? v : k;
+    float cn = is_v ? v_norm : k_norm;
+    if (i < dim) {
+        int c = h * dim + i;
+        out[(size_t)t * channels + c] = conv_val_dev(x, st, cw, dyn, channels, n_kv, taps, t, c, cn);
+    }
+    __syncthreads();
+    float* head = out + ((size_t)t * n_kv + h) * dim;
+    if (is_v) rms_head_dev(head, dim, eps, part);
+    else clip_head_dev(head, nullptr, qk_thr, dim, 0.0f, 1.0f, pos0 + t, part);
+}
+
+// Rows [t0, t0 + rows) of the batch, already normalised by ink_qkv_kv_norm_kernel, into the ring at (pos0 + t) % ring.
+// The float rows are read only (store_kv_head reduces with maxima, never a sum, so nothing here depends on the mapping).
+extern "C" __global__ void ink_qkv_store_tile_kernel(
+    const float* __restrict__ k, const float* __restrict__ v,
+    void* __restrict__ keys_cache, void* __restrict__ vals_cache,
+    int n_kv, int dim, long long pos0, int t0, int rows, int ring, int kv_fmt) {
+    __shared__ float part[8];
+    int b = (int)blockIdx.x;
+    if (b >= 2 * n_kv) return;
+    int is_v = b >= n_kv;
+    int h = is_v ? (b - n_kv) : b;
+    int u = (int)blockIdx.y;
+    if (u >= rows) return;
+    int t = t0 + u;
+    float* head = (is_v ? v : k) + ((size_t)t * n_kv + h) * dim;
+    void* cache = is_v ? vals_cache : keys_cache;
+    long long cell = (ring > 0) ? ((pos0 + t) % ring) : (pos0 + t);
+    store_kv_head(head, cache, kv_fmt, cell, n_kv, dim, h, is_v, part);
+}
+
 extern "C" __global__ void ink_mul_sigmoid_kernel(float* __restrict__ x, const float* __restrict__ gate, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= 1.0f / (1.0f + expf(-gate[i]));
@@ -11612,6 +11677,8 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
         pub ink_qkv_win_big: CuFunction,
         pub ink_qkv_kv_big: CuFunction,
         pub ink_qkv_kvstate: CuFunction,
+        pub ink_qkv_kv_norm: CuFunction,   // issue #79: ink_qkv_kv_big_kernel without the ring store
+        pub ink_qkv_store_tile: CuFunction, // issue #79: the ring store alone, a tile of rows
         pub ink_mul_sigmoid: CuFunction,
         pub ink_mul_sigmoid_q8_1: CuFunction,
         pub ink_conv_update: CuFunction,
@@ -11751,6 +11818,8 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 ink_qkv_win_big: get_fn("ink_qkv_win_big_kernel")?,
                 ink_qkv_kv_big: get_fn("ink_qkv_kv_big_kernel")?,
                 ink_qkv_kvstate: get_fn("ink_qkv_kvstate_kernel")?,
+                ink_qkv_kv_norm: get_fn("ink_qkv_kv_norm_kernel")?,
+                ink_qkv_store_tile: get_fn("ink_qkv_store_tile_kernel")?,
                 ink_mul_sigmoid: get_fn("ink_mul_sigmoid_kernel")?,
                 ink_mul_sigmoid_q8_1: get_fn("ink_mul_sigmoid_q8_1_kernel")?,
                 ink_conv_update: get_fn("ink_conv_update_kernel")?,
@@ -12276,6 +12345,42 @@ mod engine {
         v as *mut T as *mut c_void
     }
 
+    /// Issue #79: store rows [t0, t0 + n) of the batch's K and V, already normalised by ink_qkv_kv_norm_kernel, into a
+    /// visit's KV ring (ink_qkv_store_tile_kernel).  A free function on purpose: the attention blocks that call it hold
+    /// a `&mut` of self.kvs, so they cannot borrow the whole engine.
+    fn launch_kv_store_tile(
+        cu: &CuContextState,
+        kernels: &CudaKernels,
+        k: CuDevPtr,
+        v: CuDevPtr,
+        keys_cache: CuDevPtr,
+        vals_cache: CuDevPtr,
+        n_kv: usize,
+        dim: usize,
+        pos0: usize,
+        t0: usize,
+        n: usize,
+        ring: usize,
+        kv_fmt: i32,
+    ) -> Result<(), String> {
+        let (mut pk, mut pv, mut pkc, mut pvc) = (k, v, keys_cache, vals_cache);
+        let (mut nkv_i, mut dim_i, mut pos0_i, mut t0_i, mut rows_i, mut ring_i, mut fmt_i) =
+            (n_kv as i32, dim as i32, pos0 as i64, t0 as i32, n as i32, ring as i32, kv_fmt);
+        kernels.launch(
+            cu,
+            kernels.ink_qkv_store_tile,
+            ((2 * n_kv) as u32, n as u32, 1),
+            (128, 1, 1),
+            0,
+            cu.st_main,
+            &mut [
+                cptr(&mut pk), cptr(&mut pv), cptr(&mut pkc), cptr(&mut pvc),
+                cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut pos0_i), cptr(&mut t0_i), cptr(&mut rows_i),
+                cptr(&mut ring_i), cptr(&mut fmt_i),
+            ],
+        )
+    }
+
     // ---- Issue #47 stage switches (iteration 2) ------------------------------------------------------------
     // The manager measured the branch 12 points of hit rate worse than issue 44 alone with the same 937 slots,
     // so each stage can be turned off on ONE binary and A/B'd by the env: STRATA8GB_S2=0 (decay denominator
@@ -12364,6 +12469,24 @@ mod engine {
     #[inline]
     pub fn swapt_on() -> bool {
         *SWAPT_ON.get_or_init(|| std::env::var("STRATA8GB_SWAPT").map(|v| v != "0").unwrap_or(false))
+    }
+
+    // Issue #79: how a prefill batch longer than a KV ring's hold is kept from reading its own overwritten keys.  The
+    // default stores and attends it a tile at a time (VisitKv::ring_hold, ink_qkv_store_tile_kernel), which costs no
+    // VRAM.  STRATA8GB_RING_TILED=0 is the A/B: the sliding-window and ZHA rings are sized for the whole batch instead
+    // (102 MiB + 25.5 MiB at 2,048 rows on this model) and one store writes it as before.  Same text either way.
+    static RING_TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+    #[inline]
+    pub fn ring_tiled() -> bool {
+        *RING_TILED.get_or_init(|| std::env::var("STRATA8GB_RING_TILED").map(|v| v != "0").unwrap_or(true))
+    }
+
+    /// The prefill rows the sliding-window and ZHA rings hold on top of what a row reads back: the batch up to 512
+    /// while the long batches are tiled, the whole batch (2,048 at most, like the scratch) otherwise.
+    #[inline]
+    pub fn ring_batch(prefill_batch: usize) -> usize {
+        if ring_tiled() { prefill_batch.clamp(8, 512) } else { prefill_batch.clamp(8, 2048) }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13261,6 +13384,27 @@ mod engine {
                 Self::Zha(z) => (z.d_recent_k.ptr, z.d_recent_v.ptr, z.recent_ring, KvFmt::Q8_0 as i32),
                 Self::Basin(b) => (b.d_recent_k.ptr, b.d_recent_v.ptr, b.recent_ring, b.ring_fmt),
             }
+        }
+        /// Rows of one prefill batch this visit's KV ring keeps intact while they are attended (issue #79).
+        ///
+        /// The KV store writes row `pos % ring` and the attention of a row reads the `span` positions before it and its
+        /// own: a tile of n rows reads span + n - 1 positions, all of which must be in the ring at once, so n may be at
+        /// most ring - span + 1.  This returns one row under that.  The span is the window for a sliding-window visit,
+        /// 256 recent keys rounded down to a chunk for a ZHA visit, 256 and one block for BasinKV.  `None`: no ring to
+        /// wrap (FullDense).  A batch with more rows than this is stored tile by tile by the attention path
+        /// (`ring_tiles`), or refused when the visit cannot tile.
+        pub fn ring_hold(&self, swa: usize) -> Option<usize> {
+            match self {
+                Self::Swa { ring, .. } => Some(ring.saturating_sub(swa)),
+                Self::Zha(z) => Some(z.recent_ring.saturating_sub(256 + z.csz)),
+                Self::Basin(b) => Some(b.recent_ring.saturating_sub(256 + b.blk_size)),
+                Self::FullDense { .. } => None,
+            }
+        }
+        /// Whether the attention path of this visit stores its rows a tile at a time when the batch is longer than
+        /// `ring_hold` (issue #79).  BasinKV's prompt loop is PR #77's (it sizes the ring for the batch instead).
+        pub fn ring_tiles(&self) -> bool {
+            matches!(self, Self::Swa { .. } | Self::Zha(_))
         }
     }
 
@@ -16313,7 +16457,9 @@ mod engine {
             for &(il, pass) in &visits {
                 let is_full = !spec.sw_pattern[il];
                 if !is_full {
-                    let ring = spec.swa + opts.prefill_batch.clamp(8, 512) + 16;
+                    // issue #79: the window, the prefill rows of ring_batch() and 16 spare cells.  A longer batch is
+                    // stored and attended a tile at a time (VisitKv::ring_hold), so it never wraps over its own rows.
+                    let ring = spec.swa + ring_batch(opts.prefill_batch) + 16;
                     let k_rb = opts.kv_fmt.k_row_bytes(spec.n_kv, spec.head_dim);
                     let v_rb = opts.kv_fmt.v_row_bytes(spec.n_kv, spec.head_dim);
                     kvs.push(VisitKv::Swa {
@@ -16389,7 +16535,7 @@ mod engine {
                     // never overwrites a row, and decode's recent 256 still sit at pos % ring.  Capped on purpose:
                     // 8 full visits x 4096 rows x 2176 B = 71 MiB at the default max-context, and a chunk that
                     // reaches past the ring keeps the sparse tiles, so the card's expert cache keeps the rest.
-                    let recent_ring = (256 + csz + opts.prefill_batch.clamp(8, 512) + 16)
+                    let recent_ring = (256 + csz + ring_batch(opts.prefill_batch) + 16)
                         .max(opts.max_context.min(ZHA_DENSE_RING));
                     let k_q8_rb = KvFmt::Q8_0.k_row_bytes(spec.n_kv, spec.head_dim);
                     let v_q8_rb = KvFmt::Q8_0.v_row_bytes(spec.n_kv, spec.head_dim);
@@ -18289,6 +18435,10 @@ mod engine {
                 } else {
                     (0u64, 0u64, 1.0f32 / ((taps + 1) as f32).sqrt(), 0.0f32, 1.0f32)
                 };
+                // issue #79: set below when the batch is longer than the visit's ring keeps intact.  The rows are then
+                // normalised without being stored, and the attention path (step 4) stores each tile of them, just before
+                // it attends it, with launch_kv_store_tile.
+                let mut ring_store_deferred = false;
                 {
                     let (mut pq, mut pr, mut pqs, mut prs, mut pkr, mut pvr, mut pk, mut pv) =
                         (self.scratch.d_q.ptr, self.scratch.d_rel.ptr, lw.attn_q_clip.gpu.ptr, lw.attn_rel_clip.gpu.ptr, self.scratch.d_kraw.ptr, self.scratch.d_vraw.ptr, self.scratch.d_k.ptr, self.scratch.d_v.ptr);
@@ -18317,22 +18467,52 @@ mod engine {
                                 cptr(&mut al), cptr(&mut fl), cptr(&mut pos0_i), cptr(&mut rows_i),
                             ],
                         )?;
-                        self.kernels.launch(
-                            &self.cu,
-                            self.kernels.ink_qkv_kv_big,
-                            ((2 * n_kv) as u32, rows as u32, 1),
-                            (128, 1, 1),
-                            0,
-                            self.cu.st_main,
-                            &mut [
-                                cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pk), cptr(&mut pv),
-                                cptr(&mut pks), cptr(&mut pvs), cptr(&mut pkw), cptr(&mut pvw),
-                                cptr(&mut pkd), cptr(&mut pvd), cptr(&mut pkc), cptr(&mut pvc),
-                                cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut tp_i), cptr(&mut qt), cptr(&mut ep),
-                                cptr(&mut kn), cptr(&mut vn), cptr(&mut pos0_i), cptr(&mut rows_i),
-                                cptr(&mut r_i), cptr(&mut fmt_i),
-                            ],
-                        )?;
+                        // issue #79: ink_qkv_kv_big_kernel stores the whole batch into the ring before any row is attended,
+                        // which is right while the batch fits (VisitKv::ring_hold).  Past that the batch would wrap over
+                        // its own first rows, so the row work runs without the store and the attention path below stores
+                        // each tile just before it is attended.  A visit that cannot tile is refused with both numbers.
+                        let ring_hold = self.kvs[v_idx].ring_hold(self.spec.swa);
+                        if let Some(hold) = ring_hold.filter(|&h| rows > h) {
+                            if !self.kvs[v_idx].ring_tiles() {
+                                return Err(format!(
+                                    "a batch of {} rows does not fit this visit's KV ring: it keeps {} rows intact ({} cells) and the batch is stored before it is attended; use --prefill-batch {} or less",
+                                    rows, hold, ring_i, hold
+                                ));
+                            }
+                            ring_store_deferred = true;
+                            self.kernels.launch(
+                                &self.cu,
+                                self.kernels.ink_qkv_kv_norm,
+                                ((2 * n_kv) as u32, rows as u32, 1),
+                                (128, 1, 1),
+                                0,
+                                self.cu.st_main,
+                                &mut [
+                                    cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pk), cptr(&mut pv),
+                                    cptr(&mut pks), cptr(&mut pvs), cptr(&mut pkw), cptr(&mut pvw),
+                                    cptr(&mut pkd), cptr(&mut pvd),
+                                    cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut tp_i), cptr(&mut qt), cptr(&mut ep),
+                                    cptr(&mut kn), cptr(&mut vn), cptr(&mut pos0_i), cptr(&mut rows_i),
+                                ],
+                            )?;
+                        } else {
+                            self.kernels.launch(
+                                &self.cu,
+                                self.kernels.ink_qkv_kv_big,
+                                ((2 * n_kv) as u32, rows as u32, 1),
+                                (128, 1, 1),
+                                0,
+                                self.cu.st_main,
+                                &mut [
+                                    cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pk), cptr(&mut pv),
+                                    cptr(&mut pks), cptr(&mut pvs), cptr(&mut pkw), cptr(&mut pvw),
+                                    cptr(&mut pkd), cptr(&mut pvd), cptr(&mut pkc), cptr(&mut pvc),
+                                    cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut tp_i), cptr(&mut qt), cptr(&mut ep),
+                                    cptr(&mut kn), cptr(&mut vn), cptr(&mut pos0_i), cptr(&mut rows_i),
+                                    cptr(&mut r_i), cptr(&mut fmt_i),
+                                ],
+                            )?;
+                        }
                         self.kernels.launch(
                             &self.cu,
                             self.kernels.ink_qkv_kvstate,
@@ -18549,6 +18729,13 @@ mod engine {
                         && z.csz == 64
                         && self.cu.sm_major >= 8;
                     let zha_dense = !zha_pf_path && rows > 8 && pos0 + rows <= z.recent_ring;
+                    // issue #79: a batch longer than the ring keeps intact was normalised without being stored.  The
+                    // dense path attends keys [0, pos0 + rows), all inside the ring by its own condition, so it stores
+                    // the whole batch now; each prompt pass and each 8-row tile below stores its rows just before it
+                    // reads the ring, so no pass or tile meets the next one in the ring.
+                    if ring_store_deferred && zha_dense {
+                        launch_kv_store_tile(&self.cu, &self.kernels, self.scratch.d_k.ptr, self.scratch.d_v.ptr, z.d_recent_k.ptr, z.d_recent_v.ptr, n_kv, dim, pos0, 0, rows, z.recent_ring, KvFmt::Q8_0 as i32)?;
+                    }
                     if zha_dense {
                         let zha_simt = std::env::var("STRATA8GB_ATTN_SIMT").map(|v| v == "1").unwrap_or(false);
                         let zha_tc = n_head == n_kv * 3 && dim == 128 && n_rel == 16 && !zha_simt
@@ -18642,6 +18829,15 @@ mod engine {
                             // every pass pos0, so all but the first 256 rows of a 2048-row visit read their far
                             // chunks, their ring window and their sinks at the positions of that visit's rows 0..255.
                             let pf_p0 = pos0 + pf_t0;
+                            // issue #79: the pass's rows into the ring, just before the pass reads its last 256 keys
+                            // from it.  A pass reads back 256 keys and a chunk, so it must stay under the ring's hold.
+                            if ring_store_deferred {
+                                let zha_hold = z.recent_ring.saturating_sub(256 + z.csz);
+                                if pf_rows > zha_hold {
+                                    return Err(format!("a ZHA prompt pass of {} rows does not fit the recent ring ({} rows, {} cells)", pf_rows, zha_hold, z.recent_ring));
+                                }
+                                launch_kv_store_tile(&self.cu, &self.kernels, self.scratch.d_k.ptr, self.scratch.d_v.ptr, z.d_recent_k.ptr, z.d_recent_v.ptr, n_kv, dim, pos0, pf_t0, pf_rows, z.recent_ring, KvFmt::Q8_0 as i32)?;
+                            }
                             if pf_mma {
                                 // 1) the pass's chunk scores, one walk over the summaries on the tensor cores
                                 // (zha_score_kernel, poly/inkling2_zha.cu:1763; rstar and top with it)
@@ -18825,6 +19021,10 @@ mod engine {
                     let mut t0 = if zha_dense || zha_pf_path { rows } else { 0usize };
                     while t0 < rows {
                         let chunk_r = (rows - t0).min(8);
+                        // issue #79: the tile's rows into the ring, just before the tile reads it
+                        if ring_store_deferred {
+                            launch_kv_store_tile(&self.cu, &self.kernels, self.scratch.d_k.ptr, self.scratch.d_v.ptr, z.d_recent_k.ptr, z.d_recent_v.ptr, n_kv, dim, pos0, t0, chunk_r, z.recent_ring, KvFmt::Q8_0 as i32)?;
+                        }
                         let p_start = pos0 + t0;
                         let n_ch_far = p_start.saturating_sub(256) / z.csz;
                         let q_b = self.scratch.d_q.ptr + (t0 * n_head * dim * 4) as u64;
@@ -18977,30 +19177,63 @@ mod engine {
                             eprintln!("[strata8gb] prefill attention: ink_flash_tc_kernel (tensor cores, 64 rows a block); STRATA8GB_ATTN_SIMT=1 for the SIMT tiled kernel");
                         }
                     }
-                    let (attn_fn, attn_grid, attn_blk, attn_smem) = if attn_tc {
-                        (self.kernels.ink_flash_tc, ((rows as u32 + 63) / 64, n_kv as u32, 1), (384, 1, 1), crate::cuda_src::INK_TC_SMEM_BYTES)
+                    let (attn_fn, attn_blk, attn_smem) = if attn_tc {
+                        (self.kernels.ink_flash_tc, (384, 1, 1), crate::cuda_src::INK_TC_SMEM_BYTES)
                     } else if rows > 8 && n_head == n_kv * 3 && dim == 128 {
-                        let wrows = 16u32;
-                        (self.kernels.ink_flash_gqa3_tile, ((rows as u32 + wrows - 1) / wrows, n_kv as u32, 1), (wrows * 32, 1, 1), 0u32)
+                        (self.kernels.ink_flash_gqa3_tile, (16 * 32, 1, 1), 0u32)
                     } else if rows > 8 && n_head == n_kv * 3 {
-                        (self.kernels.ink_flash_gqa3, (n_kv as u32, rows as u32, 1), (128, 1, 1), 0u32)
+                        (self.kernels.ink_flash_gqa3, (128, 1, 1), 0u32)
                     } else {
-                        (self.kernels.ink_flash_exact, (n_head as u32, rows as u32, 1), (128, 1, 1), 0u32)
+                        (self.kernels.ink_flash_exact, (128, 1, 1), 0u32)
                     };
-                    self.kernels.launch(
-                        &self.cu,
-                        attn_fn,
-                        attn_grid,
-                        attn_blk,
-                        attn_smem,
-                        self.cu.st_main,
-                        &mut [
-                            cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
-                            cptr(&mut pkc), cptr(&mut pvc), cptr(&mut po),
-                            cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i), cptr(&mut ext_i),
-                            cptr(&mut win_i), cptr(&mut r_i), cptr(&mut fmt_i), cptr(&mut qs_f), cptr(&mut p0_i), cptr(&mut nrw_i),
-                        ],
-                    )?;
+                    // the grid of one launch over n of the batch's rows: n is the batch, or one tile of it (issue #79)
+                    let attn_grid_of = |n: u32| -> (u32, u32, u32) {
+                        if attn_tc {
+                            ((n + 63) / 64, n_kv as u32, 1)
+                        } else if rows > 8 && n_head == n_kv * 3 && dim == 128 {
+                            ((n + 15) / 16, n_kv as u32, 1)
+                        } else if rows > 8 && n_head == n_kv * 3 {
+                            (n_kv as u32, n, 1)
+                        } else {
+                            (n_head as u32, n, 1)
+                        }
+                    };
+                    // issue #79: a batch longer than the sliding-window ring keeps intact was normalised without being
+                    // stored.  It is attended in tiles of at most the ring's hold (VisitKv::ring_hold), and each tile
+                    // is stored just before its attention: the tile's rows and the window they read back never share a
+                    // cell.  Every kernel here indexes q, r, sink and out by the row's offset from the base pointer and
+                    // takes the tile's own first position, so a tile is an ordinary launch on shifted pointers.  Below
+                    // the hold this is one iteration and master's launch.
+                    let attn_hold = if ring_store_deferred { self.kvs[v_idx].ring_hold(self.spec.swa).unwrap_or(0).max(1) } else { rows };
+                    let (q_base, r_base, sk_base, o_base) = (pq, pr, psk, po);
+                    let mut tile0 = 0usize;
+                    while tile0 < rows {
+                        let n = (rows - tile0).min(attn_hold);
+                        if ring_store_deferred {
+                            launch_kv_store_tile(&self.cu, &self.kernels, self.scratch.d_k.ptr, self.scratch.d_v.ptr, keys_cache, vals_cache, n_kv, dim, pos0, tile0, n, ring_i, kv_fmt_i)?;
+                        }
+                        pq = q_base + (tile0 * n_head * dim * 4) as u64;
+                        pr = r_base + (tile0 * n_head * n_rel * 4) as u64;
+                        psk = sk_base + (tile0 * n_head * 4) as u64;
+                        po = o_base + (tile0 * n_head * dim * 4) as u64;
+                        p0_i = (pos0 + tile0) as i64;
+                        nrw_i = n as i32;
+                        self.kernels.launch(
+                            &self.cu,
+                            attn_fn,
+                            attn_grid_of(n as u32),
+                            attn_blk,
+                            attn_smem,
+                            self.cu.st_main,
+                            &mut [
+                                cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb),
+                                cptr(&mut pkc), cptr(&mut pvc), cptr(&mut po),
+                                cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i), cptr(&mut ext_i),
+                                cptr(&mut win_i), cptr(&mut r_i), cptr(&mut fmt_i), cptr(&mut qs_f), cptr(&mut p0_i), cptr(&mut nrw_i),
+                            ],
+                        )?;
+                        tile0 += n;
+                    }
                 }
 
                 if do_prof {
@@ -21036,6 +21269,239 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 "ink_flash_tc exceeds the existing tolerances for {:?} - tolerance decision needed (the numbers are printed above; f16 q and weight rounding with f32 accumulation is the expected scale)",
                 tc_over
             ));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------
+    // 2b. Issue #79: the ring store split from the row work, and a long batch tiled on a small ring
+    // ---------------------------------------------------------------------------------
+    // A. ink_qkv_kv_norm_kernel for the whole batch, then ink_qkv_store_tile_kernel tile by tile, must leave what
+    //    ink_qkv_kv_big_kernel leaves for the same rows: the float rows bit for bit, and every byte of the ring at
+    //    every position the ring still holds.  All five KV formats.
+    // B. The attention of a 1,500-row batch at pos0 = 100 on a ring of window + 400 + 16 cells (the engine's shape at
+    //    --prefill-batch 400): stored and attended in tiles of 400 rows, against the same batch stored once into a
+    //    ring of 1,600 cells that cannot wrap.  The kernels read the same values at the same positions, so the outputs
+    //    must be the same bit for bit: the tensor-core kernel and the SIMT tiled kernel.
+    // C. The same small ring with the batch stored in one go (the first 1,340 rows, then the 160 that land on the
+    //    cells of rows 0..59, which is what one grid does): rows 0..1,082 attend keys of the batch's last rows.  The
+    //    count of rows that differ is the bug on this card, and the check that this ring really wraps.
+    {
+        let (n_head, n_kv, dim, n_rel, extent, taps) = (24usize, 8usize, 128usize, 16usize, 1024usize, 4usize);
+        let (rows, pos0, tile, window) = (1500usize, 100usize, 400usize, 1024usize);
+        let (ring_small, ring_big) = (window + tile + 16, pos0 + rows);
+        let channels = n_kv * dim;
+        let gen = |n: usize, a: f32, b: f32, s: f32| -> Vec<f32> {
+            (0..n).map(|i| ((i as f32 * a).sin() + (i as f32 * b).cos()) * s).collect()
+        };
+        // the batch before it: pos0 rows, so the first rows of the long batch read a conv state that is not zero
+        let kraw1_h = gen(pos0 * channels, 0.013, 0.0031, 0.6);
+        let vraw1_h = gen(pos0 * channels, 0.021, 0.0023, 0.6);
+        let kraw_h = gen(rows * channels, 0.011, 0.0037, 0.6);
+        let vraw_h = gen(rows * channels, 0.017, 0.0029, 0.6);
+        let kw_h = gen(n_kv * dim * taps, 0.05, 0.013, 0.15);
+        let vw_h = gen(n_kv * dim * taps, 0.09, 0.007, 0.15);
+        let q_h = gen(rows * n_head * dim, 0.07, 0.011, 0.4);
+        let r_h = gen(rows * n_head * n_rel, 0.13, 0.017, 0.4);
+        let sink_h: Vec<f32> = (0..rows * n_head).map(|i| -0.2 + 0.1 * ((i as f32 * 0.37).sin())).collect();
+        let rel_bias_h = gen(extent * n_rel, 0.03, 0.005, 0.25);
+
+        let dkraw1 = DevBuf::alloc(&cu, kraw1_h.len() * 4)?; dkraw1.upload_f32(&kraw1_h)?;
+        let dvraw1 = DevBuf::alloc(&cu, vraw1_h.len() * 4)?; dvraw1.upload_f32(&vraw1_h)?;
+        let dkraw = DevBuf::alloc(&cu, kraw_h.len() * 4)?; dkraw.upload_f32(&kraw_h)?;
+        let dvraw = DevBuf::alloc(&cu, vraw_h.len() * 4)?; dvraw.upload_f32(&vraw_h)?;
+        let dkw = DevBuf::alloc(&cu, kw_h.len() * 4)?; dkw.upload_f32(&kw_h)?;
+        let dvw = DevBuf::alloc(&cu, vw_h.len() * 4)?; dvw.upload_f32(&vw_h)?;
+        let dks = DevBuf::zero(&cu, (taps - 1) * channels * 4)?;
+        let dvs = DevBuf::zero(&cu, (taps - 1) * channels * 4)?;
+        let dq = DevBuf::alloc(&cu, q_h.len() * 4)?; dq.upload_f32(&q_h)?;
+        let dr = DevBuf::alloc(&cu, r_h.len() * 4)?; dr.upload_f32(&r_h)?;
+        let dsink = DevBuf::alloc(&cu, sink_h.len() * 4)?; dsink.upload_f32(&sink_h)?;
+        let drb = DevBuf::alloc(&cu, rel_bias_h.len() * 4)?; drb.upload_f32(&rel_bias_h)?;
+        let dk = DevBuf::alloc(&cu, rows * channels * 4)?; // ink_qkv_kv_norm_kernel's floats: what the tiles store
+        let dv = DevBuf::alloc(&cu, rows * channels * 4)?;
+        let dk1 = DevBuf::alloc(&cu, pos0 * channels * 4)?; // the batch before
+        let dv1 = DevBuf::alloc(&cu, pos0 * channels * 4)?;
+        let dk_ref = DevBuf::alloc(&cu, rows * channels * 4)?; // ink_qkv_kv_big_kernel's floats
+        let dv_ref = DevBuf::alloc(&cu, rows * channels * 4)?;
+        let dout_ref = DevBuf::alloc(&cu, q_h.len() * 4)?;
+        let dout_new = DevBuf::alloc(&cu, q_h.len() * 4)?;
+
+        // the engine's sliding-window values: no dynamic conv terms
+        let (qk_thr, eps, kn, vn) = (22.627417f32, 1e-6f32, 0.9f32, 0.9f32);
+        let run_kv_big = |p0: i64, n: usize, ring: usize, fmt: i32, kc: u64, vc: u64, p_kraw: u64, p_vraw: u64, kp: u64, vp: u64| -> Result<(), String> {
+            let (mut a_kr, mut a_vr, mut a_k, mut a_v, mut a_ks, mut a_vs, mut a_kw, mut a_vw, mut a_z, mut a_kc, mut a_vc) =
+                (p_kraw, p_vraw, kp, vp, dks.ptr, dvs.ptr, dkw.ptr, dvw.ptr, 0u64, kc, vc);
+            let (mut i_nkv, mut i_dim, mut i_tp, mut f_qt, mut f_ep, mut f_kn, mut f_vn, mut i_p0, mut i_rows, mut i_ring, mut i_fmt) =
+                (n_kv as i32, dim as i32, taps as i32, qk_thr, eps, kn, vn, p0, n as i32, ring as i32, fmt);
+            k.launch(&cu, k.ink_qkv_kv_big, ((2 * n_kv) as u32, n as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                cptr(&mut a_kr), cptr(&mut a_vr), cptr(&mut a_k), cptr(&mut a_v),
+                cptr(&mut a_ks), cptr(&mut a_vs), cptr(&mut a_kw), cptr(&mut a_vw),
+                cptr(&mut a_z), cptr(&mut a_z), cptr(&mut a_kc), cptr(&mut a_vc),
+                cptr(&mut i_nkv), cptr(&mut i_dim), cptr(&mut i_tp), cptr(&mut f_qt), cptr(&mut f_ep),
+                cptr(&mut f_kn), cptr(&mut f_vn), cptr(&mut i_p0), cptr(&mut i_rows), cptr(&mut i_ring), cptr(&mut i_fmt),
+            ])
+        };
+        let run_kv_norm = |p0: i64, n: usize, kp: u64, vp: u64| -> Result<(), String> {
+            let (mut a_kr, mut a_vr, mut a_k, mut a_v, mut a_ks, mut a_vs, mut a_kw, mut a_vw, mut a_z) =
+                (dkraw.ptr, dvraw.ptr, kp, vp, dks.ptr, dvs.ptr, dkw.ptr, dvw.ptr, 0u64);
+            let (mut i_nkv, mut i_dim, mut i_tp, mut f_qt, mut f_ep, mut f_kn, mut f_vn, mut i_p0, mut i_rows) =
+                (n_kv as i32, dim as i32, taps as i32, qk_thr, eps, kn, vn, p0, n as i32);
+            k.launch(&cu, k.ink_qkv_kv_norm, ((2 * n_kv) as u32, n as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                cptr(&mut a_kr), cptr(&mut a_vr), cptr(&mut a_k), cptr(&mut a_v),
+                cptr(&mut a_ks), cptr(&mut a_vs), cptr(&mut a_kw), cptr(&mut a_vw),
+                cptr(&mut a_z), cptr(&mut a_z),
+                cptr(&mut i_nkv), cptr(&mut i_dim), cptr(&mut i_tp), cptr(&mut f_qt), cptr(&mut f_ep),
+                cptr(&mut f_kn), cptr(&mut f_vn), cptr(&mut i_p0), cptr(&mut i_rows),
+            ])
+        };
+        let run_kvstate = |n: usize| -> Result<(), String> {
+            let (mut a_kr, mut a_vr, mut a_ks, mut a_vs, mut a_z) = (dkraw1.ptr, dvraw1.ptr, dks.ptr, dvs.ptr, 0u64);
+            let (mut i_nkv, mut i_dim, mut i_tp, mut i_rows) = (n_kv as i32, dim as i32, taps as i32, n as i32);
+            k.launch(&cu, k.ink_qkv_kvstate, ((2 * n_kv) as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                cptr(&mut a_kr), cptr(&mut a_vr), cptr(&mut a_ks), cptr(&mut a_vs), cptr(&mut a_z), cptr(&mut a_z),
+                cptr(&mut i_nkv), cptr(&mut i_dim), cptr(&mut i_tp), cptr(&mut i_rows),
+            ])
+        };
+        let run_store_tile = |p0: usize, t0: usize, n: usize, ring: usize, fmt: i32, kc: u64, vc: u64| -> Result<(), String> {
+            let (mut a_k, mut a_v, mut a_kc, mut a_vc) = (dk.ptr, dv.ptr, kc, vc);
+            let (mut i_nkv, mut i_dim, mut i_p0, mut i_t0, mut i_rows, mut i_ring, mut i_fmt) =
+                (n_kv as i32, dim as i32, p0 as i64, t0 as i32, n as i32, ring as i32, fmt);
+            k.launch(&cu, k.ink_qkv_store_tile, ((2 * n_kv) as u32, n as u32, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                cptr(&mut a_k), cptr(&mut a_v), cptr(&mut a_kc), cptr(&mut a_vc),
+                cptr(&mut i_nkv), cptr(&mut i_dim), cptr(&mut i_p0), cptr(&mut i_t0), cptr(&mut i_rows),
+                cptr(&mut i_ring), cptr(&mut i_fmt),
+            ])
+        };
+        // attention over n of the batch's rows from its row f0: the pointers and pos0 shifted by f0, as eval_rows does
+        let run_attn = |f: crate::cu::CuFunction, rpb: u32, blk: u32, smem: u32, f0: usize, n: usize, ring: usize, kc: u64, vc: u64, out: u64| -> Result<(), String> {
+            let (mut a_q, mut a_r, mut a_sk, mut a_rb, mut a_kc, mut a_vc, mut a_o) = (
+                dq.ptr + (f0 * n_head * dim * 4) as u64, dr.ptr + (f0 * n_head * n_rel * 4) as u64, dsink.ptr + (f0 * n_head * 4) as u64,
+                drb.ptr, kc, vc, out + (f0 * n_head * dim * 4) as u64);
+            let (mut i_nh, mut i_nkv, mut i_dim, mut i_nr, mut i_ext, mut i_win, mut i_ring, mut i_fmt, mut f_qs, mut i_p0, mut i_rows) =
+                (n_head as i32, n_kv as i32, dim as i32, n_rel as i32, extent as i32, window as i32, ring as i32, 2i32,
+                 1.0f32 / (dim as f32).sqrt(), (pos0 + f0) as i64, n as i32);
+            let grid = if rpb > 1 { (((n as u32) + rpb - 1) / rpb, n_kv as u32, 1) } else { (n_head as u32, n as u32, 1) };
+            k.launch(&cu, f, grid, (blk, 1, 1), smem, cu.st_main, &mut [
+                cptr(&mut a_q), cptr(&mut a_r), cptr(&mut a_sk), cptr(&mut a_rb),
+                cptr(&mut a_kc), cptr(&mut a_vc), cptr(&mut a_o),
+                cptr(&mut i_nh), cptr(&mut i_nkv), cptr(&mut i_dim), cptr(&mut i_nr), cptr(&mut i_ext),
+                cptr(&mut i_win), cptr(&mut i_ring), cptr(&mut i_fmt), cptr(&mut f_qs), cptr(&mut i_p0), cptr(&mut i_rows),
+            ])
+        };
+
+        // A. the store split, format by format
+        {
+            let scratch_k = DevBuf::zero(&cu, pos0 * (n_kv * dim + n_kv * (dim / 32) * 2))?;
+            let scratch_v = DevBuf::zero(&cu, pos0 * (n_kv * dim + n_kv * (dim / 32) * 2))?;
+            run_kv_big(0, pos0, pos0, 2, scratch_k.ptr, scratch_v.ptr, dkraw1.ptr, dvraw1.ptr, dk1.ptr, dv1.ptr)?;
+            run_kvstate(pos0)?;
+            run_kv_norm(pos0 as i64, rows, dk.ptr, dv.ptr)?;
+            let f_tiled_k = dk.download_f32(rows * channels)?;
+            let f_tiled_v = dv.download_f32(rows * channels)?;
+            for (kv_fmt, fname) in [(0usize, "FP16"), (1, "FP8"), (2, "Q8_0"), (3, "K8V4"), (4, "Q4_0")] {
+                let k_rb = match kv_fmt {
+                    0 => n_kv * dim * 2,
+                    1 => n_kv * dim + n_kv * 4,
+                    4 => n_kv * (dim / 2) + n_kv * (dim / 32) * 2,
+                    _ => n_kv * dim + n_kv * (dim / 32) * 2,
+                };
+                let v_rb = match kv_fmt { 3 | 4 => n_kv * (dim / 2) + n_kv * (dim / 32) * 2, _ => k_rb };
+                let (kc_big, vc_big) = (DevBuf::zero(&cu, ring_big * k_rb)?, DevBuf::zero(&cu, ring_big * v_rb)?);
+                let (kc_sml, vc_sml) = (DevBuf::zero(&cu, ring_small * k_rb)?, DevBuf::zero(&cu, ring_small * v_rb)?);
+                run_kv_big(pos0 as i64, rows, ring_big, kv_fmt as i32, kc_big.ptr, vc_big.ptr, dkraw.ptr, dvraw.ptr, dk_ref.ptr, dv_ref.ptr)?;
+                let mut t0 = 0usize;
+                while t0 < rows {
+                    let n = (rows - t0).min(tile);
+                    run_store_tile(pos0, t0, n, ring_small, kv_fmt as i32, kc_sml.ptr, vc_sml.ptr)?;
+                    t0 += n;
+                }
+                cu.sync()?;
+                let f_ref_k = dk_ref.download_f32(rows * channels)?;
+                let f_ref_v = dv_ref.download_f32(rows * channels)?;
+                let mut float_diff = 0usize;
+                for i in 0..f_ref_k.len() {
+                    if f_ref_k[i].to_bits() != f_tiled_k[i].to_bits() || f_ref_v[i].to_bits() != f_tiled_v[i].to_bits() { float_diff += 1; }
+                }
+                // the ring by position, for the positions the small ring still holds: the last ring_small of them
+                let (rb_k, rs_k) = (kc_big.download_i32(ring_big * k_rb / 4)?, kc_sml.download_i32(ring_small * k_rb / 4)?);
+                let (rb_v, rs_v) = (vc_big.download_i32(ring_big * v_rb / 4)?, vc_sml.download_i32(ring_small * v_rb / 4)?);
+                let mut byte_diff = 0usize;
+                for p in pos0 + rows - ring_small..ring_big {
+                    for j in 0..k_rb / 4 {
+                        if rb_k[p * (k_rb / 4) + j] != rs_k[(p % ring_small) * (k_rb / 4) + j] { byte_diff += 1; }
+                    }
+                    for j in 0..v_rb / 4 {
+                        if rb_v[p * (v_rb / 4) + j] != rs_v[(p % ring_small) * (v_rb / 4) + j] { byte_diff += 1; }
+                    }
+                }
+                println!("CUDA ring store ({}): {} of {} float values differ, {} of {} ring bytes differ ({} rows in tiles of {} on a {}-cell ring, against one store on {} cells)",
+                    fname, float_diff, f_ref_k.len() + f_ref_v.len(), byte_diff, (ring_small) * (k_rb + v_rb), rows, tile, ring_small, ring_big);
+                if float_diff != 0 || byte_diff != 0 {
+                    return Err(format!("ring store ({}) differs from ink_qkv_kv_big_kernel: {} float values, {} ring bytes", fname, float_diff, byte_diff));
+                }
+            }
+        }
+
+        // B and C: attention on the small ring, per kernel
+        let (kv_fmt, k_rb, v_rb) = (2i32, n_kv * dim + n_kv * (dim / 32) * 2, n_kv * dim + n_kv * (dim / 32) * 2);
+        let mut attn_kernels: Vec<(crate::cu::CuFunction, &str, u32, u32, u32)> = vec![(k.ink_flash_gqa3_tile, "ink_flash_gqa3_tile", 16, 512, 0)];
+        if cu.sm_major >= 8 {
+            attn_kernels.push((k.ink_flash_tc, "ink_flash_tc", 64, 384, cuda_src::INK_TC_SMEM_BYTES));
+        }
+        for (f, fname, rpb, blk, smem) in attn_kernels {
+            // the reference: both batches stored once into the ring that cannot wrap, one attention launch
+            let (kc_b, vc_b) = (DevBuf::zero(&cu, ring_big * k_rb)?, DevBuf::zero(&cu, ring_big * v_rb)?);
+            run_kv_big(0, pos0, ring_big, kv_fmt, kc_b.ptr, vc_b.ptr, dkraw1.ptr, dvraw1.ptr, dk1.ptr, dv1.ptr)?;
+            run_store_tile(pos0, 0, rows, ring_big, kv_fmt, kc_b.ptr, vc_b.ptr)?;
+            run_attn(f, rpb, blk, smem, 0, rows, ring_big, kc_b.ptr, vc_b.ptr, dout_ref.ptr)?;
+            // tiled: each tile stored just before it is attended
+            let (kc_s, vc_s) = (DevBuf::zero(&cu, ring_small * k_rb)?, DevBuf::zero(&cu, ring_small * v_rb)?);
+            run_kv_big(0, pos0, ring_small, kv_fmt, kc_s.ptr, vc_s.ptr, dkraw1.ptr, dvraw1.ptr, dk1.ptr, dv1.ptr)?;
+            let mut t0 = 0usize;
+            while t0 < rows {
+                let n = (rows - t0).min(tile);
+                run_store_tile(pos0, t0, n, ring_small, kv_fmt, kc_s.ptr, vc_s.ptr)?;
+                run_attn(f, rpb, blk, smem, t0, n, ring_small, kc_s.ptr, vc_s.ptr, dout_new.ptr)?;
+                t0 += n;
+            }
+            cu.sync()?;
+            let o_ref = dout_ref.download_f32(q_h.len())?;
+            let o_new = dout_new.download_f32(q_h.len())?;
+            let mut tile_diff = 0usize;
+            let mut tile_max = 0.0f32;
+            for i in 0..o_ref.len() {
+                let d = (o_ref[i] - o_new[i]).abs();
+                if o_ref[i].to_bits() != o_new[i].to_bits() { tile_diff += 1; }
+                if d > tile_max { tile_max = d; }
+            }
+            println!("CUDA ring tiles ({}): {} rows at pos0 {} in tiles of {} on a {}-cell ring: {} of {} outputs differ from one store on {} cells, max {:.7}",
+                fname, rows, pos0, tile, ring_small, tile_diff, o_ref.len(), ring_big, tile_max);
+            if tile_diff != 0 {
+                return Err(format!("ring tiles ({}) differ from one store: {} outputs, max {}", fname, tile_diff, tile_max));
+            }
+            // C. the batch stored in one go on the small ring
+            run_kv_big(0, pos0, ring_small, kv_fmt, kc_s.ptr, vc_s.ptr, dkraw1.ptr, dvraw1.ptr, dk1.ptr, dv1.ptr)?;
+            run_store_tile(pos0, 0, ring_small - pos0, ring_small, kv_fmt, kc_s.ptr, vc_s.ptr)?;
+            run_store_tile(pos0, ring_small - pos0, rows - (ring_small - pos0), ring_small, kv_fmt, kc_s.ptr, vc_s.ptr)?;
+            run_attn(f, rpb, blk, smem, 0, rows, ring_small, kc_s.ptr, vc_s.ptr, dout_new.ptr)?;
+            cu.sync()?;
+            let o_wrap = dout_new.download_f32(q_h.len())?;
+            let mut wrap_rows = 0usize;
+            let mut wrap_max = 0.0f32;
+            for t in 0..rows {
+                let mut row_differs = false;
+                for i in t * n_head * dim..(t + 1) * n_head * dim {
+                    let d = (o_ref[i] - o_wrap[i]).abs();
+                    if d != 0.0 { row_differs = true; }
+                    if d > wrap_max { wrap_max = d; }
+                }
+                if row_differs { wrap_rows += 1; }
+            }
+            println!("CUDA ring wrap ({}): the same batch stored in one go on the {}-cell ring: {} of {} rows differ, max {:.7} (the bug issue #79 removes)",
+                fname, ring_small, wrap_rows, rows, wrap_max);
+            if wrap_rows == 0 {
+                return Err(format!("ring wrap ({}): the {}-cell ring did not wrap over a batch of {} rows at pos0 {}; the test proves nothing", fname, ring_small, rows, pos0));
+            }
         }
     }
 
