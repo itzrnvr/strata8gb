@@ -235,6 +235,7 @@ const STAGE_BYTES: usize = 256 << 20; // two halves, double-buffered
 // engine MoeGpuGroups: n_groups, eid[256], cnt[256], slot[256][8], row[256][8]
 const GRP_BYTES: usize = 4 + 256 * 4 * 2 + 256 * 8 * 4 * 2;
 const MAX_GRP: usize = 8;
+const PRE_BYTES: usize = 600 << 20;
 
 /// LRU cache of routed experts in VRAM. One slot holds one expert's gate, up and down rows.
 pub struct ExpertCache {
@@ -1418,7 +1419,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut fast = true;
     let mut dense = false;
     let mut max_ctx = 16384usize;
-    let mut chunk = 256usize;
+    let mut chunk = 512usize;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -2015,6 +2016,9 @@ pub struct Resident {
     tb: usize,
     grp: GpuAlloc,
     h_grp: usize,
+    hpre: usize,                 // pinned staging for next-layer expert prefetch (PRE_BYTES)
+    ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
+    pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
     iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc,
     res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
@@ -2116,6 +2120,13 @@ impl<'a> Model<'a> {
             qf: z(t * 2 * hp.n_head * hp.head_dim * 4)?, kk: z(t * 1024 * 4)?, vv: z(t * 1024 * 4)?,
             qbuf: z(t * hp.n_head * hp.head_dim * 4)?, sc: z(if std::env::var("QWEN4_ATTN2P").is_ok() || std::env::var("QWEN4_SCBIG").is_ok() { 8 * hp.n_head * max_ctx * 4 } else { 16 })?, tb: t,
             grp: z(GRP_BYTES * MAX_GRP)?, h_grp: { let (h, _) = cu.alloc_pinned(GRP_BYTES * MAX_GRP)?; h as usize },
+            hpre: if tb > 8 && std::env::var("QWEN4_PREFETCH").is_ok() { let (h, _) = cu.alloc_pinned(PRE_BYTES)?; h as usize } else { 0 },
+            ev_pre: {
+                let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
+                unsafe { cu.api.ck((cu.api.cu_event_create)(&mut ev, 0), "prefetch event")? };
+                ev as usize
+            },
+            pre_pending: Mutex::new(None),
             logits: z(t * hp.n_expert * 4)?, ids: z(pairs * 4)?, wts: z(pairs * 4)?, sg: z(t * 4)?,
             ge: z(pairs * ff * 4)?, ue: z(pairs * ff * 4)?, eact: z(pairs * ff * 4)?, eq8: z(pairs * q8b(ff))?, ed: z(pairs * ne * 4)?,
             gs: z(t * ff * 4)?, us: z(t * ff * 4)?, ash: z(t * ff * 4)?, ashq8: z(t * q8b(ff))?, dsh: z(t * ne * 4)?,
@@ -2285,6 +2296,14 @@ impl<'a> Model<'a> {
         g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hid, pairs * 4) }, r.ids.ptr, g.cu.st_main).unwrap();
         g.cu.sync().unwrap();
         let ids: Vec<usize> = (0..pairs).map(|i| unsafe { *(hid as *const i32).add(i) } as usize).collect();
+        {
+            let mut pend = r.pre_pending.lock().unwrap();
+            if *pend == Some(il) {
+                let api = &g.cu.api;
+                unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, r.ev_pre as crate::cu::CuEvent, 0), "prefetch join").unwrap() };
+                *pend = None;
+            }
+        }
         // expert device pointers via the VRAM cache (missing ones staged in parallel, then DMA)
         let tu = Instant::now();
         let mut ex: Vec<(Mat, Mat, Mat)> = ids.iter().map(|&e| (l.gate_exps.expert(e, ff), l.up_exps.expert(e, ff), l.down_exps.expert(e, ne))).collect();
@@ -2455,6 +2474,73 @@ impl<'a> Model<'a> {
         self.rmv(&l.down_sh, r.ash.ptr, r.ashq8.ptr, r.dsh.ptr, t);
         let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6) = (r.ed.ptr, r.wts.ptr, k as i32, r.dsh.ptr, r.sg.ptr, r.out.ptr, ne as i32);
         self.rl(r.f.moe_combine, (t as u32, 1, 1), 256, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6)]);
+        if t >= 64 && r.hpre != 0 && std::env::var("QWEN4_PREFETCH").is_ok() {
+            let tp = Instant::now();
+            self.r_prefetch(r, (il + 1) % self.hp.n_layer);
+            prof_add(4, tp);
+        }
+    }
+
+    /// Stream every routed expert of layer `il` that is not cached into VRAM on the copy stream (prefill).
+    fn r_prefetch(&self, r: &Resident, il: usize) {
+        let g = self.gpu.as_ref().unwrap();
+        let api = &g.cu.api;
+        // the previous prefetch must be done with the staging buffer
+        unsafe { api.ck((api.cu_event_sync)(r.ev_pre as crate::cu::CuEvent), "prefetch wait").unwrap() };
+        let l = &self.layers[il];
+        let (ff, ne) = (self.hp.n_ff_exp, self.hp.n_embd);
+        let mut todo: Vec<(usize, u64, [&[u8]; 3])> = Vec::new(); // (staging offset, slot, parts)
+        let mut off = 0usize;
+        {
+            let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+            for e in 0..self.hp.n_expert {
+                let parts = [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data];
+                let sz: usize = parts.iter().map(|p| p.len()).sum();
+                if off + sz > PRE_BYTES {
+                    break;
+                }
+                let (p, fill) = c.slot(il, e);
+                if fill {
+                    todo.push((off, p, parts));
+                    off += sz;
+                }
+            }
+        }
+        if todo.is_empty() {
+            return;
+        }
+        const PIECE: usize = 256 << 10;
+        let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
+        for (o, _, parts) in &todo {
+            let mut d = *o;
+            for part in parts {
+                let mut a = 0;
+                while a < part.len() {
+                    let n = PIECE.min(part.len() - a);
+                    pieces.push((part.as_ptr() as usize + a, d + a, n));
+                    a += n;
+                }
+                d += part.len();
+            }
+        }
+        let base = r.hpre;
+        let nt = n_threads();
+        let pr = &pieces;
+        par(&|tid| {
+            let mut i = tid;
+            while i < pr.len() {
+                let (src, dst, n) = pr[i];
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, (base as *mut u8).add(dst), n) };
+                i += nt;
+            }
+        });
+        for (o, p, parts) in &todo {
+            let sz: usize = parts.iter().map(|q| q.len()).sum();
+            let src = unsafe { std::slice::from_raw_parts((base as *const u8).add(*o), sz) };
+            g.cu.htod_async(*p, src, g.cu.st_swap).unwrap();
+        }
+        unsafe { api.ck((api.cu_event_record)(r.ev_pre as crate::cu::CuEvent, g.cu.st_swap), "prefetch record").unwrap() };
+        *r.pre_pending.lock().unwrap() = Some(il);
     }
 
     /// Fill MoeGpuGroups structs (pinned), upload them; returns how many structs to launch.
