@@ -9556,6 +9556,8 @@ zha_tree_gate_dec_kernel(
     __shared__ float jv[1024], top[64], red[32];
     __shared__ unsigned long long keys[1024];
     __shared__ int force[1024], cw[33], m_sel, total_s;
+    // cw[0] is the empty prefix of warp 0 and thread 0 writes it before both prefix sums (steps 5 and 6): shared
+    // memory is not zeroed, and the card took the gate's first run with CUDA error 700 while it was left to chance.
     const int g = (int)blockIdx.x, tid = (int)threadIdx.x, lane = tid & 31, w = tid >> 5, nw = (int)blockDim.x >> 5;
     const int per = n_head / n_kv;
     if (g >= n_kv || max_groups > 1024 || per * rows > 64 || n_built > max_groups) return;
@@ -9648,7 +9650,7 @@ zha_tree_gate_dec_kernel(
         const unsigned bal = __ballot_sync(0xffffffffu, q);
         if (lane == 0) cw[w + 1] = (int)__popc(bal);
         __syncthreads();
-        if (tid == 0) { int acc = 0; for (int k = 0; k < nw; ++k) { acc += cw[k + 1]; cw[k + 1] = acc; } }
+        if (tid == 0) { cw[0] = 0; int acc = 0; for (int k = 0; k < nw; ++k) { acc += cw[k + 1]; cw[k + 1] = acc; } }
         __syncthreads();
         if (q) gl[cw[w] + (int)__popc(bal & ((1u << lane) - 1u))] = tid;
         if (tid == 0) {
@@ -9674,7 +9676,7 @@ zha_tree_gate_dec_kernel(
             const unsigned bal = __ballot_sync(0xffffffffu, far);
             if (lane == 0) cw[w + 1] = (int)__popc(bal);
             __syncthreads();
-            if (tid == 0) { int acc = 0; for (int k = 0; k < nw; ++k) { acc += cw[k + 1]; cw[k + 1] = acc; } }
+            if (tid == 0) { cw[0] = 0; int acc = 0; for (int k = 0; k < nw; ++k) { acc += cw[k + 1]; cw[k + 1] = acc; } }
             __syncthreads();
             if (far) cl[base + cw[w] + (int)__popc(bal & ((1u << lane) - 1u))] = c;
             base += cw[nw];
