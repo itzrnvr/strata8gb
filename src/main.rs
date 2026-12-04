@@ -21025,6 +21025,11 @@ mod engine {
                                 launch_kv_store_tile(&self.cu, &self.kernels, self.scratch.d_k.ptr, self.scratch.d_v.ptr, z.d_recent_k.ptr, z.d_recent_v.ptr, n_kv, dim, pos0, pf_t0, pf_rows, z.recent_ring, KvFmt::Q8_0 as i32)?;
                             }
                             if pf_mma && pf_tree {
+                                // said once, so a round can prove the prompt path took the tree
+                                static ZHA_PF_TREE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                                if !ZHA_PF_TREE_ON.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                    eprintln!("[strata8gb] full-attention prefill: the sparse prompt path through the tree (issue #73); STRATA8GB_ZHA_TREE=0 is the one-level prompt path");
+                                }
                                 // issue #73: the pass routes top-down (the header of the prompt-path tree kernels):
                                 // 1) its level-2 scores, the one-level score kernel on the node summaries with C * F in
                                 // place of C; 2) each tile's gate; 3) the candidates' level-1 scores; 4) the pick among
