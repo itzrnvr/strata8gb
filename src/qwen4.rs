@@ -669,6 +669,34 @@ impl Gpu {
         self.keep.push(a);
         Ok(())
     }
+    /// upload_cat into the Q8R layout (all Q8_0, same width).
+    fn upload_cat_q8r<'a>(&mut self, ms: &[&Mat<'a>]) -> Result<Mat<'a>, String> {
+        let (k, rb) = (ms[0].n_in, ms[0].rb);
+        if ms.iter().any(|m| m.ty != GgmlType::Q8_0 || m.n_in != k) || k % 32 != 0 {
+            return self.upload_cat(ms);
+        }
+        let n: usize = ms.iter().map(|m| m.n_out).sum();
+        let nb = k / 32;
+        let mut b = vec![0u8; n * k + n * nb * 2];
+        let (qs, ds) = b.split_at_mut(n * k);
+        let mut r0 = 0;
+        for m in ms {
+            for r in 0..m.n_out {
+                let rr = r0 + r;
+                for j in 0..nb {
+                    let blk = &m.data[r * rb + j * 34..r * rb + j * 34 + 34];
+                    ds[(rr * nb + j) * 2..(rr * nb + j) * 2 + 2].copy_from_slice(&blk[0..2]);
+                    qs[rr * k + j * 32..rr * k + j * 32 + 32].copy_from_slice(&blk[2..34]);
+                }
+            }
+            r0 += m.n_out;
+        }
+        let a = GpuAlloc::from_bytes(&self.cu, &b)?;
+        let out = Mat { dev: a.ptr, dev_ty: Q8R, ty: GgmlType::Q8_0, data: &[], n_in: k, n_out: n, rb };
+        self.bytes += b.len();
+        self.keep.push(a);
+        Ok(out)
+    }
     /// Several matrices with the same input and type as one device matrix (rows stacked).
     fn upload_cat<'a>(&mut self, ms: &[&Mat<'a>]) -> Result<Mat<'a>, String> {
         let (ty, n_in, rb) = (ms[0].ty, ms[0].n_in, ms[0].rb);
@@ -1105,12 +1133,16 @@ impl<'a> Model<'a> {
             g.upload(&mut l.down_sh)?;
             if fused {
                 l.cat_sh = g.upload_cat(&[&l.gate_sh, &l.up_sh])?;
+                let dq = envv("QWEN4_DENSE_Q8R").is_some();
                 match &mut l.mixer {
-                    Mixer::Gdn { qkvz, ba, out, .. } => { l.cat_mix = g.upload_cat(&[&*qkvz, &*ba])?; g.upload(out)?; }
+                    Mixer::Gdn { qkvz, ba, out, .. } => {
+                        l.cat_mix = if dq { g.upload_cat_q8r(&[&*qkvz, &*ba])? } else { g.upload_cat(&[&*qkvz, &*ba])? };
+                        if dq { g.upload_q8r(out)?; } else { g.upload(out)?; }
+                    }
                     Mixer::Attn { q, k, v, o, iq, ik, .. } => {
-                        l.cat_mix = g.upload_cat(&[&*q, &*k, &*v])?;
+                        l.cat_mix = if dq { g.upload_cat_q8r(&[&*q, &*k, &*v])? } else { g.upload_cat(&[&*q, &*k, &*v])? };
                         l.cat_idx = g.upload_cat(&[&*iq, &*ik])?;
-                        g.upload(o)?;
+                        if dq { g.upload_q8r(o)?; } else { g.upload(o)?; }
                     }
                 }
             } else {
@@ -3018,6 +3050,29 @@ extern "C" __global__ void q4_gdn_conv_l2(const float* __restrict__ qkvz, int nq
     st[i] = s0; st[ch + i] = s1; st[2 * ch + i] = s2;
 }
 
+// prefill: the same conv + silu + L2 norm with one block per (head group, token): every output needs only the
+// last 3 inputs (state for the first tokens). The state update runs after, in q4_gdn_conv_state.
+__device__ __forceinline__ float gdn_xin(const float* __restrict__ qkvz, int nq, const float* __restrict__ st, int ch, int i, int t) {
+    return t >= 0 ? qkvz[(size_t)t * nq + i] : st[(size_t)(3 + t) * ch + i];
+}
+extern "C" __global__ void q4_gdn_conv_l2_par(const float* __restrict__ qkvz, int nq, const float* __restrict__ st, const float* __restrict__ w,
+                                              float* __restrict__ co, int ch, int T, int nl2, float eps) {
+    __shared__ float part[32];
+    int i = blockIdx.x * blockDim.x + threadIdx.x, c = blockIdx.y;
+    bool l2 = (int)blockIdx.x < nl2;
+    float a = w[i * 4 + 3] * gdn_xin(qkvz, nq, st, ch, i, c) + w[i * 4] * gdn_xin(qkvz, nq, st, ch, i, c - 3)
+            + w[i * 4 + 1] * gdn_xin(qkvz, nq, st, ch, i, c - 2) + w[i * 4 + 2] * gdn_xin(qkvz, nq, st, ch, i, c - 1);
+    a = a * q4_sigmoid(a);
+    if (l2) { float ss = block_sum(a * a, part); a *= rsqrtf(ss + eps); }
+    co[(size_t)c * ch + i] = a;
+}
+extern "C" __global__ void q4_gdn_conv_state(const float* __restrict__ qkvz, int nq, float* __restrict__ st, int ch, int T) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ch) return;
+    float n0 = gdn_xin(qkvz, nq, st, ch, i, T - 3), n1 = gdn_xin(qkvz, nq, st, ch, i, T - 2), n2 = gdn_xin(qkvz, nq, st, ch, i, T - 1);
+    st[i] = n0; st[ch + i] = n1; st[2 * ch + i] = n2;
+}
+
 // HC up/mix v2: 16 warps a block, one 16-byte load a lane a weight row (nlo must be 256), x interleaved in shared
 extern "C" __global__ void __launch_bounds__(512) q4_hc_up_mix2(const float* __restrict__ lo, int nd, int nlo, const uint16_t* __restrict__ W,
                                         const float* __restrict__ xn, float* __restrict__ mixed, Q81Block* __restrict__ mq8,
@@ -3081,6 +3136,10 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
     int h = blockIdx.x, tid = threadIdx.x, j = tid & 127, pt = tid >> 7, i0 = pt * 32, hk = h % nk;
     float* Sh = S + (size_t)h * d * d;
     float scale = rsqrtf((float)d);
+    // the 32 state values this thread owns stay in registers for all T tokens (one load, one store)
+    float sr[32];
+#pragma unroll
+    for (int ii = 0; ii < 32; ++ii) sr[ii] = Sh[(size_t)(i0 + ii) * d + j];
     for (int c = 0; c < T; ++c) {
         const float* r = co + (size_t)c * ch;
         if (pt == 0) { qs[j] = r[hk * d + j]; ks[j] = r[nk * d + hk * d + j]; }
@@ -3088,10 +3147,9 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
         float decay = expf(q4_softplus(ba[c * nba + nv + h] + dt[h]) * A[h]);
         float beta = q4_sigmoid(ba[c * nba + h]);
         __syncthreads();
-        float sr[32];
         float pred = 0.0f;
 #pragma unroll
-        for (int ii = 0; ii < 32; ++ii) { float x = Sh[(size_t)(i0 + ii) * d + j] * decay; sr[ii] = x; pred += x * ks[i0 + ii]; }
+        for (int ii = 0; ii < 32; ++ii) { float x = sr[ii] * decay; sr[ii] = x; pred += x * ks[i0 + ii]; }
         red[pt][j] = pred;
         __syncthreads();
         pred = red[0][j] + red[1][j] + red[2][j] + red[3][j];
@@ -3100,7 +3158,7 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
 #pragma unroll
         for (int ii = 0; ii < 32; ++ii) {
             float x = sr[ii] + ks[i0 + ii] * delta;
-            Sh[(size_t)(i0 + ii) * d + j] = x;
+            sr[ii] = x;
             if (c == 0 && snap != nullptr) snap[(size_t)h * d * d + (size_t)(i0 + ii) * d + j] = x;
             out += x * qs[i0 + ii];
         }
@@ -3123,6 +3181,8 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
         }
         __syncthreads();
     }
+#pragma unroll
+    for (int ii = 0; ii < 32; ++ii) Sh[(size_t)(i0 + ii) * d + j] = sr[ii];
 }
 
 // routed experts, decode: 4 rows a warp (independent loads in flight before the reductions); same dot code as mmvq
@@ -3824,7 +3884,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gemm_q8r: usize, gemm_q8r_sk: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_q8r: usize, gemm_q8r_sk: usize,
 }
 
 enum GMix {
@@ -3922,7 +3982,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -4278,7 +4338,12 @@ impl<'a> Model<'a> {
         self.rmv(cat, r.mixed.ptr, r.mq8.ptr, r.qkvz.ptr, t);
         let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn) =
             (r.qkvz.ptr, nq as i32, st.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps, if snap { gl.snap_st.ptr } else { 0u64 });
-        self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn)]);
+        if t > 8 && !snap && envv("QWEN4_CONV_SEQ").is_none() {
+            self.rl(r.f.gdn_conv_par, ((ch / d) as u32, t as u32, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps)]);
+            self.rl(r.f.gdn_conv_state, (((ch + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut ich), cp(&mut it)]);
+        } else {
+            self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn)]);
+        }
         let ba_off = (nq - 2 * nv) as u64 * 4;
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
             (r.co.ptr, r.qkvz.ptr, nq as i32, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr);
