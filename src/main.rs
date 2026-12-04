@@ -20,6 +20,12 @@ use std::time::{Duration, Instant};
 // =====================================================================================================================
 // SECTION 1: Win32 Native Primitives, High-Resolution Clock, Memory-Mapped File IO
 // =====================================================================================================================
+// Qwen4-35B-A3B (issue 81): CPU reference ops, wired into the engine in later steps.
+mod qwen4_gdn;
+mod qwen4_hc;
+mod qwen4_ple;
+mod qwen4_qsa;
+
 mod win {
     use super::*;
 
