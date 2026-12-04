@@ -16208,8 +16208,16 @@ mod engine {
                         idle_spins += 1;
                         if idle_spins < 250_000 {
                             std::hint::spin_loop();
-                        } else {
+                        } else if idle_spins < 4_000_000 {
                             std::thread::yield_now();
+                        } else {
+                            // Issue #83: no doorbell for about a second, a prefill or idle.  yield_now() returns at
+                            // once when no other thread is ready on the processor, so until 4 Dec 2026 this thread ran
+                            // one core at full speed for the whole life of the process, the model load and every
+                            // prefill included, and that is heat this PC does not need: a BasinKV prefill took the CPU
+                            // to 87 C in 71 s.  A decode rings the bell every visit, so this branch is never taken
+                            // inside one; the first doorbell after a long quiet period waits for one sleep, once.
+                            std::thread::sleep(std::time::Duration::from_micros(500));
                         }
                         continue;
                     }
