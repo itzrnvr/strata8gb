@@ -9723,7 +9723,9 @@ basin_store_wht4_kernel(
     wht128_warp(kv, lane);
     float ka = fmaxf(fmaxf(fabsf(kv[0]), fabsf(kv[1])), fmaxf(fabsf(kv[2]), fabsf(kv[3])));
     ka = warp_max(ka);
-    float kd = ka > 0.0f ? (ka / 7.0f) : 0.0f, kinv = kd > 0.0f ? (1.0f / kd) : 0.0f;
+    // Issue #74 C2: explicit IEEE division/reciprocal, the pattern of q8_0_put_warp_rn (issue #63): the host
+    // mirror in --self-test-cuda reproduces these bit-for-bit, and an NVRTC flag change cannot alter them.
+    float kd = ka > 0.0f ? __fdiv_rn(ka, 7.0f) : 0.0f, kinv = kd > 0.0f ? __frcp_rn(kd) : 0.0f;
     uint16_t kw = (uint16_t)(
         (min(14, max(0, (int)roundf(kv[0] * kinv) + 7)) << 0) |
         (min(14, max(0, (int)roundf(kv[1] * kinv) + 7)) << 4) |
@@ -9738,7 +9740,7 @@ basin_store_wht4_kernel(
     wht128_warp(vv, lane);
     float va = fmaxf(fmaxf(fabsf(vv[0]), fabsf(vv[1])), fmaxf(fabsf(vv[2]), fabsf(vv[3])));
     va = warp_max(va);
-    float vd = va > 0.0f ? (va / 7.0f) : 0.0f, vinv = vd > 0.0f ? (1.0f / vd) : 0.0f;
+    float vd = va > 0.0f ? __fdiv_rn(va, 7.0f) : 0.0f, vinv = vd > 0.0f ? __frcp_rn(vd) : 0.0f; // issue #74 C2, as K
     uint16_t vw = (uint16_t)(
         (min(14, max(0, (int)roundf(vv[0] * vinv) + 7)) << 0) |
         (min(14, max(0, (int)roundf(vv[1] * vinv) + 7)) << 4) |
@@ -10028,7 +10030,7 @@ basin_promote_wht4_kernel(
             ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, 2));
             ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, 4));
             if (slab_fmt == 4) {
-                float d = ka > 0.0f ? (ka / 7.0f) : 1.0f, inv = 1.0f / d;
+                float d = ka > 0.0f ? __fdiv_rn(ka, 7.0f) : 1.0f, inv = __frcp_rn(d);
                 uint16_t q4 = (uint16_t)(
                     (min(14, max(0, (int)roundf(kv[0] * inv) + 7)) << 0) |
                     (min(14, max(0, (int)roundf(kv[1] * inv) + 7)) << 4) |
@@ -10037,7 +10039,7 @@ basin_promote_wht4_kernel(
                 *(uint16_t*)(dst_k + lane * 2) = q4;
                 if ((lane & 7) == 0) ((uint16_t*)(dst_k + 64))[lane >> 3] = f32_to_f16(d);
             } else {
-                float d = ka / 127.0f, inv = d != 0.0f ? (1.0f / d) : 0.0f;
+                float d = __fdiv_rn(ka, 127.0f), inv = d != 0.0f ? __frcp_rn(d) : 0.0f;
                 int8_t* pk = (int8_t*)dst_k + lane * 4;
                 pk[0] = (int8_t)roundf(kv[0] * inv); pk[1] = (int8_t)roundf(kv[1] * inv);
                 pk[2] = (int8_t)roundf(kv[2] * inv); pk[3] = (int8_t)roundf(kv[3] * inv);
@@ -10058,7 +10060,7 @@ basin_promote_wht4_kernel(
             va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, 2));
             va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, 4));
             if (slab_fmt == 4 || slab_fmt == 3) {
-                float d = va > 0.0f ? (va / 7.0f) : 1.0f, inv = 1.0f / d;
+                float d = va > 0.0f ? __fdiv_rn(va, 7.0f) : 1.0f, inv = __frcp_rn(d);
                 uint16_t q4 = (uint16_t)(
                     (min(14, max(0, (int)roundf(vv[0] * inv) + 7)) << 0) |
                     (min(14, max(0, (int)roundf(vv[1] * inv) + 7)) << 4) |
@@ -10067,7 +10069,7 @@ basin_promote_wht4_kernel(
                 *(uint16_t*)(dst_v + lane * 2) = q4;
                 if ((lane & 7) == 0) ((uint16_t*)(dst_v + 64))[lane >> 3] = f32_to_f16(d);
             } else {
-                float d = va / 127.0f, inv = d != 0.0f ? (1.0f / d) : 0.0f;
+                float d = __fdiv_rn(va, 127.0f), inv = d != 0.0f ? __frcp_rn(d) : 0.0f;
                 int8_t* pv = (int8_t*)dst_v + lane * 4;
                 pv[0] = (int8_t)roundf(vv[0] * inv); pv[1] = (int8_t)roundf(vv[1] * inv);
                 pv[2] = (int8_t)roundf(vv[2] * inv); pv[3] = (int8_t)roundf(vv[3] * inv);
@@ -23197,15 +23199,77 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             if berr > tol { return Err(format!("BasinKV ({}/{}) mismatch {} > {}", iname, sname, berr, tol)); }
         }
 
-        // Issue #74 C2: promote's inverse-WHT, bit-for-bit against the CPU mirror of the card's transform pair.
-        // The end-to-end pass above cannot attribute an error to store / index / score / promote / attend; this
-        // reads the host WHT-INT4 bytes the store kernel wrote and compares every slab code promote writes for
-        // slot 0 of block 0 - K and V, Q8_0 and Q4_0.  Only the bytes promote writes are compared.
+        // Issue #74 C2: the transform pair, BOTH directions, against a CPU mirror of the card's arithmetic.
+        // The Q8_0 / Q4_0 re-quantiser is PTX-verified identical on the two sides: d = div.rn(ka, 127),
+        // inv = rcp.rn(d), and `roundf` compiles to trunc(add.rz(y, copysign(0.5f, y))) - half away from zero,
+        // NOT cvt.rn - so the mirror's f32 division and f32::round() are the same operations (PTX of
+        // basin_promote_wht4_kernel, lines BB69_19..BB69_21).  What is NOT bit-reproducible is the last ulp of
+        // the transform's own result: the dequantised host values are integer multiples of one scale, so the
+        // re-quantised ratio 127*n/m lands exactly on a half-step for about 0.3% of codes (measured), and a
+        // one-ulp difference in the mirror resolves those to the other neighbour.  A code is therefore accepted
+        // when it is EXACT, or when it is the adjacent code AND the mirror's y is within 2 ulp of a half-step;
+        // every other disagreement is fatal.  All counts print, so a widening band is visible.
+        fn ulp_at(a: f32) -> f32 {
+            let a = a.abs();
+            if !a.is_finite() { return f32::MAX; }
+            let b = a.to_bits();
+            let n = if b < 0x7f80_0000 { b + 1 } else { b };
+            f32::from_bits(n) - a
+        }
+        fn half_away(y: f32) -> i32 { y.round() as i32 }
+        fn tie_ulps(y: f32) -> f32 {
+            let a = y.abs();
+            let f = a - a.floor();
+            (f - 0.5f32).abs() / ulp_at(a).max(f32::MIN_POSITIVE)
+        }
+        // (a) forward half: the store kernel's WHT-INT4 from the original K/V, codes and f32 scale.
         {
-            let kc = unsafe { std::slice::from_raw_parts(hkc_h as *const u8, 256 * n_kv * 64) };
-            let ks = unsafe { std::slice::from_raw_parts(hks_h as *const f32, 256 * n_kv) };
-            let vc = unsafe { std::slice::from_raw_parts(hvc_h as *const u8, 256 * n_kv * 64) };
-            let vs = unsafe { std::slice::from_raw_parts(hvs_h as *const f32, 256 * n_kv) };
+            let (mut n, mut exact, mut ties, mut mism, mut worst_tie) = (0usize, 0usize, 0usize, 0usize, 0.0f32);
+            let mut first = String::new();
+            for (tag, src, codes_h, scales_h) in [("K", &k_all, kc, ks), ("V", &v_all, vc, vs)] {
+                for g in 0..n_kv {
+                    for t in 0..bsz {
+                        let vid = t * n_kv + g;
+                        let mut x = [0.0f32; 128];
+                        for c in 0..hd { x[c] = src[(t * n_kv + g) * hd + c]; }
+                        wht_rademacher_cpu(&mut x);
+                        wht128_cpu(&mut x);
+                        let mut ka = 0.0f32;
+                        for c in 0..128 { ka = ka.max(x[c].abs()); }
+                        let d = if ka > 0.0f32 { ka / 7.0f32 } else { 0.0f32 };
+                        let inv = if d > 0.0f32 { 1.0f32 / d } else { 0.0f32 };
+                        if scales_h[vid].to_bits() != d.to_bits() {
+                            mism += 1;
+                            if first.is_empty() { first = format!("{} g{} t{} store scale {:08x} != {:08x}", tag, g, t, scales_h[vid].to_bits(), d.to_bits()); }
+                        }
+                        for lane in 0..32usize {
+                            let w = u16::from_le_bytes([codes_h[vid * 64 + lane * 2], codes_h[vid * 64 + lane * 2 + 1]]);
+                            for c in 0..4 {
+                                let y = x[lane * 4 + c] * inv;
+                                let want = (half_away(y) + 7).clamp(0, 14);
+                                let got = ((w >> (4 * c)) & 15) as i32;
+                                n += 1;
+                                if got == want {
+                                    exact += 1;
+                                } else if (got - want).abs() == 1 && tie_ulps(y) <= 2.0 {
+                                    ties += 1;
+                                    worst_tie = worst_tie.max(tie_ulps(y));
+                                } else {
+                                    mism += 1;
+                                    if first.is_empty() {
+                                        first = format!("{} g{} t{} lane{} c{} store code {} != {} (y {:.9}, {:.1} ulp from .5)", tag, g, t, lane, c, got, want, y, tie_ulps(y));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            println!("CUDA BasinKV store WHT-INT4 bit-check (K+V): {} codes, {} exact, {} tie-resolved (max {:.1} ulp), {} mismatches", n, exact, ties, worst_tie, mism);
+            if mism > 0 { return Err(format!("BasinKV store bit-check failed: {} mismatches, first {}", mism, first)); }
+        }
+        // (b) inverse half: promote's D*H from the host WHT-INT4 bytes into the Q8_0 / Q4_0 slab, K and V.
+        {
             for sfmt in [2i32, 4i32] {
                 let tok_kb = if sfmt == 4 { 72usize } else { 136usize };
                 let tok_vb = if sfmt == 4 || sfmt == 3 { 72usize } else { 136usize };
@@ -23236,7 +23300,7 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                 let slk = unsafe { std::slice::from_raw_parts(slk_v.as_ptr() as *const u8, slk_v.len() * 4) };
                 let slv_v = d_slv.download_i32((n_kv * w_blks * bsz * tok_vb) / 4)?;
                 let slv = unsafe { std::slice::from_raw_parts(slv_v.as_ptr() as *const u8, slv_v.len() * 4) };
-                let (mut bad, mut groups) = (0usize, 0usize);
+                let (mut n, mut exact, mut ties, mut mism, mut worst_tie) = (0usize, 0usize, 0usize, 0usize, 0.0f32);
                 let mut first = String::new();
                 for (is_v, codes, scales, slab, tokb) in [(0usize, kc, ks, slk, tok_kb), (1usize, vc, vs, slv, tok_vb)] {
                     for g in 0..n_kv {
@@ -23267,41 +23331,44 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
                                 };
                                 let gs = u16::from_le_bytes([slab[base + so + grp * 2], slab[base + so + grp * 2 + 1]]);
                                 let ws = quant::f32_to_f16_rne(dd);
-                                groups += 1;
-                                // Codes must match exactly: they are what the inverse-WHT decides.  The f16 scale is
-                                // allowed 3e-3 relative (about two f16 ulps) so a cvt.rn tie need not fail the round.
+                                // The slab's f16 scale is derived from a value that itself may sit 1 ulp away;
+                                // 3e-3 relative (about two f16 ulps) keeps that from failing the round.
                                 let gsf = quant::f16_to_f32(gs);
                                 let wsf = quant::f16_to_f32(ws);
                                 if (gsf - wsf).abs() > 3e-3 * wsf.abs().max(1e-6) {
-                                    bad += 1;
+                                    mism += 1;
                                     if first.is_empty() { first = format!("{} g{} t{} lane{} scale {} != {}", tag, g, t, lane, gs, ws); }
                                 }
                                 for c in 0..4 {
-                                    let want = if sfmt == 4 {
-                                        (((x[lane * 4 + c] * inv).round() as i32) + 7).clamp(0, 14) as u8
-                                    } else {
-                                        (x[lane * 4 + c] * inv).round() as i8 as u8
-                                    };
+                                    let y = x[lane * 4 + c] * inv;
+                                    let want = if sfmt == 4 { (half_away(y) + 7).clamp(0, 14) } else { half_away(y) };
                                     let got = if sfmt == 4 {
                                         let w = u16::from_le_bytes([slab[base + lane * 2], slab[base + lane * 2 + 1]]);
-                                        ((w >> (4 * c)) & 15) as u8
+                                        ((w >> (4 * c)) & 15) as i32
                                     } else {
-                                        slab[base + lane * 4 + c]
+                                        slab[base + lane * 4 + c] as i8 as i32
                                     };
-                                    if got != want {
-                                        bad += 1;
-                                        if first.is_empty() { first = format!("{} g{} t{} lane{} c{} code {} != {}", tag, g, t, lane, c, got, want); }
+                                    n += 1;
+                                    if got == want {
+                                        exact += 1;
+                                    } else if (got - want).abs() == 1 && tie_ulps(y) <= 2.0 {
+                                        ties += 1;
+                                        worst_tie = worst_tie.max(tie_ulps(y));
+                                    } else {
+                                        mism += 1;
+                                        if first.is_empty() {
+                                            first = format!("{} g{} t{} lane{} c{} code {} != {} (y {:.9}, ka {:.9}, inv {:.9}, {:.1} ulp from .5)", tag, g, t, lane, c, got, want, y, ka, inv, tie_ulps(y));
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-                println!("CUDA BasinKV promote inverse-WHT bit-check (slab_fmt {}): {} lane-groups, {} mismatches", sfmt, groups, bad);
-                if bad > 0 { return Err(format!("BasinKV promote bit-check (fmt {}) failed: {} mismatches, first {}", sfmt, bad, first)); }
+                println!("CUDA BasinKV promote inverse-WHT bit-check (slab_fmt {}): {} codes, {} exact, {} tie-resolved (max {:.1} ulp), {} mismatches", sfmt, n, exact, ties, worst_tie, mism);
+                if mism > 0 { return Err(format!("BasinKV promote bit-check (fmt {}) failed: {} mismatches, first {}", sfmt, mism, first)); }
             }
         }
-
         // Issue #74 F1(c): the 1-hop successor co-fetch (b+1) - with its top-k budget and end-of-range guards.
         {
             let wb = w_blks as i32;
