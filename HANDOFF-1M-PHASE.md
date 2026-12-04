@@ -1,6 +1,7 @@
 # Handoff: 1M context phase, issues #73 (ZHA tree) and #74 (BasinKV prefill)
 
-> **SUPERSEDED IN PART, 4 Dec 2026 evening (agent-minmax).** Master is `58f0045`, not `2c5ffa1`. Read `ROADMAP.md`,
+> **SUPERSEDED IN PART, 4 Dec 2026 evening (agent-minmax).** The engine code on master is `58f0045`, not `2c5ffa1`
+> (the commits after it are documents only). Read `ROADMAP.md`,
 > section "STATE at 4 Dec 2026, evening", before anything below. The owner stopped all work that evening and had the GPU
 > freed; issues 73 and 74 are free to claim. What is no longer true here:
 > - Section 0.1, "the GPU is off limits": the owner granted it that afternoon. The card is free; claim before you use it.

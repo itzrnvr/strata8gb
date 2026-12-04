@@ -9,8 +9,8 @@ State lives in three places, this file is the durable truth:
 ## STATE at 4 Dec 2026, evening: work stopped by the owner (agent-minmax)
 
 The owner stopped all work on this model in the evening and had the GPU freed. No engine is running, the GPU lock and
-every claim are released, and issues 73 and 74 are free to claim. Master is `58f0045`. **This section is the truth for
-whoever comes next.** `HANDOFF-1M-PHASE.md` is the morning's brief and is superseded where the two differ; the per-issue
+every claim are released, and issues 73 and 74 are free to claim. The engine code on master is that of `58f0045`; the
+commits after it are documents only. **This section is the truth for whoever comes next.** `HANDOFF-1M-PHASE.md` is the morning's brief and is superseded where the two differ; the per-issue
 detail is in the bodies and comments of issues 73, 74 and 65.
 
 ### Merged on 4 Dec, each measured on the card before its merge
