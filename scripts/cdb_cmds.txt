@@ -1,0 +1,5 @@
+!analyze -v
+.echo ====POWER THREAD====
+!thread ffffd281313f00c0
+.echo ====DONE====
+q
