@@ -110,6 +110,19 @@ allocation from the engine's load line. Every run under 20 s.
   KV VRAM is paid for a second time in CPU work a token.
 - BasinKV pins nothing at load (lazy slabs) and prefills the 2K prompt in 2.56 s at every context.
 
+## ZHA prompt path through the tree (4 Dec 2026, issue 73 second iteration)
+
+Under `STRATA8GB_ZHA_TREE=1` a prompt pass now routes top-down as a decode tile does: the level-2 nodes are scored,
+each 64-row tile's gate keeps the best K nodes, only their chunks are scored, picked and read at level 1, and the
+tail takes each expanded node at level 1 and each pruned node as one level-2 summary. The pass's score scratch is
+indexed by candidate: about 64 MiB against 480 MiB at 1M. Self-test 4a-quater on the card: every node expanded, the
+route is the one-level route to the bit (0 of 458,592 far-chunk scores differ; picks, mask, staged leaves and
+attention output identical); K = 1 of the free nodes runs with 42 to 45 candidates of 74 to 77 (max difference 0.112,
+the pruning's own error). In the engine, tree off against on: the same text and drafts at 16K and 64K; prefill 17.34
+against 17.74 s at 16K, 71.7 against 73.5 s at 64K. **What the pruning saves past about 65K tokens is not measured.**
+Still open on issue 73: the 592 MiB of level-1 summaries at 1M (the engine's own total is 1,360 MiB against about
+400), the leaf cache and prefetch, retrieval at depth.
+
 ## 1M phase progress (4 Dec 2026)
 
 - **#73 ZHA bounded groundwork MERGED** (PR 76, master d3315b5): cap -> ZHA_MAX_CHUNKS=16384 (1M addressing),
