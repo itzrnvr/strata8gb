@@ -10260,6 +10260,286 @@ basin_attend_slab_kernel(
     }
 }
 
+// ---- Issue #74 prefill tiles (worker bpf-worker): the 64-row chunk's scorer and promote ---------------------------
+// The prefill path runs a chunk of 64 rows through the kernels below instead of eight chunks of 8 through the
+// decode-shaped ones above; eval_rows keeps those for rows <= 8 (decode).  Each pair must leave the RESULT the
+// classic kernel's, bit for bit - --self-test-cuda pins both - and moves only the work:
+//
+// basin_pf_qwht_kernel + basin_pf_score_kernel stand in for basin_score_blocks_kernel.  The classic scorer
+// transforms every query once PER FAR BLOCK (rows x GQA heads x wht_rademacher + wht128_warp for each of the
+// n_blks blocks), so its transform count grows with the SQUARE of the context: 1.6e9 for a 32K prompt, 64x that
+// at 256K.  Here one warp transforms each (row, head) once into d_qw, laid out [kv head][row x head][128] so
+// the scorer indexes it without a division, and a warp keeps EIGHT blocks' centroids in registers and runs
+// their dot products against each query as it arrives: eight independent chains between the shuffles, and a
+// quarter of the query traffic a block at 64 blocks a CTA.  A score is the classic one exactly - the transform
+// is the same two calls on the same q * q_scale and an f32 store is exact; the dot, the two half-norms and the
+// radius term are the same expressions on those values; a max over (row, head) does not depend on its order.
+// Quest scores raw q, so its pass is q * q_scale alone (index_mode == 1) and no norm is written.
+//
+// basin_pf_promote_plan_kernel + basin_pf_promote_copy_kernel stand in for basin_promote_wht4_kernel.  That one
+// gives each kv head a single 128-thread block that walks the missed blocks one after another, a block's 64
+// tokens four warps at a time, every token two DEPENDENT host-memory round trips (K, then V): about 16 x 2 x
+// PCIe latency a missed block, serialized over the misses, with 8 blocks on the whole card.  Here thread 0 of a
+// head runs the SAME placement loop (the clock hand, the keep test, cmap/owner/hand, the same order) and
+// writes the miss list; then a block per (kv head, miss) pulls its whole block in flight: all 32 of a warp's
+// loads are issued before the first transform consumes one.  The slab bytes, cmap, owner and hand are the
+// classic kernel's (the per-token arithmetic below is its code, __fmul_rn pins included).
+#define BASIN_PF_BPW 8   // far blocks a warp scores (8 warps = 64 blocks a CTA) and tokens a warp promotes
+
+// d_qw [kv head][row * per + head][128] f32 and d_qn [...][2] = (|q|_lo, |q|_hi) of one tile.  One warp a (row, head).
+extern "C" __global__ void __launch_bounds__(32)
+basin_pf_qwht_kernel(const float* __restrict__ q, float* __restrict__ d_qw, float* __restrict__ d_qn,
+                     int n_head, int n_kv, int rows, int index_mode, float q_scale) {
+    int wh = (int)blockIdx.x, lane = (int)threadIdx.x & 31;
+    int per = n_head / n_kv;
+    if (per < 1 || wh >= rows * n_head) return;   // warp-uniform
+    int t = wh / n_head, h = wh % n_head, g = h / per;
+    const float* qp = q + ((size_t)t * n_head + h) * 128 + lane * 4;
+    float qv[4] = { qp[0] * q_scale, qp[1] * q_scale, qp[2] * q_scale, qp[3] * q_scale };
+    if (index_mode == 0) {
+        wht_rademacher(qv, lane);
+        wht128_warp(qv, lane);
+        float qss = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3];
+        float n_lo = sqrtf(warp_sum(lane < 16 ? qss : 0.0f));
+        float n_hi = sqrtf(warp_sum(lane >= 16 ? qss : 0.0f));
+        if (lane == 0) {
+            d_qn[((size_t)g * rows * per + t * per + (h - g * per)) * 2] = n_lo;
+            d_qn[((size_t)g * rows * per + t * per + (h - g * per)) * 2 + 1] = n_hi;
+        }
+    }
+    *(float4*)(d_qw + ((size_t)g * rows * per + t * per + (h - g * per)) * 128 + lane * 4) = make_float4(qv[0], qv[1], qv[2], qv[3]);
+}
+
+// Grid (ceil(n_blks / 64), n_kv), block 256 = 8 warps, a warp 8 far blocks.  Writes d_scores[g][blk] exactly as
+// basin_score_blocks_kernel does for the same rows: the max over the tile's (row, head) of dot + alpha * radii
+// (sphere) or q . centre + |q| . half (quest), plus stick for a block already in the slab.
+extern "C" __global__ void __launch_bounds__(256)
+basin_pf_score_kernel(const float* __restrict__ d_qw, const float* __restrict__ d_qn,
+                      const uint8_t* __restrict__ d_idx, const int32_t* __restrict__ cmap,
+                      int n_head, int n_kv, int rows, int n_blks, int max_blks,
+                      int index_mode, float alpha, float stick,
+                      float* __restrict__ d_scores) {
+    int g = (int)blockIdx.y, warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
+    int b0 = ((int)blockIdx.x * 8 + warp) * BASIN_PF_BPW;
+    if (g >= n_kv || b0 >= n_blks) return;   // warp-uniform
+    int per = n_head / n_kv, total = rows * per;
+    float best[BASIN_PF_BPW];
+#pragma unroll
+    for (int i = 0; i < BASIN_PF_BPW; ++i) best[i] = -INFINITY;
+    const float* qb = d_qw + (size_t)g * total * 128 + lane * 4;
+    const float* nb = d_qn + (size_t)g * total * 2;
+    if (index_mode == 0) { // SphereIndex (72 B/blk), in WHT space
+        float cv[BASIN_PF_BPW][4], r_lo[BASIN_PF_BPW], r_hi[BASIN_PF_BPW];
+#pragma unroll
+        for (int i = 0; i < BASIN_PF_BPW; ++i) {
+            int blk = b0 + i;
+            if (blk < n_blks) {
+                const uint8_t* p = d_idx + ((size_t)g * max_blks + blk) * 72;
+                uint16_t cw = *(const uint16_t*)(p + lane * 2);
+                float cd = *(const float*)(p + 64);
+                r_lo[i] = f16_to_f32(*(const uint16_t*)(p + 68));
+                r_hi[i] = f16_to_f32(*(const uint16_t*)(p + 70));
+                cv[i][0] = (float)((int)(cw & 15u) - 7) * cd; cv[i][1] = (float)((int)((cw >> 4) & 15u) - 7) * cd;
+                cv[i][2] = (float)((int)((cw >> 8) & 15u) - 7) * cd; cv[i][3] = (float)((int)((cw >> 12) & 15u) - 7) * cd;
+            }
+        }
+        for (int e = 0; e < total; ++e) {
+            float4 x = *(const float4*)(qb + (size_t)e * 128);
+            float2 nn = *(const float2*)(nb + (size_t)e * 2);
+            float d[BASIN_PF_BPW];
+#pragma unroll
+            for (int i = 0; i < BASIN_PF_BPW; ++i)
+                d[i] = warp_sum(x.x * cv[i][0] + x.y * cv[i][1] + x.z * cv[i][2] + x.w * cv[i][3]);
+#pragma unroll
+            for (int i = 0; i < BASIN_PF_BPW; ++i)
+                if (b0 + i < n_blks) best[i] = fmaxf(best[i], d[i] + alpha * (nn.x * r_lo[i] + nn.y * r_hi[i]));
+        }
+    } else { // Quest Shrunk-Box INT8 (260 B/blk): half-width = (1 - alpha) * (hi - lo) / 2, alpha from --basin-alpha
+        float cen[BASIN_PF_BPW][4], half[BASIN_PF_BPW][4];
+        float shrink = 0.5f * (1.0f - alpha);
+#pragma unroll
+        for (int i = 0; i < BASIN_PF_BPW; ++i) {
+            int blk = b0 + i;
+            if (blk < n_blks) {
+                const uint8_t* p = d_idx + ((size_t)g * max_blks + blk) * 260;
+                float sd = *(const float*)(p + 256);
+                uint32_t umin = *(const uint32_t*)(p + lane * 4);
+                uint32_t umax = *(const uint32_t*)(p + 128 + lane * 4);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    float lo = (float)(int8_t)((umin >> (8 * c)) & 0xffu) * sd;
+                    float hi = (float)(int8_t)((umax >> (8 * c)) & 0xffu) * sd;
+                    cen[i][c] = 0.5f * (lo + hi);
+                    half[i][c] = (hi - lo) * shrink;
+                }
+            }
+        }
+        for (int e = 0; e < total; ++e) {
+            float4 x = *(const float4*)(qb + (size_t)e * 128);
+            float s[BASIN_PF_BPW];
+#pragma unroll
+            for (int i = 0; i < BASIN_PF_BPW; ++i) s[i] = 0.0f;
+            const float qx[4] = { x.x, x.y, x.z, x.w };
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float qv = qx[c];
+#pragma unroll
+                for (int i = 0; i < BASIN_PF_BPW; ++i) s[i] += qv * cen[i][c] + fabsf(qv) * half[i][c];
+            }
+#pragma unroll
+            for (int i = 0; i < BASIN_PF_BPW; ++i)
+                if (b0 + i < n_blks) best[i] = fmaxf(best[i], warp_sum(s[i]));
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int i = 0; i < BASIN_PF_BPW; ++i) {
+            int blk = b0 + i;
+            if (blk < n_blks) {
+                float v = best[i];
+                if (cmap[(size_t)g * max_blks + blk] >= 0) v += stick;
+                d_scores[(size_t)g * max_blks + blk] = v;
+            }
+        }
+    }
+}
+
+// Grid (n_kv).  Thread 0 of a kv head is basin_promote_wht4_kernel's thread 0, loop for loop: every selected
+// block that is not in the slab gets a slot (the clock hand steps over slots the selection still needs),
+// cmap/owner/hand move exactly as there, and the misses land in miss_b / miss_s with their count in n_miss.
+extern "C" __global__ void __launch_bounds__(32)
+basin_pf_promote_plan_kernel(int32_t* __restrict__ cmap, int32_t* __restrict__ owner, int32_t* __restrict__ hand,
+                             const int32_t* __restrict__ sel_ids, const int32_t* __restrict__ sel_cnt,
+                             int32_t* __restrict__ miss_b, int32_t* __restrict__ miss_s, int32_t* __restrict__ n_miss,
+                             int n_kv, int w_blocks, int max_blks) {
+    int g = (int)blockIdx.x;
+    if (g >= n_kv || (int)threadIdx.x != 0) return;
+    int cnt = sel_cnt[g];
+    int nm = 0, hnd = hand[g];
+    for (int k = 0; k < cnt && nm < 128; ++k) {
+        int b = sel_ids[(size_t)g * w_blocks + k];
+        if (cmap[(size_t)g * max_blks + b] < 0) {
+            while (owner[(size_t)g * w_blocks + hnd] >= 0) {
+                int old_b = owner[(size_t)g * w_blocks + hnd];
+                int keep = 0;
+                for (int m = 0; m < cnt; ++m) if (sel_ids[(size_t)g * w_blocks + m] == old_b) { keep = 1; break; }
+                if (!keep) {
+                    cmap[(size_t)g * max_blks + old_b] = -1;
+                    owner[(size_t)g * w_blocks + hnd] = -1;
+                    break;
+                }
+                hnd = (hnd + 1) % w_blocks;
+            }
+            int slot = hnd;
+            owner[(size_t)g * w_blocks + slot] = b;
+            cmap[(size_t)g * max_blks + b] = slot;
+            miss_b[(size_t)g * w_blocks + nm] = b; miss_s[(size_t)g * w_blocks + nm] = slot; ++nm;
+            hnd = (hnd + 1) % w_blocks;
+        }
+    }
+    hand[g] = hnd;
+    n_miss[g] = nm;
+}
+
+// Grid (n_kv, w_blocks): a 256-thread block per (kv head, miss), 8 warps x 8 tokens (B <= 64; the caller keeps the
+// classic kernel otherwise).  Every host read of a warp's tokens is issued before the first transform runs, so
+// the PCIe latency of a block is paid once instead of 16 x 2 times.  t is warp-uniform: the shuffles inside
+// the guard always run on the whole warp.
+extern "C" __global__ void __launch_bounds__(256)
+basin_pf_promote_copy_kernel(const uint8_t* __restrict__ h_kc, const float* __restrict__ h_ks,
+                             const uint8_t* __restrict__ h_vc, const float* __restrict__ h_vs,
+                             const int32_t* __restrict__ miss_b, const int32_t* __restrict__ miss_s,
+                             const int32_t* __restrict__ n_miss,
+                             void* __restrict__ slab_k, void* __restrict__ slab_v,
+                             int n_kv, int B, int w_blocks, int slab_fmt) {
+    int g = (int)blockIdx.x, m = (int)blockIdx.y;
+    int warp = (int)threadIdx.x >> 5, lane = (int)threadIdx.x & 31;
+    if (g >= n_kv || m >= n_miss[g]) return;   // uniform for the whole block
+    int b = miss_b[(size_t)g * w_blocks + m], s = miss_s[(size_t)g * w_blocks + m];
+    long long pos0 = (long long)b * B;
+    size_t tok_k_b = (slab_fmt == 4) ? 72 : 136; // 64+8 for Q4_0, 128+8 for Q8_0
+    size_t tok_v_b = (slab_fmt == 4 || slab_fmt == 3) ? 72 : 136;
+    float kd[BASIN_PF_BPW], vd[BASIN_PF_BPW];
+    uint16_t kw[BASIN_PF_BPW], vw[BASIN_PF_BPW];
+#pragma unroll
+    for (int i = 0; i < BASIN_PF_BPW; ++i) {
+        int t = warp + 8 * i;
+        if (t < B) {
+            size_t vid = (size_t)(pos0 + t) * n_kv + g;
+            kd[i] = h_ks[vid];
+            kw[i] = *(const uint16_t*)(h_kc + vid * 64 + lane * 2);
+            vd[i] = h_vs[vid];
+            vw[i] = *(const uint16_t*)(h_vc + vid * 64 + lane * 2);
+        }
+    }
+    asm volatile("" ::: "memory"); // every read above is issued before a transform below consumes one
+#pragma unroll
+    for (int i = 0; i < BASIN_PF_BPW; ++i) {
+        int t = warp + 8 * i;
+        if (t < B) {
+            size_t dst_tok = ((size_t)g * w_blocks + s) * B + t;
+            // K: the WHT-INT4 host values -> inverse WHT -> quantize into the static GPU slab
+            float kv[4] = {
+                __fmul_rn((float)((int)(kw[i] & 15u) - 7), kd[i]), __fmul_rn((float)((int)((kw[i] >> 4) & 15u) - 7), kd[i]),
+                __fmul_rn((float)((int)((kw[i] >> 8) & 15u) - 7), kd[i]), __fmul_rn((float)((int)((kw[i] >> 12) & 15u) - 7), kd[i]),
+            };
+            wht128_warp(kv, lane);
+            wht_rademacher(kv, lane);
+            uint8_t* dst_k = (uint8_t*)slab_k + dst_tok * tok_k_b;
+            // Group of 8 lanes = 32 dims (1 Q8_0 or Q4_0 sub-block!)
+            float ka = fmaxf(fmaxf(fabsf(kv[0]), fabsf(kv[1])), fmaxf(fabsf(kv[2]), fabsf(kv[3])));
+            ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, 1));
+            ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, 2));
+            ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, 4));
+            if (slab_fmt == 4) {
+                float d = ka > 0.0f ? __fdiv_rn(ka, 7.0f) : 1.0f, inv = __frcp_rn(d);
+                uint16_t q4 = (uint16_t)(
+                    (min(14, max(0, (int)roundf(kv[0] * inv) + 7)) << 0) |
+                    (min(14, max(0, (int)roundf(kv[1] * inv) + 7)) << 4) |
+                    (min(14, max(0, (int)roundf(kv[2] * inv) + 7)) << 8) |
+                    (min(14, max(0, (int)roundf(kv[3] * inv) + 7)) << 12));
+                *(uint16_t*)(dst_k + lane * 2) = q4;
+                if ((lane & 7) == 0) ((uint16_t*)(dst_k + 64))[lane >> 3] = f32_to_f16(d);
+            } else {
+                float d = __fdiv_rn(ka, 127.0f), inv = d != 0.0f ? __frcp_rn(d) : 0.0f;
+                int8_t* pk = (int8_t*)dst_k + lane * 4;
+                pk[0] = (int8_t)roundf(kv[0] * inv); pk[1] = (int8_t)roundf(kv[1] * inv);
+                pk[2] = (int8_t)roundf(kv[2] * inv); pk[3] = (int8_t)roundf(kv[3] * inv);
+                if ((lane & 7) == 0) ((uint16_t*)(dst_k + 128))[lane >> 3] = f32_to_f16(d);
+            }
+            // V: identical inverse WHT -> static GPU slab
+            float vv[4] = {
+                __fmul_rn((float)((int)(vw[i] & 15u) - 7), vd[i]), __fmul_rn((float)((int)((vw[i] >> 4) & 15u) - 7), vd[i]),
+                __fmul_rn((float)((int)((vw[i] >> 8) & 15u) - 7), vd[i]), __fmul_rn((float)((int)((vw[i] >> 12) & 15u) - 7), vd[i]),
+            };
+            wht128_warp(vv, lane);
+            wht_rademacher(vv, lane);
+            uint8_t* dst_v = (uint8_t*)slab_v + dst_tok * tok_v_b;
+            float va = fmaxf(fmaxf(fabsf(vv[0]), fabsf(vv[1])), fmaxf(fabsf(vv[2]), fabsf(vv[3])));
+            va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, 1));
+            va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, 2));
+            va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, 4));
+            if (slab_fmt == 4 || slab_fmt == 3) {
+                float d = va > 0.0f ? __fdiv_rn(va, 7.0f) : 1.0f, inv = __frcp_rn(d);
+                uint16_t q4 = (uint16_t)(
+                    (min(14, max(0, (int)roundf(vv[0] * inv) + 7)) << 0) |
+                    (min(14, max(0, (int)roundf(vv[1] * inv) + 7)) << 4) |
+                    (min(14, max(0, (int)roundf(vv[2] * inv) + 7)) << 8) |
+                    (min(14, max(0, (int)roundf(vv[3] * inv) + 7)) << 12));
+                *(uint16_t*)(dst_v + lane * 2) = q4;
+                if ((lane & 7) == 0) ((uint16_t*)(dst_v + 64))[lane >> 3] = f32_to_f16(d);
+            } else {
+                float d = __fdiv_rn(va, 127.0f), inv = d != 0.0f ? __frcp_rn(d) : 0.0f;
+                int8_t* pv = (int8_t*)dst_v + lane * 4;
+                pv[0] = (int8_t)roundf(vv[0] * inv); pv[1] = (int8_t)roundf(vv[1] * inv);
+                pv[2] = (int8_t)roundf(vv[2] * inv); pv[3] = (int8_t)roundf(vv[3] * inv);
+                if ((lane & 7) == 0) ((uint16_t*)(dst_v + 128))[lane >> 3] = f32_to_f16(d);
+            }
+        }
+    }
+}
+#undef BASIN_PF_BPW
+
 // ---- DFlash2 Drafter Kernels (SM80+ INT8 MMA Tensor Core + BF16 KV Ring + Top-K Selection) ----
 __device__ __forceinline__ int df2_u4x4_to_s8x4(uint32_t bytes) {
     int32_t u = (int32_t)(bytes & 0x0f0f0f0fu);
@@ -11726,6 +12006,11 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
         pub basin_select_topk: CuFunction,
         pub basin_promote_wht4: CuFunction,
         pub basin_attend_slab: CuFunction,
+        // issue #74: the prefill tile's scorer and promote (see the kernels, after basin_attend_slab_kernel)
+        pub basin_pf_qwht: CuFunction,
+        pub basin_pf_score: CuFunction,
+        pub basin_pf_promote_plan: CuFunction,
+        pub basin_pf_promote_copy: CuFunction,
         pub df2_q4_tile: CuFunction,
         pub df2_quant_rows: CuFunction,
         pub df2_rms_quant: CuFunction,
@@ -11938,6 +12223,10 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 basin_select_topk: get_fn("basin_select_topk_kernel")?,
                 basin_promote_wht4: get_fn("basin_promote_wht4_kernel")?,
                 basin_attend_slab: get_fn("basin_attend_slab_kernel")?,
+                basin_pf_qwht: get_fn("basin_pf_qwht_kernel")?,
+                basin_pf_score: get_fn("basin_pf_score_kernel")?,
+                basin_pf_promote_plan: get_fn("basin_pf_promote_plan_kernel")?,
+                basin_pf_promote_copy: get_fn("basin_pf_promote_copy_kernel")?,
                 df2_q4_tile: get_fn("df2_q4_tile_kernel")?,
                 df2_quant_rows: get_fn("df2_quant_rows_kernel")?,
                 df2_rms_quant: get_fn("df2_rms_quant_kernel")?,
@@ -13317,6 +13606,36 @@ mod engine {
             packed.extend_from_slice(&self.h_vs.as_slice()[t0 * n_kv * 4..t0 * n_kv * 4 + sb]);
             nvme.write_block(blk - host_cap_blks, &packed)
         }
+    }
+
+    /// Issue #74 (bpf-worker): the query rows of one BasinKV PREFILL tile.  64 = one index block = ZHA's prefill
+    /// tile (ZHA_PF_TILES), so a tile's far selection, like ZHA's, is made for one block of rows.
+    pub const BASIN_PF_ROWS: usize = 64;
+    /// The widest slab, in 64-token blocks, the tile kernels' plan buffers hold: `--basin-resident`'s own clamp
+    /// of w_blocks (4..=128).  A wider slab, or a block size past 64, keeps the classic kernels.
+    pub const BASIN_PF_WMAX: usize = 128;
+
+    /// Issue #74: STRATA8GB_BASIN_PF, read once and named on stderr once.
+    ///   1 (default) = 64-row tiles: the classic scorer and attention, the promote in-stream (thread 0 of a head
+    ///       places the misses, a block a miss pulls them with every host read in flight)
+    ///   0 = the 8-row loop on the classic kernels, the A/B baseline on this binary
+    ///   2 = the tiles on the classic kernels, which is 1 bit for bit: the same scores, the same slab bytes
+    ///   3 = 1 with the queries transformed once (basin_pf_qwht + basin_pf_score instead of basin_score_blocks)
+    /// Anything unparsable is the default.
+    fn basin_pf_mode() -> u8 {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            let v = std::env::var("STRATA8GB_BASIN_PF").ok()
+                .and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(1).min(3);
+            let what = match v {
+                0 => "the 8-row loop on the classic kernels (STRATA8GB_BASIN_PF=0, the A/B baseline)",
+                2 => "the 64-row tiles on the classic kernels (STRATA8GB_BASIN_PF=2; the default, bit for bit)",
+                3 => "the 64-row tiles, the queries transformed once, the promote in-stream (STRATA8GB_BASIN_PF=3, opt-in: its scores are the classic ones only without FMA contraction)",
+                _ => "the 64-row tiles, the classic scorer and attention, the promote in-stream (default; STRATA8GB_BASIN_PF=0 is the 8-row loop, 2 the tiles on the classic kernels, 3 the queries transformed once)",
+            };
+            eprintln!("[strata8gb] BasinKV prefill: {} (issue #74)", what);
+            v
+        })
     }
 
     /// Issue #40: the rows a full-attention layer's Q8_0 ring keeps for the dense prefill kernel, per visit.
@@ -16204,6 +16523,13 @@ mod engine {
         pub d_zha_pf_rstar: Option<GpuAlloc>,
         pub d_zha_pf_top: Option<GpuAlloc>,
         pub d_basin_scores: Option<GpuAlloc>,
+        // issue #74 (prefill tiles), with --use-basin only: the tile's queries transformed once
+        // ([n_kv][BASIN_PF_ROWS * n_head/n_kv][head_dim] f32) with their two half-norms ([..][2]), and the
+        // promote plan's miss lists (n_kv x BASIN_PF_WMAX block ids, as many slots, one count each).
+        // 0.8 MiB in all, none of it per row.
+        pub d_basin_pf_qw: Option<GpuAlloc>,
+        pub d_basin_pf_qn: Option<GpuAlloc>,
+        pub d_basin_pf_miss: Option<GpuAlloc>,
         pub d_w_f16: GpuAlloc,
         pub d_x_f16: GpuAlloc,
         // issue #62: the staging ring is N SINGLE-EXPERT device slots (the reference's ring, prefill.cpp:4730
@@ -16481,7 +16807,13 @@ mod engine {
                     let tok_k_b = if slab_fmt == 4 { 72usize } else { 136usize };
                     let tok_v_b = if slab_fmt == 4 || slab_fmt == 3 { 72usize } else { 136usize };
                     let ring_fmt_enum = match opts.kv_fmt { KvFmt::Q4_0 => KvFmt::Q4_0, KvFmt::K8V4 => KvFmt::K8V4, _ => KvFmt::Q8_0 };
-                    let recent_ring = 256 + blk_size + opts.prefill_batch.clamp(8, 512) + 16;
+                    // Issue #74: the ring holds the WHOLE batch plus the tail the attention reads behind it.  The KV
+                    // store writes every row of the batch at pos % ring BEFORE the attention runs, so a batch longer
+                    // than ring - 319 overwrote the tail of its first rows with later rows of its own: with the old
+                    // clamp of 512 that is 387,544 wrong-key reads a batch a visit at --prefill-batch 2048 (74% of
+                    // the rows, the most recent 256+ tokens replaced by later ones).  2384 cells at 2048 = 4.8 MiB a
+                    // visit for Q8_0 K+V; 848 cells, 1.7 MiB, at the default 512 - unchanged there.
+                    let recent_ring = 256 + blk_size + opts.prefill_batch.clamp(8, 2048) + 16;
                     let visit_host_bytes = (opts.basin_host_mib.max(64) << 20) / n_full_visits;
                     let bytes_per_tok_host = spec.n_kv * 68 * 2;
                     let host_cap_toks = ((visit_host_bytes / bytes_per_tok_host).min(opts.max_context).max(blk_size * 4) / blk_size) * blk_size;
@@ -16993,6 +17325,15 @@ mod engine {
                 d_basin_scores: if opts.use_basin {
                     let mb = ((opts.max_context + 63) / 64).clamp(1, 16384);
                     Some(GpuAlloc::zero(&cu, spec.n_kv * mb * 4)?)
+                } else { None },
+                d_basin_pf_qw: if opts.use_basin {
+                    Some(GpuAlloc::zero(&cu, BASIN_PF_ROWS * spec.n_head * spec.head_dim * 4)?)
+                } else { None },
+                d_basin_pf_qn: if opts.use_basin {
+                    Some(GpuAlloc::zero(&cu, BASIN_PF_ROWS * spec.n_head * 2 * 4)?)
+                } else { None },
+                d_basin_pf_miss: if opts.use_basin {
+                    Some(GpuAlloc::zero(&cu, spec.n_kv * (2 * BASIN_PF_WMAX + 1) * 4)?)
                 } else { None },
                 d_w_f16: GpuAlloc::zero(&cu, 3072 * 2304 * 2)?,
                 d_x_f16: GpuAlloc::zero(&cu, max_rows * 3072 * 2)?,
@@ -18600,11 +18941,26 @@ mod engine {
                         )?;
                         b.built_blocks = target_blks;
                     }
-                    // 3) Score + Top-K (+ b+1 co-fetch) + Async st_swap PCIe Promote + Fixed-Slab Attention
+                    // 3) Score + Top-K (+ b+1 co-fetch) + PCIe Promote + Fixed-Slab Attention
                     let p_bsc = self.scratch.d_basin_scores.as_ref().unwrap().ptr;
+                    // Issue #74 (bpf-worker): prefill (rows > 8) runs in tiles of BASIN_PF_ROWS rows.  The loop was
+                    // decode-shaped: eight chunks of 8 rows for one tile, eight times the launches of everything
+                    // below, and a tile of 8 rows gave basin_attend_slab n_head x 8 blocks on the card (13 warps an
+                    // SM, latency-bound).  Decode (rows <= 8) keeps the loop exactly as it was.
+                    //   STRATA8GB_BASIN_PF=1 (default): the tiles.  The scorer and the attention stay the classic
+                    //   kernels; the promote runs in-stream as a placement step and a copy with its host reads in
+                    //   flight.  So a tile's scores and slab bytes are the classic kernels', and =2 is this bit for
+                    //   bit.  (The classic promote ran on st_swap behind ev_swap, which made st_main wait for the
+                    //   WHOLE st_swap queue, the stager's expert copies included, once per chunk.)
+                    //   =0: the 8-row loop on the classic kernels (the A/B baseline on this binary).
+                    //   =2: the tiles on the classic kernels.
+                    //   =3: =1 with the queries transformed once and scored by basin_pf_score.  That scorer is
+                    //   the classic one bit for bit without FMA contraction and 1 ulp off some sphere scores under
+                    //   it, so it is opt-in until --self-test-cuda's "prefill score" line says exact on the card.
+                    let pf_mode = if rows > 8 { basin_pf_mode() } else { 0 };
                     let mut t0 = 0usize;
                     while t0 < rows {
-                        let chunk_r = (rows - t0).min(8);
+                        let chunk_r = (rows - t0).min(if pf_mode == 0 { 8 } else { BASIN_PF_ROWS });
                         let p_start = pos0 + t0;
                         let n_blks_far = (p_start.saturating_sub(256) / b.blk_size).min(b.built_blocks);
                         let q_b = self.scratch.d_q.ptr + (t0 * n_head * dim * 4) as u64;
@@ -18619,6 +18975,80 @@ mod engine {
                             self.kernels.launch(
                                 &self.cu, self.kernels.ink_flash_exact, (n_head as u32, chunk_r as u32, 1), (128, 1, 1), 0, self.cu.st_main,
                                 &mut [cptr(&mut pq), cptr(&mut pr), cptr(&mut psk), cptr(&mut prb), cptr(&mut pkc), cptr(&mut pvc), cptr(&mut po), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i), cptr(&mut ext_i), cptr(&mut win_i), cptr(&mut ri), cptr(&mut fmt_i), cptr(&mut qs_f), cptr(&mut p0_i), cptr(&mut nrw_i)],
+                            )?;
+                        } else if pf_mode >= 1 && b.blk_size <= 64 && b.w_blocks <= BASIN_PF_WMAX {
+                            // (a) the far blocks against the tile's queries.  Default: the classic scorer over the
+                            //     tile's rows.  =3: the queries transformed once (sphere in WHT space with their two
+                            //     half-norms, quest as q * q_scale), then a warp eight blocks against them.
+                            if pf_mode == 3 {
+                                let (mut pq, mut pqw, mut pqn) = (q_b, self.scratch.d_basin_pf_qw.as_ref().unwrap().ptr, self.scratch.d_basin_pf_qn.as_ref().unwrap().ptr);
+                                let (mut nh_i, mut nkv_i, mut nr_i, mut im_i, mut qs_f) =
+                                    (n_head as i32, n_kv as i32, chunk_r as i32, b.index_mode, qscale);
+                                self.kernels.launch(
+                                    &self.cu, self.kernels.basin_pf_qwht, ((chunk_r * n_head) as u32, 1, 1), (32, 1, 1), 0, self.cu.st_main,
+                                    &mut [cptr(&mut pq), cptr(&mut pqw), cptr(&mut pqn), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut im_i), cptr(&mut qs_f)],
+                                )?;
+                                let (mut pidx, mut pcm, mut psc_o) = (b.d_idx.ptr, b.d_cmap.ptr, p_bsc);
+                                let (mut nh_i, mut nkv_i, mut nr_i, mut nb_i, mut mb_i, mut im_i, mut al_f, mut st_f) =
+                                    (n_head as i32, n_kv as i32, chunk_r as i32, n_blks_far as i32, b.max_blocks as i32, b.index_mode, b.alpha, 1.0f32);
+                                self.kernels.launch(
+                                    &self.cu, self.kernels.basin_pf_score, (((n_blks_far + 63) / 64) as u32, n_kv as u32, 1), (256, 1, 1), 0, self.cu.st_main,
+                                    &mut [cptr(&mut pqw), cptr(&mut pqn), cptr(&mut pidx), cptr(&mut pcm), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut nb_i), cptr(&mut mb_i), cptr(&mut im_i), cptr(&mut al_f), cptr(&mut st_f), cptr(&mut psc_o)],
+                                )?;
+                            } else {
+                                let (mut pq, mut pidx, mut pcm) = (q_b, b.d_idx.ptr, b.d_cmap.ptr);
+                                let (mut nh_i, mut nkv_i, mut nr_i, mut nb_i, mut mb_i, mut im_i, mut qs_f, mut al_f, mut st_f, mut psc_o) =
+                                    (n_head as i32, n_kv as i32, chunk_r as i32, n_blks_far as i32, b.max_blocks as i32, b.index_mode, qscale, b.alpha, 1.0f32, p_bsc);
+                                self.kernels.launch(
+                                    &self.cu, self.kernels.basin_score_blocks, (((n_blks_far + 7) / 8) as u32, n_kv as u32, 1), (256, 1, 1), 0, self.cu.st_main,
+                                    &mut [cptr(&mut pq), cptr(&mut pidx), cptr(&mut pcm), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut nb_i), cptr(&mut mb_i), cptr(&mut im_i), cptr(&mut qs_f), cptr(&mut al_f), cptr(&mut st_f), cptr(&mut psc_o)],
+                                )?;
+                            }
+                            // (b) Top-K + b+1 co-fetch: the classic selector on the classic scores
+                            let (mut psc_i, mut nkv_2, mut nb_2, mut mb_2, mut tk_i, mut wb_i, mut psi_o, mut pscnt_o) =
+                                (p_bsc, n_kv as i32, n_blks_far as i32, b.max_blocks as i32, b.top_k as i32, b.w_blocks as i32, b.d_sel_ids.ptr, b.d_sel_cnt.ptr);
+                            self.kernels.launch(
+                                &self.cu, self.kernels.basin_select_topk, (n_kv as u32, 1, 1), (256, 1, 1), 0, self.cu.st_main,
+                                &mut [cptr(&mut psc_i), cptr(&mut nkv_2), cptr(&mut nb_2), cptr(&mut mb_2), cptr(&mut tk_i), cptr(&mut wb_i), cptr(&mut psi_o), cptr(&mut pscnt_o)],
+                            )?;
+                            // (c) promote, in-stream.  Thread 0 of a head runs the classic placement loop (the clock hand,
+                            //     the keep test, cmap/owner/hand) and lists the misses; then a block a miss pulls its 64
+                            //     tokens with every host read in flight: the classic kernel's slab bytes.
+                            let p_miss = self.scratch.d_basin_pf_miss.as_ref().unwrap().ptr;
+                            let (p_mb, p_ms, p_nm) = (p_miss, p_miss + (n_kv * BASIN_PF_WMAX * 4) as u64, p_miss + (n_kv * BASIN_PF_WMAX * 4 * 2) as u64);
+                            {
+                                let (mut pcm, mut pow, mut phn, mut psi, mut psc, mut pmb, mut pms, mut pnm) =
+                                    (b.d_cmap.ptr, b.d_owner.ptr, b.d_hand.ptr, b.d_sel_ids.ptr, b.d_sel_cnt.ptr, p_mb, p_ms, p_nm);
+                                let (mut nkv_p, mut wb_p, mut mb_p) = (n_kv as i32, b.w_blocks as i32, b.max_blocks as i32);
+                                self.kernels.launch(
+                                    &self.cu, self.kernels.basin_pf_promote_plan, (n_kv as u32, 1, 1), (32, 1, 1), 0, self.cu.st_main,
+                                    &mut [cptr(&mut pcm), cptr(&mut pow), cptr(&mut phn), cptr(&mut psi), cptr(&mut psc), cptr(&mut pmb), cptr(&mut pms), cptr(&mut pnm), cptr(&mut nkv_p), cptr(&mut wb_p), cptr(&mut mb_p)],
+                                )?;
+                            }
+                            {
+                                let (mut phkc, mut phks, mut phvc, mut phvs, mut pmb, mut pms, mut pnm, mut psk, mut psv) =
+                                    (b.h_kc.dev(), b.h_ks.dev(), b.h_vc.dev(), b.h_vs.dev(), p_mb, p_ms, p_nm, b.d_slab_k.ptr, b.d_slab_v.ptr);
+                                let (mut nkv_p, mut bsz_p, mut wb_p, mut sf_p) = (n_kv as i32, b.blk_size as i32, b.w_blocks as i32, b.slab_fmt);
+                                self.kernels.launch(
+                                    &self.cu, self.kernels.basin_pf_promote_copy, (n_kv as u32, b.w_blocks as u32, 1), (256, 1, 1), 0, self.cu.st_main,
+                                    &mut [cptr(&mut phkc), cptr(&mut phks), cptr(&mut phvc), cptr(&mut phvs), cptr(&mut pmb), cptr(&mut pms), cptr(&mut pnm), cptr(&mut psk), cptr(&mut psv), cptr(&mut nkv_p), cptr(&mut bsz_p), cptr(&mut wb_p), cptr(&mut sf_p)],
+                                )?;
+                            }
+                            // (d) the classic slab + ring attention over the tile: the far blocks from the slab, the
+                            //     256-token tail and the tile's own earlier rows from the VRAM ring
+                            let (mut pq3, mut pr3, mut psk3, mut prb3, mut pslk, mut pslv, mut sf3) =
+                                (q_b, r_b, sk_b, lw.attn_rel_bias.gpu.ptr, b.d_slab_k.ptr, b.d_slab_v.ptr, b.slab_fmt);
+                            let (mut prk3, mut prv3, mut ring_3, mut rfmt_3, mut pcm3, mut psi3, mut psc3, mut po3) =
+                                (b.d_recent_k.ptr, b.d_recent_v.ptr, b.recent_ring as i32, b.ring_fmt, b.d_cmap.ptr, b.d_sel_ids.ptr, b.d_sel_cnt.ptr, o_b);
+                            let (mut nh_3, mut nkv_3, mut hd_3, mut nr_3, mut ext_3, mut bsz_3, mut wb_3, mut nb_3, mut mb_3, mut qs_3, mut pos_3, mut rows_3) =
+                                (n_head as i32, n_kv as i32, dim as i32, n_rel as i32, extent as i32, b.blk_size as i32, b.w_blocks as i32, n_blks_far as i32, b.max_blocks as i32, qscale, p_start as i64, chunk_r as i32);
+                            self.kernels.launch(
+                                &self.cu, self.kernels.basin_attend_slab, (n_head as u32, chunk_r as u32, 1), (128, 1, 1), 0, self.cu.st_main,
+                                &mut [
+                                    cptr(&mut pq3), cptr(&mut pr3), cptr(&mut psk3), cptr(&mut prb3), cptr(&mut pslk), cptr(&mut pslv), cptr(&mut sf3),
+                                    cptr(&mut prk3), cptr(&mut prv3), cptr(&mut ring_3), cptr(&mut rfmt_3), cptr(&mut pcm3), cptr(&mut psi3), cptr(&mut psc3), cptr(&mut po3),
+                                    cptr(&mut nh_3), cptr(&mut nkv_3), cptr(&mut hd_3), cptr(&mut nr_3), cptr(&mut ext_3), cptr(&mut bsz_3), cptr(&mut wb_3), cptr(&mut nb_3), cptr(&mut mb_3), cptr(&mut qs_3), cptr(&mut pos_3), cptr(&mut rows_3),
+                                ],
                             )?;
                         } else {
                             let (mut pq, mut pidx, mut pcm) = (q_b, b.d_idx.ptr, b.d_cmap.ptr);
@@ -24044,6 +24474,385 @@ fn self_test_cuda(model_path: &Path, df2_path: &Path, zha_path: &Path) -> Result
             let _ = std::fs::remove_file(&path);
             println!("CUDA BasinKV NVMe round-trip: 2 x {} B blocks OK", bb);
         }
+        // -------------------------------------------------------------------------------------------
+        // Issue #74 (bpf-worker): the PREFILL tile kernels against the classic ones, on the same inputs.
+        //   (a) the scorer : basin_pf_qwht + basin_pf_score against basin_score_blocks, every score of a tile
+        //   (b) the promote: basin_pf_promote_plan + _copy against basin_promote_wht4 - slab bytes, cmap, owner, hand
+        //   (c) the tile   : the default tile path (classic scorer, plan + copy, classic attention) against the
+        //       classic path on two 64-row chunks, and both against a CPU reference over the classic selection
+        // The same scenario ran first in a CPU emulation of these kernels (their verbatim text, a fiber a CUDA
+        // thread): (a) and (b) agree bit for bit there without FMA contraction and with it per expression;
+        //   cross-statement contraction moves part of the SPHERE scores by 1 ulp, so (a) prints the ulp distance
+        //   and fails only past A_ULPS, and the =3 scorer of STRATA8GB_BASIN_PF is opt-in until this line says exact.
+        // DevBuf::alloc is not zeroed: every buffer a comparison reads is uploaded with known bytes first.
+        // -------------------------------------------------------------------------------------------
+        {
+            const WB: usize = 8;          // slab slots a kv head: top_k = 6
+            const MB: usize = 16;         // index blocks
+            const WMAX: usize = 128;      // the engine's plan buffers are this wide whatever the slab
+            const A_ULPS: u32 = 4;        // (a): exact, or this close when the compiler contracts
+            const C_TOL: f32 = 0.12;      // (c): the WHT-INT4 test above's tolerance
+            const ROWS_C: usize = 64;
+            const MBX: usize = 80;
+            const RING2: usize = 512;
+            const TOK0: usize = 512;
+            const NTOK: usize = 512;
+            let n2 = MB * bsz;
+            fn as_b(v: &[i32]) -> &[u8] { unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) } }
+            fn ndiff(x: &[i32], y: &[i32]) -> usize { x.len().abs_diff(y.len()) + x.iter().zip(y.iter()).filter(|(a, b)| a != b).count() }
+            fn ord_bits(x: f32) -> u32 { let b = x.to_bits(); if b & 0x8000_0000 != 0 { !b } else { b | 0x8000_0000 } }
+            fn ulp_dist(x: f32, y: f32) -> u32 { ord_bits(x).abs_diff(ord_bits(y)) }
+            // the launches of the two paths, once each (so the comparisons below cannot drift from what they launch)
+            fn sc_classic(k: &cuda_src::CudaKernels, c: &cu::CuContextState, q: cu::CuDevPtr, idx: cu::CuDevPtr, cm: cu::CuDevPtr, n_head: usize, n_kv: usize, qsc: f32,
+                          rows: i32, nb: i32, mb: i32, imode: i32, alpha: f32, stick: f32, out: cu::CuDevPtr) -> Result<(), String> {
+                let (mut pq, mut pidx, mut pcm, mut nh_i, mut nkv_i, mut nr_i, mut nb_i, mut mb_i, mut im_i, mut qs_f, mut al_f, mut st_f, mut psc_o) =
+                    (q, idx, cm, n_head as i32, n_kv as i32, rows, nb, mb, imode, qsc, alpha, stick, out);
+                k.launch(c, k.basin_score_blocks, (((nb + 7) / 8) as u32, n_kv as u32, 1), (256, 1, 1), 0, c.st_main, &mut [cptr(&mut pq), cptr(&mut pidx), cptr(&mut pcm), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut nb_i), cptr(&mut mb_i), cptr(&mut im_i), cptr(&mut qs_f), cptr(&mut al_f), cptr(&mut st_f), cptr(&mut psc_o)])
+            }
+            fn sc_tile(k: &cuda_src::CudaKernels, c: &cu::CuContextState, q: cu::CuDevPtr, qw: cu::CuDevPtr, qn: cu::CuDevPtr, idx: cu::CuDevPtr, cm: cu::CuDevPtr, n_head: usize, n_kv: usize, qsc: f32,
+                       rows: i32, nb: i32, mb: i32, imode: i32, alpha: f32, stick: f32, out: cu::CuDevPtr) -> Result<(), String> {
+                let (mut pq, mut pqw, mut pqn, mut nh_i, mut nkv_i, mut nr_i, mut im_i, mut qs_f) = (q, qw, qn, n_head as i32, n_kv as i32, rows, imode, qsc);
+                k.launch(c, k.basin_pf_qwht, ((rows as usize * n_head) as u32, 1, 1), (32, 1, 1), 0, c.st_main, &mut [cptr(&mut pq), cptr(&mut pqw), cptr(&mut pqn), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut im_i), cptr(&mut qs_f)])?;
+                let (mut pqw, mut pqn, mut pidx, mut pcm, mut nh_i, mut nkv_i, mut nr_i, mut nb_i, mut mb_i, mut im_i, mut al_f, mut st_f, mut psc_o) =
+                    (qw, qn, idx, cm, n_head as i32, n_kv as i32, rows, nb, mb, imode, alpha, stick, out);
+                k.launch(c, k.basin_pf_score, (((nb + 63) / 64) as u32, n_kv as u32, 1), (256, 1, 1), 0, c.st_main, &mut [cptr(&mut pqw), cptr(&mut pqn), cptr(&mut pidx), cptr(&mut pcm), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut nr_i), cptr(&mut nb_i), cptr(&mut mb_i), cptr(&mut im_i), cptr(&mut al_f), cptr(&mut st_f), cptr(&mut psc_o)])
+            }
+            fn sel_topk(k: &cuda_src::CudaKernels, c: &cu::CuContextState, sc: cu::CuDevPtr, n_kv: usize, nb: i32, mb: i32, top_k: usize, wb: usize, si: cu::CuDevPtr, sn: cu::CuDevPtr) -> Result<(), String> {
+                let (mut psc_i, mut nkv_2, mut nb_2, mut mb_2, mut tk_i, mut wb_i, mut psi_o, mut pscnt_o) = (sc, n_kv as i32, nb, mb, top_k as i32, wb as i32, si, sn);
+                k.launch(c, k.basin_select_topk, (n_kv as u32, 1, 1), (256, 1, 1), 0, c.st_main, &mut [cptr(&mut psc_i), cptr(&mut nkv_2), cptr(&mut nb_2), cptr(&mut mb_2), cptr(&mut tk_i), cptr(&mut wb_i), cptr(&mut psi_o), cptr(&mut pscnt_o)])
+            }
+            fn pro_classic(k: &cuda_src::CudaKernels, c: &cu::CuContextState, h: [cu::CuDevPtr; 4], cm: cu::CuDevPtr, ow: cu::CuDevPtr, hn: cu::CuDevPtr, si: cu::CuDevPtr, sn: cu::CuDevPtr,
+                           n_kv: usize, b: usize, wb: usize, mb: usize, sfmt: i32, slk: cu::CuDevPtr, slv: cu::CuDevPtr) -> Result<(), String> {
+                let (mut phkc, mut phks, mut phvc, mut phvs, mut pcm, mut pow, mut phn, mut psi, mut psc, mut psk, mut psv) = (h[0], h[1], h[2], h[3], cm, ow, hn, si, sn, slk, slv);
+                let (mut nkv_p, mut bsz_p, mut wb_p, mut mb_p, mut sf_p) = (n_kv as i32, b as i32, wb as i32, mb as i32, sfmt);
+                k.launch(c, k.basin_promote_wht4, (n_kv as u32, 1, 1), (128, 1, 1), 0, c.st_main, &mut [cptr(&mut phkc), cptr(&mut phks), cptr(&mut phvc), cptr(&mut phvs), cptr(&mut pcm), cptr(&mut pow), cptr(&mut phn), cptr(&mut psi), cptr(&mut psc), cptr(&mut psk), cptr(&mut psv), cptr(&mut nkv_p), cptr(&mut bsz_p), cptr(&mut wb_p), cptr(&mut mb_p), cptr(&mut sf_p)])
+            }
+            /// the tile path's promote: the placement loop, then the copy with its host reads in flight (both on st_main)
+            fn pro_tile(k: &cuda_src::CudaKernels, c: &cu::CuContextState, h: [cu::CuDevPtr; 4], cm: cu::CuDevPtr, ow: cu::CuDevPtr, hn: cu::CuDevPtr, si: cu::CuDevPtr, sn: cu::CuDevPtr,
+                        n_kv: usize, b: usize, wb: usize, mb: usize, sfmt: i32, slk: cu::CuDevPtr, slv: cu::CuDevPtr, miss: cu::CuDevPtr) -> Result<(), String> {
+                // the engine's layout of the plan buffers: [n_kv x WMAX block ids][n_kv x WMAX slots][n_kv counts]
+                const WMAX: usize = 128;
+                let (p_mb, p_ms, p_nm) = (miss, miss + (n_kv * WMAX * 4) as u64, miss + (n_kv * WMAX * 4 * 2) as u64);
+                let (mut pcm, mut pow, mut phn, mut psi, mut psc, mut pmb, mut pms, mut pnm, mut nkv_p, mut wb_p, mut mb_p) = (cm, ow, hn, si, sn, p_mb, p_ms, p_nm, n_kv as i32, wb as i32, mb as i32);
+                k.launch(c, k.basin_pf_promote_plan, (n_kv as u32, 1, 1), (32, 1, 1), 0, c.st_main, &mut [cptr(&mut pcm), cptr(&mut pow), cptr(&mut phn), cptr(&mut psi), cptr(&mut psc), cptr(&mut pmb), cptr(&mut pms), cptr(&mut pnm), cptr(&mut nkv_p), cptr(&mut wb_p), cptr(&mut mb_p)])?;
+                let (mut phkc, mut phks, mut phvc, mut phvs, mut psk, mut psv, mut bsz_p, mut sf_p) = (h[0], h[1], h[2], h[3], slk, slv, b as i32, sfmt);
+                k.launch(c, k.basin_pf_promote_copy, (n_kv as u32, wb as u32, 1), (256, 1, 1), 0, c.st_main, &mut [cptr(&mut phkc), cptr(&mut phks), cptr(&mut phvc), cptr(&mut phvs), cptr(&mut pmb), cptr(&mut pms), cptr(&mut pnm), cptr(&mut psk), cptr(&mut psv), cptr(&mut nkv_p), cptr(&mut bsz_p), cptr(&mut wb_p), cptr(&mut sf_p)])
+            }
+            fn attend(k: &cuda_src::CudaKernels, c: &cu::CuContextState, q: cu::CuDevPtr, r: cu::CuDevPtr, sk: cu::CuDevPtr, rb: cu::CuDevPtr, slk: cu::CuDevPtr, slv: cu::CuDevPtr, sfmt: i32,
+                      rk: cu::CuDevPtr, rv: cu::CuDevPtr, ring: usize, cm: cu::CuDevPtr, si: cu::CuDevPtr, sn: cu::CuDevPtr, out: cu::CuDevPtr,
+                      n_head: usize, n_kv: usize, hd: usize, n_rel: usize, extent: usize, b: usize, wb: usize, nb: usize, mb: usize, qsc: f32, pos0: usize, rows: usize) -> Result<(), String> {
+                let (mut pq3, mut pr3, mut psk3, mut prb3, mut pslk, mut pslv, mut sf3) = (q, r, sk, rb, slk, slv, sfmt);
+                let (mut prk3, mut prv3, mut ring_3, mut rfmt_3, mut pcm3, mut psi3, mut psc3, mut po3) = (rk, rv, ring as i32, 2i32, cm, si, sn, out);
+                let (mut nh_3, mut nkv_3, mut hd_3, mut nr_3, mut ext_3, mut bsz_3, mut wb_3, mut nb_3, mut mb_3, mut qs_3, mut pos_3, mut rows_3) =
+                    (n_head as i32, n_kv as i32, hd as i32, n_rel as i32, extent as i32, b as i32, wb as i32, nb as i32, mb as i32, qsc, pos0 as i64, rows as i32);
+                k.launch(c, k.basin_attend_slab, (n_head as u32, rows as u32, 1), (128, 1, 1), 0, c.st_main, &mut [
+                    cptr(&mut pq3), cptr(&mut pr3), cptr(&mut psk3), cptr(&mut prb3), cptr(&mut pslk), cptr(&mut pslv), cptr(&mut sf3),
+                    cptr(&mut prk3), cptr(&mut prv3), cptr(&mut ring_3), cptr(&mut rfmt_3), cptr(&mut pcm3), cptr(&mut psi3), cptr(&mut psc3), cptr(&mut po3),
+                    cptr(&mut nh_3), cptr(&mut nkv_3), cptr(&mut hd_3), cptr(&mut nr_3), cptr(&mut ext_3), cptr(&mut bsz_3), cptr(&mut wb_3), cptr(&mut nb_3), cptr(&mut mb_3), cptr(&mut qs_3), cptr(&mut pos_3), cptr(&mut rows_3),
+                ])
+            }
+            // the data: 1024 tokens of K/V into their own host WHT-INT4 slabs, a 64-row tile of q / r / sink
+            let (hkc2_h, hkc2_d) = cu.alloc_pinned(n2 * n_kv * 64)?;
+            let (hks2_h, hks2_d) = cu.alloc_pinned(n2 * n_kv * 4)?;
+            let (hvc2_h, hvc2_d) = cu.alloc_pinned(n2 * n_kv * 64)?;
+            let (hvs2_h, hvs2_d) = cu.alloc_pinned(n2 * n_kv * 4)?;
+            let k2: Vec<f32> = (0..n2 * n_kv * hd).map(|i| ((i as f32 * 0.037).sin()) * 0.6).collect();
+            let v2: Vec<f32> = (0..n2 * n_kv * hd).map(|i| ((i as f32 * 0.051).cos()) * 0.6).collect();
+            let q64: Vec<f32> = (0..ROWS_C * n_head * hd).map(|i| ((i as f32 * 0.067).sin()) * 0.5).collect();
+            let r64: Vec<f32> = (0..ROWS_C * n_head * n_rel).map(|i| ((i as f32 * 0.089).cos()) * 0.3).collect();
+            let sk64: Vec<f32> = vec![0.1f32; ROWS_C * n_head];
+            let d_k2 = DevBuf::alloc(&cu, k2.len() * 4)?; d_k2.upload_f32(&k2)?;
+            let d_v2 = DevBuf::alloc(&cu, v2.len() * 4)?; d_v2.upload_f32(&v2)?;
+            let d_q64 = DevBuf::alloc(&cu, q64.len() * 4)?; d_q64.upload_f32(&q64)?;
+            let d_r64 = DevBuf::alloc(&cu, r64.len() * 4)?; d_r64.upload_f32(&r64)?;
+            let d_sk64 = DevBuf::alloc(&cu, sk64.len() * 4)?; d_sk64.upload_f32(&sk64)?;
+            {
+                let (mut pk, mut pv, mut phkc, mut phks, mut phvc, mut phvs) = (d_k2.ptr, d_v2.ptr, hkc2_d, hks2_d, hvc2_d, hvs2_d);
+                let (mut nkv_i, mut p0_i, mut nr_i, mut hcap_i) = (n_kv as i32, 0i64, n2 as i32, n2 as i64);
+                k.launch(&cu, k.basin_store_wht4, (((n2 * n_kv + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [cptr(&mut pk), cptr(&mut pv), cptr(&mut phkc), cptr(&mut phks), cptr(&mut phvc), cptr(&mut phvs), cptr(&mut nkv_i), cptr(&mut p0_i), cptr(&mut nr_i), cptr(&mut hcap_i)])?;
+            }
+            let h4 = [hkc2_d, hks2_d, hvc2_d, hvs2_d];
+
+            // (a) the scorer: every score of a tile, both index modes, a full and a partial tile, a real 16-block index
+            //     and a synthetic 80-block one (two blocks in grid.x, a partial last warp group), a stick pattern
+            let (mut a_launches, mut a_scores, mut a_exact, mut a_off, mut a_worst, mut a_first) = (0usize, 0usize, 0usize, 0usize, 0u32, String::new());
+            for imode in [0i32, 1i32] {
+                let isz: usize = if imode == 0 { 72 } else { 260 };
+                let idx16 = DevBuf::alloc(&cu, n_kv * MB * isz)?;
+                {
+                    let (mut phkc, mut phks, mut pidx, mut nkv_i, mut bs_i, mut b0_i, mut nb_i, mut mb_i, mut im_i) =
+                        (hkc2_d, hks2_d, idx16.ptr, n_kv as i32, bsz as i32, 0i32, MB as i32, MB as i32, imode);
+                    k.launch(&cu, k.basin_build_index, (MB as u32, n_kv as u32, 1), (32, 1, 1), 0, cu.st_main, &mut [cptr(&mut phkc), cptr(&mut phks), cptr(&mut pidx), cptr(&mut nkv_i), cptr(&mut bs_i), cptr(&mut b0_i), cptr(&mut nb_i), cptr(&mut mb_i), cptr(&mut im_i)])?;
+                }
+                let mut xb = vec![0u8; n_kv * MBX * isz];
+                for g in 0..n_kv {
+                    for b in 0..MBX {
+                        let p = &mut xb[(g * MBX + b) * isz..(g * MBX + b + 1) * isz];
+                        if imode == 0 {
+                            for i in 0..64usize { p[i] = ((i * 131 + 7 * g + 3 * b) & 0xFF) as u8; }
+                            p[64..68].copy_from_slice(&(0.01f32 * (1.0f32 + (b % 7) as f32)).to_le_bytes());
+                            p[68..70].copy_from_slice(&quant::f32_to_f16_rne(0.3f32 + 0.01f32 * b as f32).to_le_bytes());
+                            p[70..72].copy_from_slice(&quant::f32_to_f16_rne(0.2f32 + 0.02f32 * (b % 9) as f32).to_le_bytes());
+                        } else {
+                            for i in 0..128usize {
+                                let lo: i32 = ((i + b) % 9) as i32 - 20;
+                                p[i] = lo as u8;
+                                p[128 + i] = (lo + 1 + ((i * 3 + g) % 7) as i32) as u8;
+                            }
+                            p[256..260].copy_from_slice(&(0.002f32 * (1.0f32 + (b % 5) as f32)).to_le_bytes());
+                        }
+                    }
+                }
+                let idxx = DevBuf::alloc(&cu, xb.len())?; idxx.upload_bytes(&xb)?;
+                for (idx, mb) in [(idx16.ptr, MB), (idxx.ptr, MBX)] {
+                    // stick: every third block, offset by the head, is "in the slab"
+                    let cm: Vec<i32> = (0..n_kv * mb).map(|i| { let (g, b) = (i / mb, i % mb); if (b + g) % 3 == 0 { (b % WB) as i32 } else { -1 } }).collect();
+                    let d_cm = DevBuf::alloc(&cu, cm.len() * 4)?; d_cm.upload_bytes(as_b(&cm))?;
+                    for nb in [(mb * 11) / 16, mb, mb - 1] {
+                        if nb == 0 || nb > mb { continue; }
+                        for rows in [64usize, 37, 1] {
+                            let nan = vec![f32::from_bits(0x7fc00001u32); n_kv * 80];
+                            let sc_o = DevBuf::alloc(&cu, nan.len() * 4)?; sc_o.upload_f32(&nan)?;
+                            let sc_n = DevBuf::alloc(&cu, nan.len() * 4)?; sc_n.upload_f32(&nan)?;
+                            sc_classic(&k, &cu, d_q64.ptr, idx, d_cm.ptr, n_head, n_kv, qsc, rows as i32, nb as i32, mb as i32, imode, 0.25f32, 1.0f32, sc_o.ptr)?;
+                            let qw = DevBuf::alloc(&cu, rows * n_head * hd * 4)?;
+                            let qn = DevBuf::alloc(&cu, rows * n_head * 2 * 4)?;
+                            sc_tile(&k, &cu, d_q64.ptr, qw.ptr, qn.ptr, idx, d_cm.ptr, n_head, n_kv, qsc, rows as i32, nb as i32, mb as i32, imode, 0.25f32, 1.0f32, sc_n.ptr)?;
+                            cu.sync()?;
+                            a_launches += 1;
+                            let so = sc_o.download_f32(n_kv * mb)?;
+                            let sn = sc_n.download_f32(n_kv * mb)?;
+                            for g in 0..n_kv {
+                                for b in 0..nb {
+                                    let (x, y) = (so[g * mb + b], sn[g * mb + b]);
+                                    a_scores += 1;
+                                    if x.to_bits() == y.to_bits() {
+                                        a_exact += 1;
+                                    } else {
+                                        a_off += 1;
+                                        let d = ulp_dist(x, y);
+                                        if d >= a_worst {
+                                            a_worst = d;
+                                            a_first = format!("{} index, head {} block {}: classic {:.9} != tile {:.9}", if imode == 0 { "sphere" } else { "quest" }, g, b, x, y);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let a_note = if a_off == 0 { "exact on this card".to_string() } else { format!("first: {}", a_first) };
+            println!("CUDA BasinKV prefill score (tile kernels vs classic): {} scores over {} launches (both index modes, rows 64/37/1), {} exact, {} off by at most {} ulp, {}", a_scores, a_launches, a_exact, a_off, a_worst, a_note);
+            if a_worst > A_ULPS { return Err(format!("BasinKV prefill score: {} of {} scores off, {} ulp at worst, {}", a_off, a_scores, a_worst, a_first)); }
+
+            // (b) the promote: three slab formats, four rounds each on one evolving state (hits, evictions, a moved hand)
+            let (mut b_rounds, mut b_bad, mut b_miss, mut b_first) = (0usize, 0usize, 0usize, String::new());
+            let miss = DevBuf::zero(&cu, n_kv * (2 * WMAX + 1) * 4)?;
+            for sfmt in [2i32, 3, 4] {
+                let tkb = if sfmt == 4 { 72usize } else { 136 };
+                let tvb = if sfmt == 4 || sfmt == 3 { 72 } else { 136 };
+                let cm0: Vec<i32> = (0..n_kv * MB).map(|i| { let (g, b) = (i / MB, i % MB); if b == 0 { (g % WB) as i32 } else if b == 1 { ((g + 3) % WB) as i32 } else { -1 } }).collect();
+                let ow0: Vec<i32> = (0..n_kv * WB).map(|i| { let (g, s) = (i / WB, i % WB); if s == g % WB { 0 } else if s == (g + 3) % WB { 1 } else { -1 } }).collect();
+                let hn0: Vec<i32> = (0..n_kv).map(|g| ((g + 5) % WB) as i32).collect();
+                let (cm_a, cm_b) = (DevBuf::alloc(&cu, cm0.len() * 4)?, DevBuf::alloc(&cu, cm0.len() * 4)?);
+                let (ow_a, ow_b) = (DevBuf::alloc(&cu, ow0.len() * 4)?, DevBuf::alloc(&cu, ow0.len() * 4)?);
+                let (hn_a, hn_b) = (DevBuf::alloc(&cu, hn0.len() * 4)?, DevBuf::alloc(&cu, hn0.len() * 4)?);
+                for d in [&cm_a, &cm_b] { d.upload_bytes(as_b(&cm0))?; }
+                for d in [&ow_a, &ow_b] { d.upload_bytes(as_b(&ow0))?; }
+                for d in [&hn_a, &hn_b] { d.upload_bytes(as_b(&hn0))?; }
+                // zeroed, not allocated: DevBuf::alloc is not zeroed and a round writes only the promoted slots, so
+                // two fresh buffers differ in every slot neither path touched (the card said 104,448 of 139,264: the
+                // 6 untouched slots of each of the 8 heads). With zeros, a slot one path writes and the other does
+                // not differs too.
+                let (sk_a, sk_b) = (DevBuf::zero(&cu, n_kv * WB * bsz * tkb)?, DevBuf::zero(&cu, n_kv * WB * bsz * tkb)?);
+                let (sv_a, sv_b) = (DevBuf::zero(&cu, n_kv * WB * bsz * tvb)?, DevBuf::zero(&cu, n_kv * WB * bsz * tvb)?);
+                // a negative id is a per-head block (4 or 5): so every head meets the branches from a different hand
+                let sels: [[i32; 7]; 4] = [[0, 2, 3, -1, -1, -1, -1], [3, -1, 5, 6, 7, 8, 0], [9, 10, 1, 2, -1, -1, -1], [11, 12, 13, 14, 15, -1, 6]];
+                let cnts = [3usize, 7, 4, 7];
+                for rd in 0..4 {
+                    let mut si = vec![-7i32; n_kv * WB];
+                    let mut sn = vec![0i32; n_kv];
+                    for g in 0..n_kv {
+                        for kk in 0..cnts[rd] {
+                            let mut x = sels[rd][kk];
+                            if x < 0 { x = 4 + (g % 2) as i32; }
+                            si[g * WB + kk] = x;
+                        }
+                        sn[g] = cnts[rd] as i32;
+                    }
+                    let d_si = DevBuf::alloc(&cu, si.len() * 4)?; d_si.upload_bytes(as_b(&si))?;
+                    let d_sn = DevBuf::alloc(&cu, sn.len() * 4)?; d_sn.upload_bytes(as_b(&sn))?;
+                    pro_classic(&k, &cu, h4, cm_a.ptr, ow_a.ptr, hn_a.ptr, d_si.ptr, d_sn.ptr, n_kv, bsz, WB, MB, sfmt, sk_a.ptr, sv_a.ptr)?;
+                    pro_tile(&k, &cu, h4, cm_b.ptr, ow_b.ptr, hn_b.ptr, d_si.ptr, d_sn.ptr, n_kv, bsz, WB, MB, sfmt, sk_b.ptr, sv_b.ptr, miss.ptr)?;
+                    cu.sync()?;
+                    b_rounds += 1;
+                    let miss_all = miss.download_i32(n_kv * (2 * WMAX + 1))?;
+                    b_miss += miss_all[2 * n_kv * WMAX..].iter().sum::<i32>().max(0) as usize;
+                    let checks: [(&str, Vec<i32>, Vec<i32>); 5] = [
+                        ("cmap", cm_a.download_i32(n_kv * MB)?, cm_b.download_i32(n_kv * MB)?),
+                        ("owner", ow_a.download_i32(n_kv * WB)?, ow_b.download_i32(n_kv * WB)?),
+                        ("hand", hn_a.download_i32(n_kv)?, hn_b.download_i32(n_kv)?),
+                        ("slab K", sk_a.download_i32(sk_a.bytes / 4)?, sk_b.download_i32(sk_b.bytes / 4)?),
+                        ("slab V", sv_a.download_i32(sv_a.bytes / 4)?, sv_b.download_i32(sv_b.bytes / 4)?),
+                    ];
+                    for (what, x, y) in checks.iter() {
+                        let d = ndiff(x, y);
+                        if d > 0 {
+                            b_bad += 1;
+                            if b_first.is_empty() {
+                                let at = x.iter().zip(y.iter()).position(|(p, q2)| p != q2).unwrap_or(0);
+                                b_first = format!("slab_fmt {} round {}, {}: {} of {} elements differ, first at {} ({} != {})", sfmt, rd, what, d, x.len(), at, x[at], y[at]);
+                            }
+                        }
+                    }
+                }
+            }
+            let b_note = if b_bad == 0 { "slab bytes, cmap, owner and hand identical".to_string() } else { format!("{} comparisons differ, {}", b_bad, b_first) };
+            println!("CUDA BasinKV prefill promote (plan + copy vs classic): {} rounds over 3 slab formats, {} misses promoted, {}", b_rounds, b_miss, b_note);
+            if b_bad > 0 { return Err(format!("BasinKV prefill promote: {}", b_first)); }
+
+            // (c) the tile: tokens 512..1024 in a 512-cell Q8_0 ring (the real K/V store, as above), two 64-row chunks
+            //     ending at 1024, five index/slab combinations; the classic path beside the default tile path from one
+            //     start, then both against a CPU reference over the blocks the classic path selected
+            let rk = DevBuf::zero(&cu, RING2 * kv_q8_rb)?;
+            let rv = DevBuf::zero(&cu, RING2 * kv_q8_rb)?;
+            let (dkt, dvt) = (DevBuf::alloc(&cu, NTOK * n_kv * hd * 4)?, DevBuf::alloc(&cu, NTOK * n_kv * hd * 4)?);
+            let qz = DevBuf::zero(&cu, NTOK * n_head * hd * 4)?;   // the store's q arm clips `rows` rows of q: it gets that many
+            {
+                let (mut pq, mut pr, mut pqs, mut prs, mut pkr, mut pvr, mut pk, mut pv) =
+                    (qz.ptr, qz.ptr, 0u64, 0u64, d_k2.ptr + (TOK0 * n_kv * hd * 4) as u64, d_v2.ptr + (TOK0 * n_kv * hd * 4) as u64, dkt.ptr, dvt.ptr);
+                let (mut pks, mut pvs, mut pksp, mut pvsp, mut pkw, mut pvw, mut pkd, mut pvd) = (dks0.ptr, dvs0.ptr, 0u64, 0u64, dkw0.ptr, dvw0.ptr, 0u64, 0u64);
+                let (mut pkc, mut pvc, mut nh_i, mut nkv_i, mut dim_i, mut nr_i, mut tp_i) = (rk.ptr, rv.ptr, n_head as i32, n_kv as i32, hd as i32, n_rel as i32, 4i32);
+                let (mut qt, mut rt, mut al, mut fl, mut ep, mut kn, mut vn) = (100.0f32, 100.0f32, 0.0f32, 1.0f32, 1e-6f32, 1.0f32, 1.0f32);
+                let (mut pos0_i, mut rows_i, mut ring_i, mut fmt_i) = (TOK0 as i64, NTOK as i32, RING2 as i32, 2i32);
+                // NTOK * n_head q blocks + the 2 * n_kv K/V blocks and no more: the r arm never runs
+                k.launch(&cu, k.ink_qkv_win, ((NTOK * n_head + 2 * n_kv) as u32, 1, 1), (128, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut pq), cptr(&mut pr), cptr(&mut pqs), cptr(&mut prs), cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pk), cptr(&mut pv),
+                    cptr(&mut pks), cptr(&mut pvs), cptr(&mut pksp), cptr(&mut pvsp), cptr(&mut pkw), cptr(&mut pvw), cptr(&mut pkd), cptr(&mut pvd),
+                    cptr(&mut pkc), cptr(&mut pvc), cptr(&mut nh_i), cptr(&mut nkv_i), cptr(&mut dim_i), cptr(&mut nr_i),
+                    cptr(&mut tp_i), cptr(&mut qt), cptr(&mut rt), cptr(&mut al), cptr(&mut fl), cptr(&mut ep),
+                    cptr(&mut kn), cptr(&mut vn), cptr(&mut pos0_i), cptr(&mut rows_i), cptr(&mut ring_i), cptr(&mut fmt_i),
+                ])?;
+            }
+            cu.sync()?;
+            let (kt_g, vt_g) = (dkt.download_f32(NTOK * n_kv * hd)?, dvt.download_f32(NTOK * n_kv * hd)?);
+            let (mut c_chunks, mut c_bad, mut c_worst, mut c_first) = (0usize, 0usize, 0.0f32, String::new());
+            for (imode, iname, sfmt, sname) in [(0i32, "Sphere", 2i32, "Q8_0"), (1, "Quest", 4, "Q4_0"), (0, "Sphere", 4, "Q4_0"), (1, "Quest", 2, "Q8_0"), (0, "Sphere", 3, "K8V4")] {
+                let isz: usize = if imode == 0 { 72 } else { 260 };
+                let tkb = if sfmt == 4 { 72usize } else { 136 };
+                let tvb = if sfmt == 4 || sfmt == 3 { 72 } else { 136 };
+                let idx = DevBuf::alloc(&cu, n_kv * MB * isz)?;
+                {
+                    let (mut phkc, mut phks, mut pidx, mut nkv_i, mut bs_i, mut b0_i, mut nb_i, mut mb_i, mut im_i) =
+                        (hkc2_d, hks2_d, idx.ptr, n_kv as i32, bsz as i32, 0i32, MB as i32, MB as i32, imode);
+                    k.launch(&cu, k.basin_build_index, (MB as u32, n_kv as u32, 1), (32, 1, 1), 0, cu.st_main, &mut [cptr(&mut phkc), cptr(&mut phks), cptr(&mut pidx), cptr(&mut nkv_i), cptr(&mut bs_i), cptr(&mut b0_i), cptr(&mut nb_i), cptr(&mut mb_i), cptr(&mut im_i)])?;
+                }
+                let negm = vec![-1i32; n_kv * MB];
+                let nego = vec![-1i32; n_kv * WB];
+                let zeros = vec![0i32; n_kv];
+                let (cm_a, cm_b) = (DevBuf::alloc(&cu, negm.len() * 4)?, DevBuf::alloc(&cu, negm.len() * 4)?);
+                let (ow_a, ow_b) = (DevBuf::alloc(&cu, nego.len() * 4)?, DevBuf::alloc(&cu, nego.len() * 4)?);
+                let (hn_a, hn_b) = (DevBuf::alloc(&cu, zeros.len() * 4)?, DevBuf::alloc(&cu, zeros.len() * 4)?);
+                for d in [&cm_a, &cm_b] { d.upload_bytes(as_b(&negm))?; }
+                for d in [&ow_a, &ow_b] { d.upload_bytes(as_b(&nego))?; }
+                for d in [&hn_a, &hn_b] { d.upload_bytes(as_b(&zeros))?; }
+                // zeroed for the same reason as the promote's slabs above
+                let (slk_a, slk_b) = (DevBuf::zero(&cu, n_kv * WB * bsz * tkb)?, DevBuf::zero(&cu, n_kv * WB * bsz * tkb)?);
+                let (slv_a, slv_b) = (DevBuf::zero(&cu, n_kv * WB * bsz * tvb)?, DevBuf::zero(&cu, n_kv * WB * bsz * tvb)?);
+                let si = DevBuf::zero(&cu, n_kv * WB * 4)?;
+                let sn = DevBuf::zero(&cu, n_kv * 4)?;
+                let sc = DevBuf::zero(&cu, n_kv * MB * 4)?;
+                let (out_a, out_b) = (DevBuf::alloc(&cu, ROWS_C * n_head * hd * 4)?, DevBuf::alloc(&cu, ROWS_C * n_head * hd * 4)?);
+                let top_k = WB * 3 / 4;
+                for p_start in [TOK0 + NTOK - 2 * ROWS_C, TOK0 + NTOK - ROWS_C] {
+                    let nb = (p_start - 256) / bsz;
+                    // the classic path
+                    sc_classic(&k, &cu, d_q64.ptr, idx.ptr, cm_a.ptr, n_head, n_kv, qsc, ROWS_C as i32, nb as i32, MB as i32, imode, 0.25f32, 1.0f32, sc.ptr)?;
+                    sel_topk(&k, &cu, sc.ptr, n_kv, nb as i32, MB as i32, top_k, WB, si.ptr, sn.ptr)?;
+                    pro_classic(&k, &cu, h4, cm_a.ptr, ow_a.ptr, hn_a.ptr, si.ptr, sn.ptr, n_kv, bsz, WB, MB, sfmt, slk_a.ptr, slv_a.ptr)?;
+                    attend(&k, &cu, d_q64.ptr, d_r64.ptr, d_sk64.ptr, d_rb.ptr, slk_a.ptr, slv_a.ptr, sfmt, rk.ptr, rv.ptr, RING2, cm_a.ptr, si.ptr, sn.ptr, out_a.ptr,
+                        n_head, n_kv, hd, n_rel, extent, bsz, WB, nb, MB, qsc, p_start, ROWS_C)?;
+                    // the default tile path: the same scorer and selector, the promote as plan + copy
+                    sc_classic(&k, &cu, d_q64.ptr, idx.ptr, cm_b.ptr, n_head, n_kv, qsc, ROWS_C as i32, nb as i32, MB as i32, imode, 0.25f32, 1.0f32, sc.ptr)?;
+                    sel_topk(&k, &cu, sc.ptr, n_kv, nb as i32, MB as i32, top_k, WB, si.ptr, sn.ptr)?;
+                    pro_tile(&k, &cu, h4, cm_b.ptr, ow_b.ptr, hn_b.ptr, si.ptr, sn.ptr, n_kv, bsz, WB, MB, sfmt, slk_b.ptr, slv_b.ptr, miss.ptr)?;
+                    attend(&k, &cu, d_q64.ptr, d_r64.ptr, d_sk64.ptr, d_rb.ptr, slk_b.ptr, slv_b.ptr, sfmt, rk.ptr, rv.ptr, RING2, cm_b.ptr, si.ptr, sn.ptr, out_b.ptr,
+                        n_head, n_kv, hd, n_rel, extent, bsz, WB, nb, MB, qsc, p_start, ROWS_C)?;
+                    cu.sync()?;
+                    c_chunks += 1;
+                    // the classic path's selection, for the reference
+                    let sel_g = si.download_i32(n_kv * WB)?;
+                    let cnt_g = sn.download_i32(n_kv)?;
+                    let cm_g = cm_a.download_i32(n_kv * MB)?;
+                    let got = out_a.download_f32(ROWS_C * n_head * hd)?;
+                    let checks: [(&str, Vec<i32>, Vec<i32>); 6] = [
+                        ("attention output", out_a.download_i32(out_a.bytes / 4)?, out_b.download_i32(out_b.bytes / 4)?),
+                        ("cmap", cm_g.clone(), cm_b.download_i32(n_kv * MB)?),
+                        ("owner", ow_a.download_i32(n_kv * WB)?, ow_b.download_i32(n_kv * WB)?),
+                        ("hand", hn_a.download_i32(n_kv)?, hn_b.download_i32(n_kv)?),
+                        ("slab K", slk_a.download_i32(slk_a.bytes / 4)?, slk_b.download_i32(slk_b.bytes / 4)?),
+                        ("slab V", slv_a.download_i32(slv_a.bytes / 4)?, slv_b.download_i32(slv_b.bytes / 4)?),
+                    ];
+                    let mut differ = 0usize;
+                    for (what, x, y) in checks.iter() {
+                        let d = ndiff(x, y);
+                        if d > 0 {
+                            differ += d;
+                            if c_first.is_empty() {
+                                let at = x.iter().zip(y.iter()).position(|(p, q2)| p != q2).unwrap_or(0);
+                                c_first = format!("{} + {} at {}: {} ({} elements, first at {}, {} != {})", iname, sname, p_start, what, d, at, x[at], y[at]);
+                            }
+                        }
+                    }
+                    if differ > 0 { c_bad += 1; }
+                    // CPU reference over exactly those blocks (their original K/V) and the ring's tail (the rows the store normalized)
+                    let mut err = 0.0f32;
+                    for t in 0..ROWS_C {
+                        for h in 0..n_head {
+                            let g = h / (n_head / n_kv);
+                            let (qp, rp) = (&q64[(t * n_head + h) * hd..(t * n_head + h + 1) * hd], &r64[(t * n_head + h) * n_rel..(t * n_head + h + 1) * n_rel]);
+                            let pos = p_start + t;
+                            let tail_lo = nb * bsz;
+                            let (mut m, mut l, mut o) = (0.0f32, 1.0f32, vec![0.0f32; hd]);
+                            let mut step = |kp: usize, kv: &[f32], vv: &[f32]| {
+                                let mut dot = 0.0f32;
+                                for d in 0..hd { dot += (qp[d] * qsc) * kv[d]; }
+                                let dist = pos - kp;
+                                for d in 0..n_rel { dot += rb_d[dist * n_rel + d] * rp[d]; }
+                                let scv = dot - sk64[t * n_head + h];
+                                let mn = m.max(scv);
+                                let (corr, pw) = ((m - mn).exp(), (scv - mn).exp());
+                                l = l * corr + pw;
+                                for d in 0..hd { o[d] = o[d] * corr + pw * vv[d]; }
+                                m = mn;
+                            };
+                            for kk in 0..cnt_g[g].max(0) as usize {
+                                let bid = sel_g[g * WB + kk];
+                                if bid < 0 || cm_g[g * MB + bid as usize] < 0 { continue; }
+                                for j in 0..bsz {
+                                    let kp = bid as usize * bsz + j;
+                                    step(kp, &k2[kp * n_kv * hd + g * hd..kp * n_kv * hd + (g + 1) * hd], &v2[kp * n_kv * hd + g * hd..kp * n_kv * hd + (g + 1) * hd]);
+                                }
+                            }
+                            for kp in tail_lo..=pos {
+                                let t2 = kp - TOK0;
+                                step(kp, &kt_g[t2 * n_kv * hd + g * hd..t2 * n_kv * hd + (g + 1) * hd], &vt_g[t2 * n_kv * hd + g * hd..t2 * n_kv * hd + (g + 1) * hd]);
+                            }
+                            for d in 0..hd { err = err.max((got[(t * n_head + h) * hd + d] - o[d] / l).abs()); }
+                        }
+                    }
+                    c_worst = c_worst.max(err);
+                    println!("CUDA BasinKV prefill tile ({} + {}), chunk at {} ({} far blocks): classic vs tile path {}, max|classic - CPU ref| = {:.5}", iname, sname, p_start, nb, if differ > 0 { "DIFFER" } else { "identical" }, err);
+                }
+            }
+            let c_note = if c_bad == 0 { "none differ".to_string() } else { format!("{} differ, {}", c_bad, c_first) };
+            println!("CUDA BasinKV prefill tile: {} chunks of {} rows over 5 index/slab combinations, classic path vs tile path: {}; max|out - CPU ref| = {:.5}", c_chunks, ROWS_C, c_note, c_worst);
+            if c_bad > 0 { return Err(format!("BasinKV prefill tile: {}", c_first)); }
+            if c_worst > C_TOL { return Err(format!("BasinKV prefill tile: {} from the CPU reference > {}", c_worst, C_TOL)); }
+            cu.free_pinned(hkc2_h); cu.free_pinned(hks2_h); cu.free_pinned(hvc2_h); cu.free_pinned(hvs2_h);
+        }
+
         cu.free_pinned(hkc_h); cu.free_pinned(hks_h); cu.free_pinned(hvc_h); cu.free_pinned(hvs_h);
     }
 
