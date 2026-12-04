@@ -27997,7 +27997,9 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                     cfg.run_opts.zha_tree_k, cfg.run_opts.zha_tree_g, engine::ZHA_TREE_FORCED, cand, engine::ZHA_MAX_CHUNKS
                 ));
             }
-            if cfg.zha.is_none() {
+            // the self-test commands load the index themselves and take no --use-zha; with the switch in the
+            // environment they were refused here (4 Dec 2026: a round's CPU self-test stopped on it)
+            if cfg.zha.is_none() && !cfg.self_test_cpu && !cfg.self_test_cuda {
                 return Err("--zha-tree needs the ZHA index: pass --use-zha or --zha <PATH>".to_string());
             }
             if cfg.run_opts.use_basin {
