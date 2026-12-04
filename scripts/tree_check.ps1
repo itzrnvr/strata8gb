@@ -9,9 +9,7 @@ param([Parameter(Mandatory = $true)][string[]]$Tree)
 $env:PATH = 'C:\Users\babys\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin;' + $env:PATH
 # its own target dir, emptied first: a check that reuses another tree's fingerprint proves nothing (4 Dec 2026:
 # two trial trees were reported fresh in 0.01 s after a touch that did not take)
-$target = 'D:\strata8gb-tools\trial\target'
-if (Test-Path $target) { Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue }
-$env:CARGO_TARGET_DIR = $target
+
 $srcs = @('--src', 'master=D:\strata8gb-tools\nvrtc\master.rs')
 $bad = 0
 # powershell -File hands "a,b" over as one string, so a comma list is split here
@@ -19,6 +17,10 @@ $trees = @()
 foreach ($t in $Tree) { $trees += @($t.Split(',') | Where-Object { $_ -ne '' }) }
 foreach ($t in $trees) {
     $name, $path = $t.Split('=', 2)
+    # one emptied target dir a tree: cargo's fingerprint does not tell two folders with the same package name apart
+    $target = "D:\strata8gb-tools\trial\target-$name"
+    if (Test-Path $target) { Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue }
+    $env:CARGO_TARGET_DIR = $target
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $o = & cargo check --release --manifest-path "$path\Cargo.toml" 2>&1 | ForEach-Object { "$_" }
     $ok = [bool]($o | Select-String 'Finished')
