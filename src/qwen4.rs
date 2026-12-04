@@ -235,6 +235,7 @@ pub struct Gpu {
     keep: Vec<GpuAlloc>,
     pub bytes: usize,
     experts: Option<Mutex<ExpertCache>>,
+    mtp_experts: Option<Mutex<ExpertCache>>,
     host_tier: Option<Mutex<HostTier>>,
     hx: SPtr,  // pinned host staging for inputs (GPU_X_FLOATS)
     hy: SPtr,  // pinned host staging for outputs (GPU_Y_FLOATS)
@@ -369,7 +370,7 @@ impl Gpu {
         let (hx, _) = cu.alloc_pinned(GPU_X_FLOATS * 4)?;
         let (hy, _) = cu.alloc_pinned(GPU_Y_FLOATS * 4)?;
         let (hs, _) = cu.alloc_pinned(STAGE_BYTES)?;
-        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None, host_tier: None,
+        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None, mtp_experts: None, host_tier: None,
                   hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize, files: Vec::new(), map_base: 0 })
     }
     /// Device copy in F16, used with exact f32 activations (for matrices whose outputs cancel strongly).
@@ -571,7 +572,16 @@ struct PleW<'a> {
     conv: Vec<f32>, // [hc_dim][kernel]
 }
 
+struct Mtp<'a> {
+    layer: Layer<'a>,
+    eh: Mat<'a>,
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    head: HcW<'a>,
+}
+
 pub struct Model<'a> {
+    mtp: Option<Mtp<'a>>,
     hp: Hp,
     layers: Vec<Layer<'a>>,
     tok_embd: Mat<'a>,
@@ -641,10 +651,9 @@ impl<'a> Model<'a> {
         let hcw = |pfx: &str, down: &str| -> Result<HcW<'a>, String> {
             Ok(HcW { norm: f(&format!("{}_norm.weight", pfx))?, down: m(&format!("{}_{}.weight", pfx, down))?, up: m(&format!("{}_up.weight", pfx))? })
         };
-        let mut layers = Vec::new();
-        for il in 0..hp.n_layer {
+        let mk_layer = |il: usize| -> Result<Layer<'a>, String> {
             let p = |s: &str| format!("blk.{}.{}", il, s);
-            let mixer = if hp.recr[il] {
+            let mixer = if il < hp.recr.len() && hp.recr[il] {
                 Mixer::Gdn {
                     qkvz: m(&p("attn_qkv_gate.weight"))?,
                     ba: m(&p("ssm_beta_alpha.weight"))?,
@@ -668,7 +677,7 @@ impl<'a> Model<'a> {
                     ikn: f(&p("indexer.k_norm.weight"))?,
                 }
             };
-            layers.push(Layer {
+            Ok(Layer {
                 cat_mix: Mat::none(),
                 cat_idx: Mat::none(),
                 cat_sh: Mat::none(),
@@ -683,8 +692,25 @@ impl<'a> Model<'a> {
                 gate_sh: m(&p("ffn_gate_shexp.weight"))?,
                 up_sh: m(&p("ffn_up_shexp.weight"))?,
                 down_sh: m(&p("ffn_down_shexp.weight"))?,
-            });
+            })
+        };
+        let mut layers = Vec::new();
+        for il in 0..hp.n_layer {
+            layers.push(mk_layer(il)?);
         }
+        let mtp = if n_all > hp.n_layer && g.by_name.contains_key(&format!("blk.{}.nextn.eh_proj.weight", hp.n_layer)) {
+            let il = hp.n_layer;
+            let p = |s: &str| format!("blk.{}.{}", il, s);
+            Some(Mtp {
+                layer: mk_layer(il)?,
+                eh: m(&p("nextn.eh_proj.weight"))?,
+                enorm: f(&p("nextn.enorm.weight"))?,
+                hnorm: f(&p("nextn.hnorm.weight"))?,
+                head: HcW { norm: f(&p("nextn.hc_head_norm.weight"))?, down: m(&p("nextn.hc_head_down.weight"))?, up: m(&p("nextn.hc_head_up.weight"))? },
+            })
+        } else {
+            None
+        };
         let head = HcW { norm: f("output_hc_norm.weight")?, down: m("output_hc_down.weight")?, up: m("output_hc_up.weight")? };
         let ple = match hp.ple_layer {
             None => None,
@@ -722,7 +748,7 @@ impl<'a> Model<'a> {
                 })
             }
         };
-        Ok(Self { hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), trace: Mutex::new(None) })
+        Ok(Self { mtp, hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), trace: Mutex::new(None) })
     }
 }
 
@@ -740,6 +766,7 @@ pub struct State {
     ple_hist: Vec<f32>,            // (kernel-1)*ngram past normalized PLE inputs, oldest first
     pub tokens: Vec<i32>,
     pub pos: usize,
+    pub mtp_pos: usize,
 }
 
 impl State {
@@ -760,6 +787,7 @@ impl State {
             ple_hist: vec![0.0; hp.ple_conv.saturating_sub(1) * hp.ple_ngram * HC * hp.n_embd],
             tokens: Vec::new(),
             pos: 0,
+            mtp_pos: 0,
         }
     }
 }
@@ -768,7 +796,10 @@ impl State {
 
 impl<'a> Model<'a> {
     /// Upload every dense (non-expert) matrix to VRAM.
-    pub fn enable_gpu(&mut self, expert_cache_gb: f64, hc_f16: bool, path: &Path, map_base: usize, fused: bool, host_gb: f64) -> Result<(), String> {
+    pub fn enable_gpu(&mut self, expert_cache_gb: f64, hc_f16: bool, path: &Path, map_base: usize, fused: bool, host_gb: f64, mtp_on: bool) -> Result<(), String> {
+        if !mtp_on {
+            self.mtp = None; // no VRAM for layer 40 unless speculative decoding is on
+        }
         let mut g = Gpu::new()?;
         if envv("QWEN4_MISS_IO").map(|v| v == "read").unwrap_or(false) {
             for _ in 0..n_threads() {
@@ -776,7 +807,8 @@ impl<'a> Model<'a> {
             }
             g.map_base = map_base;
         }
-        for l in self.layers.iter_mut() {
+        let mtp_layer = self.mtp.as_mut().map(|m| &mut m.layer);
+        for l in self.layers.iter_mut().chain(mtp_layer) {
             for m in [&mut l.hc_attn.down, &mut l.hc_attn.up, &mut l.hc_ffn.down, &mut l.hc_ffn.up] {
                 if hc_f16 { g.upload_f16(m)?; } else { g.upload(m)?; }
             }
@@ -809,6 +841,10 @@ impl<'a> Model<'a> {
             g.upload(&mut self.head.up)?;
         }
         g.upload(&mut self.output)?;
+        if let Some(mt) = self.mtp.as_mut() {
+            g.upload(&mut mt.eh)?;
+            if hc_f16 { g.upload_f16(&mut mt.head.down)?; g.upload_f16(&mut mt.head.up)?; } else { g.upload(&mut mt.head.down)?; g.upload(&mut mt.head.up)?; }
+        }
         if let Some(p) = self.ple.as_mut() {
             g.upload(&mut p.key)?;
             g.upload(&mut p.value)?;
@@ -818,10 +854,22 @@ impl<'a> Model<'a> {
             let ff = self.hp.n_ff_exp;
             let ne = self.hp.n_embd;
             let slot = self.layers.iter().map(|l| (l.gate_exps.rb + l.up_exps.rb) * ff + l.down_exps.rb * ne).max().unwrap();
+            if let Some(mt) = self.mtp.as_ref().filter(|_| fused && mtp_on) {
+                // the MTP layer's experts are larger (Q5_K): own small VRAM cache, so trunk slots stay small
+                let l = &mt.layer;
+                let ms = (l.gate_exps.rb + l.up_exps.rb) * ff + l.down_exps.rb * ne;
+                let mn = 96usize;
+                let mem = GpuAlloc::new(&g.cu, mn * ms)?;
+                g.mtp_experts = Some(Mutex::new(ExpertCache {
+                    base: mem.ptr, slot_bytes: ms, n_slots: mn, map: std::collections::HashMap::new(), owner: vec![None; mn], stamp: vec![0; mn],
+                    clock: 0, freq: vec![0; mn], lfu: false, hits: 0, misses: 0, _mem: mem,
+                }));
+            }
             let n_slots = ((expert_cache_gb * 1e9) as usize / slot).max(self.hp.n_used * 2);
             let mem = GpuAlloc::new(&g.cu, n_slots * slot)?;
             eprintln!("[qwen4] GPU expert cache: {} slots of {:.2} MB ({:.2} GB)", n_slots, slot as f64 / 1e6, (n_slots * slot) as f64 / 1e9);
             if host_gb > 0.0 {
+                let slot = if mtp_on { self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).map(|l| (l.gate_exps.rb + l.up_exps.rb) * ff + l.down_exps.rb * ne).max().unwrap() } else { slot };
                 let n2 = (host_gb * 1e9) as usize / slot;
                 let (h, _) = g.cu.alloc_pinned(n2 * slot)?;
                 eprintln!("[qwen4] pinned host expert tier: {} slots ({:.2} GB)", n2, (n2 * slot) as f64 / 1e9);
@@ -1671,6 +1719,48 @@ fn sample(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut Rng) ->
     idx[n - 1] as i32
 }
 
+/// Speculative check of a greedy draft d against the target logits. Greedy: accept iff argmax == d.
+/// Sampling: accept with the target probability of d (same top-k/top-p/temperature as `sample`);
+/// on rejection draw from the target with d removed. Either way the output follows the target distribution.
+fn spec_accept(logits: &[f32], d: i32, temp: f32, rng: &mut Rng) -> (bool, i32) {
+    if temp <= 0.0 {
+        let y = logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as i32;
+        return (y == d, y);
+    }
+    let top_k = 20usize;
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.select_nth_unstable_by(top_k - 1, |&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+    idx.truncate(top_k);
+    idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+    let mx = logits[idx[0]];
+    let mut pr: Vec<f32> = idx.iter().map(|&i| ((logits[i] - mx) / temp).exp()).collect();
+    let sm: f32 = pr.iter().sum();
+    pr.iter_mut().for_each(|v| *v /= sm);
+    let mut cum = 0.0;
+    let mut n = pr.len();
+    for (i, v) in pr.iter().enumerate() {
+        cum += v;
+        if cum >= 0.95 { n = i + 1; break; }
+    }
+    idx.truncate(n);
+    pr.truncate(n);
+    let tot: f32 = pr.iter().sum();
+    pr.iter_mut().for_each(|v| *v /= tot);
+    let pd = idx.iter().position(|&i| i as i32 == d).map(|k| pr[k]).unwrap_or(0.0);
+    if rng.next() < pd {
+        return (true, d);
+    }
+    let rest: f32 = 1.0 - pd;
+    let mut r = rng.next() * rest;
+    for (k, &i) in idx.iter().enumerate() {
+        if i as i32 == d { continue; }
+        r -= pr[k];
+        if r <= 0.0 { return (false, i as i32); }
+    }
+    let last = idx.iter().rev().find(|&&i| i as i32 != d).copied().unwrap_or(idx[0]);
+    (false, last as i32)
+}
+
 /// strata8gb --qwen4 <model.gguf> [--prompt TEXT] [--raw] [-n N] [--temp T] [--threads N] [--top 5]
 pub fn cli(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
@@ -1691,6 +1781,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut dense = false;
     let mut kv_fmt = (0i32, 0i32);
     let mut kv_host = false;
+    let mut use_mtp = false;
     let mut max_ctx = 16384usize;
     let mut chunk = 512usize;
     let mut i = 0;
@@ -1713,6 +1804,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--slow" => fast = false,
             "--dense-attn" => dense = true,
             "--kv-host" => kv_host = true,
+            "--no-mtp" => use_mtp = false,
+            "--mtp" => use_mtp = true,
             "--kv" => {
                 kv_fmt = match val()?.as_str() {
                     "f16" => (0, 0), "fp8" => (1, 1), "q8_0" => (2, 2), "q4_0" => (3, 3), "k8v4" => (2, 3),
@@ -1744,7 +1837,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     model.dense_attn = dense;
     model.kv_fmt = kv_fmt;
     if use_gpu {
-        model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize, fast, host_gb)?;
+        model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize, fast, host_gb, use_mtp)?;
         if fast {
             model.enable_resident(max_ctx, chunk, kv_host)?;
         }
@@ -1772,8 +1865,20 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let tp = Instant::now();
     let mut logits = None;
     let chunks: Vec<&[i32]> = ids.chunks(if fast { chunk.max(1) } else { batch }).collect();
+    let use_mtp = fast && use_mtp && model.mtp.is_some();
+    let mut c0 = 0usize;
+    let mut last_len = 0usize;
     for (k, ch) in chunks.iter().enumerate() {
         logits = if fast { model.step_fast(&mut st, ch, k + 1 == chunks.len())? } else { model.step_batch(&mut st, ch, k + 1 == chunks.len())? };
+        if use_mtp {
+            // fill the MTP layer's KV over the prompt: cell i takes (h_i, token i+1)
+            let next: Vec<i32> = ids[c0 + 1..(c0 + ch.len() + 1).min(ids.len())].to_vec();
+            if !next.is_empty() {
+                model.mtp_forward(&mut st, &next, 0, c0, false)?;
+            }
+        }
+        c0 += ch.len();
+        last_len = ch.len();
     }
     let pf = tp.elapsed().as_secs_f32();
     eprintln!("[qwen4] prefill {} tok in {:.2}s ({:.2} tok/s)", ids.len(), pf, ids.len() as f32 / pf);
@@ -1791,7 +1896,64 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut printed = 0usize;
     let mut n_done = 0;
     use std::io::Write;
-    for _ in 0..n_gen {
+    let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as i32;
+    if use_mtp {
+        let (mut drafted, mut accepted) = (0usize, 0usize);
+        let (mut t_verify, mut t_draft) = (0f64, 0f64);
+        let mut x = sample(&logits, temp, 20, 0.95, &mut rng);
+        let dl = model.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
+        let mut d = argmax(&dl);
+        let mut emit = |id: i32, bytes: &mut Vec<u8>, printed: &mut usize, n_done: &mut usize| {
+            bytes.extend(tok.token_bytes(id));
+            let valid = match std::str::from_utf8(&bytes[*printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
+            print!("{}", String::from_utf8_lossy(&bytes[*printed..*printed + valid]));
+            let _ = std::io::stdout().flush();
+            *printed += valid;
+            *n_done += 1;
+        };
+        while n_done < n_gen {
+            if stop.contains(&x) {
+                break;
+            }
+            emit(x, &mut bytes, &mut printed, &mut n_done);
+            if n_done >= n_gen {
+                break;
+            }
+            // verify [x, d] in one pass; logits row 0 checks the draft, row 1 gives the token after it
+            let tv = Instant::now();
+            let lg = model.step_fast2(&mut st, &[x, d], true, true, true)?.unwrap();
+            t_verify += tv.elapsed().as_secs_f64();
+            let nv = lg.len() / 2;
+            let (l0, l1) = lg.split_at(nv);
+            let (ok, y) = spec_accept(l0, d, temp, &mut rng);
+            drafted += 1;
+            if ok {
+                accepted += 1;
+                if stop.contains(&d) {
+                    break;
+                }
+                emit(d, &mut bytes, &mut printed, &mut n_done);
+                let x2 = sample(l1, temp, 20, 0.95, &mut rng);
+                let p2 = st.pos - 2;
+                let tm = Instant::now();
+                let dl = model.mtp_forward(&mut st, &[d, x2], 0, p2, true)?.unwrap();
+                t_draft += tm.elapsed().as_secs_f64();
+                x = x2;
+                d = argmax(&dl);
+            } else {
+                let tm = Instant::now();
+                model.rollback1(&mut st)?;
+                let p1 = st.pos - 1;
+                let dl = model.mtp_forward(&mut st, &[y], 0, p1, true)?.unwrap();
+                t_draft += tm.elapsed().as_secs_f64();
+                x = y;
+                d = argmax(&dl);
+            }
+        }
+        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step",
+            accepted, drafted, 100.0 * accepted as f64 / drafted.max(1) as f64, 1e3 * t_verify / drafted.max(1) as f64, 1e3 * t_draft / drafted.max(1) as f64);
+    }
+    for _ in 0..if use_mtp { 0 } else { n_gen } {
         let id = sample(&logits, temp, 20, 0.95, &mut rng);
         if stop.contains(&id) {
             break;
@@ -2373,7 +2535,7 @@ extern "C" __global__ void q4_silu_q8(const float* __restrict__ gu, int ff, Q81B
 
 // GDN conv (kernel 4) + silu, and the L2 norm of q/k heads, one block per 128-channel head group
 extern "C" __global__ void q4_gdn_conv_l2(const float* __restrict__ qkvz, int nq, float* __restrict__ st, const float* __restrict__ w,
-                                          float* __restrict__ co, int ch, int T, int nl2, float eps) {
+                                          float* __restrict__ co, int ch, int T, int nl2, float eps, float* __restrict__ snap) {
     __shared__ float part[32];
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     bool l2 = (int)blockIdx.x < nl2;
@@ -2386,6 +2548,7 @@ extern "C" __global__ void q4_gdn_conv_l2(const float* __restrict__ qkvz, int nq
         if (l2) { float ss = block_sum(a * a, part); a *= rsqrtf(ss + eps); }
         co[(size_t)c * ch + i] = a;
         s0 = s1; s1 = s2; s2 = x;
+        if (c == 0 && snap != nullptr) { snap[i] = s0; snap[ch + i] = s1; snap[2 * ch + i] = s2; }
     }
     st[i] = s0; st[ch + i] = s1; st[2 * ch + i] = s2;
 }
@@ -2447,7 +2610,8 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
                                       const float* __restrict__ ba, int nba, const float* __restrict__ dt,
                                       const float* __restrict__ A, const float* __restrict__ norm,
                                       float* __restrict__ S, float* __restrict__ o,
-                                      int T, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8) {
+                                      int T, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8,
+                                      float* __restrict__ snap) {
     __shared__ float qs[128], ks[128], red[4][128], part[8];
     int h = blockIdx.x, tid = threadIdx.x, j = tid & 127, pt = tid >> 7, i0 = pt * 32, hk = h % nk;
     float* Sh = S + (size_t)h * d * d;
@@ -2469,7 +2633,12 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
         float delta = (v - pred) * beta;
         float out = 0.0f;
 #pragma unroll
-        for (int ii = 0; ii < 32; ++ii) { float x = sr[ii] + ks[i0 + ii] * delta; Sh[(size_t)(i0 + ii) * d + j] = x; out += x * qs[i0 + ii]; }
+        for (int ii = 0; ii < 32; ++ii) {
+            float x = sr[ii] + ks[i0 + ii] * delta;
+            Sh[(size_t)(i0 + ii) * d + j] = x;
+            if (c == 0 && snap != nullptr) snap[(size_t)h * d * d + (size_t)(i0 + ii) * d + j] = x;
+            out += x * qs[i0 + ii];
+        }
         __syncthreads();
         red[pt][j] = out;
         __syncthreads();
@@ -2596,6 +2765,31 @@ extern "C" __global__ void q4_attn_merge(const float* __restrict__ part, const f
     if (oq8 != nullptr) q8_1_put_warp(oq8 + (size_t)c * ((nh * hd) >> 5), h * hd + tid, val);
 }
 
+// MTP input: per token and stream, [rmsnorm(e)*enorm | rmsnorm(h_s)*hnorm_s] (2*ne) as f32 and Q8_1
+extern "C" __global__ void q4_mtp_in(const float* __restrict__ e, const float* __restrict__ h, const float* __restrict__ enorm,
+                                     const float* __restrict__ hnorm, float* __restrict__ x, Q81Block* __restrict__ xq, int ne, int hc, float eps) {
+    __shared__ float part[32];
+    int r = blockIdx.x, c = r / hc, s = r % hc;
+    const float* er = e + (size_t)c * ne;
+    const float* hr = h + (size_t)r * ne;
+    float se = 0.0f, sh = 0.0f;
+    for (int i = threadIdx.x; i < ne; i += blockDim.x) { se += er[i] * er[i]; sh += hr[i] * hr[i]; }
+    float ie = rsqrtf(block_sum(se, part) / (float)ne + eps);
+    float ih = rsqrtf(block_sum(sh, part) / (float)ne + eps);
+    float* xr = x + (size_t)r * 2 * ne;
+    Q81Block* qr = xq + (size_t)r * ((2 * ne) >> 5);
+    for (int i = threadIdx.x; i < 2 * ne; i += blockDim.x) {
+        float v = i < ne ? er[i] * ie * enorm[i] : hr[i - ne] * ih * hnorm[s * ne + i - ne];
+        xr[i] = v;
+        q8_1_put_warp(qr, i, v);
+    }
+}
+
+extern "C" __global__ void q4_copy(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
 // softmax over 256 experts, top-8 (ties to the lower id), renormalised; plus the shared-expert gate
 extern "C" __global__ void q4_moe_route(const float* __restrict__ logits, int nx, int k,
                                         int* __restrict__ ids, float* __restrict__ wts,
@@ -2675,7 +2869,7 @@ extern "C" __global__ void q4_ple_gate(const float* __restrict__ key, const floa
 extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __restrict__ value,
                                         const float* __restrict__ pg, const float* __restrict__ pmv,
                                         const float* __restrict__ ncv, const float* __restrict__ w,
-                                        float* __restrict__ hist, int ne, int hc, int K, int dil, int T, float eps) {
+                                        float* __restrict__ hist, int ne, int hc, int K, int dil, int T, float eps, float* __restrict__ snap) {
     int chn = blockIdx.x * blockDim.x + threadIdx.x, hcd = ne * hc;
     if (chn >= hcd) return;
     int h = chn / ne, i = chn % ne, H = (K - 1) * dil;
@@ -2692,6 +2886,7 @@ extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __
         res[(size_t)c * hcd + chn] += gated + acc * q4_sigmoid(acc);
         for (int f = 0; f + 1 < H; ++f) hist[(size_t)f * hcd + chn] = hist[(size_t)(f + 1) * hcd + chn];
         hist[(size_t)(H - 1) * hcd + chn] = nrm;
+        if (c == 0 && snap != nullptr) for (int f = 0; f < H; ++f) snap[(size_t)f * hcd + chn] = hist[(size_t)f * hcd + chn];
     }
 }
 "#;
@@ -2703,7 +2898,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize,
 }
 
 enum GMix {
@@ -2712,6 +2907,8 @@ enum GMix {
 }
 
 struct GLayer {
+    snap_st: GpuAlloc, // GDN conv state after the first token of a verify pass (MTP rollback)
+    snap_s: GpuAlloc,  // GDN recurrent state, same
     hc_attn_norm: GpuAlloc,
     hc_ffn_norm: GpuAlloc,
     gsh: GpuAlloc,
@@ -2725,6 +2922,8 @@ pub struct Resident {
     head_norm: GpuAlloc,
     max_ctx: usize,
     max_sel: usize,
+    hm: GpuAlloc, me: GpuAlloc, mx: GpuAlloc, mxq: GpuAlloc, // MTP: trunk residuals, embeddings, eh input
+    m_norms: Option<(GpuAlloc, GpuAlloc, GpuAlloc)>,           // MTP enorm, hnorm, head norm
     tb: usize,
     grp: GpuAlloc,
     h_grp: usize,
@@ -2793,7 +2992,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -2813,7 +3012,9 @@ impl<'a> Model<'a> {
         let mut kv_bytes = 0usize;
         let mut host_bytes = 0usize;
         let mut host_kv: Vec<(usize, usize)> = Vec::new();
-        for (il, l) in self.layers.iter().enumerate() {
+        let use_mtp = self.mtp.is_some();
+        let all: Vec<&Layer> = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).collect();
+        for (il, l) in all.iter().enumerate() {
             let mix = match &l.mixer {
                 Mixer::Gdn { conv, dt, a, norm, .. } => GMix::Gdn {
                     conv: up(conv)?, dt: up(dt)?, a: up(a)?, norm: up(norm)?,
@@ -2843,7 +3044,9 @@ impl<'a> Model<'a> {
                 }
             };
             let _ = il;
-            layers.push(GLayer { hc_attn_norm: up(&l.hc_attn.norm)?, hc_ffn_norm: up(&l.hc_ffn.norm)?, gsh: up(&l.gate_inp_sh)?, mix });
+            let gdn = matches!(l.mixer, Mixer::Gdn { .. });
+            let (snap_st, snap_s) = if use_mtp && gdn { (z(3 * ch * 4)?, z(hp.ssm_vheads * d * d * 4)?) } else { (z(16)?, z(16)?) };
+            layers.push(GLayer { snap_st, snap_s, hc_attn_norm: up(&l.hc_attn.norm)?, hc_ffn_norm: up(&l.hc_ffn.norm)?, gsh: up(&l.gate_inp_sh)?, mix });
         }
         let t = tb.max(8);
         let pairs = t * hp.n_used;
@@ -2853,15 +3056,17 @@ impl<'a> Model<'a> {
                 let nh = p.hash.head_count();
                 let hist = (hp.ple_conv - 1) * hp.ple_ngram;
                 Some((z(t * nh * hp.ple_dim * 4)?, z(t * hcd * 4)?, z(t * ne * 4)?, z(t * HC * 4)?, z(t * 4)?,
-                      up(&p.norm_key)?, up(&p.norm_query)?, up(&p.norm_conv)?, up(&p.conv)?, z(hist * hcd * 4)?, z(16)?))
+                      up(&p.norm_key)?, up(&p.norm_query)?, up(&p.norm_conv)?, up(&p.conv)?, z(hist * hcd * 4)?, z(hist * hcd * 4)?))
             }
             None => None,
         };
         let (hids, _) = cu.alloc_pinned(pairs * 8 + 8 * 16 * 4)?;
         let (hsl, _) = cu.alloc_pinned(3 * hp.n_expert * 8)?;
-        let (hlog, _) = cu.alloc_pinned(self.output.n_out * 4)?;
+        let (hlog, _) = cu.alloc_pinned(4 * self.output.n_out * 4)?;
         let (hres, _) = cu.alloc_pinned(t * hcd * 4)?;
         let r = Resident {
+            hm: z(t * hcd * 4)?, me: z(t * ne * 4)?, mx: z(if use_mtp { t * HC * 2 * ne * 4 } else { 16 })?, mxq: z(if use_mtp { t * HC * q8b(2 * ne) } else { 16 })?,
+            m_norms: match self.mtp.as_ref() { Some(m) => Some((up(&m.enorm)?, up(&m.hnorm)?, up(&m.head.norm)?)), None => None },
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
@@ -2888,7 +3093,7 @@ impl<'a> Model<'a> {
             ge: z((pairs + t) * 2 * ff * 4)?, ue: z(16)?, eact: z(16)?, eq8: z((pairs + t) * q8b(ff))?, ed: z(pairs * ne * 4)?,
             gs: z(t * ff * 4)?, us: z(t * ff * 4)?, ash: z(t * ff * 4)?, ashq8: z(t * q8b(ff))?, dsh: z(t * ne * 4)?,
             ple,
-            out_logits: z(self.output.n_out * 4)?,
+            out_logits: z(4 * self.output.n_out * 4)?,
             h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32),
         };
         let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0"][f as usize];
@@ -2930,6 +3135,79 @@ impl<'a> Model<'a> {
             &mut [cp(&mut px), cp(&mut pq), cp(&mut ni), cp(&mut nr)]).unwrap();
     }
 
+    fn head_logits(&self, r: &Resident, nl: usize) -> Result<Option<Vec<f32>>, String> {
+        let g = self.gpu.as_ref().unwrap();
+        let n = self.output.n_out;
+        assert!(nl <= 4);
+        self.rmv(&self.output, r.mixed.ptr, r.mq8.ptr, r.out_logits.ptr, nl);
+        let hl = r.h_logits.get();
+        g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, nl * n * 4) }, r.out_logits.ptr, g.cu.st_main)?;
+        g.cu.sync()?;
+        let mut v = vec![0.0f32; nl * n];
+        unsafe { std::ptr::copy_nonoverlapping(hl, v.as_mut_ptr(), nl * n) };
+        Ok(Some(v))
+    }
+
+    /// MTP head: for i in 0..t, inputs (trunk residual h at hm row `h_row0 + i`, embedding of next[i]) at MTP cell pos0+i.
+    /// Returns the logits of the last row when `want`.
+    pub fn mtp_forward(&self, st: &mut State, next: &[i32], h_row0: usize, pos0: usize, want: bool) -> Result<Option<Vec<f32>>, String> {
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let mt = self.mtp.as_ref().ok_or("model has no MTP layer")?;
+        let g = self.gpu.as_ref().unwrap();
+        let hp = &self.hp;
+        let (ne, hcd, t) = (hp.n_embd, HC * hp.n_embd, next.len());
+        let (en, hn, headn) = r.m_norms.as_ref().unwrap();
+        let gl = &r.layers[hp.n_layer];
+        let hres = r.h_res.get();
+        let mut emb = vec![0.0; ne];
+        for (c, &tk) in next.iter().enumerate() {
+            self.tok_embd.row(tk as usize, &mut emb);
+            unsafe { std::ptr::copy_nonoverlapping(emb.as_ptr(), hres.add(c * ne), ne) };
+        }
+        g.cu.htod_async(r.me.ptr, unsafe { std::slice::from_raw_parts(hres as *const u8, t * ne * 4) }, g.cu.st_main)?;
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
+            (r.me.ptr, r.hm.ptr + (h_row0 * hcd * 4) as u64, en.ptr, hn.ptr, r.mx.ptr, r.mxq.ptr, ne as i32, HC as i32, hp.eps);
+        self.rl(r.f.mtp_in, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+        self.rmv(&mt.eh, r.mx.ptr, r.mxq.ptr, r.res.ptr, t * HC); // per stream: eh_proj([e ; h_s]) -> the MTP residual
+        let l = &mt.layer;
+        self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, t);
+        self.r_hc_mix(r, &l.hc_attn, t);
+        self.r_attn(r, l, gl, pos0, t)?;
+        self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
+        self.r_hc_mix(r, &l.hc_ffn, t);
+        self.r_moe(r, hp.n_layer, l, gl, t);
+        self.r_moe_post_norm(r, 0, t);
+        st.mtp_pos = pos0 + t;
+        if !want {
+            g.cu.sync()?;
+            return Ok(None);
+        }
+        self.r_norm(r, r.res.ptr + ((t - 1) * hcd * 4) as u64, headn.ptr, 1);
+        self.r_hc_mix(r, &mt.head, 1);
+        self.head_logits(r, 1)
+    }
+
+    /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back.
+    pub fn rollback1(&self, st: &mut State) -> Result<(), String> {
+        let r = self.res_gpu.as_ref().unwrap();
+        let g = self.gpu.as_ref().unwrap();
+        let hp = &self.hp;
+        let d = hp.ssm_state;
+        let ch = d * (2 * hp.ssm_groups + hp.ssm_vheads);
+        for il in 0..hp.n_layer {
+            if let GMix::Gdn { st: cs, s, .. } = &r.layers[il].mix {
+                g.cu.dtod_async(cs.ptr, r.layers[il].snap_st.ptr, 3 * ch * 4, g.cu.st_main)?;
+                g.cu.dtod_async(s.ptr, r.layers[il].snap_s.ptr, hp.ssm_vheads * d * d * 4, g.cu.st_main)?;
+            }
+        }
+        if let Some((_, _, _, _, _, _, _, _, _, hist, hsnap)) = r.ple.as_ref() {
+            g.cu.dtod_async(hist.ptr, hsnap.ptr, hist.bytes.min(hsnap.bytes), g.cu.st_main)?;
+        }
+        st.pos -= 1;
+        st.tokens.pop();
+        Ok(())
+    }
+
     fn r_norm(&self, r: &Resident, res: u64, norm: u64, t: usize) {
         let ne = self.hp.n_embd;
         let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps) = (res, norm, r.xn.ptr, ne as i32, HC as i32, self.hp.eps);
@@ -2969,7 +3247,7 @@ impl<'a> Model<'a> {
             cp(&mut b0), cp(&mut b1), cp(&mut b2)]);
     }
 
-    fn r_gdn(&self, r: &Resident, l: &Layer, gl: &GLayer, t: usize) {
+    fn r_gdn(&self, r: &Resident, l: &Layer, gl: &GLayer, t: usize, snap: bool) {
         let hp = &self.hp;
         let outw = match &l.mixer { Mixer::Gdn { out, .. } => out, _ => unreachable!() };
         let (conv, dt, a, norm, st, s) = match &gl.mix { GMix::Gdn { conv, dt, a, norm, st, s } => (conv, dt, a, norm, st, s), _ => unreachable!() };
@@ -2979,16 +3257,15 @@ impl<'a> Model<'a> {
         let cat = &l.cat_mix; // [qkvz | beta alpha] per token
         let nq = cat.n_out;
         self.rmv(cat, r.mixed.ptr, r.mq8.ptr, r.qkvz.ptr, t);
-        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps) =
-            (r.qkvz.ptr, nq as i32, st.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps);
-        self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps)]);
+        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn) =
+            (r.qkvz.ptr, nq as i32, st.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps, if snap { gl.snap_st.ptr } else { 0u64 });
+        self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn)]);
         let ba_off = (nq - 2 * nv) as u64 * 4;
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
             (r.co.ptr, r.qkvz.ptr, nq as i32, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr);
-        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr);
-        let v1 = envv("QWEN4_V1").is_some() || envv("QWEN4_V1REC").is_some();
-        self.rl(if v1 { r.f.gdn_rec } else { r.f.gdn_rec2 }, (nv as u32, 1, 1), if v1 { d as u32 } else { 4 * d as u32 }, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
-            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6)]);
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr, if snap { gl.snap_s.ptr } else { 0u64 });
+        self.rl(r.f.gdn_rec2, (nv as u32, 1, 1), 4 * d as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
+            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7)]);
         self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
     }
 
@@ -3137,7 +3414,8 @@ impl<'a> Model<'a> {
         let tu = Instant::now();
         let mut ex: Vec<(Mat, Mat, Mat)> = ids.iter().map(|&e| (l.gate_exps.expert(e, ff), l.up_exps.expert(e, ff), l.down_exps.expert(e, ne))).collect();
         {
-            let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+            let cache = if il >= hp.n_layer { g.mtp_experts.as_ref().unwrap() } else { g.experts.as_ref().unwrap() };
+            let mut c = cache.lock().unwrap();
             let mut miss: Vec<(usize, u64)> = Vec::new();
             let mut done: Vec<(usize, u64)> = Vec::new();
             for (s, &e) in ids.iter().enumerate() {
@@ -3573,10 +3851,10 @@ impl<'a> Model<'a> {
         Ok(e)
     }
 
-    fn r_ple(&self, r: &Resident, e: Vec<f32>, t: usize) -> Result<(), String> {
+    fn r_ple(&self, r: &Resident, e: Vec<f32>, t: usize, snap: bool) -> Result<(), String> {
         let hp = &self.hp;
         let p = self.ple.as_ref().unwrap();
-        let (emb, key, value, pg, pmv, nkw, nqw, ncw, convw, hist, _) = r.ple.as_ref().unwrap();
+        let (emb, key, value, pg, pmv, nkw, nqw, ncw, convw, hist, hsnap) = r.ple.as_ref().unwrap();
         let g = self.gpu.as_ref().unwrap();
         let ne = hp.n_embd;
         let _ = p;
@@ -3589,14 +3867,19 @@ impl<'a> Model<'a> {
         self.rl(r.f.ple_gate, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9)]);
         let hcd = HC * ne;
         let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (r.res.ptr, value.ptr, pg.ptr, pmv.ptr, ncw.ptr, convw.ptr, hist.ptr);
-        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps);
+        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps, if snap { hsnap.ptr } else { 0u64 });
         self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
-            cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5)]);
+            cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6)]);
         Ok(())
     }
 
     /// GPU-resident batch step (up to 8 tokens); same contract as step_batch.
     pub fn step_fast(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
+        self.step_fast2(st, toks, want_logits, false, false)
+    }
+
+    /// all_logits: logits for every token (t x vocab); snap: keep the recurrent state after the first token (MTP verify)
+    pub fn step_fast2(&self, st: &mut State, toks: &[i32], want_logits: bool, all_logits: bool, snap: bool) -> Result<Option<Vec<f32>>, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
@@ -3625,7 +3908,7 @@ impl<'a> Model<'a> {
             if Some(il) == hp.ple_layer {
                 let t0 = Instant::now();
                 let e = ple_job.take().unwrap().join().map_err(|_| "PLE thread panicked".to_string())??;
-                self.r_ple(r, e, t)?;
+                self.r_ple(r, e, t, snap)?;
                 prof_add(5, t0);
                 normed = false;
             }
@@ -3634,7 +3917,7 @@ impl<'a> Model<'a> {
             }
             self.r_hc_mix(r, &l.hc_attn, t);
             if hp.recr[il] {
-                self.r_gdn(r, l, gl, t);
+                self.r_gdn(r, l, gl, t, snap);
             } else {
                 self.r_attn(r, l, gl, st.pos, t)?;
             }
@@ -3650,20 +3933,16 @@ impl<'a> Model<'a> {
         Ok(())
         })?;
         st.pos += t;
+        if self.mtp.is_some() {
+            g.cu.dtod_async(r.hm.ptr, r.res.ptr, t * hcd * 4, g.cu.st_main)?; // trunk residuals feed the MTP head
+        }
         if !want_logits {
             g.cu.sync()?;
             return Ok(None);
         }
-        let last = r.res.ptr + ((t - 1) * hcd * 4) as u64;
-        self.r_norm(r, last, r.head_norm.ptr, 1);
-        self.r_hc_mix(r, &self.head, 1);
-        self.rmv(&self.output, r.mixed.ptr, r.mq8.ptr, r.out_logits.ptr, 1);
-        let n = self.output.n_out;
-        let hl = r.h_logits.get();
-        g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, n * 4) }, r.out_logits.ptr, g.cu.st_main)?;
-        g.cu.sync()?;
-        let mut v = vec![0.0f32; n];
-        unsafe { std::ptr::copy_nonoverlapping(hl, v.as_mut_ptr(), n) };
-        Ok(Some(v))
+        let (first, nl) = if all_logits { (0, t) } else { (t - 1, 1) };
+        self.r_norm(r, r.res.ptr + (first * hcd * 4) as u64, r.head_norm.ptr, nl);
+        self.r_hc_mix(r, &self.head, nl);
+        self.head_logits(r, nl)
     }
 }
