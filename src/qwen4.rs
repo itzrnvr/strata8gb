@@ -2146,6 +2146,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut think = false;
     let mut use_gpu = true;
     let mut cache_gb = 4.2f64;
+    let mut cache_set = false;
     let mut host_gb = 8.0f64;
     let mut check = false;
     let mut batch = 8usize;
@@ -2189,7 +2190,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--ctx" => max_ctx = val()?.parse().map_err(|_| "bad --ctx")?,
             "--chunk" => chunk = val()?.parse().map_err(|_| "bad --chunk")?,
             "--batch" => batch = val()?.parse::<usize>().map_err(|_| "bad --batch")?.clamp(1, 8),
-            "--expert-cache-gb" => cache_gb = val()?.parse().map_err(|_| "bad --expert-cache-gb")?,
+            "--expert-cache-gb" => { cache_gb = val()?.parse().map_err(|_| "bad --expert-cache-gb")?; cache_set = true; }
             "--host-cache-gb" => host_gb = val()?.parse().map_err(|_| "bad --host-cache-gb")?,
             "-n" | "--n-predict" => n_gen = val()?.parse().map_err(|_| "bad -n")?,
             "--temp" => temp = val()?.parse().map_err(|_| "bad --temp")?,
@@ -2210,6 +2211,22 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut model = Model::load(&g, &path)?;
     model.dense_attn = dense;
     model.kv_fmt = kv_fmt;
+    if use_gpu && fast && !cache_set {
+        // VRAM budget: 4.2 GB of experts fits next to a 16K f16 KV cache. A longer context or MTP takes its VRAM
+        // from the expert cache: an oversubscribed card pages under WDDM and runs several times slower.
+        let hp = &model.hp;
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let n_attn = (0..hp.n_layer).filter(|&il| !hp.recr[il]).count();
+        let kv = |ctx: usize| -> f64 {
+            let cells = if kv_host { 0 } else { ctx * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1)) };
+            (n_attn * (cells + (ctx / hp.kpool.max(1) + 1) * hp.idx_dim * 2)) as f64 / 1e9
+        };
+        let extra = (kv(max_ctx) - kv(16384)).max(0.0) + if use_mtp { 0.5 } else { 0.0 };
+        cache_gb = (4.2 - extra).max(1.0);
+        if extra > 0.0 {
+            eprintln!("[qwen4] expert cache {:.2} GB (context {} / MTP take {:.2} GB of the 4.2 GB default)", cache_gb, max_ctx, extra);
+        }
+    }
     if use_gpu {
         model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize, fast, host_gb, use_mtp)?;
         if fast {
@@ -5103,9 +5120,18 @@ impl<'a> Model<'a> {
                 req_tx.send(0).map_err(|e| e.to_string())?;
                 let mut pending = 0usize; // layers requested from the helper and not yet DMA'd
                 let _ = pending;
+                let prog = envv("QWEN4_PROGRESS").is_some();
+                let (mut ta, mut tb_) = (0.0f64, 0.0f64);
+                let tsc = Instant::now();
+                let mut tl = Instant::now();
                 for il in 0..hp.n_layer {
                     let l = &self.layers[il];
                     let gl = &r.layers[il];
+                    if prog && il > 0 {
+                        g.cu.sync()?;
+                        tb_ += tl.elapsed().as_secs_f64();
+                        tl = Instant::now();
+                    }
                     // ---- phase A: everything up to the routing, per sub-chunk
                     let mut c0 = 0;
                     while c0 < n {
@@ -5129,6 +5155,11 @@ impl<'a> Model<'a> {
                         g.cu.dtod_async(inj_all + (c0 * HC * 4) as u64, r.inj.ptr, len * HC * 4, g.cu.st_main)?;
                         g.cu.dtod_async(rs, r.res.ptr, len * hcd * 4, g.cu.st_main)?;
                         c0 += len;
+                    }
+                    if prog {
+                        g.cu.sync()?;
+                        ta += tl.elapsed().as_secs_f64();
+                        tl = Instant::now();
                     }
                     // ---- this layer's experts: wait for the helper's copy, DMA on the copy stream into buffer il%2
                     let b = il % 2;
@@ -5294,6 +5325,12 @@ impl<'a> Model<'a> {
                     self.r_norm(r, last, r.head_norm.ptr, 1);
                     self.r_hc_mix(r, &self.head, 1);
                     logits = self.head_logits(r, 1)?;
+                }
+                if prog {
+                    g.cu.sync()?;
+                    tb_ += tl.elapsed().as_secs_f64();
+                    eprintln!("[qwen4] prefill tokens {}..{}: {:.2}s ({:.0} tok/s); phase A {:.2}s, experts+phase B {:.2}s",
+                        c_start, c_start + n, tsc.elapsed().as_secs_f64(), n as f64 / tsc.elapsed().as_secs_f64(), ta, tb_);
                 }
                 c_start += n;
             }
