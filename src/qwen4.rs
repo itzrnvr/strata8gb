@@ -248,6 +248,7 @@ pub struct Gpu {
 }
 
 const RING: usize = 8; // promotion ring slots (pinned)
+const TAB_N: usize = 64 * 256; // device slot table entries (layer * 256 + expert)
 
 #[derive(Clone, Copy)]
 struct RingEnt {
@@ -274,6 +275,9 @@ pub struct CpuMoe {
     scratch: Mutex<crate::qwen4_cpu::Scratch>,
     hx: usize,   // pinned: activations of up to 2 tokens
     hout: usize, // pinned: expert outputs of up to 16 pairs
+    hids: usize, // pinned: routing ids of up to 16 pairs
+    dx: u64, dout: u64, dids: u64, // device addresses of the three mapped buffers
+    tabk: std::sync::atomic::AtomicUsize, // q4_tab_set kernel (0 until the resident path set it)
     ring: usize, // pinned: RING expert slots
     slot_bytes: usize,
     st: Mutex<Vec<RingEnt>>,
@@ -284,6 +288,12 @@ pub struct CpuMoe {
     pub promoted: std::sync::atomic::AtomicU64,
     seq: std::sync::atomic::AtomicU64,
     miss_cnt: Mutex<(Vec<u8>, u64)>, // per (layer, expert) recent misses, and misses since the last decay
+    // device slot table [layer][expert] -> VRAM address of the cached expert, 0 = not cached (pinned mirror on the host)
+    dtab: GpuAlloc,
+    htab: usize,
+    dirty: std::sync::atomic::AtomicBool, // the cache changed outside the hybrid path: rebuild the table
+    ev_ids: usize,   // after the routing ids/activations download
+    ev_evict: usize, // after the last table update that evicted a slot: promotion DMAs wait for it
 }
 
 const STAGE_BYTES: usize = 256 << 20; // two halves, double-buffered
@@ -350,13 +360,14 @@ impl ExpertCache {
         None
     }
     /// Take the least recently used slot for a promotion: its old content stops being visible now.
-    fn reserve(&mut self) -> usize {
+    fn reserve(&mut self) -> (usize, Option<(u16, u16)>) {
         let s = (0..self.n_slots).min_by_key(|&i| (self.resv[i], self.stamp[i])).unwrap();
-        if let Some(old) = self.owner[s].take() {
-            self.map.remove(&old);
+        let old = self.owner[s].take();
+        if let Some(o) = old {
+            self.map.remove(&o);
         }
         self.resv[s] = true;
-        s
+        (s, old)
     }
     fn commit(&mut self, key: (u16, u16), s: usize) {
         self.clock += 1;
@@ -412,9 +423,19 @@ impl CpuMoe {
     fn new(g: &Gpu, slot_bytes: usize, ne: usize) -> Result<Self, String> {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let nt = envv("QWEN4_CPU_THREADS").and_then(|v| v.parse().ok()).unwrap_or(8usize);
-        let (hx, _) = g.cu.alloc_pinned(2 * ne * 4)?;
-        let (hout, _) = g.cu.alloc_pinned(16 * ne * 4)?;
+        let (hx, dx) = g.cu.alloc_pinned(2 * ne * 4)?;
+        let (hout, dout) = g.cu.alloc_pinned(16 * ne * 4)?;
+        let (hids, dids) = g.cu.alloc_pinned(16 * 4)?;
         let (ring, _) = g.cu.alloc_pinned(RING * slot_bytes)?;
+        let dtab = GpuAlloc::zero(&g.cu, TAB_N * 8)?;
+        let (htab, _) = g.cu.alloc_pinned(TAB_N * 8)?;
+        unsafe { std::ptr::write_bytes(htab as *mut u8, 0, TAB_N * 8) };
+        let mk_ev = || -> Result<usize, String> {
+            let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
+            unsafe { g.cu.api.ck((g.cu.api.cu_event_create)(&mut ev, 2), "event")? };
+            Ok(ev as usize)
+        };
+        let (ev_ids, ev_evict) = (mk_ev()?, mk_ev()?);
         let mut ents = Vec::new();
         for _ in 0..RING {
             let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
@@ -439,10 +460,12 @@ impl CpuMoe {
         Ok(Self {
             pool: crate::qwen4_cpu::SpinPool::new(nt),
             scratch: Mutex::new(crate::qwen4_cpu::Scratch::new()),
-            hx: hx as usize, hout: hout as usize, ring: ring_addr, slot_bytes,
+            hx: hx as usize, hout: hout as usize, hids: hids as usize, dx: dx as u64, dout: dout as u64, dids: dids as u64,
+            tabk: std::sync::atomic::AtomicUsize::new(0), ring: ring_addr, slot_bytes,
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
             cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
             miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
+            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict,
         })
     }
 
@@ -458,6 +481,7 @@ impl CpuMoe {
                 break;
             }
             c.commit(e.key, e.slot);
+            self.tab_set(g, e.key, c.base + (e.slot * c.slot_bytes) as u64);
             self.inflight.lock().unwrap().remove(&e.key);
             st[i].st = RingSt::Free;
             self.promoted.fetch_add(1, Ordering::Relaxed);
@@ -467,6 +491,8 @@ impl CpuMoe {
             if e.st == RingSt::Copying && self.ready[i].load(Ordering::Acquire) {
                 self.ready[i].store(false, Ordering::Relaxed);
                 let src = unsafe { std::slice::from_raw_parts((self.ring + i * self.slot_bytes) as *const u8, e.bytes) };
+                // kernels queued before the victim's table entry was cleared may still read the slot
+                unsafe { g.cu.api.ck((g.cu.api.cu_stream_wait_event)(g.cu.st_swap, self.ev_evict as crate::cu::CuEvent, 0), "evict wait").unwrap() };
                 g.cu.htod_async(c.base + (e.slot * c.slot_bytes) as u64, src, g.cu.st_swap).unwrap();
                 unsafe { g.cu.api.ck((g.cu.api.cu_event_record)(e.ev as crate::cu::CuEvent, g.cu.st_swap), "ring rec").unwrap() };
                 st[i].st = RingSt::Dma;
@@ -490,7 +516,7 @@ impl CpuMoe {
     }
 
     /// Queue (layer, expert) for promotion into VRAM if a ring slot is free.
-    fn request(&self, c: &mut ExpertCache, key: (u16, u16), parts: [&[u8]; 3]) {
+    fn request(&self, g: &Gpu, c: &mut ExpertCache, key: (u16, u16), parts: [&[u8]; 3]) {
         let mut inf = self.inflight.lock().unwrap();
         if inf.contains(&key) {
             return;
@@ -498,11 +524,49 @@ impl CpuMoe {
         let mut st = self.st.lock().unwrap();
         let Some(i) = (0..RING).find(|&i| st[i].st == RingSt::Free) else { return };
         let bytes: usize = parts.iter().map(|p| p.len()).sum();
-        let slot = c.reserve();
+        let (slot, old) = c.reserve();
+        if let Some(o) = old {
+            self.tab_set(g, o, 0);
+            unsafe { g.cu.api.ck((g.cu.api.cu_event_record)(self.ev_evict as crate::cu::CuEvent, g.cu.st_main), "evict rec").unwrap() };
+        }
         st[i] = RingEnt { st: RingSt::Copying, key, slot, ev: st[i].ev, bytes, seq: 0 };
         inf.insert(key);
         let pieces: Vec<(usize, usize)> = parts.iter().map(|p| (p.as_ptr() as usize, p.len())).collect();
         self.tx.lock().unwrap().send((i, pieces)).unwrap();
+    }
+
+    /// Set one table entry (host mirror + an 8-byte copy in stream order on the main stream).
+    fn tab_set(&self, g: &Gpu, key: (u16, u16), v: u64) {
+        let i = key.0 as usize * 256 + key.1 as usize;
+        if i >= TAB_N {
+            return;
+        }
+        unsafe { *(self.htab as *mut u64).add(i) = v };
+        let f = self.tabk.load(std::sync::atomic::Ordering::Relaxed);
+        if f != 0 {
+            // by value in a kernel: an H2D copy would queue behind the promotion DMAs on the copy engine
+            let (mut a0, mut a1, mut a2) = (self.dtab.ptr, i as i32, v);
+            g.k.launch(&g.cu, f as crate::cu::CuFunction, (1, 1, 1), (1, 1, 1), 0, g.cu.st_main, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]).unwrap();
+        } else {
+            let src = unsafe { std::slice::from_raw_parts((self.htab + i * 8) as *const u8, 8) };
+            g.cu.htod_async(self.dtab.ptr + (i * 8) as u64, src, g.cu.st_main).unwrap();
+        }
+    }
+    fn tab_get(&self, layer: usize, e: usize) -> u64 {
+        unsafe { *(self.htab as *const u64).add(layer * 256 + e) }
+    }
+    /// Rebuild the whole table from the cache map (after the cache changed outside the hybrid path).
+    fn tab_rebuild(&self, g: &Gpu, c: &ExpertCache) {
+        let h = self.htab as *mut u64;
+        unsafe { std::ptr::write_bytes(h, 0, TAB_N) };
+        for (&(l, e), &s) in &c.map {
+            let i = l as usize * 256 + e as usize;
+            if i < TAB_N {
+                unsafe { *h.add(i) = c.base + (s * c.slot_bytes) as u64 };
+            }
+        }
+        let src = unsafe { std::slice::from_raw_parts(self.htab as *const u8, TAB_N * 8) };
+        g.cu.htod_async(self.dtab.ptr, src, g.cu.st_main).unwrap();
     }
 
     /// Finish or cancel every promotion (before the cache memory is reused as prefill scratch).
@@ -1265,7 +1329,7 @@ impl<'a> Model<'a> {
                                 let (mut ty, mut slp, mut ip, mut xp, mut yp) = (m.ty as i32, sb, ib, xb, yb);
                                 if k4 {
                                     let (mut xe, mut ni, mut no) = (1i32, nin as i32, rows as i32);
-                                    self.rl(r.f.moe_ids4, ((rows / 16) as u32, 8, 1), 128, &mut [cp(&mut ty), cp(&mut slp), cp(&mut ip), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut ni), cp(&mut no)]);
+                                    self.rl(r.f.moe_ids4, ((rows / 16) as u32, 8, 1), 128, &mut [cp(&mut ty), cp(&mut slp), cp(&mut ip), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut ni), cp(&mut no), cp(&mut 0i64)]);
                                 } else {
                                     let (mut xe, mut cnt, mut ni, mut no, mut nxx, mut zm) = (1i32, 8i32, nin as i32, rows as i32, nx as i32, 0i32);
                                     g.k.launch(&g.cu, g.k.moe_ids_mmvq, (((rows + 3) / 4) as u32, 8, 1), (128, 1, 1), 0, g.cu.st_main,
@@ -2915,10 +2979,11 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
 // routed experts, decode: 4 rows a warp (independent loads in flight before the reductions); same dot code as mmvq
 extern "C" __global__ void __launch_bounds__(128) q4_moe_ids4(int ty, const uint64_t* __restrict__ slots, const int32_t* __restrict__ ids,
                                                        const Q81Block* __restrict__ x_q8, float* __restrict__ y,
-                                                       int x_every, int n_in, int n_out) {
+                                                       int x_every, int n_in, int n_out, long long woff) {
     int pr = blockIdx.y;
-    const uint8_t* wp = (const uint8_t*)(uintptr_t)slots[ids[pr]];
-    if (wp == nullptr) return; // expert computed on the CPU (hybrid decode)
+    const uint64_t sp = slots[ids[pr]];
+    if (sp == 0) return; // expert computed on the CPU (hybrid decode)
+    const uint8_t* wp = (const uint8_t*)(uintptr_t)(sp + woff);
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row0 = (blockIdx.x * 4 + warp) * 4;
     if (row0 >= n_out) return;
@@ -3311,6 +3376,22 @@ extern "C" __global__ void __launch_bounds__(128) q4_moe_mma(int ty, const uint6
     }
 }
 
+// hybrid decode: routing ids and MoE input straight into host-mapped memory (no copy engine, no queueing
+// behind expert DMAs), CPU-computed expert rows back from host-mapped memory, and slot-table entries by value
+extern "C" __global__ void q4_export(const int* __restrict__ ids, int np, const float* __restrict__ x, int nx,
+                                     int* __restrict__ hid, float* __restrict__ hx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < np) hid[i] = ids[i];
+    for (int j = i; j < nx; j += gridDim.x * blockDim.x) hx[j] = x[j];
+}
+extern "C" __global__ void q4_import_rows(const float* __restrict__ hout, float* __restrict__ ed, unsigned mask, int ne) {
+    int pr = blockIdx.y;
+    if (!((mask >> pr) & 1u)) return;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < ne; i += gridDim.x * blockDim.x)
+        ed[(size_t)pr * ne + i] = hout[(size_t)pr * ne + i];
+}
+extern "C" __global__ void q4_tab_set(unsigned long long* tab, int idx, unsigned long long v) { tab[idx] = v; }
+
 // softmax over 256 experts, top-8 (ties to the lower id), renormalised; plus the shared-expert gate
 extern "C" __global__ void q4_moe_route(const float* __restrict__ logits, int nx, int k,
                                         int* __restrict__ ids, float* __restrict__ wts,
@@ -3419,7 +3500,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize,
 }
 
 enum GMix {
@@ -3514,7 +3595,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -3915,6 +3996,11 @@ impl<'a> Model<'a> {
     fn r_moe(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize) {
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
+        if t <= 2 && il < hp.n_layer && g.cpu.is_some() && envv("QWEN4_TAB").map(|v| v != "0").unwrap_or(true)
+            && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty))
+            && l.gate_exps.ty == l.up_exps.ty {
+            return self.r_moe_tab(r, il, l, gl, t);
+        }
         let (ne, ff, k) = (hp.n_embd, hp.n_ff_exp, hp.n_used);
         let pairs = t * k;
         // experts predicted for this layer by the previous one: stream them in while this layer's pre-MoE work runs
@@ -4010,10 +4096,13 @@ impl<'a> Model<'a> {
             }
             if envv("QWEN4_NO_PROMOTE").is_none() {
                 for &e in missed.iter().filter(|&&e| cm.admit(il, e)) {
-                    cm.request(&mut c, (il as u16, e as u16), [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]);
+                    cm.request(g, &mut c, (il as u16, e as u16), [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]);
                 }
             }
         } else {
+            if let Some(cm) = g.cpu.as_ref() {
+                cm.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             let cache = if il >= hp.n_layer { g.mtp_experts.as_ref().unwrap() } else { g.experts.as_ref().unwrap() };
             let mut c = cache.lock().unwrap();
             let mut miss: Vec<(usize, u64)> = Vec::new();
@@ -4195,7 +4284,7 @@ impl<'a> Model<'a> {
             if ids4 && w.n_out % 16 == 0 {
                 let (mut ty, mut sl, mut idp, mut xp, mut yp) = (w.dev_ty as i32, r.d_slots.ptr + (which * nx * 8) as u64, r.ids.ptr, x, y);
                 let (mut xe, mut ni, mut no) = (every as i32, w.n_in as i32, w.n_out as i32);
-                self.rl(r.f.moe_ids4, ((w.n_out / 16) as u32, pairs as u32, 1), 128, &mut [cp(&mut ty), cp(&mut sl), cp(&mut idp), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut ni), cp(&mut no)]);
+                self.rl(r.f.moe_ids4, ((w.n_out / 16) as u32, pairs as u32, 1), 128, &mut [cp(&mut ty), cp(&mut sl), cp(&mut idp), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut ni), cp(&mut no), cp(&mut 0i64)]);
                 return;
             }
             let (mut ty, mut sl, mut idp, mut xp, mut yp) = (w.dev_ty as i32, r.d_slots.ptr + (which * nx * 8) as u64, r.ids.ptr, x, y);
@@ -4270,6 +4359,104 @@ impl<'a> Model<'a> {
             let tp = Instant::now();
             self.r_prefetch(r, (il + 1) % self.hp.n_layer);
             prof_add(4, tp);
+        }
+    }
+
+    /// Hybrid decode MoE without a host round trip on the GPU path: the cached experts are found through the
+    /// device slot table right after routing; the host learns the ids from an async copy, computes the
+    /// uncached experts on the CPU while the GPU runs the cached ones, and uploads their rows before the combine.
+    fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let hp = &self.hp;
+        let g = self.gpu.as_ref().unwrap();
+        let cm = g.cpu.as_ref().unwrap();
+        let api = &g.cu.api;
+        let (ne, ff, k, nx) = (hp.n_embd, hp.n_ff_exp, hp.n_used, hp.n_expert);
+        let pairs = t * k;
+        cm.tabk.store(r.f.tab_set, Relaxed);
+        {
+            let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+            if cm.dirty.swap(false, Relaxed) {
+                // promotions in flight point at slots the rebuild may no longer know about: let them land first
+                cm.drain(g, &mut c);
+                cm.tab_rebuild(g, &c);
+            }
+            cm.poll(g, &mut c);
+        }
+        self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, t);
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
+            (r.logits.ptr, nx as i32, k as i32, r.ids.ptr, r.wts.ptr, gl.gsh.ptr, r.mixed.ptr, ne as i32, r.sg.ptr);
+        self.rl(r.f.route2, (t as u32, 1, 1), nx as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+        let hid = cm.hids as *mut u8;
+        {
+            let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5) = (r.ids.ptr, pairs as i32, r.mixed.ptr, (t * ne) as i32, cm.dids, cm.dx);
+            self.rl(r.f.export, (4, 1, 1), 256, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4), cp(&mut e5)]);
+        }
+        unsafe { api.ck((api.cu_event_record)(cm.ev_ids as crate::cu::CuEvent, g.cu.st_main), "ids rec").unwrap() };
+        // GPU: shared expert and every cached routed expert, no host decision needed
+        let sh_gu = r.ge.ptr + (pairs * 2 * ff * 4) as u64;
+        self.rmv(&l.cat_sh, r.mixed.ptr, r.mq8.ptr, sh_gu, t);
+        let tab = cm.dtab.ptr + (il * 256 * 8) as u64;
+        let ty_gu = l.gate_exps.ty as i32;
+        let ty_d = l.down_exps.ty as i32;
+        let down_off = (ff * (l.gate_exps.rb + l.up_exps.rb)) as i64;
+        let ids4 = |ty: i32, x: u64, y: u64, every: usize, n_in: usize, n_out: usize, woff: i64| {
+            let (mut a0, mut a1, mut a2, mut a3, mut a4) = (ty, tab, r.ids.ptr, x, y);
+            let (mut a5, mut a6, mut a7, mut a8) = (every as i32, n_in as i32, n_out as i32, woff);
+            self.rl(r.f.moe_ids4, ((n_out / 16) as u32, pairs as u32, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+        };
+        ids4(ty_gu, r.mq8.ptr, r.ge.ptr, k, ne, 2 * ff, 0);
+        let (mut g0, mut g1, mut g2) = (r.ge.ptr, ff as i32, r.eq8.ptr);
+        self.rl(r.f.silu_q8, ((ff / 256) as u32, (pairs + t) as u32, 1), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2)]);
+        ids4(ty_d, r.eq8.ptr, r.ed.ptr, 1, ff, ne, down_off);
+        self.rmv(&l.down_sh, 0, r.eq8.ptr + (pairs * q8b(ff)) as u64, r.dsh.ptr, t);
+        // host: which pairs the table did not have (the GPU skipped them)
+        let tu = Instant::now();
+        unsafe { api.ck((api.cu_event_sync)(cm.ev_ids as crate::cu::CuEvent), "ids wait").unwrap() };
+        let ids: Vec<usize> = (0..pairs).map(|i| unsafe { *(hid as *const i32).add(i) } as usize).collect();
+        let mut cpu_pairs: Vec<usize> = Vec::new();
+        let mut missed: Vec<usize> = Vec::new();
+        {
+            let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+            for (s, &e) in ids.iter().enumerate() {
+                let _ = c.peek(il, e); // LRU stamp and hit statistics
+                if cm.tab_get(il, e) == 0 {
+                    cpu_pairs.push(s);
+                    if !missed.contains(&e) {
+                        missed.push(e);
+                    }
+                }
+            }
+        }
+        prof_add(4, tu);
+        if !cpu_pairs.is_empty() {
+            let tc = Instant::now();
+            let x = unsafe { std::slice::from_raw_parts(cm.hx as *const f32, t * ne) };
+            let list: Vec<crate::qwen4_cpu::CpuExpert> = cpu_pairs.iter().map(|&s| {
+                let e = ids[s];
+                let (gm, um, dm) = (l.gate_exps.expert(e, ff), l.up_exps.expert(e, ff), l.down_exps.expert(e, ne));
+                crate::qwen4_cpu::CpuExpert { gate: gm.data, up: um.data, down: dm.data, tg: gm.ty, tu: um.ty, td: dm.ty,
+                    x: s / k, out: (cm.hout + s * ne * 4) as *mut f32 }
+            }).collect();
+            {
+                let mut sc = cm.scratch.lock().unwrap();
+                let t0 = Instant::now();
+                crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
+                let m = list.len().min(15);
+                CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                CPU_HISTN[m].fetch_add(1, Relaxed);
+            }
+            let mask: u32 = cpu_pairs.iter().fold(0u32, |m, &s| m | (1 << s));
+            let (mut i0, mut i1, mut i2, mut i3) = (cm.dout, r.ed.ptr, mask, ne as i32);
+            self.rl(r.f.import_rows, (2, pairs as u32, 1), 256, &mut [cp(&mut i0), cp(&mut i1), cp(&mut i2), cp(&mut i3)]);
+            cm.cpu_experts.fetch_add(cpu_pairs.len() as u64, Relaxed);
+            prof_add(9, tc);
+            if envv("QWEN4_NO_PROMOTE").is_none() {
+                let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+                for &e in missed.iter().filter(|&&e| cm.admit(il, e)) {
+                    cm.request(g, &mut c, (il as u16, e as u16), [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]);
+                }
+            }
         }
     }
 
@@ -4406,7 +4593,7 @@ impl<'a> Model<'a> {
             let run = || {
                 let (mut ty, mut sl, mut idp, mut xp, mut yp) = (w.ty as i32, r.d_slots.ptr + (2 * self.hp.n_expert * 8) as u64, r.ids.ptr, x, r.ed.ptr);
                 let (mut xe, mut ni, mut no) = (1i32, ff as i32, ne as i32);
-                self.rl(r.f.moe_ids4, ((ne / 16) as u32, 8, 1), 128, &mut [cp(&mut ty), cp(&mut sl), cp(&mut idp), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut ni), cp(&mut no)]);
+                self.rl(r.f.moe_ids4, ((ne / 16) as u32, 8, 1), 128, &mut [cp(&mut ty), cp(&mut sl), cp(&mut idp), cp(&mut xp), cp(&mut yp), cp(&mut xe), cp(&mut ni), cp(&mut no), cp(&mut 0i64)]);
             };
             let _ = name;
             run();
@@ -4733,6 +4920,9 @@ impl<'a> Model<'a> {
         c.owner.iter_mut().for_each(|o| *o = None);
         c.stamp.iter_mut().for_each(|x| *x = 0);
         c.resv.iter_mut().for_each(|x| *x = false);
+        if let Some(cm) = g.cpu.as_ref() {
+            cm.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(logits)
     }
 
