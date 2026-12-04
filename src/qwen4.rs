@@ -3391,6 +3391,9 @@ extern "C" __global__ void q4_import_rows(const float* __restrict__ hout, float*
         ed[(size_t)pr * ne + i] = hout[(size_t)pr * ne + i];
 }
 extern "C" __global__ void q4_tab_set(unsigned long long* tab, int idx, unsigned long long v) { tab[idx] = v; }
+extern "C" __global__ void q4_copy_f32(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
+}
 
 // softmax over 256 experts, top-8 (ties to the lower id), renormalised; plus the shared-expert gate
 extern "C" __global__ void q4_moe_route(const float* __restrict__ logits, int nx, int k,
@@ -3500,7 +3503,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize,
 }
 
 enum GMix {
@@ -3553,6 +3556,9 @@ pub struct Resident {
     d_slots: GpuAlloc,
     h_logits: SPtr,
     h_res: SPtr,
+    d_res: u64,   // device address of the mapped h_res
+    h_ple: SPtr,  // pinned + mapped: PLE rows of this step
+    d_ple: u64,
 }
 
 fn q8b(n: usize) -> usize {
@@ -3595,7 +3601,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -3666,7 +3672,8 @@ impl<'a> Model<'a> {
         let (hids, _) = cu.alloc_pinned(pairs * 8 + 8 * 16 * 4)?;
         let (hsl, _) = cu.alloc_pinned(3 * hp.n_expert * 8)?;
         let (hlog, _) = cu.alloc_pinned(4 * self.output.n_out * 4)?;
-        let (hres, _) = cu.alloc_pinned(t * hcd * 4)?;
+        let (hres, dres) = cu.alloc_pinned(t * hcd * 4)?;
+        let (hple, dple) = cu.alloc_pinned(4 << 20)?;
         let r = Resident {
             perm_d: z(5 * t * hp.n_used * 4 + 64)?, perm_h: { let (h, _) = cu.alloc_pinned(5 * t * hp.n_used * 4 + 64)?; h as usize },
             xg: z(t * hp.n_used * q8b(ne))?,
@@ -3699,7 +3706,7 @@ impl<'a> Model<'a> {
             gs: z(t * ff * 4)?, us: z(t * ff * 4)?, ash: z(t * ff * 4)?, ashq8: z(t * q8b(ff))?, dsh: z(t * ne * 4)?,
             ple,
             out_logits: z(4 * self.output.n_out * 4)?,
-            h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32),
+            h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32), d_res: dres as u64, h_ple: SPtr(hple as *mut f32), d_ple: dple as u64,
         };
         let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0"][f as usize];
         eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells, K {} / V {} ({:.2} GB VRAM for KV + indexer, {:.2} GB K/V in pinned host RAM)",
@@ -4987,8 +4994,18 @@ impl<'a> Model<'a> {
         let g = self.gpu.as_ref().unwrap();
         let ne = hp.n_embd;
         let _ = p;
-        g.cu.htod_async(emb.ptr, unsafe { std::slice::from_raw_parts(e.as_ptr() as *const u8, e.len() * 4) }, g.cu.st_main)?;
-        g.cu.sync()?; // `e` is pageable and dropped below
+        if t > 2 || e.len() * 4 > 4 << 20 {
+            g.cu.htod_async(emb.ptr, unsafe { std::slice::from_raw_parts(e.as_ptr() as *const u8, e.len() * 4) }, g.cu.st_main)?;
+            g.cu.sync()?; // `e` is pageable and dropped below
+        } else {
+        // stage in mapped pinned memory and copy by kernel: no sync, no copy-engine queueing (the previous step's
+        // kernels are long done reading the staging when the next step overwrites it)
+        unsafe { std::ptr::copy_nonoverlapping(e.as_ptr(), r.h_ple.get(), e.len()) };
+        {
+            let (mut a0, mut a1, mut a2) = (emb.ptr, r.d_ple, e.len() as i32);
+            self.rl(r.f.copy_f32, (((e.len() + 255) / 256).min(64) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
+        }
+        }
         self.rmv(&p.key, emb.ptr, 0, key.ptr, t);
         self.rmv(&p.value, emb.ptr, 0, value.ptr, t);
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
@@ -5025,7 +5042,11 @@ impl<'a> Model<'a> {
                 unsafe { std::ptr::copy_nonoverlapping(emb.as_ptr(), hres.add(c * hcd + h * ne), ne) };
             }
         }
-        g.cu.htod_async(r.res.ptr, unsafe { std::slice::from_raw_parts(hres as *const u8, t * hcd * 4) }, g.cu.st_main)?;
+        {
+            // read from mapped host memory by a kernel: an H2D copy would queue behind expert promotion DMAs
+            let (mut a0, mut a1, mut a2) = (r.res.ptr, r.d_res, (t * hcd) as i32);
+            self.rl(r.f.copy_f32, (((t * hcd + 255) / 256).min(64) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
+        }
         // the PLE rows come from the SSD: read them on a helper thread while the GPU runs the first layer(s)
         let ple_toks: Vec<i32> = if hp.ple_layer.is_some() { st.tokens[st.tokens.len().saturating_sub(t + 8)..].to_vec() } else { Vec::new() };
         std::thread::scope(|sc| -> Result<(), String> {
