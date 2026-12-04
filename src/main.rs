@@ -9449,6 +9449,91 @@ zha_score_dec_multi_kernel(
     }
 }
 
+// ---- Issue #73: the ZHA tree's second level (arXiv 2610.42112, section III-A) ----
+// One level up from the chunk summaries: a level-2 node merges F consecutive level-1 chunk summaries of a KV head
+// for each reference query - "the same construction to its C child summaries ..., including the child biases in the
+// attention scores".  A child's summary (khat, bhat) is a tangent of its log attention mass that touches at the
+// reference query, so its value there, s_c = q_r.khat_c / sqrt(d) + bhat_c, IS the child's log mass at q_r; the
+// node's log mass is their log-sum-exp, its tangent khat = sum_c w_c khat_c with w = softmax(s), and its bias
+// bhat = LSE(s) - q_r.khat / sqrt(d) = H(w) + sum_c w_c bhat_c - the level-1 build's own two quantities
+// (zha_build_chunk_kernel), stored in the level-1 format so zha_score_dec_multi_kernel scores this level by taking
+// a node's rows for a chunk's.  With one reference query throughout, w_c = Z_c / sum Z and the node's key is the
+// summary of all its keys at once (the paper's footnote 2).  No RoPE re-anchoring (III-B): this reference file's
+// summaries are built from unrotated reference queries (zha_build_kernel, poly/inkling2_zha.cu:174), so q_r,P =
+// q_r,c and the paper's correction term is zero.  A block a node and KV head, 128 threads, a thread one of the
+// hd = 128 values; F * R floats of dynamic shared memory hold the children's scores.
+extern "C" __global__ void zha_tree_build_kernel(
+    const uint8_t* __restrict__ khc, const uint16_t* __restrict__ khs,
+    const uint8_t* __restrict__ vhc, const uint16_t* __restrict__ vhs,
+    const float* __restrict__ bhat, const float* __restrict__ refs, // level 1: [chunk][R][n_kv]; refs [n_kv][R][hd]
+    uint8_t* __restrict__ khc2, uint16_t* __restrict__ khs2,
+    uint8_t* __restrict__ vhc2, uint16_t* __restrict__ vhs2, float* __restrict__ bhat2, // the node, same format
+    int n_kv, int hd, int F, int R, int g0, int n_nodes, int max_chunks, int max_groups) {
+    extern __shared__ float sc[];        // a child's score at a reference: [child * R + ref]
+    __shared__ float red[4][4];          // a warp's partial sum of one reduction: [warp][ref]
+    int nd = g0 + (int)blockIdx.x, g = (int)blockIdx.y;
+    if ((int)blockIdx.x >= n_nodes || g >= n_kv || hd != 128 || (int)blockDim.x != 128 || R > 4) return;
+    int tid = (int)threadIdx.x, lane = tid & 31, sub = tid >> 5, d = tid;
+    if (nd < 0 || nd >= max_groups || (long long)(nd + 1) * F > max_chunks) return;
+    const float qscale = rsqrtf((float)hd);
+    float qv[4];
+    for (int r = 0; r < R; ++r) qv[r] = refs[((size_t)g * R + r) * hd + d] * qscale;
+    // 1) every child's score at every reference: the block's reduction of q_r . khat_c, plus the child's bias
+    for (int i = 0; i < F; ++i) {
+        const size_t crow = ((size_t)nd * F + i) * R * (size_t)n_kv + g;   // + r * n_kv: the child's summary rows
+        float part[4];
+        for (int r = 0; r < R; ++r) {
+            const size_t row_id = crow + (size_t)r * n_kv;
+            const uint8_t kb = khc[row_id * (hd >> 1) + (d >> 1)];
+            const int q = (d & 1) ? (kb >> 4) : (kb & 15);
+            part[r] = (float)(q - 8) * f16_to_f32(khs[row_id * 4 + (d >> 5)]) * qv[r];
+        }
+        for (int r = 0; r < R; ++r) part[r] = warp_sum(part[r]);
+        if (lane == 0) { for (int r = 0; r < R; ++r) red[sub][r] = part[r]; }
+        __syncthreads();
+        if (tid < R) {
+            float s = 0.0f;
+            for (int w = 0; w < 4; ++w) s += red[w][tid];
+            sc[i * R + tid] = s + bhat[crow + (size_t)tid * n_kv];
+        }
+        __syncthreads();
+    }
+    // 2) the merge, a reference at a time: the node's key and value are the children's summed with softmax weights
+    for (int r = 0; r < R; ++r) {
+        float m = -INFINITY, l = 0.0f;
+        for (int i = 0; i < F; ++i) m = fmaxf(m, sc[i * R + r]);
+        for (int i = 0; i < F; ++i) l += expf(sc[i * R + r] - m);
+        const float inv = 1.0f / l;
+        float kh = 0.0f, vh = 0.0f;
+        for (int i = 0; i < F; ++i) {
+            const size_t row_id = (((size_t)nd * F + i) * R + r) * n_kv + g;
+            const uint8_t kb = khc[row_id * (hd >> 1) + (d >> 1)], vb = vhc[row_id * (hd >> 1) + (d >> 1)];
+            const int kq = (d & 1) ? (kb >> 4) : (kb & 15), vq = (d & 1) ? (vb >> 4) : (vb & 15);
+            const float wt = expf(sc[i * R + r] - m) * inv;
+            kh += wt * (float)(kq - 8) * f16_to_f32(khs[row_id * 4 + (d >> 5)]);
+            vh += wt * (float)(vq - 8) * f16_to_f32(vhs[row_id * 4 + (d >> 5)]);
+        }
+        // the node's key and value in the summaries' 4-bit format, its bias from the stored key, as level 1 does
+        float ka = warp_max(fabsf(kh)), kd = ka > 0.0f ? ka / 7.0f : 0.0f, kinv = kd > 0.0f ? 1.0f / kd : 0.0f;
+        int kq4 = min(15, max(1, (int)roundf(kh * kinv) + 8));
+        int kq4n = __shfl_down_sync(0xffffffffu, kq4, 1);
+        size_t sum_idx = (((size_t)nd * R + r) * n_kv + g) * hd + d;
+        if ((lane & 1) == 0) khc2[sum_idx >> 1] = (uint8_t)((kq4 & 15) | ((kq4n & 15) << 4));
+        if (lane == 0) khs2[(((size_t)nd * R + r) * n_kv + g) * 4 + sub] = f32_to_f16(kd);
+        float va = warp_max(fabsf(vh)), vd = va > 0.0f ? va / 7.0f : 0.0f, vinv = vd > 0.0f ? 1.0f / vd : 0.0f;
+        int vq4 = min(15, max(1, (int)roundf(vh * vinv) + 8));
+        int vq4n = __shfl_down_sync(0xffffffffu, vq4, 1);
+        if ((lane & 1) == 0) vhc2[sum_idx >> 1] = (uint8_t)((vq4 & 15) | ((vq4n & 15) << 4));
+        if (lane == 0) vhs2[(((size_t)nd * R + r) * n_kv + g) * 4 + sub] = f32_to_f16(vd);
+        float dot_ref = warp_sum((float)(kq4 - 8) * kd * qv[r]);
+        if (lane == 0) red[sub][0] = dot_ref;
+        __syncthreads();
+        if (tid == 0)
+            bhat2[((size_t)nd * R + r) * n_kv + g] = m + logf(l) - (red[0][0] + red[1][0] + red[2][0] + red[3][0]);
+        __syncthreads();
+    }
+}
+
 // 2-level 1024-bin parallel histogram top-B joint group selection (chunk-count agnostic: 2 x 1024 bins of the
 // value range, refined once, so it resolves 1M chunks = 16,384 = ZHA_MAX_CHUNKS exactly as well as 524K; the
 // shared `pk` array is the only chunk-sized part, max_chunks floats, 64 KiB at the cap). Cache stickiness +1.0f.
@@ -11991,6 +12076,7 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
         pub zha_attend_exact_dec: CuFunction,
         pub zha_cache_evict_from: CuFunction,
         pub zha_score_dec_multi: CuFunction,
+        pub zha_tree_build: CuFunction,
         pub zha_pick_select_dec_multi: CuFunction,
         pub zha_tail_dec_multi: CuFunction,
         pub zha_exact_dec_multi: CuFunction,
@@ -12154,6 +12240,7 @@ zha_pf_attend_mma_kernel(const float* __restrict__ q, const float* __restrict__ 
                 zha_attend_exact_dec: get_fn("zha_attend_exact_dec_kernel")?,
                 zha_cache_evict_from: get_fn("zha_cache_evict_from_kernel")?,
                 zha_score_dec_multi: get_fn("zha_score_dec_multi_kernel")?,
+                zha_tree_build: get_fn("zha_tree_build_kernel")?,
                 zha_pick_select_dec_multi: {
                     let f = get_fn("zha_pick_select_dec_multi_kernel")?;
                     unsafe {
@@ -12839,6 +12926,13 @@ mod engine {
         /// across the full-attention visits.  Mirrors `basin_host_mib`: 12288 by default, and a budget below what the
         /// configured context needs is refused at load with both numbers instead of being pinned past.
         pub zha_host_mib: usize,
+        /// Issue #73 (tree): STRATA8GB_ZHA_TREE=1 (or --zha-tree) builds a SECOND index level over the chunk
+        /// summaries, the paper's tree (arXiv 2610.42112, III-A): a level-2 node merges `zha_tree_g` level-1
+        /// chunk summaries with the reference-weighted merge, in the summaries' own 4-bit format.  Default false:
+        /// the one-level index, byte for byte.  `zha_tree_g` is STRATA8GB_ZHA_TREE_G (16: 16,384 chunks -> 1,024
+        /// level-2 nodes at the 1M cap).
+        pub zha_tree: bool,
+        pub zha_tree_g: usize,
         pub gpu_experts_limit: Option<usize>,
         pub expert_swaps: bool,
         pub session_reuse: bool,
@@ -12878,6 +12972,8 @@ mod engine {
                 zha_pool: 320,
                 zha_max_sel: 64,
                 zha_host_mib: 12288,
+                zha_tree: false,
+                zha_tree_g: 16,
                 gpu_experts_limit: None,
                 expert_swaps: true,
                 session_reuse: true,
@@ -13329,6 +13425,23 @@ mod engine {
         pub dn_host_ptr: usize,
     }
 
+    /// Issue #73 (tree): the ZHA index's second level - the paper's tree (arXiv 2610.42112, III-A).  A level-2
+    /// node `nd` merges `fan` consecutive level-1 chunk summaries ([nd * fan, (nd + 1) * fan)) of each KV head for
+    /// each reference query, and is stored in the summaries' own format at the chunk's place: the key and value
+    /// 4-bit codes with an fp16 scale a 32 values (`[nd * R + r][n_kv]`, 72 B each) and the fp32 bias.  So every
+    /// kernel that scores chunk summaries scores these too, with the node in place of the chunk.  `built_groups`
+    /// is how many nodes are complete (all of their chunks built); `max_groups` is what the context cap allows.
+    pub struct ZhaTreeLevel {
+        pub fan: usize,
+        pub max_groups: usize,
+        pub built_groups: usize,
+        pub d_khc: GpuAlloc,
+        pub d_khs: GpuAlloc,
+        pub d_vhc: GpuAlloc,
+        pub d_vhs: GpuAlloc,
+        pub d_bhat: GpuAlloc,
+    }
+
     pub struct ZhaLayerCache {
         pub refs_slot_idx: usize,
         pub csz: usize,
@@ -13338,6 +13451,8 @@ mod engine {
         pub max_sel: usize,
         pub recent_ring: usize,
         pub built_chunks: usize,
+        /// Issue #73: the second index level, allocated only under STRATA8GB_ZHA_TREE=1.
+        pub tree: Option<ZhaTreeLevel>,
         pub d_refs: GpuAlloc,
         pub h_lkc: PinnedAlloc,
         pub h_lks: PinnedAlloc,
@@ -13380,6 +13495,7 @@ mod engine {
                 + self.d_sel_cnt.bytes
                 + self.d_recent_k.bytes
                 + self.d_recent_v.bytes
+                + self.tree.as_ref().map(|t| t.vram_bytes()).unwrap_or(0)
         }
         pub fn host_bytes(&self) -> usize {
             self.h_lkc.bytes + self.h_lks.bytes + self.h_lvc.bytes + self.h_lvs.bytes
@@ -13392,6 +13508,9 @@ mod engine {
             cu.memset_zero_async(self.d_hand.ptr, self.d_hand.bytes, cu.st_main)?;
             cu.sync()?;
             self.built_chunks = 0;
+            if let Some(ref mut t) = self.tree {
+                t.built_groups = 0;
+            }
             Ok(())
         }
         pub fn evict_from(&mut self, cu: &CuContextState, kernels: &CudaKernels, new_pos: usize, n_kv: usize) -> Result<(), String> {
@@ -13416,7 +13535,54 @@ mod engine {
                 &mut [cptr(&mut pow), cptr(&mut pcm), cptr(&mut nkv_i), cptr(&mut p_i), cptr(&mut mc_i), cptr(&mut fc_i)],
             )?;
             self.built_chunks = new_chunks;
+            // Issue #73: the nodes that hold an evicted chunk are not complete any more; tree_build redoes them
+            // from the rebuilt chunks when the text reaches them again.
+            if let Some(ref mut t) = self.tree {
+                t.built_groups = t.built_groups.min(new_chunks / t.fan);
+            }
             Ok(())
+        }
+        /// Issue #73 (tree): the level-2 nodes completed since the last call - `built_chunks / fan` of them - are
+        /// merged from their level-1 summaries (zha_tree_build_kernel), on `st_main` after the level-1 build that
+        /// made them complete.  No-op without the second level.  Called after every level-1 build: the prompt
+        /// pass's, and the rebuild of a parked session.
+        pub fn tree_build(&mut self, cu: &CuContextState, kernels: &CudaKernels, n_kv: usize, hd: usize) -> Result<(), String> {
+            let (fan, built, max_groups) = match self.tree.as_ref() {
+                Some(t) => (t.fan, t.built_groups, t.max_groups),
+                None => return Ok(()),
+            };
+            let target = (self.built_chunks / fan).min(max_groups);
+            let new_nodes = target.saturating_sub(built);
+            if new_nodes == 0 {
+                return Ok(());
+            }
+            let t = self.tree.as_mut().unwrap();
+            let (mut pkc, mut pks, mut pvc, mut pvs, mut pbh, mut pre) =
+                (self.d_khc.ptr, self.d_khs.ptr, self.d_vhc.ptr, self.d_vhs.ptr, self.d_bhat.ptr, self.d_refs.ptr);
+            let (mut pkc2, mut pks2, mut pvc2, mut pvs2, mut pbh2) =
+                (t.d_khc.ptr, t.d_khs.ptr, t.d_vhc.ptr, t.d_vhs.ptr, t.d_bhat.ptr);
+            let (mut nkv_i, mut hd_i, mut fan_i, mut r_i, mut g0_i, mut nn_i, mut mc_i, mut mg_i) = (
+                n_kv as i32, hd as i32, fan as i32, self.rcnt as i32, built as i32, new_nodes as i32,
+                self.max_chunks as i32, max_groups as i32,
+            );
+            kernels.launch(
+                cu, kernels.zha_tree_build, (new_nodes as u32, n_kv as u32, 1), (128, 1, 1),
+                (fan * self.rcnt * 4) as u32, cu.st_main,
+                &mut [
+                    cptr(&mut pkc), cptr(&mut pks), cptr(&mut pvc), cptr(&mut pvs), cptr(&mut pbh), cptr(&mut pre),
+                    cptr(&mut pkc2), cptr(&mut pks2), cptr(&mut pvc2), cptr(&mut pvs2), cptr(&mut pbh2),
+                    cptr(&mut nkv_i), cptr(&mut hd_i), cptr(&mut fan_i), cptr(&mut r_i), cptr(&mut g0_i),
+                    cptr(&mut nn_i), cptr(&mut mc_i), cptr(&mut mg_i),
+                ],
+            )?;
+            t.built_groups = target;
+            Ok(())
+        }
+    }
+
+    impl ZhaTreeLevel {
+        pub fn vram_bytes(&self) -> usize {
+            self.d_khc.bytes + self.d_khs.bytes + self.d_vhc.bytes + self.d_vhs.bytes + self.d_bhat.bytes
         }
     }
 
@@ -16922,6 +17088,28 @@ mod engine {
                     let d_sel_cnt = GpuAlloc::zero(&cu, spec.n_kv * 4)?;
                     let d_recent_k = GpuAlloc::zero(&cu, recent_ring * k_q8_rb)?;
                     let d_recent_v = GpuAlloc::zero(&cu, recent_ring * v_q8_rb)?;
+                    // Issue #73 (tree): the second index level under STRATA8GB_ZHA_TREE=1.  A level-2 node is
+                    // `zha_tree_g` chunk summaries merged (ZhaLayerCache::tree_build), so the context cap allows
+                    // `max_chunks / zha_tree_g` complete nodes - 16,384 / 16 = 1,024 at 1M - in the summaries' own
+                    // format: per node, reference and KV head 72 B of key, 72 B of value and a 4 B bias, i.e. 1/16 of
+                    // the level-1 summaries' 592 MiB (37 MiB over the 8 full visits at 1M).  Nothing reads them until
+                    // the top-down routing of the next step; with the switch off nothing is allocated.
+                    let tree = if opts.zha_tree {
+                        let fan = opts.zha_tree_g;
+                        let max_groups = max_chunks / fan;
+                        Some(ZhaTreeLevel {
+                            fan,
+                            max_groups,
+                            built_groups: 0,
+                            d_khc: GpuAlloc::zero(&cu, max_groups * rcnt * spec.n_kv * (spec.head_dim / 2))?,
+                            d_khs: GpuAlloc::zero(&cu, max_groups * rcnt * spec.n_kv * 4 * 2)?,
+                            d_vhc: GpuAlloc::zero(&cu, max_groups * rcnt * spec.n_kv * (spec.head_dim / 2))?,
+                            d_vhs: GpuAlloc::zero(&cu, max_groups * rcnt * spec.n_kv * 4 * 2)?,
+                            d_bhat: GpuAlloc::zero(&cu, max_groups * rcnt * spec.n_kv * 4)?,
+                        })
+                    } else {
+                        None
+                    };
 
                     let mut zc = ZhaLayerCache {
                         refs_slot_idx: sidx,
@@ -16932,6 +17120,7 @@ mod engine {
                         max_sel,
                         recent_ring,
                         built_chunks: 0,
+                        tree,
                         d_refs,
                         h_lkc,
                         h_lks,
@@ -16971,6 +17160,16 @@ mod engine {
                             sidx, il, pass, mib(zc.vram_bytes()), mib(summaries), mib(pool), mib(ring), mib(index),
                             mib(zc.host_bytes()), max_chunks, ZHA_MAX_CHUNKS, max_sel, recent_ring,
                         );
+                        if let Some(ref t) = zc.tree {
+                            static ZHA_TREE_PRINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !ZHA_TREE_PRINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                eprintln!(
+                                    "[strata8gb] ZHA tree (issue #73): level 2 = {} chunk summaries merged a node, {} complete nodes at this context (cap {}), {:.1} MiB a visit = {:.1} MiB over {} visits (included in the VRAM line above)",
+                                    t.fan, max_chunks / t.fan, t.max_groups, mib(t.vram_bytes()),
+                                    mib(t.vram_bytes() * n_full_visits), n_full_visits,
+                                );
+                            }
+                        }
                         static ZHA_VRAM_PRINTED: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
                         if !ZHA_VRAM_PRINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -17863,6 +18062,8 @@ mod engine {
                                 ],
                             )?;
                             z.built_chunks = n_chunks;
+                            // Issue #73: the tree over the rebuilt summaries, as the prompt pass builds it
+                            z.tree_build(&self.cu, &self.kernels, n_kv, hd)?;
                         }
                         fi += 1;
                     }
@@ -19142,6 +19343,8 @@ mod engine {
                         )?;
                         z.built_chunks = target_chunks;
                         zha_built_needed = true;
+                        // Issue #73: the level-2 nodes those chunks complete, on the stream right after
+                        z.tree_build(&self.cu, &self.kernels, n_kv, dim)?;
                     }
                     let _ = zha_built_needed;
                     // 3) Attention.  Issue #40: a prompt's rows are computed DENSELY, over every key, by the same
@@ -25073,6 +25276,8 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                 "--zha-pool" => cfg.run_opts.zha_pool = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-pool")?,
                 "--zha-max-sel" => cfg.run_opts.zha_max_sel = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-max-sel")?,
                 "--zha-host-mib" => cfg.run_opts.zha_host_mib = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-host-mib")?,
+                "--zha-tree" => cfg.run_opts.zha_tree = true,
+                "--zha-tree-g" => cfg.run_opts.zha_tree_g = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --zha-tree-g")?,
                 "--use-basin" | "--basinkv" => cfg.run_opts.use_basin = true,
                 "--basin-resident" => cfg.run_opts.basin_resident = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --basin-resident")?,
                 "--basin-host-mib" => cfg.run_opts.basin_host_mib = next_val(args, &mut i, a)?.parse().map_err(|_| "Bad --basin-host-mib")?,
@@ -25162,6 +25367,26 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                 _ => return Err(format!("Unknown argument '{}'. Pass --help for options.", a)),
             }
             i += 1;
+        }
+        // Issue #73 (tree): the environment form of the switch, read once here with the rest of the options.
+        // STRATA8GB_ZHA_TREE=1 turns the second index level on; STRATA8GB_ZHA_TREE_G is its children a node.
+        if std::env::var("STRATA8GB_ZHA_TREE").map(|v| v.trim() == "1").unwrap_or(false) {
+            cfg.run_opts.zha_tree = true;
+        }
+        if let Some(g) = std::env::var("STRATA8GB_ZHA_TREE_G").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            cfg.run_opts.zha_tree_g = g;
+        }
+        if cfg.run_opts.zha_tree {
+            // The node must be a whole number of chunks and leave the 1M cap addressable: 2 ..= 256.
+            if cfg.run_opts.zha_tree_g < 2 || cfg.run_opts.zha_tree_g > 256 {
+                return Err(format!("Bad --zha-tree-g {} (expected 2..=256)", cfg.run_opts.zha_tree_g));
+            }
+            if cfg.zha.is_none() {
+                return Err("--zha-tree needs the ZHA index: pass --use-zha or --zha <PATH>".to_string());
+            }
+            if cfg.run_opts.use_basin {
+                return Err("--zha-tree and --use-basin are alternatives for the same full-attention visits: pass one".to_string());
+            }
         }
         Ok(cfg)
     }
