@@ -18480,6 +18480,11 @@ mod engine {
                                 ));
                             }
                             ring_store_deferred = true;
+                            // said once, so a round script can prove the tiled path ran and the ring it ran on
+                            static TILED_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !TILED_ON.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                eprintln!("[strata8gb] prefill: a batch of {} rows on a ring that keeps {} of them intact ({} cells): the rows are stored in tiles just before they are attended (issue #79; STRATA8GB_RING_TILED=0 sizes the rings for the batch instead)", rows, hold, ring_i);
+                            }
                             self.kernels.launch(
                                 &self.cu,
                                 self.kernels.ink_qkv_kv_norm,

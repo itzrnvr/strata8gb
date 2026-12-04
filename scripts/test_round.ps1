@@ -7,6 +7,9 @@
 #   2. stops the live Studio engine (it shares the GPU and would corrupt the measurement).
 #   3. runs the round, cooling to 72 C between runs, stopping above CPU 88 C / GPU 83 C.
 #   4. releases the lock and restarts the Studio engine on EVERY exit path, including failures.
+#   Every engine run goes through guard.ps1 (4 Dec 2026): no start inside 5 minutes of a power source change
+#   (Kernel-Power 105), a kill of the run's tree when AC stays away for more than 3 s or at CPU 85 C / GPU 80 C,
+#   a time budget. Both crashes of 28 and 29 Nov followed a charger loss that stayed.
 # Run it as:
 #   ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\test_round.ps1 -Branch wt/issue63-expert-parity -Owner agent63"
 # Env switches: set them in cmd BEFORE the call (a quoted -EnvVars list splits wrong through ssh+cmd):
@@ -22,10 +25,15 @@ param(
     # acceptance fingerprint: master b6afc05 at tail_skip 0 gives 48/81 on the 2K fixture, 64 tokens
     [int]$AcceptBase = 48,
     [string]$Owner = 'agent-main',
-    [int]$LockMinutes = 25
+    [int]$LockMinutes = 25,
+    [int]$RunBudget = 900
 )
 $ErrorActionPreference = 'Continue'
 . D:\strata8gb-tools\bus.ps1
+. D:\strata8gb-tools\guard.ps1
+$dir = 'D:\strata8gb\round'
+$null = New-Item -ItemType Directory -Force -Path $dir
+$script:GuardStops = 0
 $exe = 'D:\strata8gb\target\release\strata8gb.exe'
 $lock = 'D:\strata8gb-tools\gpu.lock'
 $pri = 'D:\strata8gb-tools\gpu.priority'
@@ -96,7 +104,12 @@ function Check-Preempt {
     }
 }
 function Run-Engine([string[]]$a) {
-    & $exe @a 2>&1 | ForEach-Object { "$_" } | Select-String $keep | ForEach-Object { $_.Line }
+    if (-not (Wait-ChargerQuiet -Minutes 5 -TimeoutSec 900)) { Write-Output 'CHARGER: power source changes keep coming, run skipped'; return }
+    $r = Start-Guarded -FilePath $exe -ArgumentList $a -StdOut "$dir\run.out" -StdErr "$dir\run.err" -BudgetSec $RunBudget
+    Get-Content "$dir\run.out", "$dir\run.err" -ErrorAction SilentlyContinue | Select-String $keep | ForEach-Object { $_.Line }
+    $note = "guarded run: " + $r.seconds + " s, peak cpu " + $r.peak_cpu + " C, gpu " + $r.peak_gpu + " C, ac drops " + $r.ac_drops
+    if ($r.why -ne '') { $note += ' STOPPED: ' + $r.why; $script:GuardStops++ }
+    Write-Output $note
 }
 
 if ($EnvVars -ne '') {
@@ -127,6 +140,7 @@ if (-not $NoBuild) {
 }
 
 Check-Preempt
+if (-not (Wait-ChargerQuiet -Minutes 5 -TimeoutSec 900)) { Write-Output 'RESULT: CHARGER: power source changes keep coming'; Done 1 }
 Write-Output '--- Tier 0: CPU self-tests (kernel A/B) ---'
 $sc = & $exe --self-test-cpu 2>&1 | ForEach-Object { "$_" }
 $sc | Select-String 'CPU kernel|SELF-TEST FAILED|panicked' | ForEach-Object { $_.Line }
@@ -135,16 +149,23 @@ if ($LASTEXITCODE -ne 0) { Write-Output 'RESULT: CPU SELF-TESTS FAILED'; Done 1 
 Check-Preempt
 Write-Output '--- Tier 0: CUDA self-tests ---'
 $t = Cool
-$st = & $exe --self-test-cuda 2>&1 | ForEach-Object { "$_" }
+if (-not (Wait-ChargerQuiet -Minutes 5 -TimeoutSec 900)) { Write-Output 'RESULT: CHARGER: power source changes keep coming'; Done 1 }
+$g = Start-Guarded -FilePath $exe -ArgumentList @('--self-test-cuda') -StdOut "$dir\selftest.out" -StdErr "$dir\selftest.err" -BudgetSec 500
+$st = @(Get-Content "$dir\selftest.out", "$dir\selftest.err" -ErrorAction SilentlyContinue)
 $st | Select-String 'SELF-TESTS|FAILED|panicked' | ForEach-Object { $_.Line }
+if ($g.why -ne '') { Write-Output ("self-test STOPPED by the guard: " + $g.why) }
 Write-Output ("self-test lines: " + $st.Count + "  (max_err lines: " + ($st | Select-String 'max_err').Count + ')')
 if (-not ($st | Select-String 'ALL CUDA SELF-TESTS PASSED')) { Write-Output 'RESULT: SELF-TESTS FAILED'; Done 1 }
 
 Check-Preempt
 Write-Output '--- Tier 1: 2K prefill + prose gate + acceptance parity ---'
 $t = Cool
-$p1 = & powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb\scripts\tier1.ps1 2>&1 | ForEach-Object { "$_" } |
+if (-not (Wait-ChargerQuiet -Minutes 5 -TimeoutSec 900)) { Write-Output 'RESULT: CHARGER: power source changes keep coming'; Done 1 }
+# tier1.ps1 runs the engine itself: watched as a tree
+$g = Start-Guarded -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'D:\strata8gb\scripts\tier1.ps1') -StdOut "$dir\tier1.out" -StdErr "$dir\tier1.err" -BudgetSec 500
+$p1 = @(Get-Content "$dir\tier1.out", "$dir\tier1.err" -ErrorAction SilentlyContinue) | ForEach-Object { "$_" } |
     Where-Object { $_ -match 'prompt=|Prefill total|TEXT GATE|panicked' }
+if ($g.why -ne '') { Write-Output ("tier1 STOPPED by the guard: " + $g.why); Write-Output 'RESULT: TIER 1 STOPPED'; Done 1 }
 $p1 | ForEach-Object { $_ }
 $m = [regex]::Match(($p1 -join ' '), 'prefill=(\d+\.\d+)ms')
 if ($m.Success) {
@@ -183,6 +204,7 @@ Check-Preempt
         if ((Gpu-Temp) -gt 83 -or (Cpu-Temp) -gt 88) { Write-Output 'RESULT: STOP - over the temperature limits'; Done 1 }
     }
 }
+if ($script:GuardStops -gt 0) { Emit-Event 'round-end' $Owner ($Branch + " " + $script:GuardStops + " run(s) stopped by the guard"); Write-Output ("RESULT: " + $script:GuardStops + ' run(s) stopped by the guard'); Done 1 }
 Emit-Event 'round-end' $Owner ($Branch + " OK")
 Write-Output ("=== END $Branch  cpu $(Cpu-Temp) C, gpu $(Gpu-Temp) C ===")
 Done 0
