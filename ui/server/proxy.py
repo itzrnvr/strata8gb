@@ -26,6 +26,9 @@ PORT = int(os.environ.get("STRATA_PORT", "8080"))
 ENGINE = f"http://127.0.0.1:{ENGINE_PORT}"
 FAN_STATUS = r"D:\FanControl\status.json"
 LOG_PATH = os.path.join(HERE, "engine.log")
+# STRATA_EXTERNAL_ENGINE=1: the engine is started elsewhere (e.g. the Qwen4 server with its own thermal watchdog);
+# the proxy only forwards to it and never starts, restarts or stops an engine process.
+EXTERNAL = os.environ.get("STRATA_EXTERNAL_ENGINE") == "1"
 
 DEFAULT_CONFIG = {
     "model": r"D:\models\inkling-unbound\Inkling-2-Mini-Unbound-v3.1-IQ3_M.gguf",
@@ -54,7 +57,7 @@ _lock = threading.RLock()
 _cfg = dict(DEFAULT_CONFIG)
 _proc = None
 _proc_started = 0
-_want_running = True
+_want_running = not EXTERNAL
 _snap = {"engine": None, "gpu": None, "cpu": None, "fan": None, "engine_up": False, "ts": 0}
 _counters = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
 
@@ -104,11 +107,15 @@ def build_args(c):
 
 
 def engine_running():
+    if EXTERNAL:
+        return bool(_snap.get("engine_up"))
     return _proc is not None and _proc.poll() is None
 
 
 def engine_start():
     global _proc, _proc_started, _want_running
+    if EXTERNAL:
+        return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
     with _lock:
         _want_running = True
         if engine_running():
@@ -133,6 +140,8 @@ def engine_start():
 
 def engine_stop():
     global _proc, _want_running
+    if EXTERNAL:
+        return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
     with _lock:
         _want_running = False
         if _proc is None:
@@ -395,7 +404,7 @@ def main():
     load_cfg()
     threading.Thread(target=_sampler, daemon=True).start()
     threading.Thread(target=_watchdog, daemon=True).start()
-    if _cfg.get("autostart", True):
+    if _cfg.get("autostart", True) and not EXTERNAL:
         threading.Thread(target=lambda: engine_start(), daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"[strata-studio] proxy 0.0.0.0:{PORT} -> engine {ENGINE}; static {STATIC}", flush=True)
