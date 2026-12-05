@@ -2549,7 +2549,20 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     if serve {
         if !fast || model.res_gpu.is_none() { return Err("--serve needs the GPU-resident path".into()); }
         let use_mtp = use_mtp && model.mtp.is_some();
-        return crate::qwen4_serve::run(&model, &tok, &host, port, &api_key, max_ctx, use_mtp, chunk);
+        let hp = &model.hp;
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let fname = |f: i32| match f { 0 => "f16", 1 => "fp8", 2 => "q8_0", _ => "q4_0" };
+        let n_attn = (0..hp.n_layer).filter(|&il| !hp.recr[il]).count() + usize::from(use_mtp);
+        let kv_bytes = (n_attn * max_ctx * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1))) as u64;
+        let slots = model.gpu.as_ref().and_then(|g| g.experts.as_ref()).map(|c| c.lock().unwrap().n_slots).unwrap_or(0);
+        let info = crate::qwen4_serve::Info {
+            kv_format: format!("K {} / V {}", fname(kv_fmt.0), fname(kv_fmt.1)),
+            kv_vram_bytes: if kv_host { 0 } else { kv_bytes },
+            kv_host_bytes: if kv_host { kv_bytes } else { 0 },
+            expert_slots: slots,
+            total_experts: hp.n_layer * hp.n_expert,
+        };
+        return crate::qwen4_serve::run(&model, &tok, &host, port, &api_key, max_ctx, use_mtp, chunk, info);
     }
     if parity {
         return model.parity(&ids[..ids.len().min(8)]);
