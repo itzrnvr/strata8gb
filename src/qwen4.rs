@@ -4104,6 +4104,99 @@ extern "C" __global__ void __launch_bounds__(128) q4_moe_mma(int ty, const uint6
     }
 }
 
+// tiled expert GEMM (prefill): block = 64 sorted token rows of one expert x 128 output rows, 8 warps (2 x 4, each
+// 32 x 32); every weight 32-block is unpacked to int8 once per block into shared memory (not once per warp), with
+// its scale and min; double-buffered so the next k-block's global loads overlap this one's MMAs
+extern "C" __global__ void __launch_bounds__(256) q4_moe_mma2(int ty, const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, int N, int K) {
+    __shared__ int Xs[2][64][9];
+    __shared__ int Ws[2][128][9];
+    __shared__ float dxs[2][64], sxs[2][64], dws[2][128], mws[2][128];
+    int e = blockIdx.z, cnt = seg_cnt[e];
+    int t0 = blockIdx.y * 64;
+    if (t0 >= cnt) return;
+    const uint8_t* W = (const uint8_t*)(uintptr_t)slots[e];
+    int r0 = seg_start[e];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 2, wn = warp & 3;
+    int n0 = blockIdx.x * 128;
+    int nkb = K >> 5;
+    size_t rb = type_row_bytes_dev(ty, K);
+    int xr = tid >> 2, xc = (tid & 3) * 2;
+    int wr = tid >> 1, wh = tid & 1;
+    bool xv = t0 + xr < cnt, wv = n0 + wr < N;
+    const Q81Block* xrow = X + (size_t)(r0 + (xv ? t0 + xr : 0)) * nkb;
+    const uint8_t* wrow = W + (size_t)(wv ? n0 + wr : 0) * rb;
+    bool has_min = ty == 12 || ty == 13;
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+    int2 px; int w0, w1, w2, w3; float pdx, psx, pdw = 0.0f, pmw = 0.0f;
+#define MM2_LOAD(kb) { \
+        const int* q = (const int*)xrow[kb].qs; \
+        px = xv ? make_int2(q[xc], q[xc + 1]) : make_int2(0, 0); \
+        pdx = xv ? f16_to_f32(xrow[kb].d) : 0.0f; psx = xv ? f16_to_f32(xrow[kb].s) : 0.0f; \
+        if (wv) { kq_frag(ty, wrow, kb, 2 * wh, w0, w1); kq_frag(ty, wrow, kb, 2 * wh + 1, w2, w3); \
+                  if (wh == 0) kq_dm(ty, wrow, kb, pdw, pmw); } \
+        else { w0 = w1 = w2 = w3 = 0; pdw = pmw = 0.0f; } }
+#define MM2_STORE(b) { \
+        Xs[b][xr][xc] = px.x; Xs[b][xr][xc + 1] = px.y; if ((tid & 3) == 0) { dxs[b][xr] = pdx; sxs[b][xr] = psx; } \
+        Ws[b][wr][2 * wh] = w0; Ws[b][wr][2 * wh + 4] = w1; Ws[b][wr][2 * wh + 1] = w2; Ws[b][wr][2 * wh + 5] = w3; \
+        if (wh == 0) { dws[b][wr] = pdw; mws[b][wr] = pmw; } }
+    MM2_LOAD(0);
+    MM2_STORE(0);
+    __syncthreads();
+    for (int kb = 0; kb < nkb; ++kb) {
+        int b = kb & 1;
+        if (kb + 1 < nkb) MM2_LOAD(kb + 1);
+        int af[2][4];
+        float dA[2][2], sA[2][2];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            int rr = wm * 32 + mt * 16 + grp;
+            af[mt][0] = Xs[b][rr][tig]; af[mt][1] = Xs[b][rr + 8][tig]; af[mt][2] = Xs[b][rr][tig + 4]; af[mt][3] = Xs[b][rr + 8][tig + 4];
+            dA[mt][0] = dxs[b][rr]; dA[mt][1] = dxs[b][rr + 8];
+            sA[mt][0] = sxs[b][rr]; sA[mt][1] = sxs[b][rr + 8];
+        }
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int c0 = wn * 32 + nt * 8;
+            int b0 = Ws[b][c0 + grp][tig], b1 = Ws[b][c0 + grp][tig + 4];
+            float dB0 = dws[b][c0 + tig * 2], dB1 = dws[b][c0 + tig * 2 + 1];
+            float mB0 = mws[b][c0 + tig * 2], mB1 = mws[b][c0 + tig * 2 + 1];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                int c_0 = 0, c_1 = 0, c_2 = 0, c_3 = 0;
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
+                acc[mt][nt][0] += (float)c_0 * dA[mt][0] * dB0; acc[mt][nt][1] += (float)c_1 * dA[mt][0] * dB1;
+                acc[mt][nt][2] += (float)c_2 * dA[mt][1] * dB0; acc[mt][nt][3] += (float)c_3 * dA[mt][1] * dB1;
+                if (has_min) {
+                    acc[mt][nt][0] -= sA[mt][0] * mB0; acc[mt][nt][1] -= sA[mt][0] * mB1;
+                    acc[mt][nt][2] -= sA[mt][1] * mB0; acc[mt][nt][3] -= sA[mt][1] * mB1;
+                }
+            }
+        }
+        if (kb + 1 < nkb) MM2_STORE(b ^ 1);
+        __syncthreads();
+    }
+#undef MM2_LOAD
+#undef MM2_STORE
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int ra = t0 + wm * 32 + mt * 16 + grp, rb2 = ra + 8;
+            int cc = n0 + wn * 32 + nt * 8 + tig * 2;
+            if (cc + 1 < N || cc < N) {
+                if (ra < cnt) { float* y = Y + (size_t)(r0 + ra) * N + cc; if (cc < N) y[0] = acc[mt][nt][0]; if (cc + 1 < N) y[1] = acc[mt][nt][1]; }
+                if (rb2 < cnt) { float* y = Y + (size_t)(r0 + rb2) * N + cc; if (cc < N) y[0] = acc[mt][nt][2]; if (cc + 1 < N) y[1] = acc[mt][nt][3]; }
+            }
+        }
+}
+
 // hybrid decode: routing ids and MoE input straight into host-mapped memory (no copy engine, no queueing
 // behind expert DMAs), CPU-computed expert rows back from host-mapped memory, and slot-table entries by value
 extern "C" __global__ void q4_export(const int* __restrict__ ids, int np, const float* __restrict__ x, int nx,
@@ -4231,7 +4324,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize,
 }
 
 enum GMix {
@@ -4329,7 +4422,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -5571,6 +5664,7 @@ impl<'a> Model<'a> {
                 let _ = pending;
                 let prog = envv("QWEN4_PROGRESS").is_some();
                 let (mut ta, mut tb_) = (0.0f64, 0.0f64);
+                let (mut tw_, mut tg_) = (0.0f64, 0.0f64);
                 let tsc = Instant::now();
                 let mut tl = Instant::now();
                 for il in 0..hp.n_layer {
@@ -5635,7 +5729,9 @@ impl<'a> Model<'a> {
                         }
                     }
                     g.cu.htod_async(r.d_slots.ptr, unsafe { std::slice::from_raw_parts(hs as *const u8, 3 * nx * 8) }, g.cu.st_main)?;
+                    let tw0 = Instant::now();
                     unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, ev_dma[b], 0), "dma join")? };
+                    if prog { g.cu.sync()?; tw_ += tw0.elapsed().as_secs_f64(); }
                     // ---- phase B: MoE for the whole super-chunk on tensor cores, rows sorted by expert
                     if envv("QWEN4_MOE_SUB").is_none() {
                         let pairs = n * k;
@@ -5684,9 +5780,16 @@ impl<'a> Model<'a> {
                         let (mut q0, mut q1, mut q2, mut q3) = (mq8_all, d_perm, xg_all, (ne / 32) as i32);
                         self.rl(r.f.gather_q8, (pairs as u32, 1, 1), 128, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                         g.cu.dtod_async(xg_all + (pairs * q8b(ne)) as u64, mq8_all, n * q8b(ne), g.cu.st_main)?;
+                        if prog { g.cu.sync()?; }
+                        let tg0 = Instant::now();
+                        let mma1 = envv("QWEN4_MOE_MMA1").is_some();
                         let mma = |ty: GgmlType, slots: u64, st_: u64, cn: u64, x: u64, y: u64, nn: usize, kk: usize, ny: usize, nz: usize| {
                             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (ty as i32, slots, st_, cn, x, y, nn as i32, kk as i32);
-                            self.rl(r.f.moe_mma, ((nn / 64) as u32, ny as u32, nz as u32), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+                            if mma1 {
+                                self.rl(r.f.moe_mma, ((nn / 64) as u32, ny as u32, nz as u32), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+                            } else {
+                                self.rl(r.f.moe_mma2, (((nn + 127) / 128) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+                            }
                         };
                         let w0 = l.gate_exps.expert(0, ff);
                         let wd = l.down_exps.expert(0, ne);
@@ -5701,6 +5804,7 @@ impl<'a> Model<'a> {
                         }
                         mma(wd.dev_ty, r.d_slots.ptr + (2 * nx * 8) as u64, d_start, d_cnt, aq_all, ed_all, ne, ff, (maxc + 63) / 64, nx);
                         mma(l.down_sh.dev_ty, d_sl_sh + 8, d_sh_seg, d_sh_seg + 4, aq_all, ed_all, ne, ff, (n + 63) / 64, 1);
+                        if prog { g.cu.sync()?; tg_ += tg0.elapsed().as_secs_f64(); }
                         let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7) =
                             (ed_all, d_inv, wts_all, k as i32, ed_all + (pairs * ne * 4) as u64, sg_all, out_all, ne as i32);
                         self.rl(r.f.combine_perm, (((ne + 255) / 256) as u32, n as u32, 1), 256, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7)]);
@@ -5778,8 +5882,8 @@ impl<'a> Model<'a> {
                 if prog {
                     g.cu.sync()?;
                     tb_ += tl.elapsed().as_secs_f64();
-                    eprintln!("[qwen4] prefill tokens {}..{}: {:.2}s ({:.0} tok/s); phase A {:.2}s, experts+phase B {:.2}s",
-                        c_start, c_start + n, tsc.elapsed().as_secs_f64(), n as f64 / tsc.elapsed().as_secs_f64(), ta, tb_);
+                    eprintln!("[qwen4] prefill tokens {}..{}: {:.2}s ({:.0} tok/s); phase A {:.2}s, experts+phase B {:.2}s (DMA wait {:.2}s, expert GEMMs {:.2}s; ff {} ne {})",
+                        c_start, c_start + n, tsc.elapsed().as_secs_f64(), n as f64 / tsc.elapsed().as_secs_f64(), ta, tb_, tw_, tg_, ff, ne);
                 }
                 c_start += n;
             }
