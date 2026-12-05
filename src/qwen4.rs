@@ -9597,7 +9597,10 @@ impl<'a> Model<'a> {
                 (r.plog.ptr, hp.n_expert as i32, npred as i32, r.pids.ptr, r.pwts.ptr, ngl.gsh.ptr, r.mixed.ptr, ne as i32, r.psg.ptr);
             self.rl(r.f.route2, (t as u32, 1, 1), hp.n_expert as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
         }
-        let hybrid = t <= 2 && il < hp.n_layer && g.cpu.is_some() && envv("QWEN4_IDS1").is_none()
+        // the MTP layer (il == n_layer, its own expert cache) too: missed experts on the CPU instead of a synchronous
+        // copy into VRAM (opt-in QWEN4_MTP_CPU=1: faster with promotion off, slower with it on, as the cache never fills)
+        let mtp_cpu = il >= hp.n_layer && g.mtp_experts.is_some() && envv("QWEN4_MTP_CPU").as_deref() == Some("1");
+        let hybrid = t <= 2 && (il < hp.n_layer || mtp_cpu) && g.cpu.is_some() && envv("QWEN4_IDS1").is_none()
             && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty));
         if hybrid {
             let cm = g.cpu.as_ref().unwrap();
@@ -9636,8 +9639,9 @@ impl<'a> Model<'a> {
         if hybrid {
             // cached experts run on the GPU; the others on the CPU from RAM, and get queued for promotion
             let cm = g.cpu.as_ref().unwrap();
-            let mut c = g.experts.as_ref().unwrap().lock().unwrap();
-            cm.poll(g, &mut c);
+            let main_layer = il < hp.n_layer;
+            let mut c = if main_layer { g.experts.as_ref().unwrap() } else { g.mtp_experts.as_ref().unwrap() }.lock().unwrap();
+            if main_layer { cm.poll(g, &mut c); }
             let mut missed: Vec<usize> = Vec::new();
             for (s, &e) in ids.iter().enumerate() {
                 let mut p = c.peek(il, e);
@@ -9662,7 +9666,7 @@ impl<'a> Model<'a> {
                     }
                 }
             }
-            if envv("QWEN4_NO_PROMOTE").is_none() {
+            if main_layer && envv("QWEN4_NO_PROMOTE").is_none() {
                 for &e in missed.iter().filter(|&&e| cm.admit(il, e)) {
                     cm.request(g, &mut c, (il as u16, e as u16), [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]);
                 }
@@ -9916,9 +9920,16 @@ impl<'a> Model<'a> {
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 CPU_HISTN[m].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            for &s in &cpu_pairs {
-                let src = unsafe { std::slice::from_raw_parts((cm.hout + s * ne * 4) as *const u8, ne * 4) };
-                g.cu.htod_async(r.ed.ptr + (s * ne * 4) as u64, src, g.cu.st_main).unwrap();
+            if pairs <= 32 && envv("QWEN4_ROWS_HTOD").is_none() {
+                // read from mapped memory by a kernel: small H2D copies queue behind promotion DMAs on the copy engine
+                let mask: u32 = cpu_pairs.iter().fold(0u32, |m, &s| m | (1 << s));
+                let (mut i0, mut i1, mut i2, mut i3) = (cm.dout, r.ed.ptr, mask, ne as i32);
+                self.rl(r.f.import_rows, (2, pairs as u32, 1), 256, &mut [cp(&mut i0), cp(&mut i1), cp(&mut i2), cp(&mut i3)]);
+            } else {
+                for &s in &cpu_pairs {
+                    let src = unsafe { std::slice::from_raw_parts((cm.hout + s * ne * 4) as *const u8, ne * 4) };
+                    g.cu.htod_async(r.ed.ptr + (s * ne * 4) as u64, src, g.cu.st_main).unwrap();
+                }
             }
             cm.cpu_experts.fetch_add(cpu_pairs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             prof_add(9, tc);
