@@ -597,7 +597,7 @@ impl CpuMoe {
 
     /// Admission: promote an expert on its `QWEN4_PROMOTE_MIN`-th recent miss (counters halve every 4096 misses).
     fn admit(&self, layer: usize, e: usize) -> bool {
-        let need = envv("QWEN4_PROMOTE_MIN").and_then(|v| v.parse().ok()).unwrap_or(2u8);
+        let need = envv("QWEN4_PROMOTE_MIN").and_then(|v| v.parse().ok()).unwrap_or(4u8);
         let mut mc = self.miss_cnt.lock().unwrap();
         mc.1 += 1;
         if mc.1 >= 4096 {
@@ -1211,7 +1211,7 @@ impl<'a> Model<'a> {
                 }
                 let p = |s: &str| format!("blk.{}.{}", il, s);
                 let reader = std::sync::Arc::new(Mutex::new(reader));
-                let decode_worker = if envv("QWEN4_PLE_PERSISTENT").as_deref() == Some("1") {
+                let decode_worker = if envv("QWEN4_PLE_PERSISTENT").as_deref() != Some("0") {
                     Some(PleWorker::new(reader.clone(), hp.ple_dim)?)
                 } else { None };
                 Some(PleW {
@@ -2516,7 +2516,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             } else { 0 };
             (n_attn * (cells + kvc + (ctx / hp.kpool.max(1) + 1) * hp.idx_dim * 2)) as f64 / 1e9
         };
-        let extra_conv = if envv("QWEN4_GDN_FUSE").as_deref() == Some("1") {
+        let extra_conv = if envv("QWEN4_GDN_FUSE").as_deref() != Some("0") {
             let ch = hp.ssm_state * (2 * hp.ssm_groups + hp.ssm_vheads);
             let layers = hp.n_layer - n_attn + usize::from(use_mtp);
             (layers * 3 * ch * 4) as f64 / 1e9
@@ -8570,7 +8570,7 @@ impl<'a> Model<'a> {
                     conv: up(conv)?, dt: up(dt)?, a: up(a)?, norm: up(norm)?,
                     st: GdnConvState {
                         primary: z(3 * ch * 4)?,
-                        spare: if envv("QWEN4_GDN_FUSE").as_deref() == Some("1") { Some(z(3 * ch * 4)?) } else { None },
+                        spare: if envv("QWEN4_GDN_FUSE").as_deref() != Some("0") { Some(z(3 * ch * 4)?) } else { None },
                         use_spare: std::sync::atomic::AtomicBool::new(false),
                     },
                     s: z(hp.ssm_vheads * d * d * 4)?,
@@ -8931,7 +8931,7 @@ impl<'a> Model<'a> {
     fn r_decode_embed_raw(&self, r: &Resident, tokens: &[i32], streams: usize, out: u64) -> bool {
         let (ne, t) = (self.hp.n_embd, tokens.len());
         if t > 2 || self.tok_embd.ty != GgmlType::IQ4_NL || ne % 32 != 0
-            || envv("QWEN4_EMBED_DECODE_GPU").as_deref() != Some("1")
+            || envv("QWEN4_EMBED_DECODE_GPU").as_deref() == Some("0")
         {
             return false;
         }
