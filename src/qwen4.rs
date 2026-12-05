@@ -956,6 +956,9 @@ struct Layer<'a> {
 struct PleW<'a> {
     hash: crate::qwen4_ple::PleHash,
     reader: Mutex<crate::qwen4_ple::PleReader>,
+    /// extra readers (own handles and row caches; rows go to reader row % n) that split prefill gathers: the reader issues 256-page waves, so
+    /// one thread leaves the SSD mostly idle on a cold prompt
+    extra: Vec<Mutex<crate::qwen4_ple::PleReader>>,
     key: Mat<'a>,
     value: Mat<'a>,
     norm_key: Vec<f32>,
@@ -1136,10 +1139,19 @@ impl<'a> Model<'a> {
                 if let Some(sp) = side.as_ref() {
                     eprintln!("[qwen4] PLE rows read from {} (unmapped file: parallel direct reads)", sp.display());
                 }
+                let mut extra = Vec::new();
+                if let Some(sp) = side.as_ref() {
+                    let nx: usize = envv("QWEN4_PLE_READERS").and_then(|v| v.parse().ok()).unwrap_or(4);
+                    for _ in 1..nx.max(1) {
+                        let o = crate::qwen4_ple::PleIoOptions::default();
+                        extra.push(Mutex::new(crate::qwen4_ple::PleReader::open_with_options(sp, 0, rows, ti.dims[0], fmt, o).map_err(|e| format!("PLE reader: {}", e))?));
+                    }
+                }
                 let p = |s: &str| format!("blk.{}.{}", il, s);
                 Some(PleW {
                     hash,
                     reader: Mutex::new(reader),
+                    extra,
                     key: m(&p("ple_key.weight"))?,
                     value: m(&p("ple_value.weight"))?,
                     norm_key: f(&p("ple_norm_key.weight"))?,
@@ -10117,6 +10129,7 @@ impl<'a> Model<'a> {
         let nh = p.hash.head_count();
         let hl = p.hash.history_len();
         let n_all = tokens.len();
+        let th0 = Instant::now();
         let mut rows = vec![0u32; t * nh];
         for c in 0..t {
             let at = n_all - t + c;
@@ -10124,7 +10137,34 @@ impl<'a> Model<'a> {
         }
         let mut e = vec![0.0f32; t * nh * self.hp.ple_dim];
         let tg = Instant::now();
-        p.reader.lock().unwrap().gather(&rows, &mut e).map_err(|e| format!("PLE gather: {}", e))?;
+        let th = th0.elapsed();
+        if t > 64 && !p.extra.is_empty() {
+            // rows go to reader (row % n), so every reader's cache keeps its own share; same bytes: bit-identical
+            let parts = p.extra.len() + 1;
+            let w = self.hp.ple_dim;
+            let mut idx: Vec<Vec<usize>> = vec![Vec::new(); parts];
+            for (i, &rw) in rows.iter().enumerate() { idx[rw as usize % parts].push(i); }
+            let outs: Vec<Vec<f32>> = std::thread::scope(|sc| -> Result<Vec<Vec<f32>>, String> {
+                let hs: Vec<_> = idx.iter().enumerate().map(|(k, ix)| {
+                    let rd = if k == 0 { &p.reader } else { &p.extra[k - 1] };
+                    let rr: Vec<u32> = ix.iter().map(|&i| rows[i]).collect();
+                    sc.spawn(move || -> Result<Vec<f32>, String> {
+                        let mut o = vec![0.0f32; rr.len() * w];
+                        if !rr.is_empty() { rd.lock().unwrap().gather(&rr, &mut o).map_err(|e| format!("PLE gather: {}", e))?; }
+                        Ok(o)
+                    })
+                }).collect();
+                hs.into_iter().map(|h| h.join().map_err(|_| "PLE gather thread panicked".to_string())?).collect()
+            })?;
+            for (k, ix) in idx.iter().enumerate() {
+                for (q, &i) in ix.iter().enumerate() { e[i * w..(i + 1) * w].copy_from_slice(&outs[k][q * w..(q + 1) * w]); }
+            }
+        } else {
+            p.reader.lock().unwrap().gather(&rows, &mut e).map_err(|e| format!("PLE gather: {}", e))?;
+        }
+        if t > 2 && envv("QWEN4_PROGRESS").is_some() {
+            eprintln!("[qwen4] PLE {} tokens x {} rows: hash {:.1} ms, read {:.1} ms", t, nh, th.as_secs_f64() * 1e3, tg.elapsed().as_secs_f64() * 1e3);
+        }
         if t <= 2 {
             PLE_US.fetch_add(tg.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             PLE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
