@@ -9368,6 +9368,13 @@ impl<'a> Model<'a> {
                 // layer 0's experts first: the helper stages them while the embeddings are built
                 unsafe { api.ck((api.cu_event_sync)(ev_dma[0]), "stage 0 free")? };
                 req_tx.send(0).map_err(|e| e.to_string())?;
+                // both staging halves are free at the start: ask for layer 1 too, so its copy follows layer 0's at once
+                // opt-in: removes most of the layer-1 wait but delays the embedding build (CPU threads compete at the start)
+                let early1 = hp.n_layer > 1 && envv("QWEN4_EARLY1").is_some();
+                if early1 {
+                    unsafe { api.ck((api.cu_event_sync)(ev_dma[1]), "stage 1 free")? };
+                    req_tx.send(1).map_err(|e| e.to_string())?;
+                }
                 // embeddings -> res_all: one row a token built in parallel into the pinned buffer (compact, HC times fewer
                 // bytes), uploaded, then broadcast to the HC streams by a kernel
                 let hres = r.h_res.get() as usize;
@@ -9523,7 +9530,7 @@ impl<'a> Model<'a> {
                     g.cu.htod_async(vb, unsafe { std::slice::from_raw_parts(hb as *const u8, lay_bytes) }, g.cu.st_swap)?;
                     unsafe { api.ck((api.cu_event_record)(ev_dma[b], g.cu.st_swap), "dma rec")? };
                     // the staging half is free again once this DMA ran: ask for the next layer now (other half)
-                    if il + 1 < hp.n_layer {
+                    if il + 1 < hp.n_layer && !(early1 && il == 0) {
                         // the other staging half was read by the previous layer's DMA: wait for it before refilling
                         unsafe { api.ck((api.cu_event_sync)(ev_dma[(il + 1) % 2]), "stage free")? };
                         req_tx.send(il + 1).map_err(|e| e.to_string())?;
