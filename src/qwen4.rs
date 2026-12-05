@@ -2430,6 +2430,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut chunk = 512usize;
     let mut prompt_cache: Option<String> = None;
     let mut pc_prefix = 0usize; // save the state after this many prompt tokens (0: the whole prompt)
+    // --serve: OpenAI-compatible HTTP server (src/qwen4_serve.rs) with the full --ctx allocated up front
+    let (mut serve, mut host, mut port, mut api_key) = (false, "127.0.0.1".to_string(), 8092u16, String::new());
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -2453,6 +2455,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--kv-vram" => kv_vram = true,
             "--no-mtp" => use_mtp = false,
             "--mtp" => use_mtp = true,
+            "--serve" => serve = true,
+            "--host" => host = val()?,
+            "--port" => port = val()?.parse().map_err(|_| "bad --port")?,
+            "--api-key" => api_key = val()?,
             "--kv" => {
                 kv_fmt = match val()?.as_str() {
                     "f16" => (0, 0), "fp8" => (1, 1), "q8_0" => (2, 2), "q4_0" => (3, 3), "k8v4" => (2, 3),
@@ -2496,7 +2502,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     // K/V for the cells this run can use (prompt + generation), up to --ctx: a 1M --ctx with a short prompt does not
     // pin gigabytes of host RAM the expert pages need
     let ctx_req = max_ctx;
-    let max_ctx = if envv("QWEN4_CTX_FULL").is_some() { max_ctx } else { max_ctx.min(((ids.len() + n_gen + 256 + 4095) / 4096 * 4096).max(16384)) };
+    let max_ctx = if serve || envv("QWEN4_CTX_FULL").is_some() { max_ctx } else { max_ctx.min(((ids.len() + n_gen + 256 + 4095) / 4096 * 4096).max(16384)) };
     if max_ctx < ctx_req { eprintln!("[qwen4] K/V for {} cells (prompt {} + {} new; --ctx {})", max_ctx, ids.len(), n_gen, ctx_req); }
     // past 16K cells K/V live in pinned host RAM: the VRAM block cache (decode) and per-layer staging (prefill) keep
     // them fast, and the expert cache keeps its full size
@@ -2540,6 +2546,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         return model.check_kernels();
     }
     eprintln!("[qwen4] loaded {} layers in {:.1}s, {} threads", model.hp.n_layer, t0.elapsed().as_secs_f32(), n_threads());
+    if serve {
+        if !fast || model.res_gpu.is_none() { return Err("--serve needs the GPU-resident path".into()); }
+        let use_mtp = use_mtp && model.mtp.is_some();
+        return crate::qwen4_serve::run(&model, &tok, &host, port, &api_key, max_ctx, use_mtp, chunk);
+    }
     if parity {
         return model.parity(&ids[..ids.len().min(8)]);
     }
@@ -9046,6 +9057,119 @@ impl<'a> Model<'a> {
         self.r_attn(r, l, gl, pos0, t)?;
         st.mtp_pos = pos0 + t;
         Ok(())
+    }
+
+    /// Forget the previous conversation (server mode): recurrent and convolution states, PLE history, indexer
+    /// working buffers and the VRAM block-cache tables. K/V cells are overwritten from position 0 by the next prefill.
+    pub fn reset_state(&self) -> Result<(), String> {
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let g = self.gpu.as_ref().unwrap();
+        let api = &g.cu.api;
+        let fill = |p: u64, n: usize, v: u8| -> Result<(), String> {
+            if n > 0 { unsafe { api.ck((api.cu_memset_d8_async)(p, v, n, g.cu.st_main), "reset")? } }
+            Ok(())
+        };
+        for gl in &r.layers {
+            match &gl.mix {
+                GMix::Gdn { st, s, .. } => {
+                    fill(st.primary.ptr, st.primary.bytes, 0)?;
+                    if let Some(sp) = st.spare.as_ref() { fill(sp.ptr, sp.bytes, 0)?; }
+                    st.use_spare.store(false, std::sync::atomic::Ordering::Relaxed);
+                    fill(s.ptr, s.bytes, 0)?;
+                }
+                GMix::Attn { rk, pk, kvc, .. } => {
+                    fill(rk.ptr, rk.bytes, 0)?;
+                    fill(pk.ptr, pk.bytes, 0)?;
+                    if let Some(kv) = kvc {
+                        fill(kv.btab.ptr, kv.btab.bytes, 0xFF)?;
+                        fill(kv.sown.ptr, kv.sown.bytes, 0xFF)?;
+                    }
+                }
+            }
+        }
+        if let Some(t) = r.ple.as_ref() {
+            fill(t.9.ptr, t.9.bytes, 0)?;
+            fill(t.10.ptr, t.10.bytes, 0)?;
+        }
+        g.cu.sync()
+    }
+
+    /// One server request: fresh state, prefill `ids`, then up to `n_gen` tokens (MTP speculative decoding when
+    /// `use_mtp`). `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
+    /// generated, prefill s, decode s, drafts accepted, drafts).
+    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, temp: f32, top_p: f32, seed: u64, use_mtp: bool, chunk: usize,
+                          stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
+        if ids.is_empty() { return Err("empty prompt".into()); }
+        self.reset_state()?;
+        let mut st = State::new(self);
+        let use_mtp = use_mtp && self.mtp.is_some();
+        let tp = Instant::now();
+        let mut logits = None;
+        let mut last_len = 0usize;
+        // layer-major from 256 tokens (QWEN4_SERVE_LM): the chunked path copies missed experts synchronously
+        let lm_min: usize = envv("QWEN4_SERVE_LM").and_then(|v| v.parse().ok()).unwrap_or(256);
+        if ids.len() >= lm_min && envv("QWEN4_NO_LM").is_none() {
+            logits = self.prefill_lm2(&mut st, ids, true, use_mtp)?;
+            last_len = 1;
+        } else {
+            let chunks: Vec<&[i32]> = ids.chunks(chunk.max(1)).collect();
+            let mut c0 = 0usize;
+            for (k, ch) in chunks.iter().enumerate() {
+                logits = self.step_fast(&mut st, ch, k + 1 == chunks.len())?;
+                if use_mtp {
+                    let next: Vec<i32> = ids[c0 + 1..(c0 + ch.len() + 1).min(ids.len())].to_vec();
+                    if !next.is_empty() { self.mtp_forward(&mut st, &next, 0, c0, false)?; }
+                }
+                c0 += ch.len();
+                last_len = ch.len();
+            }
+        }
+        let mut logits = logits.ok_or("prefill gave no logits")?;
+        let prefill_s = tp.elapsed().as_secs_f32();
+        let td = Instant::now();
+        let mut rng = Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1);
+        let argmax = |v: &[f32]| cands(v, 1).0[0] as i32;
+        let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
+        if use_mtp {
+            let mut x = sample(&logits, temp, 20, top_p, &mut rng);
+            let dl = self.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
+            let mut d = argmax(&dl);
+            while n < n_gen && !stop.contains(&x) {
+                n += 1;
+                if !on_tok(x) || n >= n_gen { break; }
+                let lg = self.step_fast2(&mut st, &[x, d], true, true, true)?.unwrap();
+                let nv = lg.len() / 2;
+                let (l0, l1) = lg.split_at(nv);
+                let (ok, y) = spec_accept(l0, d, temp, &mut rng);
+                drafted += 1;
+                if ok {
+                    accepted += 1;
+                    if stop.contains(&d) { break; }
+                    n += 1;
+                    if !on_tok(d) || n >= n_gen { break; }
+                    let x2 = sample(l1, temp, 20, top_p, &mut rng);
+                    let p2 = st.pos - 2;
+                    let dl = self.mtp_forward(&mut st, &[d, x2], 0, p2, true)?.unwrap();
+                    x = x2;
+                    d = argmax(&dl);
+                } else {
+                    self.rollback1(&mut st)?;
+                    let p1 = st.pos - 1;
+                    let dl = self.mtp_forward(&mut st, &[y], 0, p1, true)?.unwrap();
+                    x = y;
+                    d = argmax(&dl);
+                }
+            }
+        } else {
+            while n < n_gen {
+                let id = sample(&logits, temp, 20, top_p, &mut rng);
+                if stop.contains(&id) { break; }
+                n += 1;
+                if !on_tok(id) || n >= n_gen { break; }
+                logits = self.step_fast(&mut st, &[id], true)?.unwrap();
+            }
+        }
+        Ok((ids.len(), n, prefill_s, td.elapsed().as_secs_f32(), accepted, drafted))
     }
 
     /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back.

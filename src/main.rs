@@ -27,6 +27,7 @@ mod qwen4_hc;
 mod qwen4_ple;
 mod qwen4_qsa;
 mod qwen4;
+mod qwen4_serve;
 
 mod win {
     use super::*;
