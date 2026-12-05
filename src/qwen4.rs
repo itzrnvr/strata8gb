@@ -30,6 +30,12 @@ const PF_PRE_MAX: usize = 32768;
 // ~0.2 s, so they are allocated at load (prefill_prealloc), not on the first prompt.
 static PF_TABH: OnceLock<usize> = OnceLock::new();
 static PF_STAGE: OnceLock<(usize, usize)> = OnceLock::new();
+/// 64 MB pinned bounce buffer for the prompt cache's file I/O
+fn pc_bounce(g: &Gpu) -> (usize, usize) {
+    static B: OnceLock<usize> = OnceLock::new();
+    const N: usize = 64 << 20;
+    (*B.get_or_init(|| g.cu.alloc_pinned(N).unwrap().0 as usize), N)
+}
 static GDN_CK_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// HC up-projections uploaded stream-minor (see upload_q8r_hcperm); QWEN4_NO_HCPERM keeps the file order
 fn hc_perm() -> bool { envv("QWEN4_NO_HCPERM").is_none() }
@@ -9416,60 +9422,95 @@ impl<'a> Model<'a> {
     }
 
     pub fn prompt_cache_save(&self, st: &State, path: &str, logits: Option<&Vec<f32>>) -> Result<(), String> {
+        use std::io::Write;
         let g = self.gpu.as_ref().ok_or("no GPU")?;
         g.cu.sync()?;
         let t0 = Instant::now();
         let bufs = self.state_buffers(st.pos);
-        let mut out: Vec<u8> = Vec::new();
-        out.extend_from_slice(b"Q4PC1\0\0\0");
+        let tmp = format!("{}.tmp", path);
+        let f = std::fs::File::create(&tmp).map_err(|e| format!("prompt cache write: {}", e))?;
+        let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
+        let we = |e: std::io::Error| format!("prompt cache write: {}", e);
+        let mut hdr: Vec<u8> = Vec::new();
+        hdr.extend_from_slice(b"Q4PC1\0\0\0");
         for x in [st.pos as u64, st.tokens.len() as u64, bufs.len() as u64, self.hp.n_layer as u64, self.hp.n_embd as u64, self.kv_fmt.0 as u64, self.kv_fmt.1 as u64] {
-            out.extend_from_slice(&x.to_le_bytes());
+            hdr.extend_from_slice(&x.to_le_bytes());
         }
-        for t in &st.tokens { out.extend_from_slice(&t.to_le_bytes()); }
+        for t in &st.tokens { hdr.extend_from_slice(&t.to_le_bytes()); }
+        w.write_all(&hdr).map_err(we)?;
+        // device buffers stream through a pinned bounce buffer (no whole-file allocation)
+        let (bb, bn) = pc_bounce(g);
+        let mut total = hdr.len();
         for &(p, n) in &bufs {
-            out.extend_from_slice(&(n as u64).to_le_bytes());
-            let o = out.len();
-            out.resize(o + n, 0);
-            g.cu.dtoh(&mut out[o..o + n], p)?;
+            w.write_all(&(n as u64).to_le_bytes()).map_err(we)?;
+            let mut o = 0;
+            while o < n {
+                let m = (n - o).min(bn);
+                let dst = unsafe { std::slice::from_raw_parts_mut(bb as *mut u8, m) };
+                g.cu.dtoh(dst, p + o as u64)?;
+                w.write_all(dst).map_err(we)?;
+                o += m;
+            }
+            total += 8 + n;
         }
         let lg: &[f32] = logits.map(|l| l.as_slice()).unwrap_or(&[]);
-        out.extend_from_slice(&(lg.len() as u64).to_le_bytes());
-        for f in lg { out.extend_from_slice(&f.to_le_bytes()); }
+        let mut tail: Vec<u8> = Vec::new();
+        tail.extend_from_slice(&(lg.len() as u64).to_le_bytes());
+        for f in lg { tail.extend_from_slice(&f.to_le_bytes()); }
         // expert use of the last prompt tokens (warm start after a restore)
         let hot = self.last_hot.lock().unwrap().clone().unwrap_or_default();
-        out.extend_from_slice(&(hot.len() as u64).to_le_bytes());
-        for x in &hot { out.extend_from_slice(&x.to_le_bytes()); }
-        let tmp = format!("{}.tmp", path);
-        std::fs::write(&tmp, &out).map_err(|e| format!("prompt cache write: {}", e))?;
+        tail.extend_from_slice(&(hot.len() as u64).to_le_bytes());
+        for x in &hot { tail.extend_from_slice(&x.to_le_bytes()); }
+        w.write_all(&tail).map_err(we)?;
+        w.flush().map_err(we)?;
+        drop(w);
         std::fs::rename(&tmp, path).map_err(|e| format!("prompt cache rename: {}", e))?;
-        eprintln!("[qwen4] prompt cache: saved {} tokens ({:.1} MB) to {} in {:.2}s", st.tokens.len(), out.len() as f64 / 1e6, path, t0.elapsed().as_secs_f64());
+        eprintln!("[qwen4] prompt cache: saved {} tokens ({:.1} MB) to {} in {:.2}s", st.tokens.len(), (total + tail.len()) as f64 / 1e6, path, t0.elapsed().as_secs_f64());
         Ok(())
     }
 
     /// Restore a saved prefix if its tokens start `ids`; returns (tokens restored, logits if the whole prompt matched).
     pub fn prompt_cache_load(&self, st: &mut State, path: &str, ids: &[i32]) -> Result<Option<(usize, Option<Vec<f32>>)>, String> {
+        use std::io::Read;
         let t0 = Instant::now();
-        let Ok(b) = std::fs::read(path) else { return Ok(None) };
-        if b.len() < 64 || &b[..8] != b"Q4PC1\0\0\0" { return Ok(None); }
-        let u = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
-        let (pos, nt, nb) = (u(8), u(16), u(24));
-        if u(32) != self.hp.n_layer || u(40) != self.hp.n_embd || u(48) as i32 != self.kv_fmt.0 || u(56) as i32 != self.kv_fmt.1 { return Ok(None); }
-        let mut o = 64;
-        let toks: Vec<i32> = (0..nt).map(|i| i32::from_le_bytes(b[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect();
-        o += 4 * nt;
-        if nt == 0 || nt > ids.len() || toks[..] != ids[..nt] || pos != nt { return Ok(None); }
+        let Ok(f) = std::fs::File::open(path) else { return Ok(None) };
+        let mut rd = std::io::BufReader::with_capacity(8 << 20, f);
+        let re = |e: std::io::Error| format!("prompt cache {}: {}", path, e);
+        let mut h = [0u8; 64];
+        if rd.read_exact(&mut h).is_err() || &h[..8] != b"Q4PC1\0\0\0" { return Ok(None); }
+        let u = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
+        let (pos, nt, nb) = (u(&h, 8), u(&h, 16), u(&h, 24));
+        if u(&h, 32) != self.hp.n_layer || u(&h, 40) != self.hp.n_embd || u(&h, 48) as i32 != self.kv_fmt.0 || u(&h, 56) as i32 != self.kv_fmt.1 { return Ok(None); }
+        if nt == 0 || nt > ids.len() || pos != nt { return Ok(None); }
+        let mut tb = vec![0u8; 4 * nt];
+        rd.read_exact(&mut tb).map_err(re)?;
+        let toks: Vec<i32> = tb.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        if toks[..] != ids[..nt] { return Ok(None); }
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         if pos > r.max_ctx { return Ok(None); }
         let bufs = self.state_buffers(pos);
         if bufs.len() != nb { return Ok(None); }
         let g = self.gpu.as_ref().ok_or("no GPU")?;
         g.cu.sync()?;
+        let (bb, bn) = pc_bounce(g);
+        let mut l8 = [0u8; 8];
         for &(p, n) in &bufs {
-            let m = u(o); o += 8;
+            rd.read_exact(&mut l8).map_err(re)?;
+            let m = u64::from_le_bytes(l8) as usize;
             if m != n { return Err(format!("prompt cache {}: buffer size {} != {}", path, m, n)); }
-            g.cu.htod(p, &b[o..o + n])?;
-            o += n;
+            let mut o = 0;
+            while o < n {
+                let k = (n - o).min(bn);
+                let dst = unsafe { std::slice::from_raw_parts_mut(bb as *mut u8, k) };
+                rd.read_exact(dst).map_err(re)?;
+                g.cu.htod(p + o as u64, dst)?;
+                o += k;
+            }
         }
+        let mut rest = Vec::new();
+        rd.read_to_end(&mut rest).map_err(re)?;
+        let b = rest;
+        let mut o = 0;
         // the VRAM block cache over host K/V holds no valid blocks now
         for gl in &r.layers {
             if let GMix::Attn { kvc: Some(kv), .. } = &gl.mix {
@@ -9479,11 +9520,12 @@ impl<'a> Model<'a> {
                 g.cu.htod(kv.ctr.ptr, &vec![0u8; kv.ctr.bytes])?;
             }
         }
-        let nl = u(o); o += 8;
+        let nl = if o + 8 <= b.len() { u(&b, o) } else { 0 }; o += 8;
+        if o + 4 * nl > b.len() { return Err(format!("prompt cache {}: truncated logits", path)); }
         let lg: Vec<f32> = (0..nl).map(|i| f32::from_le_bytes(b[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect();
         o += 4 * nl;
         let hot: Vec<u32> = if o + 8 <= b.len() {
-            let nh = u(o); o += 8;
+            let nh = u(&b, o); o += 8;
             if o + 4 * nh <= b.len() { (0..nh).map(|i| u32::from_le_bytes(b[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect() } else { Vec::new() }
         } else { Vec::new() };
         st.tokens = toks;
