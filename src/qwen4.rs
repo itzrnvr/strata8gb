@@ -2849,6 +2849,79 @@ extern "C" __global__ void q4_idx_score(const float* __restrict__ iq, const uint
     if (lane == 0) sc[(size_t)c * max_pools + w] = s * rsqrtf((float)d);
 }
 
+__device__ __forceinline__ uint32_t q4_pack_h2(float lo, float hi);
+// QSA scores on tensor cores (4 indexer heads, d = 128): CTA = 16 tokens x 128 pooled blocks; a warp takes 4 tokens
+// (rows = token x head) x 64 blocks. Q is split into f16 hi + lo (two MMAs) so with f16 keys and f32 accumulation the
+// score keeps ~f32 precision; relu per head, heads summed by quad shuffles.
+extern "C" __global__ void __launch_bounds__(256) q4_idx_score_tc(const float* __restrict__ iq, const uint16_t* __restrict__ pk,
+        float* __restrict__ sc, int max_pools, int pos0, int kp, int T) {
+    const int NH = 4, D = 128;
+    __shared__ __align__(16) uint16_t Ks[128][D + 8];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int b0 = blockIdx.x * 128;
+    int nvb = (pos0 + T) / kp;   // blocks complete for the last token
+    for (int i = tid; i < 128 * (D / 8); i += 256) {
+        int r = i / (D / 8), q = i % (D / 8);
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (b0 + r < nvb) v = *(const uint4*)(pk + (size_t)(b0 + r) * D + q * 8);
+        *(uint4*)&Ks[r][q * 8] = v;
+    }
+    int mt = warp & 3, nh0 = (warp >> 2) * 64;
+    // A fragments: rows r = token (r >> 2), head (r & 3); tokens mt*4 .. mt*4+3
+    uint32_t ah[8][4], al[8][4];
+    {
+        int ra = grp, rb = grp + 8;
+        int ta = mt * 4 + (ra >> 2), tb = mt * 4 + (rb >> 2);
+        const float* qa = iq + ((size_t)(ta < T ? ta : 0) * NH + (ra & 3)) * D;
+        const float* qb = iq + ((size_t)(tb < T ? tb : 0) * NH + (rb & 3)) * D;
+        bool va = ta < T, vb = tb < T;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            int k0 = ks * 16 + tig * 2;
+            float x[8] = { va ? qa[k0] : 0.f, va ? qa[k0 + 1] : 0.f, vb ? qb[k0] : 0.f, vb ? qb[k0 + 1] : 0.f,
+                           va ? qa[k0 + 8] : 0.f, va ? qa[k0 + 9] : 0.f, vb ? qb[k0 + 8] : 0.f, vb ? qb[k0 + 9] : 0.f };
+            float hi[8], lo[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { hi[j] = f16_to_f32((uint16_t)(q4_pack_h2(x[j], 0.0f) & 0xFFFFu)); lo[j] = x[j] - hi[j]; }
+            ah[ks][0] = q4_pack_h2(hi[0], hi[1]); ah[ks][1] = q4_pack_h2(hi[2], hi[3]); ah[ks][2] = q4_pack_h2(hi[4], hi[5]); ah[ks][3] = q4_pack_h2(hi[6], hi[7]);
+            al[ks][0] = q4_pack_h2(lo[0], lo[1]); al[ks][1] = q4_pack_h2(lo[2], lo[3]); al[ks][2] = q4_pack_h2(lo[4], lo[5]); al[ks][3] = q4_pack_h2(lo[6], lo[7]);
+        }
+    }
+    __syncthreads();
+    float scale = rsqrtf((float)D);
+#pragma unroll 1
+    for (int nt = 0; nt < 8; ++nt) {
+        int nb = nh0 + nt * 8;
+        float c[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            uint32_t bb0 = *(const uint32_t*)&Ks[nb + grp][ks * 16 + tig * 2];
+            uint32_t bb1 = *(const uint32_t*)&Ks[nb + grp][ks * 16 + 8 + tig * 2];
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(ah[ks][0]), "r"(ah[ks][1]), "r"(ah[ks][2]), "r"(ah[ks][3]), "r"(bb0), "r"(bb1));
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(al[ks][0]), "r"(al[ks][1]), "r"(al[ks][2]), "r"(al[ks][3]), "r"(bb0), "r"(bb1));
+        }
+        // relu per head, then sum the 4 heads of a token (rows grp & 3 = head: lanes differing in bits 2..3)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = fmaxf(c[j], 0.0f);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            c[j] = v;
+        }
+        if ((grp & 3) == 0) {
+            int ta = mt * 4 + (grp >> 2), tb = ta + 2;
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                int w = b0 + nb + tig * 2 + q;
+                if (ta < T && w < (pos0 + ta + 1) / kp) sc[(size_t)ta * max_pools + w] = c[q] * scale;
+                if (tb < T && w < (pos0 + tb + 1) / kp) sc[(size_t)tb * max_pools + w] = c[2 + q] * scale;
+            }
+        }
+    }
+}
+
 // QSA part 4: per token, the cells to attend: the top `ntop` blocks (exact, ties to lower index) and the tail.
 // cnt[c] = -1 means dense (every block selected).
 extern "C" __global__ void q4_idx_select(const float* __restrict__ sc, int max_pools, int* __restrict__ cells,
@@ -4745,7 +4818,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, copy_u4: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
 }
 
 enum GMix {
@@ -4857,7 +4930,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, copy_u4: get("q4_copy_u4")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -5345,7 +5418,27 @@ impl<'a> Model<'a> {
                 let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) =
                     (r.iqv.ptr + (c0 * idh * idd * 4) as u64, pk.ptr, r.isc.ptr, max_pools as i32, (pos0 + c0) as i32, kp as i32, idh as i32, idd as i32);
                 let nvb = (pos0 + c0 + tn) / kp;
+                if idh == 4 && idd == 128 && envv("QWEN4_NO_IDXTC").is_none() {
+                    let (mut z0, mut z1, mut z2, mut z3, mut z4, mut z5, mut z6) = (s0, s1, s2, s3, s4, s5, tn as i32);
+                    self.rl(r.f.idx_score_tc, (((nvb + 127) / 128) as u32, 1, 1), 256, &mut [cp(&mut z0), cp(&mut z1), cp(&mut z2), cp(&mut z3), cp(&mut z4), cp(&mut z5), cp(&mut z6)]);
+                    if envv("QWEN4_IDX_CHECK").is_some() && pos0 > 16384 && c0 == 0 {
+                        let g = self.gpu.as_ref().unwrap();
+                        let n = tn * max_pools;
+                        let mut a1 = vec![0u8; n * 4];
+                        g.cu.dtoh(&mut a1, s2).unwrap();
+                        self.rl(r.f.idx_score, (((nvb * 32 + 255) / 256) as u32, tn as u32, 1), 256, &mut [cp(&mut s0), cp(&mut s1), cp(&mut s2), cp(&mut s3), cp(&mut s4), cp(&mut s5), cp(&mut s6), cp(&mut s7)]);
+                        let mut a2 = vec![0u8; n * 4];
+                        g.cu.dtoh(&mut a2, s2).unwrap();
+                        let f = |v: &[u8]| -> Vec<f32> { v.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+                        let (v1, v2) = (f(&a1), f(&a2));
+                        let (mut num, mut den, mut mx) = (0f64, 0f64, 0f32);
+                        for c in 0..tn { for w in 0..(pos0 + c + 1) / kp { let (x, y) = (v1[c * max_pools + w], v2[c * max_pools + w]);
+                            num += ((x - y) as f64).powi(2); den += (y as f64).powi(2); mx = mx.max((x - y).abs() / y.abs().max(1e-3)); } }
+                        eprintln!("[check] idx_score_tc pos {}: rel err {:.2e}, max rel {:.2e}", pos0, (num / den).sqrt(), mx);
+                    }
+                } else {
                 self.rl(r.f.idx_score, (((nvb * 32 + 255) / 256) as u32, tn as u32, 1), 256, &mut [cp(&mut s0), cp(&mut s1), cp(&mut s2), cp(&mut s3), cp(&mut s4), cp(&mut s5), cp(&mut s6), cp(&mut s7)]);
+                }
                 let (mut u0, mut u1, mut u2, mut u3, mut u4, mut u5, mut u6, mut u7) =
                     (r.isc.ptr, max_pools as i32, r.selc.ptr + (c0 * r.max_sel * 4) as u64, r.max_sel as i32, r.selcnt.ptr + (c0 * 4) as u64, (pos0 + c0) as i32, kp as i32, ntop as i32);
                 self.rl(r.f.idx_select, (tn as u32, 1, 1), 1024, &mut [cp(&mut u0), cp(&mut u1), cp(&mut u2), cp(&mut u3), cp(&mut u4), cp(&mut u5), cp(&mut u6), cp(&mut u7)]);
