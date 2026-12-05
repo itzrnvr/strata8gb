@@ -8360,7 +8360,7 @@ impl<'a> Model<'a> {
             cm.warm_cancel(g, &mut c);
             cm.drain(g, &mut c);
         }
-        let sub = r.tb.min(512);
+        let sub = r.tb.min(envv("QWEN4_SUBMAX").and_then(|v| v.parse().ok()).unwrap_or(512));
         let api = &g.cu.api;
         // carve the VRAM expert cache: [layer buffer 0][layer buffer 1][res][mq8][inj][ids][wts][sg]
         let (cbase, slot, cbytes) = {
