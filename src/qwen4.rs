@@ -9855,7 +9855,15 @@ impl<'a> Model<'a> {
         let lay_bytes = nx * slot;
         // super-chunk size: as many tokens as the cache memory left after two layer buffers holds (every super-chunk
         // streams all experts over PCIe once), balanced so the last chunk is not a short one
-        let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4 + (k + 1) * (q8b(ne) + 2 * ff * 4 + q8b(ff) + ne * 4) + ne * 4 + 2 * k * 4;
+        let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
+        let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
+        let check_silu = envv("QWEN4_SILU_CHECK").is_some();
+        // The fused epilogue emits Q8_1 directly. Only the unfused or
+        // comparison path writes the intermediate f32 gate/up matrix.
+        let compact = envv("QWEN4_PREFILL_COMPACT").is_some();
+        let gate_up_bytes = if compact && (!moe_sorted || (fuse_silu && !check_silu)) { 0 } else { 2 * ff * 4 };
+        let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4
+            + (k + 1) * (q8b(ne) + gate_up_bytes + q8b(ff) + ne * 4) + ne * 4 + 2 * k * 4;
         // host K/V: room for one layer's whole K/V (the layer-major prefill needs one layer at a time)
         let hbf = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
         let (krow, vrow) = (hp.n_head_kv * hbf(self.kv_fmt.0), hp.n_head_kv * hbf(self.kv_fmt.1));
@@ -9883,7 +9891,7 @@ impl<'a> Model<'a> {
         let sg_all = carve(PRE_S * 4);
         let pmax = PRE_S * k;
         let xg_all = carve((pmax + PRE_S) * q8b(ne));
-        let gu_all = carve((pmax + PRE_S) * 2 * ff * 4);
+        let gu_all = carve((pmax + PRE_S) * gate_up_bytes);
         let aq_all = carve((pmax + PRE_S) * q8b(ff));
         let ed_all = carve((pmax + PRE_S) * ne * 4);
         let out_all = carve(PRE_S * ne * 4);
@@ -10182,7 +10190,7 @@ impl<'a> Model<'a> {
                     unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, ev_dma[b], 0), "dma join")? };
                     if prog { g.cu.sync()?; tw_ += tw0.elapsed().as_secs_f64(); }
                     // ---- phase B: MoE for the whole super-chunk on tensor cores, rows sorted by expert
-                    if envv("QWEN4_MOE_SUB").is_none() {
+                    if moe_sorted {
                         let pairs = n * k;
                         let hid = r.h_ids.get() as *mut u8;
                         let _ = hid;
@@ -10299,7 +10307,7 @@ impl<'a> Model<'a> {
                         };
                         let w0 = l.gate_exps.expert(0, ff);
                         let wd = l.down_exps.expert(0, ne);
-                        if ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none() {
+                        if fuse_silu {
                             // gate|up with silu*up -> Q8_1 in the epilogue (no f32 gate|up round trip)
                             let mma_s = |ty: GgmlType, slots: u64, st_: u64, cn: u64, ny: usize, nz: usize, tl: u64| {
                                 let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty as i32, slots, st_, cn, xg_all, aq_all, ff as i32, ne as i32, tl);
@@ -10317,7 +10325,7 @@ impl<'a> Model<'a> {
                             if tiles_p != 0 { mma_s(w0.dev_ty, dsl, d_start, d_cnt, (pairs + 63) / 64 + nx, 1, tiles_p); }
                             else { mma_s(w0.dev_ty, dsl, d_start, d_cnt, (maxc + 63) / 64, nx, 0); }
                             mma_s(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, (n + 63) / 64, 1, 0);
-                            if envv("QWEN4_SILU_CHECK").is_some() && il < 3 {
+                            if check_silu && il < 3 {
                                 let nb = (pairs + n) * q8b(ff);
                                 let mut f1 = vec![0u8; nb];
                                 g.cu.dtoh(&mut f1, aq_all)?;
