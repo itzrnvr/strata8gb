@@ -7134,6 +7134,20 @@ impl<'a> Model<'a> {
                 let n = (toks.len() - c_start).min(PRE_S);
                 let sc_toks = &toks[c_start..c_start + n];
                 let pos_base = st.pos;
+                // PLE rows of this super-chunk gathered (SSD + cache) on a helper thread while the GPU runs the first layers
+                let ple_pre = if hp.ple_layer.is_some() && envv("QWEN4_PLE_PRE").is_some() {
+                    let mut toks_v: Vec<i32> = st.tokens.clone();
+                    toks_v.extend_from_slice(&toks[c_start..c_start + n]);
+                    let me = &*self;
+                    Some(sc.spawn(move || -> Result<Vec<Vec<f32>>, String> {
+                        let mut out = Vec::new();
+                        let mut c0 = 0;
+                        while c0 < n { let len = (n - c0).min(sub); out.push(me.ple_gather(&toks_v[..pos_base + c0 + len], len)?); c0 += len; }
+                        Ok(out)
+                    }))
+                } else { None };
+                let mut ple_pre = ple_pre;
+                let mut ple_rows: Option<std::collections::VecDeque<Vec<f32>>> = None;
                 st.tokens.extend_from_slice(sc_toks);
                 // embeddings -> res_all
                 let hres = r.h_res.get();
@@ -7188,7 +7202,10 @@ impl<'a> Model<'a> {
                         g.cu.dtod_async(r.res.ptr, rs, len * hcd * 4, g.cu.st_main)?;
                         if Some(il) == hp.ple_layer {
                             let tpg = Instant::now();
-                            let e = self.ple_gather(&st.tokens[..pos_base + c0 + len], len)?;
+                            if ple_rows.is_none() {
+                                if let Some(h) = ple_pre.take() { ple_rows = Some(h.join().map_err(|_| "PLE thread panicked".to_string())??.into()); }
+                            }
+                            let e = match ple_rows.as_mut().and_then(|q| q.pop_front()) { Some(e) => e, None => self.ple_gather(&st.tokens[..pos_base + c0 + len], len)? };
                             if prog { eprintln!("[qwen4] PLE gather layer {} tokens {}..{}: {:.1} ms", il, pos_base + c0, pos_base + c0 + len, tpg.elapsed().as_secs_f64() * 1e3); }
                             self.r_ple(r, e, len, false)?;
                         }
@@ -7749,7 +7766,23 @@ impl<'a> Model<'a> {
         let g = self.gpu.as_ref().unwrap();
         let ne = hp.n_embd;
         let _ = p;
-        if t > 2 || e.len() * 4 > 4 << 20 {
+        const PLE_HALF: usize = 48 << 20;
+        if (t > 2 || e.len() * 4 > 4 << 20) && e.len() * 4 <= PLE_HALF && envv("QWEN4_PLE_PRE").is_some() {
+            // pinned double buffer + events: no stream sync (a pageable upload synchronises the stream)
+            static PST: OnceLock<(usize, [usize; 2], std::sync::atomic::AtomicUsize)> = OnceLock::new();
+            let api = &g.cu.api;
+            let (hb, evs, nx) = PST.get_or_init(|| {
+                let (h, _) = g.cu.alloc_pinned(2 * PLE_HALF).unwrap();
+                let ev = || { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (api.cu_event_create)(&mut e, 0) }; e as usize };
+                (h as usize, [ev(), ev()], std::sync::atomic::AtomicUsize::new(0))
+            });
+            let k = nx.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 1;
+            unsafe { api.ck((api.cu_event_sync)(evs[k] as crate::cu::CuEvent), "ple stage")? };
+            let dst = hb + k * PLE_HALF;
+            unsafe { std::ptr::copy_nonoverlapping(e.as_ptr(), dst as *mut f32, e.len()) };
+            g.cu.htod_async(emb.ptr, unsafe { std::slice::from_raw_parts(dst as *const u8, e.len() * 4) }, g.cu.st_main)?;
+            unsafe { api.ck((api.cu_event_record)(evs[k] as crate::cu::CuEvent, g.cu.st_main), "ple rec")? };
+        } else if t > 2 || e.len() * 4 > 4 << 20 {
             g.cu.htod_async(emb.ptr, unsafe { std::slice::from_raw_parts(e.as_ptr() as *const u8, e.len() * 4) }, g.cu.st_main)?;
             g.cu.sync()?; // `e` is pageable and dropped below
         } else {
