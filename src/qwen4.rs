@@ -23,6 +23,8 @@ const HC: usize = 4;
 const Q8R: GgmlType = GgmlType::Q8_1;
 
 /// HC weights in VRAM as Q8R (file values, half the bytes of F16) unless QWEN4_HC_F16 is set.
+static FPTC_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! { static FPTC_REF: std::cell::RefCell<Option<(Vec<u8>, usize, usize)>> = std::cell::RefCell::new(None); }
 static GDN_CK_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// HC up-projections uploaded stream-minor (see upload_q8r_hcperm); QWEN4_NO_HCPERM keeps the file order
 fn hc_perm() -> bool { envv("QWEN4_NO_HCPERM").is_none() }
@@ -5394,6 +5396,100 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_fp2(const float* __res
     }
 }
 
+// ---- f32 GEMM on f16 tensor cores with hi/lo splitting (router, indexer, PLE projections): x = xh + xl and
+// w = wh + wl in f16, y = xh.wh + xh.wl + xl.wh accumulated in f32 (the dropped xl.wl term is ~2^-22 relative).
+// 64 tokens x 64 outputs a CTA, 4 warps (2 x 2, 32 x 32 each), 32 k a step; gridDim.z splits K as in q4_gemm_fp.
+__device__ __forceinline__ void q4_split_h2(float a, float b, uint32_t& hi, uint32_t& lo) {
+    uint16_t ha = f32_to_f16(a), hb = f32_to_f16(b);
+    uint16_t la = f32_to_f16(a - f16_to_f32(ha)), lb = f32_to_f16(b - f16_to_f32(hb));
+    hi = (uint32_t)ha | ((uint32_t)hb << 16);
+    lo = (uint32_t)la | ((uint32_t)lb << 16);
+}
+extern "C" __global__ void __launch_bounds__(128) q4_gemm_fptc(const float* __restrict__ X, const void* __restrict__ W,
+        float* __restrict__ Y, int T, int N, int K, int wty, int ksl) {
+    __shared__ uint32_t Xh[64][20], Xl[64][20], Wh[64][20], Wl[64][20];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 1, wn = warp & 1;
+    int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64;
+    int kbeg = blockIdx.z * ksl, kend = min(K, kbeg + ksl);
+    Y += (size_t)blockIdx.z * T * N;
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+    // loader: 64 rows x 32 k for X and W; thread -> row tid >> 1, k half (tid & 1) * 16
+    int lr = tid >> 1, lk = (tid & 1) * 16;
+    float px[16], pw[16];
+    auto load = [&](int k0) {
+        int t = t0 + lr, n = n0 + lr;
+#pragma unroll
+        for (int q = 0; q < 16; ++q) {
+            int k = k0 + lk + q;
+            px[q] = (t < T && k < kend) ? X[(size_t)t * K + k] : 0.0f;
+            float wv = 0.0f;
+            if (n < N && k < kend) {
+                size_t ix = (size_t)n * K + k;
+                if (wty == 0) wv = ((const float*)W)[ix];
+                else if (wty == 1) wv = __uint_as_float((uint32_t)((const uint16_t*)W)[ix] << 16);
+                else wv = f16_to_f32(((const uint16_t*)W)[ix]);
+            }
+            pw[q] = wv;
+        }
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int q = 0; q < 16; q += 2) {
+            uint32_t h, l;
+            q4_split_h2(px[q], px[q + 1], h, l); Xh[lr][(lk + q) >> 1] = h; Xl[lr][(lk + q) >> 1] = l;
+            q4_split_h2(pw[q], pw[q + 1], h, l); Wh[lr][(lk + q) >> 1] = h; Wl[lr][(lk + q) >> 1] = l;
+        }
+    };
+    if (kbeg < kend) { load(kbeg); store(); }
+    __syncthreads();
+    for (int k0 = kbeg; k0 < kend; k0 += 32) {
+        bool more = k0 + 32 < kend;
+        if (more) load(k0 + 32);
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            uint32_t ah[2][4], al[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                int r = wm * 32 + mt * 16 + grp;
+                ah[mt][0] = Xh[r][c * 8 + tig]; ah[mt][1] = Xh[r + 8][c * 8 + tig]; ah[mt][2] = Xh[r][c * 8 + tig + 4]; ah[mt][3] = Xh[r + 8][c * 8 + tig + 4];
+                al[mt][0] = Xl[r][c * 8 + tig]; al[mt][1] = Xl[r + 8][c * 8 + tig]; al[mt][2] = Xl[r][c * 8 + tig + 4]; al[mt][3] = Xl[r + 8][c * 8 + tig + 4];
+            }
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int cn = wn * 32 + nt * 8 + grp;
+                uint32_t bh0 = Wh[cn][c * 8 + tig], bh1 = Wh[cn][c * 8 + tig + 4];
+                uint32_t bl0 = Wl[cn][c * 8 + tig], bl1 = Wl[cn][c * 8 + tig + 4];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    float* d = acc[mt][nt];
+#define Q4_MMA16(A, B0, B1) asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" \
+                        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(A[mt][0]), "r"(A[mt][1]), "r"(A[mt][2]), "r"(A[mt][3]), "r"(B0), "r"(B1))
+                    Q4_MMA16(al, bh0, bh1);
+                    Q4_MMA16(ah, bl0, bl1);
+                    Q4_MMA16(ah, bh0, bh1);
+#undef Q4_MMA16
+                }
+            }
+        }
+        __syncthreads();
+        if (more) { store(); __syncthreads(); }
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int ra = t0 + wm * 32 + mt * 16 + grp, rb = ra + 8;
+            int cc = n0 + wn * 32 + nt * 8 + tig * 2;
+            if (ra < T) { if (cc < N) Y[(size_t)ra * N + cc] = acc[mt][nt][0]; if (cc + 1 < N) Y[(size_t)ra * N + cc + 1] = acc[mt][nt][1]; }
+            if (rb < T) { if (cc < N) Y[(size_t)rb * N + cc] = acc[mt][nt][2]; if (cc + 1 < N) Y[(size_t)rb * N + cc + 1] = acc[mt][nt][3]; }
+        }
+}
+
 // ---- Q8R: Q8_0 weights repacked as int8 rows [N][K] then f16 block scales [N][K/32] (16-byte aligned loads).
 // f32 activations: same weights as the file, no activation rounding (HC precision), half the bytes of F16.
 extern "C" __global__ void __launch_bounds__(256) q4_mv_q8r(const int8_t* __restrict__ Wq, const uint16_t* __restrict__ Wd,
@@ -7376,7 +7472,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck2: usize, gemm_fp2: usize, gdn_rec6: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck2: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
 }
 
 enum GMix {
@@ -7488,7 +7584,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck2: get("q4_gdn_ck2")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck2: get("q4_gdn_ck2")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -7735,7 +7831,25 @@ impl<'a> Model<'a> {
                     let mut ks = 1usize;
                     while nblk * ks < 184 && ks < 8 && w.n_in >= ks * 2 * 256 && (ks * 2) * nc * w.n_out * 4 <= r.gate.bytes && envv("QWEN4_FP_NOSPLIT").is_none() { ks *= 2; }
                     if ks > 1 { yp = r.gate.ptr; }
-                    if envv("QWEN4_FP2").is_some() {
+                    let use_tc = envv("QWEN4_FPTC").is_some() && w.n_in % 32 == 0;
+                    let fp_check = use_tc && envv("QWEN4_FPTC_CHECK").is_some() && FPTC_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6;
+                    if fp_check {
+                        // exact kernel into y first (via the split path's buffer), keep a copy, then the tensor-core one
+                        let g = self.gpu.as_ref().unwrap();
+                        self.rl(r.f.gemm_fp, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut wt)]);
+                        if ks > 1 {
+                            let tot = nc * w.n_out;
+                            let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                            self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
+                        }
+                        g.cu.sync().unwrap();
+                        let mut ex = vec![0u8; nc * w.n_out * 4]; g.cu.dtoh(&mut ex, y).unwrap();
+                        FPTC_REF.with(|c| *c.borrow_mut() = Some((ex, nc, w.n_out)));
+                    }
+                    if use_tc {
+                        let mut ksl = (((w.n_in + 31) / 32 + ks - 1) / ks * 32) as i32;
+                        self.rl(r.f.gemm_fptc, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 128, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut wt), cp(&mut ksl)]);
+                    } else if envv("QWEN4_FP2").is_some() {
                         // same K slices as q4_gemm_fp (bit-identical), bigger tiles; slower here (half the CTAs: worse wave balance on 46 SMs)
                         let mut ksl = (((w.n_in + 15) / 16 + ks - 1) / ks * 16) as i32;
                         self.rl(r.f.gemm_fp2, (((w.n_out + 127) / 128) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut wt), cp(&mut ksl)]);
@@ -7746,6 +7860,24 @@ impl<'a> Model<'a> {
                         let tot = nc * w.n_out;
                         let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
                         self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
+                    }
+                    if let Some((ex, rows, cols)) = FPTC_REF.with(|c| c.borrow_mut().take()) {
+                        let g = self.gpu.as_ref().unwrap();
+                        g.cu.sync().unwrap();
+                        let mut tc = vec![0u8; rows * cols * 4]; g.cu.dtoh(&mut tc, y).unwrap();
+                        let f = |b: &[u8]| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+                        let (a, b) = (f(&tc), f(&ex));
+                        let (mut dmax, mut bmax) = (0f32, 0f32);
+                        for i in 0..a.len() { dmax = dmax.max((a[i] - b[i]).abs()); bmax = bmax.max(b[i].abs()); }
+                        // router: does the top-8 of each row change?
+                        let mut flips = 0usize;
+                        if cols == 256 {
+                            for rr in 0..rows {
+                                let top = |v: &[f32]| { let mut ix: Vec<usize> = (0..256).collect(); ix.sort_by(|&p, &q| v[q].partial_cmp(&v[p]).unwrap()); let mut s8 = ix[..8].to_vec(); s8.sort(); s8 };
+                                if top(&a[rr * 256..rr * 256 + 256]) != top(&b[rr * 256..rr * 256 + 256]) { flips += 1; }
+                            }
+                        }
+                        eprintln!("[check] f32 GEMM on tensor cores {}x{}: max rel err {:.2e}, rows with a different top-8 {}", rows, cols, dmax / bmax.max(1e-30), flips);
                     }
                     return;
                 }
@@ -8001,8 +8133,9 @@ impl<'a> Model<'a> {
                 Some((oc, sc))
             } else { None };
             if !chunked || check {
-                let g6 = envv("QWEN4_GDN4").is_none() && g4;
-                if g6 && envv("QWEN4_GDN6_CHECK").is_some() && GDN_CK_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                // v6 (no per-token barriers) measures the same as v4 here (409 vs 404 ms per 9K prompt): opt-in QWEN4_GDN6
+                let g6 = envv("QWEN4_GDN6").is_some() && g4;
+                if envv("QWEN4_GDN6_CHECK").is_some() && g4 && GDN_CK_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
                     // v6 against v4 on the same state and inputs
                     g.cu.sync().unwrap();
                     let mut s0 = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut s0, s.ptr).unwrap();
