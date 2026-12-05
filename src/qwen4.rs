@@ -2597,9 +2597,22 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     if use_mtp {
         let (mut drafted, mut accepted) = (0usize, 0usize);
         let (mut t_verify, mut t_draft) = (0f64, 0f64);
+        let margin_gate = envv("QWEN4_MTP_MARGIN").and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| temp == 0.0 && v.is_finite() && *v > 0.0);
+        let margin_stats = envv("QWEN4_MTP_MARGIN_STATS").as_deref() == Some("1");
+        let margins = [0.25, 0.5, 1.0, 2.0, 4.0];
+        let mut margin_hist = [(0usize, 0usize); 6];
+        let (mut skipped, mut t_single) = (0usize, 0f64);
+        let pick_draft = |v: &[f32]| {
+            if margin_gate.is_none() && !margin_stats {
+                return (argmax(v), f32::INFINITY);
+            }
+            let (ids, logits) = cands(v, 2);
+            (ids[0] as i32, logits[0] - logits[1])
+        };
         let mut x = sample(&logits, temp, 20, 0.95, &mut rng);
         let dl = model.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
-        let mut d = argmax(&dl);
+        let (mut d, mut margin) = pick_draft(&dl);
         let mut emit = |id: i32, bytes: &mut Vec<u8>, printed: &mut usize, n_done: &mut usize| {
             bytes.extend(tok.token_bytes(id));
             let valid = match std::str::from_utf8(&bytes[*printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
@@ -2616,6 +2629,22 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             if n_done >= n_gen {
                 break;
             }
+            if margin_gate.is_some_and(|cutoff| margin < cutoff) {
+                // Verify only the known token. This still takes the next token
+                // from the target distribution and advances MTP on that token.
+                let ts = Instant::now();
+                let row = model.step_fast(&mut st, &[x], true)?.unwrap();
+                t_single += ts.elapsed().as_secs_f64();
+                skipped += 1;
+                x = argmax(&row);
+                if stop.contains(&x) { break; }
+                let tm = Instant::now();
+                let p1 = st.pos - 1;
+                let dl = model.mtp_forward(&mut st, &[x], 0, p1, true)?.unwrap();
+                t_draft += tm.elapsed().as_secs_f64();
+                (d, margin) = pick_draft(&dl);
+                continue;
+            }
             // verify [x, d] in one pass; logits row 0 checks the draft, row 1 gives the token after it
             let tv = Instant::now();
             let lg = model.step_fast2(&mut st, &[x, d], true, true, true)?.unwrap();
@@ -2624,6 +2653,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             let (l0, l1) = lg.split_at(nv);
             let (ok, y) = spec_accept(l0, d, temp, &mut rng);
             drafted += 1;
+            if margin_stats {
+                let bin = margins.partition_point(|cutoff| margin >= *cutoff);
+                margin_hist[bin].0 += 1;
+                margin_hist[bin].1 += usize::from(ok);
+            }
             if ok {
                 accepted += 1;
                 if stop.contains(&d) {
@@ -2636,7 +2670,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 let dl = model.mtp_forward(&mut st, &[d, x2], 0, p2, true)?.unwrap();
                 t_draft += tm.elapsed().as_secs_f64();
                 x = x2;
-                d = argmax(&dl);
+                (d, margin) = pick_draft(&dl);
             } else {
                 let tm = Instant::now();
                 model.rollback1(&mut st)?;
@@ -2644,11 +2678,19 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 let dl = model.mtp_forward(&mut st, &[y], 0, p1, true)?.unwrap();
                 t_draft += tm.elapsed().as_secs_f64();
                 x = y;
-                d = argmax(&dl);
+                (d, margin) = pick_draft(&dl);
             }
         }
         eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step",
-            accepted, drafted, 100.0 * accepted as f64 / drafted.max(1) as f64, 1e3 * t_verify / drafted.max(1) as f64, 1e3 * t_draft / drafted.max(1) as f64);
+            accepted, drafted, 100.0 * accepted as f64 / drafted.max(1) as f64, 1e3 * t_verify / drafted.max(1) as f64,
+            1e3 * t_draft / (drafted + skipped).max(1) as f64);
+        if skipped != 0 {
+            eprintln!("[qwen4] MTP: skipped {} low-margin drafts; single-token verify {:.1} ms/step",
+                skipped, 1e3 * t_single / skipped as f64);
+        }
+        if margin_stats {
+            eprintln!("[qwen4] MTP margin bins {:?}, (attempts, accepted) {:?}", margins, margin_hist);
+        }
     }
     for _ in 0..if use_mtp { 0 } else { n_gen } {
         let th = Instant::now();
