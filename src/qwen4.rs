@@ -8060,6 +8060,279 @@ __device__ __forceinline__ void q4_moe_mma3s_body(int runtime_type, const uint64
     }
 }
 
+// ---- expert GEMM v8. The per-output arithmetic and its operation order are those of mma3 / mma3s, so the results are
+// bit-identical. Only the schedule differs: the weight type is fixed at compile time, the next stage's raw weight
+// bytes are loaded into registers before the compute phase and unpacked after it (the global load latency then
+// overlaps the MMAs instead of stalling every stage), four MMAs are in flight before their scaling, and each
+// scale/min pair is read as one 16-byte load. Needs an even number of 32-weight blocks per row.
+// Raw register layouts (one 32-weight block kb of one weight row):
+//   IQ4_XS: r0 r1 = 8-byte block-group header (d, scale bytes), r2..r5 = the block's 16 packed bytes
+//   Q4_K:   r0..r3 = 16-byte block-group header (d, dmin, 12 scale bytes), r4..r11 = the block pair's 32 packed bytes
+//   Q5_K:   r0..r3 header, r4..r7 low qs, r8..r11 high qs, r12..15 low qh, r16..19 high qh
+template <int TY> __device__ __forceinline__ void kq_raw_load(const uint8_t* __restrict__ row, int kb, int* r) {
+    const int sb = kb >> 3, j = kb & 7;
+    if (TY == 23) {
+        const uint8_t* b = row + (size_t)sb * 136;
+        int2 h = *(const int2*)b;
+        const int2* qp = (const int2*)(b + 8 + j * 16);
+        int2 q01 = qp[0], q23 = qp[1];
+        r[0] = h.x; r[1] = h.y; r[2] = q01.x; r[3] = q01.y; r[4] = q23.x; r[5] = q23.y;
+    } else if (TY == 12) {
+        const uint8_t* b = row + (size_t)sb * 144;
+        int4 h = *(const int4*)b;
+        const int4* qs = (const int4*)(b + 16 + 32 * (j >> 1));
+        int4 lo = qs[0], hi = qs[1];
+        r[0] = h.x; r[1] = h.y; r[2] = h.z; r[3] = h.w;
+        r[4] = lo.x; r[5] = lo.y; r[6] = lo.z; r[7] = lo.w; r[8] = hi.x; r[9] = hi.y; r[10] = hi.z; r[11] = hi.w;
+    } else {
+        const uint8_t* b = row + (size_t)sb * 176;
+        int4 h = *(const int4*)b;
+        const int4* qh = (const int4*)(b + 16);
+        const int4* qs = (const int4*)(b + 48 + 32 * (j >> 1));
+        int4 a = qh[0], c = qh[1], lo = qs[0], hi = qs[1];
+        r[0] = h.x; r[1] = h.y; r[2] = h.z; r[3] = h.w;
+        r[4] = lo.x; r[5] = lo.y; r[6] = lo.z; r[7] = lo.w; r[8] = hi.x; r[9] = hi.y; r[10] = hi.z; r[11] = hi.w;
+        r[12] = a.x; r[13] = a.y; r[14] = a.z; r[15] = a.w; r[16] = c.x; r[17] = c.y; r[18] = c.z; r[19] = c.w;
+    }
+}
+template <int TY> __device__ __forceinline__ void kq_unpack8_r(const int* r, int kb, int* v) {
+    const int j = kb & 7;
+    if (TY == 23) {
+        int4 q = make_int4(r[2], r[3], r[4], r[5]);
+        int2 a = table16_lookup(c_kvalues_iq4nl, q.x), b = table16_lookup(c_kvalues_iq4nl, q.y);
+        int2 c = table16_lookup(c_kvalues_iq4nl, q.z), d = table16_lookup(c_kvalues_iq4nl, q.w);
+        v[0] = a.x; v[4] = a.y; v[1] = b.x; v[5] = b.y; v[2] = c.x; v[6] = c.y; v[3] = d.x; v[7] = d.y;
+        return;
+    }
+    const int sh = 4 * (j & 1);
+    if (TY == 12) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = (r[4 + i] >> sh) & 0x0F0F0F0F;
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = ((r[4 + i] >> sh) & 0x0F0F0F0F) | (((r[12 + i] >> j) & 0x01010101) << 4);
+        v[4 + i] = ((r[8 + i] >> sh) & 0x0F0F0F0F) | (((r[16 + i] >> j) & 0x01010101) << 4);
+    }
+}
+template <int TY> __device__ __forceinline__ void kq_dm_r(const int* r, int kb, float& d, float& m) {
+    const int j = kb & 7;
+    if (TY == 23) {
+        int ls = (int)((((r[1] >> (8 * (j >> 1))) & 0x0F) | (((((r[0] >> 16) & 0xFFFF) >> (2 * j)) & 3) << 4))) - 32;
+        d = f16_to_f32((uint16_t)(r[0] & 0xFFFFu)) * (float)ls; m = 0.0f; return;
+    }
+    const int s0 = (r[1 + (j >> 2)] >> (8 * (j & 3))) & 0xFF;
+    const int s4 = (r[2 + (j >> 2)] >> (8 * (j & 3))) & 0xFF;
+    int s_, mm;
+    if (j < 4) { s_ = s0 & 63; mm = s4 & 63; }
+    else { s_ = (s4 & 0xF) | ((((r[1] >> (8 * (j & 3))) & 0xFF) >> 6) << 4); mm = (s4 >> 4) | ((s0 >> 6) << 4); }
+    d = f16_to_f32((uint16_t)(r[0] & 0xFFFFu)) * (float)s_;
+    m = f16_to_f32((uint16_t)((r[0] >> 16) & 0xFFFFu)) * (float)mm;
+}
+template <int TY, bool SILU, bool DIRECT, bool ML>
+__device__ __forceinline__ void q4_moe_mma8_body(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ,
+        int ff, int N, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) {
+    enum { NR = TY == 23 ? 6 : (TY == 12 ? 12 : 20), MIN = TY != 23 };   // the min term applies to Q4_K and Q5_K, as in mma3
+    __shared__ __align__(16) int Xs[2][64][20];
+    __shared__ __align__(16) uint32_t Xh[2][2][64];
+    __shared__ __align__(16) int Ws[2][128][20];
+    __shared__ __align__(16) float dms[2][2][128][2];
+    int e, t0;
+    if (tiles != nullptr) { if ((int)blockIdx.y >= tiles[0]) return; e = tiles[2 + 2 * blockIdx.y]; t0 = tiles[3 + 2 * blockIdx.y]; }
+    else { e = blockIdx.z; t0 = blockIdx.y * 64; }
+    int cnt = seg_cnt[e];
+    if (t0 >= cnt) return;
+    const uint8_t* W = (const uint8_t*)(uintptr_t)slots[e];
+    int r0 = seg_start[e];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 2, wn = warp & 3;
+    int nkb = K >> 5, nst = nkb >> 1;
+    size_t rowb = type_row_bytes_dev(TY, K);
+    int n0 = blockIdx.x * (SILU ? 64 : 128);
+    int wr = tid >> 1, wj = tid & 1;
+    bool wv = SILU ? (n0 + (wr & 63) < ff) : (n0 + wr < N);
+    const uint8_t* wrow = W + (size_t)(wv ? (SILU ? (wr < 64 ? n0 + wr : ff + n0 + wr - 64) : n0 + wr) : 0) * rowb;
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+    int raw[NR]; int raw_kb = 0;
+    // A CTA reuses this tile's token IDs through every K stage.
+    auto source_row = [&](int row) {
+        if (!DIRECT) return r0 + (t0 + row < cnt ? t0 + row : 0);
+        if (t0 + row >= cnt) return 0;
+        int sorted = r0 + t0 + row;
+        return sorted < pairs ? perm[sorted] : sorted - pairs;
+    };
+    int act_rows[4], header_row;
+    if (DIRECT) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) act_rows[i] = source_row((tid + i * 256) >> 4);
+        if (tid < 128) header_row = source_row(tid >> 1);
+    }
+    auto xload = [&](int st, int buf) {
+        int kb = st * 2;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int idx = tid + i * 256;              // 0..1023
+            int row = idx >> 4, j = (idx >> 3) & 1, q = idx & 7;
+            bool v = t0 + row < cnt;
+            const Q81Block* xb = X + (size_t)(DIRECT ? act_rows[i] : r0 + (v ? t0 + row : 0)) * nkb + kb + j;
+            q4_cpa4(&Xs[buf][row][j * 8 + q], (const int*)xb->qs + q, v);
+        }
+        if (tid < 128) {
+            int row = tid >> 1, j = tid & 1;
+            bool v = t0 + row < cnt;
+            const Q81Block* xb = X + (size_t)(DIRECT ? header_row : r0 + (v ? t0 + row : 0)) * nkb + kb + j;
+            q4_cpa4(&Xh[buf][j][row], xb, v);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    // Stage st's raw bytes are loaded at the top of iteration st-1 and consumed at its end.
+    auto raw_load = [&](int st) { if (wv) kq_raw_load<TY>(wrow, st * 2 + wj, raw); };
+    auto wstore = [&](int buf) {
+        int w8[8]; float pdw = 0.f, pmw = 0.f;
+        if (wv) { kq_unpack8_r<TY>(raw, raw_kb, w8); kq_dm_r<TY>(raw, raw_kb, pdw, pmw); }
+        else {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) w8[q] = 0;
+        }
+        int4* d = (int4*)&Ws[buf][wr][wj * 8];
+        d[0] = make_int4(w8[0], w8[1], w8[2], w8[3]); d[1] = make_int4(w8[4], w8[5], w8[6], w8[7]);
+        dms[buf][wj][wr][0] = pdw; dms[buf][wj][wr][1] = pmw;
+    };
+    xload(0, 0);
+    raw_kb = wj; raw_load(0); wstore(0);
+    for (int st = 0; st < nst; ++st) {
+        int buf = st & 1;
+        if (st + 1 < nst) { xload(st + 1, buf ^ 1); raw_load(st + 1); asm volatile("cp.async.wait_group 1;\n" ::); }
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int af[2][4]; float dA[2][2], sA[2][2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                int rr = wm * 32 + mt * 16 + grp;
+                if (ML) {
+                    q4_ldmatrix_a(Xs[buf], rr - grp, j * 8, lane, af[mt]);
+                } else {
+                    af[mt][0] = Xs[buf][rr][j * 8 + tig]; af[mt][1] = Xs[buf][rr + 8][j * 8 + tig];
+                    af[mt][2] = Xs[buf][rr][j * 8 + tig + 4]; af[mt][3] = Xs[buf][rr + 8][j * 8 + tig + 4];
+                }
+                uint32_t ha = Xh[buf][j][rr], hb = Xh[buf][j][rr + 8];
+                dA[mt][0] = f16_to_f32((uint16_t)(ha & 0xFFFFu)); dA[mt][1] = f16_to_f32((uint16_t)(hb & 0xFFFFu));
+                sA[mt][0] = f16_to_f32((uint16_t)(ha >> 16)); sA[mt][1] = f16_to_f32((uint16_t)(hb >> 16));
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                int b0[4], b1[4], c[4][4]; float dB[4][2], mB[4][2];
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    int c0 = wn * 32 + nt * 8;
+                    if (ML) {
+                        q4_ldmatrix_b(Ws[buf], c0, j * 8, lane, b0[nt], b1[nt]);
+                    } else {
+                        b0[nt] = Ws[buf][c0 + grp][j * 8 + tig]; b1[nt] = Ws[buf][c0 + grp][j * 8 + tig + 4];
+                    }
+                    float4 f = *(const float4*)&dms[buf][j][c0 + tig * 2][0];
+                    dB[nt][0] = f.x; mB[nt][0] = f.y; dB[nt][1] = f.z; mB[nt][1] = f.w;
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                        : "=r"(c[nt][0]), "=r"(c[nt][1]), "=r"(c[nt][2]), "=r"(c[nt][3])
+                        : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0[nt]), "r"(b1[nt]), "r"(Q4_I2F_BIAS));
+                }
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        acc[mt][nt][q] += q4_b2f(c[nt][q]) * (dA[mt][q >> 1] * dB[nt][q & 1]);
+                        if (MIN) acc[mt][nt][q] -= sA[mt][q >> 1] * mB[nt][q & 1];
+                    }
+            }
+        }
+        __syncthreads();
+        if (st + 1 < nst) { raw_kb = (st + 1) * 2 + wj; wstore(buf ^ 1); }
+    }
+    if (SILU) {
+        // epilogue: silu(gate) * up -> Q8_1 (warps 0-1 hold gate columns, 2-3 the matching up columns)
+        __syncthreads();
+        float* ub = (float*)&Ws[0][0][0];   // 64 x 64 floats
+        if (wn >= 2) {
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        int row = wm * 32 + mt * 16 + grp + (q >> 1) * 8, c = (wn - 2) * 32 + nt * 8 + tig * 2 + (q & 1);
+                        ub[row * 64 + c] = acc[mt][nt][q];
+                    }
+        }
+        __syncthreads();
+        if (wn < 2) {
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    int row = wm * 32 + mt * 16 + grp + hf * 8;
+                    float hv[8], amax = 0.f, sum = 0.f;
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+                            float gv = acc[mt][nt][hf * 2 + q], uv = ub[row * 64 + wn * 32 + nt * 8 + tig * 2 + q];
+                            float h = gv * q4_sigmoid(gv) * uv;
+                            hv[nt * 2 + q] = h; amax = fmaxf(amax, fabsf(h)); sum += h;
+                        }
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1)); amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    sum += __shfl_xor_sync(0xffffffffu, sum, 1); sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+                    if (t0 + row < cnt) {
+                        float d = q8_1_finite(q8_1_div(amax, 127.0f));
+                        Q81Block* blk = AQ + (size_t)(r0 + t0 + row) * (ff >> 5) + (n0 >> 5) + wn;
+#pragma unroll
+                        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                            for (int q = 0; q < 2; ++q) {
+                                int qi = 0;
+                                if (amax != 0.0f) { float qf = roundf(q8_1_div(hv[nt * 2 + q], d)); qi = (int)(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf)); }
+                                blk->qs[nt * 8 + tig * 2 + q] = (int8_t)qi;
+                            }
+                        if (tig == 0) { blk->d = f32_to_f16(d); blk->s = f32_to_f16(q8_1_finite(sum)); }
+                    }
+                }
+        }
+    } else {
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int ra = t0 + wm * 32 + mt * 16 + grp, rc = ra + 8;
+                int cc = n0 + wn * 32 + nt * 8 + tig * 2;
+                if (ra < cnt) { float* y = Y + (size_t)(r0 + ra) * N + cc; if (cc < N) y[0] = acc[mt][nt][0]; if (cc + 1 < N) y[1] = acc[mt][nt][1]; }
+                if (rc < cnt) { float* y = Y + (size_t)(r0 + rc) * N + cc; if (cc < N) y[0] = acc[mt][nt][2]; if (cc + 1 < N) y[1] = acc[mt][nt][3]; }
+            }
+    }
+}
+#define Q4_MMA8_ENTRY(NAME, TY, SILU, DIRECT, ML) \
+extern "C" __global__ void __launch_bounds__(256, 2) NAME(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start, \
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ, \
+        int ff, int nn, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) { \
+    q4_moe_mma8_body<TY, SILU, DIRECT, ML>(slots, seg_start, seg_cnt, X, Y, AQ, ff, nn, K, tiles, perm, pairs); }
+Q4_MMA8_ENTRY(q4_moe_mma8s23, 23, true, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s12, 12, true, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s13, 13, true, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8sd23, 23, true, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8sd12, 12, true, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8sd13, 13, true, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8p23, 23, false, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8p12, 12, false, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8p13, 13, false, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8sl23, 23, true, false, true)
+Q4_MMA8_ENTRY(q4_moe_mma8sl12, 12, true, false, true)
+
 extern "C" __global__ void __launch_bounds__(256) q4_moe_mma3s(int ty, const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
         const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, Q81Block* __restrict__ AQ, int ff, int K, const int* __restrict__ tiles) {
     q4_moe_mma3s_body<-1>(ty, slots, seg_start, seg_cnt, X, AQ, ff, K, tiles, nullptr, 0);
@@ -8447,6 +8720,7 @@ extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __
 "#;
 
 struct Fns {
+    moe_mma8s23: usize, moe_mma8s12: usize, moe_mma8s13: usize, moe_mma8sd23: usize, moe_mma8sd12: usize, moe_mma8sd13: usize, moe_mma8p23: usize, moe_mma8p12: usize, moe_mma8p13: usize, moe_mma8sl23: usize, moe_mma8sl12: usize, 
     hc_norm: usize, hc_act: usize, hc_mixout: usize, hc_mixout_q8: usize, hc_post: usize,
     gdn_conv: usize, gdn_l2: usize, gdn_rec: usize,
     attn_prep: usize, attn: usize, attn2p: usize, idx_prep: usize, idx_pool: usize, idx_score: usize, idx_select: usize,
@@ -8460,6 +8734,20 @@ struct GdnConvState {
     primary: GpuAlloc,
     spare: Option<GpuAlloc>,
     use_spare: std::sync::atomic::AtomicBool,
+}
+
+// v8 expert GEMM (see q4_moe_mma8_body): handles by weight type. 23 = IQ4_XS, 12 = Q4_K, 13 = Q5_K (GGML type numbers).
+impl Fns {
+    fn mma8_silu(&self, ty: i32, direct: bool) -> Option<usize> {
+        match (ty, direct) {
+            (23, false) => Some(self.moe_mma8s23), (12, false) => Some(self.moe_mma8s12), (13, false) => Some(self.moe_mma8s13),
+            (23, true) => Some(self.moe_mma8sd23), (12, true) => Some(self.moe_mma8sd12), (13, true) => Some(self.moe_mma8sd13),
+            _ => None,
+        }
+    }
+    fn mma8_plain(&self, ty: i32) -> Option<usize> {
+        match ty { 23 => Some(self.moe_mma8p23), 12 => Some(self.moe_mma8p12), 13 => Some(self.moe_mma8p13), _ => None }
+    }
 }
 
 impl GdnConvState {
@@ -8581,8 +8869,18 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?,moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_mma8sl23: get("q4_moe_mma8sl23")?, moe_mma8sl12: get("q4_moe_mma8sl12")?,  moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
+        // v8 expert GEMMs hold 35 KB of static shared memory per block: ask for the whole shared-memory carveout so
+        // two 256-thread blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
+        {
+            let co = |fh: usize| unsafe { (cu.api.cu_func_set_attribute)(fh as crate::cu::CuFunction, 9, 100) };
+            for fh in [f.moe_mma8s23, f.moe_mma8s12, f.moe_mma8s13, f.moe_mma8sd23, f.moe_mma8sd12, f.moe_mma8sd13, f.moe_mma8p23, f.moe_mma8p12, f.moe_mma8p13, f.moe_mma8sl23, f.moe_mma8sl12] { if envv("QWEN4_NO_CARVEOUT").is_none() { let _ = co(fh); } }
+            if envv("QWEN4_CARVEOUT_OLD").is_some() {
+                for fh in [f.moe_mma3, f.moe_mma3_ldm, f.moe_mma3s, f.moe_mma3s_ldm, f.gemm_q8r_i8v2, f.gemm_q8r_i8v2_ldm] { let _ = co(fh); }
+            }
+        }
+
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
         let z = |n: usize| GpuAlloc::zero(cu, n);
@@ -10730,6 +11028,7 @@ impl<'a> Model<'a> {
         let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
         let overlap_experts = envv("QWEN4_PREFILL_DMA_OVERLAP").as_deref() == Some("1");
         let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
+        let mma8_on = envv("QWEN4_MMA8").is_some();   // v8 expert GEMM (bit-identical schedule change)
         let check_silu = envv("QWEN4_SILU_CHECK").is_some();
         let direct_x = moe_sorted && fuse_silu && !check_silu
             && envv("QWEN4_MMA6").is_none() && envv("QWEN4_MOE_IQ4XS").is_none()
@@ -11182,6 +11481,11 @@ impl<'a> Model<'a> {
                             if mma1 {
                                 self.rl(r.f.moe_mma, ((nn / 64) as u32, ny as u32, nz as u32), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
                             } else {
+                                if mma8_on { if let Some(f8) = r.f.mma8_plain(ty as i32).filter(|_| kk % 128 == 0) {
+                                    let (mut yy, mut ni, mut zq, mut zf, mut z9, mut z10) = (y, nn as i32, 0u64, 0i32, 0u64, 0i32);
+                                    self.rl(f8, (((nn + 127) / 128) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut yy), cp(&mut zq), cp(&mut zf), cp(&mut ni), cp(&mut a7), cp(&mut a8), cp(&mut z9), cp(&mut z10)]);
+                                    return;
+                                } }
                                 let fk = if kk % 64 == 0 && envv("QWEN4_MMA2").is_none() { r.f.moe_mma3 } else { r.f.moe_mma2 };
                                 let fk = if tl != 0 { r.f.moe_mma3 } else { fk };
                                 let fk = if matrix_loads && fk == r.f.moe_mma3 { r.f.moe_mma3_ldm } else { fk };
@@ -11198,6 +11502,11 @@ impl<'a> Model<'a> {
                             // gate|up with silu*up -> Q8_1 in the epilogue (no f32 gate|up round trip)
                             let mma_s = |ty: GgmlType, slots: u64, st_: u64, cn: u64, ny: usize, nz: usize, tl: u64| {
                                 let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty as i32, slots, st_, cn, xg_all, aq_all, ff as i32, ne as i32, tl);
+                                if let Some(f8) = r.f.mma8_silu(ty as i32, direct_x).filter(|_| mma8_on) {
+                                    let (mut a9, mut a10, mut a0z, mut a6z) = (if direct_x { d_perm } else { 0u64 }, if direct_x { pairs as i32 } else { 0i32 }, 0u64, 0i32);
+                                    if direct_x { a4 = mq8_all; }
+                                    self.rl(f8, ((ff / 64) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a0z), cp(&mut a5), cp(&mut a6), cp(&mut a6z), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10)]);
+                                } else
                                 if direct_x {
                                     a4 = mq8_all;
                                     let (mut perm, mut n_routed) = (d_perm, pairs as i32);
@@ -11420,11 +11729,15 @@ impl<'a> Model<'a> {
             unsafe { (api.cu_event_elapsed_time)(&mut ms, e0, e1) };
             ms * 1000.0 / 30.0
         };
-        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("gemm_fp3", r.f.gemm_fp3), ("gdn_rec6", r.f.gdn_rec6), ("moe_mma5", r.f.moe_mma5)] {
+        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("gemm_fp3", r.f.gemm_fp3), ("gdn_rec6", r.f.gdn_rec6), ("moe_mma5", r.f.moe_mma5), ("mma8s23", r.f.moe_mma8s23), ("mma8s12", r.f.moe_mma8s12), ("mma8p23", r.f.moe_mma8p23), ("mma8p12", r.f.moe_mma8p12), ("mma8sl23", r.f.moe_mma8sl23)] {("moe_mma5", r.f.moe_mma5)] {
             let at = |a: i32| -> i32 { let mut v = 0i32; unsafe { (api.cu_func_get_attribute)(&mut v, a, f as crate::cu::CuFunction) }; v };
-            eprintln!("[benchgemm] {:14} regs {:3}  static smem {:6} B  local (spill) {:4} B", name, at(4), at(1), at(3));
+            let mut nb = 0i32; unsafe { let _ = occ(f as crate::cu::CuFunction, &mut nb, 256, 0); }
+            eprintln!("[benchgemm] {:14} regs {:3}  static smem {:6} B  local (spill) {:4} B  blocks/SM {}", name, at(4), at(1), at(3), nb);
         }
         let (k, n, t) = (q8r.n_in, q8r.n_out, 512usize);
+        let occ: extern "system" fn(crate::cu::CuFunction, *mut i32, i32, usize) -> crate::cu::CuResult = unsafe {
+            std::mem::transmute(crate::win::load_dll(&["nvcuda.dll"]).and_then(|h| unsafe { crate::win::load_sym(h, "cuOccupancyMaxActiveBlocksPerMultiprocessor") }).unwrap())
+        };
         // scratch from the expert-cache memory (its contents do not matter here; new allocations would oversubscribe)
         struct B { ptr: u64 }
         let base = g.experts.as_ref().unwrap().lock().unwrap().base;
@@ -11479,6 +11792,13 @@ impl<'a> Model<'a> {
                 });
                 eprintln!("[benchgemm] experts {} {}x{} M {} ty {}: {} {:8.1} us {:6.1} TOPS", name, nn, kk, m, ty, kn, us, 2.0 * (nn * kk * m) as f64 / (us as f64 * 1e6));
             }
+            if let Some(f8) = r.f.mma8_plain(ty) {
+                let us = time(&|| {
+                    let (mut a1, mut a2, mut a3, mut a4, mut a5, mut zq, mut zf, mut a6, mut a7, mut z8, mut z9, mut z10) = (sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, 0u64, 0i32, nn as i32, kk as i32, 0u64, 0u64, 0i32);
+                    self.rl(f8, (((nn + 127) / 128) as u32, (rows / 64) as u32, ex as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut zq), cp(&mut zf), cp(&mut a6), cp(&mut a7), cp(&mut z8), cp(&mut z9), cp(&mut z10)]);
+                });
+                eprintln!("[benchgemm] experts {} {}x{} M {} ty {}: {:14} {:8.1} us {:6.1} TOPS", name, nn, kk, m, ty, "mma8", us, 2.0 * (nn * kk * m) as f64 / (us as f64 * 1e6));
+            }
             // mma6 against mma3 on the same inputs (random activations)
             {
                 let nb = m * q8b(kk);
@@ -11508,6 +11828,17 @@ impl<'a> Model<'a> {
                 let (mut diff, mut maxa, mut maxd) = (0usize, 0f32, 0f32);
                 for i in 0..y3.len() { if y3[i].to_bits() != y6[i].to_bits() { diff += 1; } maxa = maxa.max(y3[i].abs()); maxd = maxd.max((y3[i] - y6[i]).abs()); }
                 eprintln!("[benchgemm] experts {} mma6 vs mma3: {} of {} values differ, max |diff| {:e} (max |y| {:e})", name, diff, y3.len(), maxd, maxa);
+                    if let Some(f8) = r.f.mma8_plain(ty) {
+                        let (mut a1, mut a2, mut a3, mut a4, mut a5, mut zq, mut zf, mut a6, mut a7, mut z8, mut z9, mut z10) = (sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, 0u64, 0i32, nn as i32, kk as i32, 0u64, 0u64, 0i32);
+                        self.rl(f8, (((nn + 127) / 128) as u32, (rows / 64) as u32, ex as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut zq), cp(&mut zf), cp(&mut a6), cp(&mut a7), cp(&mut z8), cp(&mut z9), cp(&mut z10)]);
+                        g.cu.sync()?;
+                        let mut b = vec![0u8; m * nn * 4];
+                        g.cu.dtoh(&mut b, ye.ptr)?;
+                        let y8: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        let (mut diff, mut maxd) = (0usize, 0f32);
+                        for i in 0..y3.len() { if y3[i].to_bits() != y8[i].to_bits() { diff += 1; } maxd = maxd.max((y3[i] - y8[i]).abs()); }
+                        eprintln!("[benchgemm] experts {} mma8 vs mma3: {} of {} values differ, max |diff| {:e}", name, diff, y3.len(), maxd);
+                    }
             }
         }
         let uq = carve(ex * 2048 * 2048);
