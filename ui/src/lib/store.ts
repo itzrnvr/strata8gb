@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { getStats } from "./api";
 import type { BenchRun, ChatMessage, Params, Phase, Session, Stats } from "./types";
 import { DEFAULT_PARAMS } from "./types";
 
@@ -15,6 +16,8 @@ interface StudioState {
   activeId: string;
   params: Params;
   stats: Stats | null;
+  /** Last model id the engine reported; kept so a restart does not blank the UI's model name. */
+  lastModelId: string | null;
   engineUp: boolean;
   phase: Phase;
   liveTps: number;
@@ -34,6 +37,10 @@ interface StudioState {
   setParams: (p: Partial<Params>) => void;
   setStats: (s: Stats | null) => void;
   setEngineUp: (b: boolean) => void;
+  /** Poll /api/stats once and fold the answer into the store (used by the 1.5 s poll and Retry). */
+  refreshStats: () => Promise<Stats | null>;
+  /** True while a refresh is in flight. */
+  refreshing: boolean;
   setPhase: (p: Phase) => void;
   setLiveTps: (n: number) => void;
   pushTps: (n: number) => void;
@@ -59,7 +66,9 @@ export const useStudio = create<StudioState>()(
         activeId: first.id,
         params: { ...DEFAULT_PARAMS },
         stats: null,
+        lastModelId: null,
         engineUp: false,
+        refreshing: false,
         phase: "idle",
         liveTps: 0,
         tpsHistory: [],
@@ -107,6 +116,21 @@ export const useStudio = create<StudioState>()(
         setParams: (p) => set((st) => ({ params: { ...st.params, ...p } })),
         setStats: (s) => set({ stats: s }),
         setEngineUp: (b) => set({ engineUp: b }),
+        refreshStats: async () => {
+          set({ refreshing: true });
+          try {
+            const s = await getStats();
+            const reported = s?.models?.data?.[0]?.id ?? s?.engine?.model ?? null;
+            set((st) => ({
+              stats: s,
+              engineUp: !!s?.engine_up,
+              lastModelId: reported ?? st.lastModelId,
+            }));
+            return s;
+          } finally {
+            set({ refreshing: false });
+          }
+        },
         setPhase: (p) => set({ phase: p }),
         setLiveTps: (n) => set({ liveTps: n }),
         pushTps: (n) =>
@@ -125,7 +149,7 @@ export const useStudio = create<StudioState>()(
     },
     {
       name: "strata-studio",
-      partialize: (s) => ({ sessions: s.sessions, activeId: s.activeId, params: s.params, bench: s.bench, showReasoning: s.showReasoning, systemPrompt: s.systemPrompt }),
+      partialize: (s) => ({ sessions: s.sessions, activeId: s.activeId, params: s.params, bench: s.bench, showReasoning: s.showReasoning, systemPrompt: s.systemPrompt, lastModelId: s.lastModelId }),
     },
   ),
 );

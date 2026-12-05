@@ -1,10 +1,11 @@
 import { useRef, useState, type KeyboardEvent } from "react";
-import { ArrowUp, Square, Brain } from "lucide-react";
+import { ArrowUp, Square, Brain, WifiOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useStudio } from "@/lib/store";
+import { useEngineInfo } from "@/lib/engineInfo";
 import { EFFORTS } from "@/lib/types";
 import { cn } from "cn";
 
@@ -22,6 +23,7 @@ export function Composer({
   const [text, setText] = useState("");
   const params = useStudio((s) => s.params);
   const setParams = useStudio((s) => s.setParams);
+  const engine = useEngineInfo();
   const ref = useRef<HTMLTextAreaElement>(null);
 
   const submit = () => {
@@ -39,14 +41,28 @@ export function Composer({
     }
   };
 
+  const modelName = engine.displayName ?? "Engine";
+  const details = [
+    modelName,
+    engine.external ? "external engine" : "strata8gb engine · graphs off",
+    engine.kvFormat,
+    "sampling & system prompt in Config",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
   return (
     <div className="border-t border-border/60 bg-background/80 p-4 backdrop-blur">
       <div className="mx-auto max-w-3xl">
-        <div className="rounded-2xl border border-border/70 bg-card/60 shadow-sm transition-colors focus-within:border-primary/40">
+        <div
+          className={cn(
+            "rounded-2xl border bg-card/60 shadow-sm transition-colors focus-within:border-primary/40",
+            disabled ? "border-destructive/30" : "border-border/70",
+          )}
+        >
           <textarea
             ref={ref}
             value={text}
-            disabled={disabled}
             onChange={(e) => {
               setText(e.target.value);
               e.target.style.height = "auto";
@@ -54,8 +70,12 @@ export function Composer({
             }}
             onKeyDown={onKey}
             rows={1}
-            placeholder={disabled ? "Engine offline — load it from the Config panel" : "Send a prompt…  (Enter to send, Shift+Enter for newline)"}
-            className="max-h-[220px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:outline-none disabled:opacity-50"
+            placeholder={
+              disabled
+                ? "Engine offline — you can draft here, sending resumes when it answers"
+                : "Send a prompt…  (Enter to send, Shift+Enter for newline)"
+            }
+            className="max-h-[220px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground/60 focus:outline-none"
           />
           <div className="flex items-center gap-2 px-3 pb-3">
             <div className="flex items-center gap-1.5">
@@ -88,7 +108,7 @@ export function Composer({
               />
               <TooltipContent>Toggle chain-of-thought</TooltipContent>
             </Tooltip>
-            <span className="metric ml-auto text-[11px] text-muted-foreground/70">
+            <span className="metric ml-auto hidden text-[11px] text-muted-foreground/70 sm:inline">
               temp {params.temperature.toFixed(2)} · top_k {params.top_k} · max {params.max_tokens}
             </span>
             {busy ? (
@@ -102,9 +122,14 @@ export function Composer({
             )}
           </div>
         </div>
-        <p className={cn("mt-2 text-center text-[11px] text-muted-foreground/50")}>
-          Inkling 2 Mini · strata8gb engine · graphs off · sampling & system prompt in Config
-        </p>
+        <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 text-center text-[11px] text-muted-foreground/50">
+          {disabled ? (
+            <span className="flex items-center gap-1 text-destructive/80">
+              <WifiOff className="size-3" /> Engine offline — Send is disabled until it answers
+            </span>
+          ) : null}
+          <span className="min-w-0">{details}</span>
+        </div>
       </div>
     </div>
   );

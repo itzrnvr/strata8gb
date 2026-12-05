@@ -21,9 +21,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.environ.get("STRATA_STATIC", os.path.join(HERE, "..", "dist"))
 CONFIG_PATH = os.environ.get("STRATA_CONFIG", os.path.join(HERE, "config.json"))
 EXE = os.environ.get("STRATA_EXE", r"D:\strata8gb\target\release\strata8gb.exe")
+# STRATA_ENGINE_HOST: where the engine listens. Default is the local machine; an off-box engine
+# (or a forwarded port) can be named here. The engine is never started across the network.
+ENGINE_HOST = os.environ.get("STRATA_ENGINE_HOST", "127.0.0.1")
 ENGINE_PORT = int(os.environ.get("STRATA_ENGINE_PORT", "8091"))
 PORT = int(os.environ.get("STRATA_PORT", "8080"))
-ENGINE = f"http://127.0.0.1:{ENGINE_PORT}"
+ENGINE = f"http://{ENGINE_HOST}:{ENGINE_PORT}"
 FAN_STATUS = r"D:\FanControl\status.json"
 LOG_PATH = os.path.join(HERE, "engine.log")
 # STRATA_EXTERNAL_ENGINE=1: the engine is started elsewhere (e.g. the Qwen4 server with its own thermal watchdog);
@@ -58,7 +61,7 @@ _cfg = dict(DEFAULT_CONFIG)
 _proc = None
 _proc_started = 0
 _want_running = not EXTERNAL
-_snap = {"engine": None, "gpu": None, "cpu": None, "fan": None, "engine_up": False, "ts": 0}
+_snap = {"engine": None, "models": None, "gpu": None, "cpu": None, "fan": None, "engine_up": False, "ts": 0}
 _counters = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
 
 
@@ -198,16 +201,34 @@ def _fan():
 
 def _sampler():
     while True:
-        eng, up = None, False
+        eng, up, models = None, False, None
         try:
             eng = _get(ENGINE + "/v1/kv/status")
             up = True
         except Exception:
             up = False
+        if EXTERNAL and up:
+            # The engine owns its own model list in external mode; the proxy's stored config
+            # describes a process it does not manage, so it cannot answer for the model.
+            try:
+                models = _get(ENGINE + "/v1/models")
+            except Exception:
+                models = None
         gpu, cpu, fan = _gpu(), _cpu(), _fan()
         with _lock:
-            _snap.update(engine=eng, gpu=gpu, cpu=cpu, fan=fan, engine_up=up, ts=time.time())
+            _snap.update(engine=eng, models=models, gpu=gpu, cpu=cpu, fan=fan, engine_up=up, ts=time.time())
         time.sleep(1.5)
+
+
+def _engine_uptime(models):
+    """Seconds since the engine started, from the /v1/models `created` stamp (0 if absent)."""
+    try:
+        created = float(models["data"][0]["created"])
+    except Exception:
+        return 0
+    if created <= 0:
+        return 0
+    return round(max(0.0, time.time() - created), 1)
 
 
 def _watchdog():
@@ -233,12 +254,25 @@ def _stats():
         uptime = round(time.time() - _proc_started, 1) if running and _proc_started else 0
         cfg = dict(_cfg)
     eng = s.get("engine") or {}
+    models = s.get("models")
     saved = eng.get("prefix_tokens_saved", 0)
     hit_rate = (saved / c["prompt_tokens"]) if c["prompt_tokens"] else 0.0
     s["kv_hit_rate"] = round(hit_rate, 4)
     s["counters"] = c
     s["engine_proc"] = {"running": running, "pid": pid, "uptime_s": uptime}
-    s["config"] = cfg
+    # External mode: the process, its model and its uptime belong to whoever started the engine.
+    # The stored config stays readable on disk, but it is not a description of the live engine.
+    s["external"] = EXTERNAL
+    s["engine_port"] = ENGINE_PORT
+    s["engine_base"] = ENGINE
+    s["config_source"] = "external" if EXTERNAL else "proxy"
+    if EXTERNAL:
+        s["config"] = None
+        s["engine_proc"] = {"running": running, "pid": None,
+                            "uptime_s": _engine_uptime(models) if running else 0, "external": True}
+    else:
+        s["config"] = cfg
+    s["models"] = models if EXTERNAL else None
     s["derived"] = {
         "moe_gpu_pct": round(100.0 * eng.get("moe_gpu_slots", 0) / max(1, eng.get("moe_total_experts", 1)), 1),
         "df2_accept_pct": round(100.0 * eng.get("dflash2_accepted", 0) / max(1, eng.get("dflash2_drafts", 0)), 1),
@@ -293,7 +327,8 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/health":
             with _lock:
                 up = _snap["engine_up"]
-            return self._send(200, {"engine_up": up, "engine": ENGINE, "running": engine_running()})
+            return self._send(200, {"engine_up": up, "engine": ENGINE, "running": engine_running(),
+                                    "external": EXTERNAL, "engine_port": ENGINE_PORT})
         if p == "/api/config":
             with _lock:
                 return self._send(200, {"config": _cfg, "running": engine_running()})

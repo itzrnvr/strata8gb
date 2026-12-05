@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Activity, Cpu, Gauge, MessagesSquare, Settings2, FlaskConical, CircleDot, Menu, PanelRight } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
@@ -11,6 +11,7 @@ import { ObservabilityRail } from "./ObservabilityRail";
 import { ConfigPanel } from "./ConfigPanel";
 import { BenchPanel } from "./BenchPanel";
 import { useStudio } from "@/lib/store";
+import { useEngineInfo } from "@/lib/engineInfo";
 import { cn } from "cn";
 
 export function StudioShell() {
@@ -20,8 +21,13 @@ export function StudioShell() {
   const phase = useStudio((s) => s.phase);
   const liveTps = useStudio((s) => s.liveTps);
   const stats = useStudio((s) => s.stats);
+  const engine = useEngineInfo();
   const [mobSessions, setMobSessions] = useState(false);
   const [mobStats, setMobStats] = useState(false);
+
+  useEffect(() => {
+    document.title = engine.chip ? `Strata Studio · ${engine.chip}` : "Strata Studio";
+  }, [engine.chip]);
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background">
@@ -35,9 +41,11 @@ export function StudioShell() {
           </div>
           <span className="text-sm font-semibold tracking-tight">Strata Studio</span>
         </div>
-        <Badge variant="outline" className="metric hidden font-normal text-muted-foreground sm:inline-flex">
-          Inkling-2-Mini · IQ3_M
-        </Badge>
+        {engine.chip ? (
+          <Badge variant="outline" className="metric hidden max-w-[16rem] truncate font-normal text-muted-foreground sm:inline-flex">
+            {engine.chip}
+          </Badge>
+        ) : null}
         <div className="ml-auto flex items-center gap-2 sm:gap-3">
           <span className="metric hidden text-xs text-muted-foreground sm:inline">
             {phase === "decode" ? `${liveTps.toFixed(1)} tok/s` : phase === "prefill" ? "prefill…" : "idle"}
@@ -48,13 +56,19 @@ export function StudioShell() {
                 <div className="flex items-center gap-1.5 text-xs">
                   <CircleDot className={cn("size-3.5", engineUp ? "text-success" : "text-destructive")} />
                   <span className={cn("hidden sm:inline", engineUp ? "text-muted-foreground" : "text-destructive")}>
-                    {engineUp ? "engine online" : "offline"}
+                    {engineUp ? (engine.external ? "engine online · external" : "engine online") : "offline"}
                   </span>
                 </div>
               }
             />
             <TooltipContent>
-              {stats?.engine_proc?.running ? `PID ${stats.engine_proc.pid} · up ${stats.engine_proc.uptime_s}s` : "engine not running"}
+              {engine.external
+                ? `${engine.displayName ?? "engine"} · external engine${engine.engineBase ? ` · ${engine.engineBase}` : ""}${
+                    stats?.engine_proc?.uptime_s ? ` · up ${Math.round(stats.engine_proc.uptime_s)}s` : ""
+                  }`
+                : stats?.engine_proc?.running
+                  ? `PID ${stats.engine_proc.pid} · up ${stats.engine_proc.uptime_s}s`
+                  : "engine not running"}
             </TooltipContent>
           </Tooltip>
           <Button variant="ghost" size="sm" className="size-8 p-0 lg:hidden" onClick={() => setMobStats(true)} aria-label="Metrics">

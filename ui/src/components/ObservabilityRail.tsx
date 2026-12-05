@@ -14,6 +14,7 @@ import { ScrollArea } from "./ui/scroll-area"
 import { MeterBar, MiniArea, Section, StatTile } from "./metrics"
 import type { MetricTone } from "./metrics"
 import { useStudio } from "../lib/store"
+import { useEngineInfo } from "../lib/engineInfo"
 import type { Phase } from "../lib/types"
 
 const PHASE_BADGE: Record<Phase, { label: string; className: string }> = {
@@ -69,9 +70,12 @@ export function ObservabilityRail() {
   const cpu = stats?.cpu ?? null
   const fan = stats?.fan ?? null
   const derived = stats?.derived ?? null
+  const info = useEngineInfo()
 
   const offline = !engineUp || stats?.engine_up === false
   const phaseBadge = PHASE_BADGE[phase]
+  // Capability, not value: an engine that keeps no session cache must not show four permanent zeros.
+  const sessionCache = info.supportsSessionCache
 
   // Context
   const pos = engine?.pos ?? null
@@ -196,26 +200,41 @@ export function ObservabilityRail() {
           {/* KV cache ------------------------------------------------------- */}
           <Section title="KV cache" icon={<Database />}>
             <div className="grid grid-cols-2 gap-x-3 gap-y-3">
-              <StatTile label="Hit rate" value={num(hitRatePct, 1)} unit="%" tone={hitTone} />
-              <StatTile
-                label="Prefix hits"
-                value={prefixHits.short}
-                sub={prefixHits.exact ? `${prefixHits.exact} hits` : undefined}
-              />
-              <StatTile
-                label="Tokens saved"
-                value={tokensSaved.short}
-                sub={tokensSaved.exact ? `${tokensSaved.exact} tokens` : undefined}
-              />
-              <StatTile label="Parked sessions" value={num(parkedSessions)} />
-              <StatTile label="Checkpoints" value={num(checkpoints)} />
-              <StatTile
-                label="KV VRAM"
-                value={mib(kvVramMib)}
-                unit="MiB"
-                sub={kvHostMib != null ? `host ${mib(kvHostMib)} MiB` : undefined}
-              />
+              {sessionCache ? (
+                <StatTile label="Hit rate" value={num(hitRatePct, 1)} unit="%" tone={hitTone} />
+              ) : null}
+              {sessionCache ? (
+                <StatTile
+                  label="Prefix hits"
+                  value={prefixHits.short}
+                  sub={prefixHits.exact ? `${prefixHits.exact} hits` : undefined}
+                />
+              ) : null}
+              {sessionCache ? (
+                <StatTile
+                  label="Tokens saved"
+                  value={tokensSaved.short}
+                  sub={tokensSaved.exact ? `${tokensSaved.exact} tokens` : undefined}
+                />
+              ) : null}
+              {sessionCache ? <StatTile label="Parked sessions" value={num(parkedSessions)} /> : null}
+              {sessionCache ? <StatTile label="Checkpoints" value={num(checkpoints)} /> : null}
+              {kvVramMib != null && kvVramMib > 0 ? (
+                <StatTile
+                  label="KV VRAM"
+                  value={mib(kvVramMib)}
+                  unit="MiB"
+                  sub={kvHostMib != null && kvHostMib > 0 ? `host ${mib(kvHostMib)} MiB` : undefined}
+                />
+              ) : kvHostMib != null && kvHostMib > 0 ? (
+                <StatTile label="KV host" value={mib(kvHostMib)} unit="MiB" />
+              ) : null}
             </div>
+            {!sessionCache ? (
+              <p className="text-[11px] leading-tight text-muted-foreground">
+                This engine reports no prefix cache, parked sessions or checkpoints.
+              </p>
+            ) : null}
           </Section>
 
           {/* MoE experts ---------------------------------------------------- */}
@@ -224,18 +243,20 @@ export function ObservabilityRail() {
               value={moeSlots ?? 0}
               max={moeExperts ?? 0}
               percent={moePct ?? undefined}
-              label="gpu_slots / total_experts"
+              label={info.mtpReported ? "resident experts" : "gpu_slots / total_experts"}
               detail={moeExperts ? `${num(moeSlots)} / ${num(moeExperts)}` : undefined}
             />
             <div className="grid grid-cols-2 gap-x-3 gap-y-3">
-              <StatTile label="Expert swaps" value={num(engine?.moe_swaps)} />
+              {info.mtpReported ? null : (
+                <StatTile label="Expert swaps" value={num(engine?.moe_swaps)} />
+              )}
               <StatTile label="GPU slots" value={num(moeSlots)} />
             </div>
           </Section>
 
           {/* DFlash2 -------------------------------------------------------- */}
           <Section
-            title="DFlash2"
+            title={info.mtpReported ? "MTP drafting" : "DFlash2"}
             icon={<Zap />}
             right={
               engine ? (
@@ -260,7 +281,9 @@ export function ObservabilityRail() {
               />
               <StatTile label="Drafts" value={num(engine?.dflash2_drafts)} />
               <StatTile label="Accepted" value={num(engine?.dflash2_accepted)} />
-              <StatTile label="Rounds" value={num(engine?.dflash2_rounds)} />
+              {engine && engine.dflash2_rounds !== engine.dflash2_drafts ? (
+                <StatTile label="Rounds" value={num(engine.dflash2_rounds)} />
+              ) : null}
             </div>
           </Section>
 
