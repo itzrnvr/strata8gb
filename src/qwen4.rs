@@ -4614,6 +4614,9 @@ extern "C" __global__ void __launch_bounds__(128) q4_gemm_q8r(const float* __res
 // exact int32 -> f32 for |c| < 2^22 (an int8 k = 32 dot product is < 2^20) without the quarter-rate I2F:
 // an integer add into the mantissa of 1.5 * 2^23 and one float subtract, both full rate
 __device__ __forceinline__ float q4_i2f(int c) { return __int_as_float(c + 0x4B400000) - 12582912.0f; }
+// int8 mma accumulators start at this bias, so __int_as_float(c) - 1.5*2^23 is the exact dot (|dot| < 2^22) without an add
+#define Q4_I2F_BIAS 0x4B400000
+__device__ __forceinline__ float q4_b2f(int c) { return __int_as_float(c) - 12582912.0f; }
 // ---- prefill GEMM, Q8R weights x Q8_1 activations on int8 tensor cores: block tile 64 tokens x 128 rows, 8 warps
 // (2 x 4, each 32 x 32), one Q8 block (k = 32) a step, double-buffered shared tiles, 16-byte weight loads.
 extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_i8(const Q81Block* __restrict__ X, const int8_t* __restrict__ Wq,
@@ -4666,12 +4669,12 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_i8(const Q81Block*
             float dB0 = dws[b][c0 + tig * 2], dB1 = dws[b][c0 + tig * 2 + 1];
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
-                int c_0 = 0, c_1 = 0, c_2 = 0, c_3 = 0;
-                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                    : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
+                int c_0, c_1, c_2, c_3;
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                    : "=r"(c_0), "=r"(c_1), "=r"(c_2), "=r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1), "r"(Q4_I2F_BIAS));
                 float dA0 = dxs[b][wm * 32 + mt * 16 + grp], dA1 = dxs[b][wm * 32 + mt * 16 + grp + 8];
-                acc[mt][nt][0] += q4_i2f(c_0) * (dA0 * dB0); acc[mt][nt][1] += q4_i2f(c_1) * (dA0 * dB1);
-                acc[mt][nt][2] += q4_i2f(c_2) * (dA1 * dB0); acc[mt][nt][3] += q4_i2f(c_3) * (dA1 * dB1);
+                acc[mt][nt][0] += q4_b2f(c_0) * (dA0 * dB0); acc[mt][nt][1] += q4_b2f(c_1) * (dA0 * dB1);
+                acc[mt][nt][2] += q4_b2f(c_2) * (dA1 * dB0); acc[mt][nt][3] += q4_b2f(c_3) * (dA1 * dB1);
             }
         }
         if (kb + 1 < nkb) Q8RI8_STORE(b ^ 1);
@@ -4866,11 +4869,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_i8v2(const Q81Bloc
                 float dB1 = f16_to_f32((uint16_t)(Wh[buf][c0 + tig * 2 + 1] >> (16 * j)));
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
-                    int c_0 = 0, c_1 = 0, c_2 = 0, c_3 = 0;
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
-                    acc[mt][nt][0] += q4_i2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_i2f(c_1) * (dA[mt][0] * dB1);
-                    acc[mt][nt][2] += q4_i2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_i2f(c_3) * (dA[mt][1] * dB1);
+                    int c_0, c_1, c_2, c_3;
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                        : "=r"(c_0), "=r"(c_1), "=r"(c_2), "=r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1), "r"(Q4_I2F_BIAS));
+                    acc[mt][nt][0] += q4_b2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_b2f(c_1) * (dA[mt][0] * dB1);
+                    acc[mt][nt][2] += q4_b2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_b2f(c_3) * (dA[mt][1] * dB1);
                 }
             }
         }
@@ -5268,11 +5271,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_mma2(int ty, const uint
             float mB0 = mws[b][c0 + tig * 2], mB1 = mws[b][c0 + tig * 2 + 1];
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
-                int c_0 = 0, c_1 = 0, c_2 = 0, c_3 = 0;
-                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                    : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
-                acc[mt][nt][0] += q4_i2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_i2f(c_1) * (dA[mt][0] * dB1);
-                acc[mt][nt][2] += q4_i2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_i2f(c_3) * (dA[mt][1] * dB1);
+                int c_0, c_1, c_2, c_3;
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                    : "=r"(c_0), "=r"(c_1), "=r"(c_2), "=r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1), "r"(Q4_I2F_BIAS));
+                acc[mt][nt][0] += q4_b2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_b2f(c_1) * (dA[mt][0] * dB1);
+                acc[mt][nt][2] += q4_b2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_b2f(c_3) * (dA[mt][1] * dB1);
                 if (has_min) {
                     acc[mt][nt][0] -= sA[mt][0] * mB0; acc[mt][nt][1] -= sA[mt][0] * mB1;
                     acc[mt][nt][2] -= sA[mt][1] * mB0; acc[mt][nt][3] -= sA[mt][1] * mB1;
@@ -5448,11 +5451,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_mma3(int ty, const uint
                 float mB0 = mws[buf][j][c0 + tig * 2], mB1 = mws[buf][j][c0 + tig * 2 + 1];
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
-                    int c_0 = 0, c_1 = 0, c_2 = 0, c_3 = 0;
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
-                    acc[mt][nt][0] += q4_i2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_i2f(c_1) * (dA[mt][0] * dB1);
-                    acc[mt][nt][2] += q4_i2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_i2f(c_3) * (dA[mt][1] * dB1);
+                    int c_0, c_1, c_2, c_3;
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                        : "=r"(c_0), "=r"(c_1), "=r"(c_2), "=r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1), "r"(Q4_I2F_BIAS));
+                    acc[mt][nt][0] += q4_b2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_b2f(c_1) * (dA[mt][0] * dB1);
+                    acc[mt][nt][2] += q4_b2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_b2f(c_3) * (dA[mt][1] * dB1);
                     if (has_min) {
                         acc[mt][nt][0] -= sA[mt][0] * mB0; acc[mt][nt][1] -= sA[mt][0] * mB1;
                         acc[mt][nt][2] -= sA[mt][1] * mB0; acc[mt][nt][3] -= sA[mt][1] * mB1;
@@ -5788,11 +5791,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_mma5(int ty, const uint
                 float mB0 = mws[buf][j][c0 + tig * 2], mB1 = mws[buf][j][c0 + tig * 2 + 1];
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
-                    int c_0 = 0, c_1 = 0, c_2 = 0, c_3 = 0;
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
-                    acc[mt][nt][0] += q4_i2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_i2f(c_1) * (dA[mt][0] * dB1);
-                    acc[mt][nt][2] += q4_i2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_i2f(c_3) * (dA[mt][1] * dB1);
+                    int c_0, c_1, c_2, c_3;
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                        : "=r"(c_0), "=r"(c_1), "=r"(c_2), "=r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1), "r"(Q4_I2F_BIAS));
+                    acc[mt][nt][0] += q4_b2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_b2f(c_1) * (dA[mt][0] * dB1);
+                    acc[mt][nt][2] += q4_b2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_b2f(c_3) * (dA[mt][1] * dB1);
                     if (has_min) {
                         acc[mt][nt][0] -= sA[mt][0] * mB0; acc[mt][nt][1] -= sA[mt][0] * mB1;
                         acc[mt][nt][2] -= sA[mt][1] * mB0; acc[mt][nt][3] -= sA[mt][1] * mB1;
@@ -5905,11 +5908,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_mma3s(int ty, const uin
                 float mB0 = mws[buf][j][c0 + tig * 2], mB1 = mws[buf][j][c0 + tig * 2 + 1];
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
-                    int c_0 = 0, c_1 = 0, c_2 = 0, c_3 = 0;
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
-                    acc[mt][nt][0] += q4_i2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_i2f(c_1) * (dA[mt][0] * dB1);
-                    acc[mt][nt][2] += q4_i2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_i2f(c_3) * (dA[mt][1] * dB1);
+                    int c_0, c_1, c_2, c_3;
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                        : "=r"(c_0), "=r"(c_1), "=r"(c_2), "=r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1), "r"(Q4_I2F_BIAS));
+                    acc[mt][nt][0] += q4_b2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_b2f(c_1) * (dA[mt][0] * dB1);
+                    acc[mt][nt][2] += q4_b2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_b2f(c_3) * (dA[mt][1] * dB1);
                     if (has_min) {
                         acc[mt][nt][0] -= sA[mt][0] * mB0; acc[mt][nt][1] -= sA[mt][0] * mB1;
                         acc[mt][nt][2] -= sA[mt][1] * mB0; acc[mt][nt][3] -= sA[mt][1] * mB1;
@@ -6063,11 +6066,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_mma4(int ty, const uint
                 float mB0 = mws[j][c0 + tig * 2], mB1 = mws[j][c0 + tig * 2 + 1];
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
-                    int c_0 = 0, c_1 = 0, c_2 = 0, c_3 = 0;
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
-                    acc[mt][nt][0] += q4_i2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_i2f(c_1) * (dA[mt][0] * dB1);
-                    acc[mt][nt][2] += q4_i2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_i2f(c_3) * (dA[mt][1] * dB1);
+                    int c_0, c_1, c_2, c_3;
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                        : "=r"(c_0), "=r"(c_1), "=r"(c_2), "=r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1), "r"(Q4_I2F_BIAS));
+                    acc[mt][nt][0] += q4_b2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_b2f(c_1) * (dA[mt][0] * dB1);
+                    acc[mt][nt][2] += q4_b2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_b2f(c_3) * (dA[mt][1] * dB1);
                     if (has_min) {
                         acc[mt][nt][0] -= sA[mt][0] * mB0; acc[mt][nt][1] -= sA[mt][0] * mB1;
                         acc[mt][nt][2] -= sA[mt][1] * mB0; acc[mt][nt][3] -= sA[mt][1] * mB1;
@@ -6186,11 +6189,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_gemm8(const int8_t* __r
                 float mB0 = Wsc[buf][c0 + tig * 2][2 * j + 1], mB1 = Wsc[buf][c0 + tig * 2 + 1][2 * j + 1];
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
-                    int c_0 = 0, c_1 = 0, c_2 = 0, c_3 = 0;
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
-                    acc[mt][nt][0] += q4_i2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_i2f(c_1) * (dA[mt][0] * dB1);
-                    acc[mt][nt][2] += q4_i2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_i2f(c_3) * (dA[mt][1] * dB1);
+                    int c_0, c_1, c_2, c_3;
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                        : "=r"(c_0), "=r"(c_1), "=r"(c_2), "=r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1), "r"(Q4_I2F_BIAS));
+                    acc[mt][nt][0] += q4_b2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_b2f(c_1) * (dA[mt][0] * dB1);
+                    acc[mt][nt][2] += q4_b2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_b2f(c_3) * (dA[mt][1] * dB1);
                     if (has_min) {
                         acc[mt][nt][0] -= sA[mt][0] * mB0; acc[mt][nt][1] -= sA[mt][0] * mB1;
                         acc[mt][nt][2] -= sA[mt][1] * mB0; acc[mt][nt][3] -= sA[mt][1] * mB1;
