@@ -11334,7 +11334,7 @@ impl<'a> Model<'a> {
         let xe = carve(m * q8b(ne.max(ff)));
         let ye = carve(m * (2 * ff).max(ne) * 4);
         for (name, ty, sl, nn, kk) in [("gate|up", l.gate_exps.ty as i32, dtab.ptr, 2 * ff, ne), ("down   ", l.down_exps.ty as i32, dtab.ptr + (ex * 8) as u64, ne, ff)] {
-            for (kn, f, bx, th, by) in [("mma3", r.f.moe_mma3, 128usize, 256u32, 64usize), ("x2-noscale", r.f.moe_x2, 128usize, 256u32, 64usize), ("x3-noscale-nounpack", r.f.moe_x3, 128usize, 256u32, 64usize), ("x4-computeonly", r.f.moe_x4, 128usize, 256u32, 64usize), ("mma6", r.f.moe_mma6, 128usize, 256u32, 64usize), ("mma7", r.f.moe_mma7, 128usize, 256u32, 64usize), ("x5-per256", r.f.moe_x5, 128usize, 256u32, 64usize)] {
+            for (kn, f, bx, th, by) in [("mma3", r.f.moe_mma3, 128usize, 256u32, 64usize), ("x2-noscale", r.f.moe_x2, 128usize, 256u32, 64usize), ("x3-noscale-nounpack", r.f.moe_x3, 128usize, 256u32, 64usize), ("x4-computeonly", r.f.moe_x4, 128usize, 256u32, 64usize), ("mma6", r.f.moe_mma6, 128usize, 256u32, 64usize), ("mma7", r.f.moe_mma7, 128usize, 256u32, 64usize), ("x5-per256", r.f.moe_x5, 128usize, 256u32, 64usize), ("mma5-128tok", r.f.moe_mma5, 128usize, 256u32, 128usize)] {
                 let us = time(&|| {
                     let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty, sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, nn as i32, kk as i32, 0u64);
                     let sm = if kn == "mma6" { (3 * 128 * (if ty == 13 { 80 } else { 48 }) + 20992) as u32 } else { 0 };
@@ -11359,14 +11359,15 @@ impl<'a> Model<'a> {
                 g.cu.htod(xe.ptr, &hx)?;
                 let run = |f: usize, sm: u32| -> Result<Vec<f32>, String> {
                     let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty, sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, nn as i32, kk as i32, 0u64);
-                    self.rl_sm(f, (((nn + 127) / 128) as u32, (rows / 64) as u32, ex as u32), 256, sm, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+                    let tt = if f == r.f.moe_mma5 { 128 } else { 64 };
+                    self.rl_sm(f, (((nn + 127) / 128) as u32, ((rows + tt - 1) / tt) as u32, ex as u32), 256, sm, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
                     g.cu.sync()?;
                     let mut b = vec![0u8; m * nn * 4];
                     g.cu.dtoh(&mut b, ye.ptr)?;
                     Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
                 };
                 let y3 = run(r.f.moe_mma3, 0)?;
-                let y6 = if envv("QWEN4_CMP7").is_some() { run(r.f.moe_mma7, 0)? } else { run(r.f.moe_mma6, (3 * 128 * (if ty == 13 { 80 } else { 48 }) + 20992) as u32)? };
+                let y6 = if envv("QWEN4_CMP5").is_some() { run(r.f.moe_mma5, 0)? } else if envv("QWEN4_CMP7").is_some() { run(r.f.moe_mma7, 0)? } else { run(r.f.moe_mma6, (3 * 128 * (if ty == 13 { 80 } else { 48 }) + 20992) as u32)? };
                 let (mut diff, mut maxa, mut maxd) = (0usize, 0f32, 0f32);
                 for i in 0..y3.len() { if y3[i].to_bits() != y6[i].to_bits() { diff += 1; } maxa = maxa.max(y3[i].abs()); maxd = maxd.max((y3[i] - y6[i]).abs()); }
                 eprintln!("[benchgemm] experts {} mma6 vs mma3: {} of {} values differ, max |diff| {:e} (max |y| {:e})", name, diff, y3.len(), maxd, maxa);
