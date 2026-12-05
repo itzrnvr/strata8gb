@@ -3432,9 +3432,9 @@ extern "C" __global__ void __launch_bounds__(256) q4_attn_g(const float* __restr
 __device__ __forceinline__ uint32_t q4_pack_h2(float lo, float hi);
 extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __restrict__ qbuf, const uint16_t* __restrict__ kc,
         const uint16_t* __restrict__ vc, float* __restrict__ part, int pos0, int T, int nh, int nkv,
-        const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt) {
+        const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt, int win) {
     const int HD = 256, GS = 8, KP = 4;
-    __shared__ unsigned int mark[ATC_MAXB / 2];       // 16 token bits a block, two blocks a word
+    __shared__ unsigned int mark[ATC_MAXB / 2];       // 16 token bits a block, two blocks a word (one window)
     __shared__ unsigned int ul[256];                  // compacted (block << 16 | token mask)
     __shared__ int ucnt, wsum[8];
     __shared__ __align__(16) uint16_t Ks[16][HD + 8];
@@ -3443,23 +3443,6 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
     int pos_last = pos0 + c0 + tn - 1;
     int nvmax = pos_last / KP + 1;
-    for (int i = tid; i < (nvmax + 1) / 2; i += 256) mark[i] = 0u;
-    __syncthreads();
-    // mark every token's blocks
-    for (int i = warp; i < tn; i += 8) {
-        int c = c0 + i, pos = pos0 + c;
-        unsigned int bit = 1u << i;
-        int cnt = selcnt != nullptr ? selcnt[c] : -1;
-        if (cnt < 0) {
-            for (int b = lane; b <= pos / KP; b += 32) atomicOr(&mark[b >> 1], bit << (16 * (b & 1)));
-        } else {
-            const int* sel = selc + (size_t)c * max_sel;
-            int nb = cnt / KP;
-            for (int j = lane; j < nb; j += 32) { int b = sel[j * KP] / KP; atomicOr(&mark[b >> 1], bit << (16 * (b & 1))); }
-            if (lane == 0 && cnt % KP != 0) { int b = pos / KP; atomicOr(&mark[b >> 1], bit << (16 * (b & 1))); }
-        }
-    }
-    __syncthreads();
     // Q fragments, pre-scaled by 1/sqrt(256) = 1/16 (exact in f16)
     int ta = c0 + 2 * warp, tb = ta + 1;
     bool va = 2 * warp < tn, vb = 2 * warp + 1 < tn;
@@ -3482,16 +3465,42 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
     float mA = -INFINITY, mB = -INFINITY, lA = 0.0f, lB = 0.0f;
     int posA = pos0 + ta, posB = pos0 + tb;
     int bitA = 2 * warp, bitB = 2 * warp + 1;
-    for (int cur = 0; cur < nvmax; cur += 256) {
-        // compact the next 256 blocks
-        int b = cur + tid;
-        unsigned int mk = b < nvmax ? (mark[b >> 1] >> (16 * (b & 1))) & 0xFFFFu : 0u;
+    // the block range in windows of `win` blocks (the token masks of one window fit in shared memory); the online
+    // softmax state carries across windows, so any context length takes this kernel
+    if (win <= 0 || win > ATC_MAXB) win = ATC_MAXB;
+    for (int w0 = 0; w0 < nvmax; w0 += win) {
+    int wn = min(win, nvmax - w0);
+    for (int i = tid; i < (wn + 1) / 2; i += 256) mark[i] = 0u;
+    __syncthreads();
+    // mark every token's blocks that fall in this window
+    for (int i = warp; i < tn; i += 8) {
+        int c = c0 + i, pos = pos0 + c;
+        unsigned int bit = 1u << i;
+        int cnt = selcnt != nullptr ? selcnt[c] : -1;
+        if (cnt < 0) {
+            int hi = min(pos / KP, w0 + wn - 1);
+            for (int b = w0 + lane; b <= hi; b += 32) { int bb = b - w0; atomicOr(&mark[bb >> 1], bit << (16 * (bb & 1))); }
+        } else {
+            const int* sel = selc + (size_t)c * max_sel;
+            int nb = cnt / KP;
+            for (int j = lane; j < nb; j += 32) {
+                int bb = sel[j * KP] / KP - w0;
+                if (bb >= 0 && bb < wn) atomicOr(&mark[bb >> 1], bit << (16 * (bb & 1)));
+            }
+            if (lane == 0 && cnt % KP != 0) { int bb = pos / KP - w0; if (bb >= 0 && bb < wn) atomicOr(&mark[bb >> 1], bit << (16 * (bb & 1))); }
+        }
+    }
+    __syncthreads();
+    for (int cur = 0; cur < wn; cur += 256) {
+        // compact the next 256 blocks of the window
+        int bw = cur + tid, b = w0 + bw;
+        unsigned int mk = bw < wn ? (mark[bw >> 1] >> (16 * (bw & 1))) & 0xFFFFu : 0u;
         unsigned int bal = __ballot_sync(0xffffffffu, mk != 0u);
         if (lane == 0) wsum[warp] = __popc(bal);
         __syncthreads();
         int off = 0;
         for (int w2 = 0; w2 < warp; ++w2) off += wsum[w2];
-        if (mk != 0u) ul[off + __popc(bal & ((1u << lane) - 1u))] = ((unsigned int)b << 16) | mk;
+        if (mk != 0u) ul[off + __popc(bal & ((1u << lane) - 1u))] = ((unsigned int)bw << 16) | mk; // window-relative block
         if (tid == 0) { int t2 = 0; for (int w2 = 0; w2 < 8; ++w2) t2 += wsum[w2]; ucnt = t2; }
         __syncthreads();
         int nu = ucnt;
@@ -3501,7 +3510,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
                 int cl = tid >> 4, part16 = tid & 15;           // cell 0..15, 16 dims a thread
                 int ui = u0 + (cl >> 2);
                 unsigned int e = ui < nu ? ul[ui] : 0u;
-                int cell = (int)(e >> 16) * KP + (cl & 3);
+                int cell = (w0 + (int)(e >> 16)) * KP + (cl & 3);
                 const uint4* kr = (const uint4*)(kc + ((size_t)cell * nkv + g) * HD + part16 * 16);
                 const uint4* vr = (const uint4*)(vc + ((size_t)cell * nkv + g) * HD + part16 * 16);
                 uint4 k0 = kr[0], k1 = kr[1], v0 = vr[0], v1 = vr[1];
@@ -3535,7 +3544,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
                     int cl = nt * 8 + tig * 2 + q;
                     int ui = u0 + (cl >> 2);
                     unsigned int e = ui < nu ? ul[ui] : 0u;
-                    int cell = (int)(e >> 16) * KP + (cl & 3);
+                    int cell = (w0 + (int)(e >> 16)) * KP + (cl & 3);
                     bool okA = va && ((e >> bitA) & 1u) && cell <= posA;
                     bool okB = vb && ((e >> bitB) & 1u) && cell <= posB;
                     if (!okA) sc[nt][q] = -INFINITY;
@@ -3572,6 +3581,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
             }
             __syncthreads();
         }
+    }
+    __syncthreads();
     }
     lA += __shfl_xor_sync(0xffffffffu, lA, 1); lA += __shfl_xor_sync(0xffffffffu, lA, 2);
     lB += __shfl_xor_sync(0xffffffffu, lB, 1); lB += __shfl_xor_sync(0xffffffffu, lB, 2);
@@ -5221,14 +5232,14 @@ impl<'a> Model<'a> {
                 let (mut q0, mut p0) = (g0 + (c0 * nh * hd * 4) as u64, g3);
                 let mut pp = (pos0 + c0) as i32;
                 let (mut s9, mut s11) = (g9 + (c0 * r.max_sel * 4) as u64, if use_sel { g11 + (c0 * 4) as u64 } else { 0u64 });
-                let tc = tn >= 16 && kf2 == 0 && vf2 == 0 && hd == 256 && hp.kpool == 4 && (pos0 + c0 + tn) / 4 + 1 <= 10240
-                    && envv("QWEN4_NO_ATTN_TC").is_none();
+                let tc = tn >= 16 && kf2 == 0 && vf2 == 0 && hd == 256 && hp.kpool == 4 && envv("QWEN4_NO_ATTN_TC").is_none();
+                let mut win = envv("QWEN4_ATC_WIN").and_then(|v| v.parse::<i32>().ok()).unwrap_or(10240);
                 if tc {
                     // tensor-core tiles of 16 tokens sharing one pass over the union of their selected cells
                     let (mut x0, mut x1, mut x2, mut x3, mut x4, mut x5, mut x6, mut x7) = (q0, g1, g2, p0, pp, tn as i32, g5, g6);
                     let (mut x8, mut x9, mut x10) = (s9, g10, s11);
                     self.rl(r.f.attn_tc, (nkv as u32, ((tn + 15) / 16) as u32, 1), 256, &mut [cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut x5), cp(&mut x6), cp(&mut x7),
-                        cp(&mut x8), cp(&mut x9), cp(&mut x10)]);
+                        cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win)]);
                     let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, r.qf.ptr + (c0 * qs * 4) as u64, qs as i32, r.o.ptr + (c0 * nh * hd * 4) as u64, r.oq8.ptr + (c0 * q8b(nh * hd)) as u64);
                     let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, 1i32);
                     self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
