@@ -9830,6 +9830,7 @@ impl<'a> Model<'a> {
         if pft { eprintln!("[pft] {:7.1} ms: GPU done", t_pf.elapsed().as_secs_f64() * 1e3); }
         // the expert cache memory was used as scratch: forget its contents
         let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+        if pft { eprintln!("[pft] {:7.1} ms: cache lock", t_pf.elapsed().as_secs_f64() * 1e3); }
         c.map.clear();
         c.owner.iter_mut().for_each(|o| *o = None);
         c.stamp.iter_mut().for_each(|x| *x = 0);
@@ -9848,6 +9849,7 @@ impl<'a> Model<'a> {
                 g.cu.dtoh(&mut hb, hot_d)?;
                 for (i, c) in hb.chunks(4).enumerate() { h[i] += u32::from_le_bytes([c[0], c[1], c[2], c[3]]); }
             }
+            if pft { eprintln!("[pft] {:7.1} ms: warm counts read", t_pf.elapsed().as_secs_f64() * 1e3); }
             let mut cand: Vec<(u32, usize, usize)> = (0..hp.n_layer * nx).filter(|&i| h[i] > 0).map(|i| (h[i], i / nx, i % nx)).collect();
             cand.sort_by(|a, b| b.0.cmp(&a.0));
             cand.truncate(c.n_slots);
@@ -9859,6 +9861,7 @@ impl<'a> Model<'a> {
                 for &(_, il, e) in &cand { by_layer[il].push(e); }
                 let cm = g.cpu.as_ref().unwrap();
                 let mut jobs: Vec<WarmJob> = Vec::new();
+                let mut warm_next = 0usize;
                 let mut pieces_all: Vec<Vec<(usize, usize, usize)>> = Vec::new();
                 for il in 0..hp.n_layer {
                     if by_layer[il].is_empty() { continue; }
@@ -9867,7 +9870,9 @@ impl<'a> Model<'a> {
                     let mut dsts = Vec::new();
                     let mut o = 0usize;
                     for &e in &by_layer[il] {
-                        let (sl, _) = c.reserve();
+                        // the cache was just cleared (every slot free, stamp 0): reserve() would return the lowest free
+                        // index, so take slots in order instead of its O(slots) scan per expert
+                        let sl = warm_next; warm_next += 1; c.resv[sl] = true;
                         let pr = parts(il, e);
                         let mut d = o;
                         for part in pr {
@@ -9886,6 +9891,7 @@ impl<'a> Model<'a> {
                     jobs.push(WarmJob { dsts, half, ev, st: 0 });
                     pieces_all.push(pieces);
                 }
+                if pft { eprintln!("[pft] {:7.1} ms: warm jobs built", t_pf.elapsed().as_secs_f64() * 1e3); }
                 let nj = jobs.len();
                 let staged = std::sync::Arc::new((0..nj).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>());
                 let free = std::sync::Arc::new((0..nj).map(|i| std::sync::atomic::AtomicBool::new(i < 2)).collect::<Vec<_>>());
