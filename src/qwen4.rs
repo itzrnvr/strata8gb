@@ -973,9 +973,49 @@ struct Layer<'a> {
     down_sh: Mat<'a>,
 }
 
+type PleReply = mpsc::Sender<Result<Vec<f32>, String>>;
+
+struct PleWorker {
+    requests: Option<mpsc::Sender<(Vec<u32>, PleReply)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PleWorker {
+    fn new(reader: std::sync::Arc<Mutex<crate::qwen4_ple::PleReader>>, width: usize) -> Result<Self, String> {
+        let (requests, rx) = mpsc::channel::<(Vec<u32>, PleReply)>();
+        let thread = std::thread::Builder::new().name("q4-ple-decode".into()).spawn(move || {
+            while let Ok((rows, reply)) = rx.recv() {
+                let t0 = Instant::now();
+                let mut values = vec![0.0; rows.len() * width];
+                let result = reader.lock().unwrap().gather(&rows, &mut values)
+                    .map(|_| values).map_err(|err| format!("PLE gather: {err}"));
+                PLE_US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                PLE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = reply.send(result);
+            }
+        }).map_err(|err| format!("Starting the PLE decode worker: {err}"))?;
+        Ok(Self { requests: Some(requests), thread: Some(thread) })
+    }
+
+    fn submit(&self, rows: Vec<u32>) -> Result<mpsc::Receiver<Result<Vec<f32>, String>>, String> {
+        let (reply, rx) = mpsc::channel();
+        self.requests.as_ref().unwrap().send((rows, reply))
+            .map_err(|_| "PLE decode worker stopped".to_string())?;
+        Ok(rx)
+    }
+}
+
+impl Drop for PleWorker {
+    fn drop(&mut self) {
+        drop(self.requests.take());
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+
 struct PleW<'a> {
     hash: crate::qwen4_ple::PleHash,
-    reader: Mutex<crate::qwen4_ple::PleReader>,
+    reader: std::sync::Arc<Mutex<crate::qwen4_ple::PleReader>>,
+    decode_worker: Option<PleWorker>,
     /// extra readers (own handles and row caches; rows go to reader row % n) that split prefill gathers: the reader issues 256-page waves, so
     /// one thread leaves the SSD mostly idle on a cold prompt
     extra: Vec<Mutex<crate::qwen4_ple::PleReader>>,
@@ -1170,9 +1210,14 @@ impl<'a> Model<'a> {
                     }
                 }
                 let p = |s: &str| format!("blk.{}.{}", il, s);
+                let reader = std::sync::Arc::new(Mutex::new(reader));
+                let decode_worker = if envv("QWEN4_PLE_PERSISTENT").as_deref() == Some("1") {
+                    Some(PleWorker::new(reader.clone(), hp.ple_dim)?)
+                } else { None };
                 Some(PleW {
                     hash,
-                    reader: Mutex::new(reader),
+                    reader,
+                    decode_worker,
                     extra,
                     key: m(&p("ple_key.weight"))?,
                     value: m(&p("ple_value.weight"))?,
@@ -8630,6 +8675,26 @@ impl<'a> Model<'a> {
         Ok(Some(v))
     }
 
+    fn r_decode_embed_raw(&self, r: &Resident, tokens: &[i32], streams: usize, out: u64) -> bool {
+        let (ne, t) = (self.hp.n_embd, tokens.len());
+        if t > 2 || self.tok_embd.ty != GgmlType::IQ4_NL || ne % 32 != 0
+            || envv("QWEN4_EMBED_DECODE_GPU").as_deref() != Some("1")
+        {
+            return false;
+        }
+        let rb = self.tok_embd.rb;
+        let h = r.h_res.get() as *mut u8;
+        for (i, &token) in tokens.iter().enumerate() {
+            let start = token as usize * rb;
+            let row = &self.tok_embd.data[start..start + rb];
+            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), h.add(i * rb), rb) };
+        }
+        let (mut src, mut dst, mut ne_i, mut hc_i, mut t_i) = (r.d_res, out, ne as i32, streams as i32, t as i32);
+        self.rl(r.f.embed_iq4nl, (((ne * t + 255) / 256) as u32, 1, 1), 256,
+            &mut [cp(&mut src), cp(&mut dst), cp(&mut ne_i), cp(&mut hc_i), cp(&mut t_i)]);
+        true
+    }
+
     /// MTP head: for i in 0..t, inputs (trunk residual h at hm row `h_row0 + i`, embedding of next[i]) at MTP cell pos0+i.
     /// Returns the logits of the last row when `want`.
     pub fn mtp_forward(&self, st: &mut State, next: &[i32], h_row0: usize, pos0: usize, want: bool) -> Result<Option<Vec<f32>>, String> {
@@ -8640,13 +8705,15 @@ impl<'a> Model<'a> {
         let (ne, hcd, t) = (hp.n_embd, HC * hp.n_embd, next.len());
         let (en, hn, headn) = r.m_norms.as_ref().unwrap();
         let gl = &r.layers[hp.n_layer];
-        let hres = r.h_res.get();
-        let mut emb = vec![0.0; ne];
-        for (c, &tk) in next.iter().enumerate() {
-            self.tok_embd.row(tk as usize, &mut emb);
-            unsafe { std::ptr::copy_nonoverlapping(emb.as_ptr(), hres.add(c * ne), ne) };
+        if !self.r_decode_embed_raw(r, next, 1, r.me.ptr) {
+            let hres = r.h_res.get();
+            let mut emb = vec![0.0; ne];
+            for (c, &tk) in next.iter().enumerate() {
+                self.tok_embd.row(tk as usize, &mut emb);
+                unsafe { std::ptr::copy_nonoverlapping(emb.as_ptr(), hres.add(c * ne), ne) };
+            }
+            g.cu.htod_async(r.me.ptr, unsafe { std::slice::from_raw_parts(hres as *const u8, t * ne * 4) }, g.cu.st_main)?;
         }
-        g.cu.htod_async(r.me.ptr, unsafe { std::slice::from_raw_parts(hres as *const u8, t * ne * 4) }, g.cu.st_main)?;
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
             (r.me.ptr, r.hm.ptr + (h_row0 * hcd * 4) as u64, en.ptr, hn.ptr, r.mx.ptr, r.mxq.ptr, ne as i32, HC as i32, hp.eps);
         self.rl(r.f.mtp_in, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
@@ -11056,17 +11123,24 @@ impl<'a> Model<'a> {
     }
 
     /// PLE rows of the newest t tokens, gathered from the SSD (run on a helper thread during layer 0).
+    fn ple_rows(&self, tokens: &[i32], t: usize) -> Result<Vec<u32>, String> {
+        let hash = &self.ple.as_ref().unwrap().hash;
+        let nh = hash.head_count();
+        let hl = hash.history_len();
+        let mut rows = vec![0u32; t * nh];
+        for c in 0..t {
+            let at = tokens.len() - t + c;
+            hash.rows(tokens[at], &tokens[at.saturating_sub(hl)..at], &mut rows[c * nh..(c + 1) * nh])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(rows)
+    }
+
     fn ple_gather(&self, tokens: &[i32], t: usize) -> Result<Vec<f32>, String> {
         let p = self.ple.as_ref().unwrap();
         let nh = p.hash.head_count();
-        let hl = p.hash.history_len();
-        let n_all = tokens.len();
         let th0 = Instant::now();
-        let mut rows = vec![0u32; t * nh];
-        for c in 0..t {
-            let at = n_all - t + c;
-            p.hash.rows(tokens[at], &tokens[at.saturating_sub(hl)..at], &mut rows[c * nh..(c + 1) * nh]).map_err(|e| e.to_string())?;
-        }
+        let rows = self.ple_rows(tokens, t)?;
         let mut e = vec![0.0f32; t * nh * self.hp.ple_dim];
         let tg = Instant::now();
         let th = th0.elapsed();
@@ -11078,7 +11152,7 @@ impl<'a> Model<'a> {
             for (i, &rw) in rows.iter().enumerate() { idx[rw as usize % parts].push(i); }
             let outs: Vec<Vec<f32>> = std::thread::scope(|sc| -> Result<Vec<Vec<f32>>, String> {
                 let hs: Vec<_> = idx.iter().enumerate().map(|(k, ix)| {
-                    let rd = if k == 0 { &p.reader } else { &p.extra[k - 1] };
+                    let rd = if k == 0 { p.reader.as_ref() } else { &p.extra[k - 1] };
                     let rr: Vec<u32> = ix.iter().map(|&i| rows[i]).collect();
                     sc.spawn(move || -> Result<Vec<f32>, String> {
                         let mut o = vec![0.0f32; rr.len() * w];
@@ -11168,30 +11242,40 @@ impl<'a> Model<'a> {
         let t = toks.len();
         assert!(t >= 1 && t <= r.tb);
         st.tokens.extend_from_slice(toks);
-        let hres = r.h_res.get();
-        let mut emb = vec![0.0; ne];
-        for (c, &tk) in toks.iter().enumerate() {
-            self.tok_embd.row(tk as usize, &mut emb);
-            for h in 0..HC {
-                unsafe { std::ptr::copy_nonoverlapping(emb.as_ptr(), hres.add(c * hcd + h * ne), ne) };
+        let ple_toks = &st.tokens[st.tokens.len().saturating_sub(t + 8)..];
+        let mut ple_reply = if t <= 2 {
+            self.ple.as_ref().and_then(|p| p.decode_worker.as_ref())
+                .map(|worker| self.ple_rows(ple_toks, t).and_then(|rows| worker.submit(rows))).transpose()?
+        } else { None };
+        if !self.r_decode_embed_raw(r, toks, HC, r.res.ptr) {
+            let hres = r.h_res.get();
+            let mut emb = vec![0.0; ne];
+            for (c, &tk) in toks.iter().enumerate() {
+                self.tok_embd.row(tk as usize, &mut emb);
+                for h in 0..HC {
+                    unsafe { std::ptr::copy_nonoverlapping(emb.as_ptr(), hres.add(c * hcd + h * ne), ne) };
+                }
             }
-        }
-        {
             // read from mapped host memory by a kernel: an H2D copy would queue behind expert promotion DMAs
             let (mut a0, mut a1, mut a2) = (r.res.ptr, r.d_res, (t * hcd) as i32);
             self.rl(r.f.copy_f32, (((t * hcd + 255) / 256).min(64) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
         }
         // the PLE rows come from the SSD: read them on a helper thread while the GPU runs the first layer(s)
-        let ple_toks: Vec<i32> = if hp.ple_layer.is_some() { st.tokens[st.tokens.len().saturating_sub(t + 8)..].to_vec() } else { Vec::new() };
         std::thread::scope(|sc| -> Result<(), String> {
-        let mut ple_job = if hp.ple_layer.is_some() { Some(sc.spawn(|| self.ple_gather(&ple_toks, t))) } else { None };
+        let mut ple_job = if hp.ple_layer.is_some() && ple_reply.is_none() {
+            Some(sc.spawn(|| self.ple_gather(ple_toks, t)))
+        } else { None };
         let mut normed = false; // r.xn holds this layer's attention-side norm
         for il in 0..hp.n_layer {
             let l = &self.layers[il];
             let gl = &r.layers[il];
             if Some(il) == hp.ple_layer {
                 let t0 = Instant::now();
-                let e = ple_job.take().unwrap().join().map_err(|_| "PLE thread panicked".to_string())??;
+                let e = if let Some(reply) = ple_reply.take() {
+                    reply.recv().map_err(|_| "PLE decode worker stopped".to_string())??
+                } else {
+                    ple_job.take().unwrap().join().map_err(|_| "PLE thread panicked".to_string())??
+                };
                 self.r_ple(r, e, t, snap)?;
                 prof_add(5, t0);
                 normed = false;
