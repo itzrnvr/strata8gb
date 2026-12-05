@@ -11729,15 +11729,15 @@ impl<'a> Model<'a> {
             unsafe { (api.cu_event_elapsed_time)(&mut ms, e0, e1) };
             ms * 1000.0 / 30.0
         };
-        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("gemm_fp3", r.f.gemm_fp3), ("gdn_rec6", r.f.gdn_rec6), ("moe_mma5", r.f.moe_mma5), ("mma8s23", r.f.moe_mma8s23), ("mma8s12", r.f.moe_mma8s12), ("mma8p23", r.f.moe_mma8p23), ("mma8p12", r.f.moe_mma8p12), ("mma8sl23", r.f.moe_mma8sl23)] {("moe_mma5", r.f.moe_mma5)] {
+
+        let occ: extern "system" fn(crate::cu::CuFunction, *mut i32, i32, usize) -> crate::cu::CuResult = unsafe {
+            std::mem::transmute(crate::win::load_dll(&["nvcuda.dll"]).and_then(|h| unsafe { crate::win::load_sym(h, "cuOccupancyMaxActiveBlocksPerMultiprocessor") }).unwrap())
+        };        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("gemm_fp3", r.f.gemm_fp3), ("gdn_rec6", r.f.gdn_rec6), ("moe_mma5", r.f.moe_mma5), ("mma8s23", r.f.moe_mma8s23), ("mma8s12", r.f.moe_mma8s12), ("mma8p23", r.f.moe_mma8p23), ("mma8p12", r.f.moe_mma8p12), ("mma8sl23", r.f.moe_mma8sl23)] {
             let at = |a: i32| -> i32 { let mut v = 0i32; unsafe { (api.cu_func_get_attribute)(&mut v, a, f as crate::cu::CuFunction) }; v };
             let mut nb = 0i32; unsafe { let _ = occ(f as crate::cu::CuFunction, &mut nb, 256, 0); }
             eprintln!("[benchgemm] {:14} regs {:3}  static smem {:6} B  local (spill) {:4} B  blocks/SM {}", name, at(4), at(1), at(3), nb);
         }
         let (k, n, t) = (q8r.n_in, q8r.n_out, 512usize);
-        let occ: extern "system" fn(crate::cu::CuFunction, *mut i32, i32, usize) -> crate::cu::CuResult = unsafe {
-            std::mem::transmute(crate::win::load_dll(&["nvcuda.dll"]).and_then(|h| unsafe { crate::win::load_sym(h, "cuOccupancyMaxActiveBlocksPerMultiprocessor") }).unwrap())
-        };
         // scratch from the expert-cache memory (its contents do not matter here; new allocations would oversubscribe)
         struct B { ptr: u64 }
         let base = g.experts.as_ref().unwrap().lock().unwrap().base;
