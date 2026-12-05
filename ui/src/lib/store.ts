@@ -26,6 +26,12 @@ interface StudioState {
   centerTab: "chat" | "bench" | "config";
   showReasoning: boolean;
   systemPrompt: string;
+  /** Desktop side panels. Remembered across reloads; phones use drawers instead. */
+  panels: { sessions: boolean; obs: boolean };
+  /** Composer text, kept here so switching to Bench/Config does not lose a draft. */
+  draft: string;
+  setDraft: (d: string) => void;
+  togglePanel: (k: "sessions" | "obs") => void;
 
   newSession: () => string;
   selectSession: (id: string) => void;
@@ -76,6 +82,10 @@ export const useStudio = create<StudioState>()(
         centerTab: "chat",
         showReasoning: true,
         systemPrompt: "",
+        panels: { sessions: true, obs: true },
+        draft: "",
+        setDraft: (d) => set({ draft: d }),
+        togglePanel: (k) => set((st) => ({ panels: { ...st.panels, [k]: !st.panels[k] } })),
 
         newSession: () => {
           const s = freshSession();
@@ -149,7 +159,7 @@ export const useStudio = create<StudioState>()(
     },
     {
       name: "strata-studio",
-      partialize: (s) => ({ sessions: s.sessions, activeId: s.activeId, params: s.params, bench: s.bench, showReasoning: s.showReasoning, systemPrompt: s.systemPrompt, lastModelId: s.lastModelId }),
+      partialize: (s) => ({ sessions: s.sessions, activeId: s.activeId, params: s.params, bench: s.bench, showReasoning: s.showReasoning, systemPrompt: s.systemPrompt, lastModelId: s.lastModelId, panels: s.panels }),
     },
   ),
 );

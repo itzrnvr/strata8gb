@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { useStudio } from "@/lib/store";
 import { cn } from "cn";
 
-export function SessionsRail() {
+export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
   const sessions = useStudio((s) => s.sessions);
   const activeId = useStudio((s) => s.activeId);
   const newSession = useStudio((s) => s.newSession);
@@ -17,7 +17,7 @@ export function SessionsRail() {
   const [draft, setDraft] = useState("");
 
   return (
-    <div className="flex h-full w-60 shrink-0 flex-col border-r border-border/60 bg-sidebar/40">
+    <div className="flex h-full w-full flex-col border-r border-border/60 bg-sidebar/40 max-md:border-r-0">
       <div className="p-3">
         <Button onClick={() => newSession()} className="w-full justify-start gap-2" size="sm">
           <Plus className="size-4" /> New session
@@ -50,7 +50,13 @@ export function SessionsRail() {
                   className="h-6 flex-1 px-1.5 text-xs"
                 />
               ) : (
-                <button onClick={() => selectSession(s.id)} className="min-w-0 flex-1 truncate text-left">
+                <button
+                  onClick={() => {
+                    selectSession(s.id);
+                    onNavigate?.();
+                  }}
+                  className="min-w-0 flex-1 truncate text-left"
+                >
                   {s.title || "Untitled"}
                 </button>
               )}
