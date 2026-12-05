@@ -1443,7 +1443,7 @@ impl<'a> Model<'a> {
                         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6) = (ed.ptr, wts.ptr, k as i32, dsh.ptr, sg.ptr, out.ptr, ne as i32);
                         self.rl(r.f.moe_combine2, (((ne + 255) / 256) as u32, t as u32, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6)]);
                         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) = (res.ptr, out.ptr, inj.ptr, nw.ptr, xn.ptr, ne as i32, HC as i32, self.hp.eps);
-                        self.rl(r.f.post_norm, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7)]);
+                        self.rl(r.f.post_norm, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7), cp(&mut 0u64)]);
                     }
                     outs.push((down(&res, t * HC * ne), down(&xn, t * HC * ne)));
                 }
@@ -2677,7 +2677,7 @@ __device__ __forceinline__ float kv_get(int fmt, const uint8_t* __restrict__ h, 
 
 // rms-normalise each (token, stream) row and scale by the [hc][ne] gamma
 extern "C" __global__ void q4_hc_norm(const float* __restrict__ res, const float* __restrict__ w,
-                                      float* __restrict__ xn, int ne, int hc, float eps) {
+                                      float* __restrict__ xn, int ne, int hc, float eps, float* __restrict__ rstd) {
     __shared__ float part[32];
     int r = blockIdx.x, h = r % hc;
     const float* x = res + (size_t)r * ne;
@@ -2685,6 +2685,7 @@ extern "C" __global__ void q4_hc_norm(const float* __restrict__ res, const float
     float ss = 0.0f;
     for (int i = threadIdx.x; i < ne; i += blockDim.x) { float v = x[i]; ss += v * v; }
     float inv = rsqrtf(block_sum(ss, part) / (float)ne + eps);
+    if (rstd != nullptr) { if (threadIdx.x == 0) rstd[r] = inv; return; }
     for (int i = threadIdx.x; i < ne; i += blockDim.x) y[i] = x[i] * inv * w[h * ne + i];
 }
 
@@ -3117,7 +3118,7 @@ extern "C" __global__ void q4_idx_select(const float* __restrict__ sc, int max_p
 
 // residual add of a block output with the 2*sigmoid(inject) stream weights, then the next block's grouped RMSNorm
 extern "C" __global__ void q4_post_norm(float* __restrict__ res, const float* __restrict__ out, const float* __restrict__ inj,
-                                        const float* __restrict__ w, float* __restrict__ xn, int ne, int hc, float eps) {
+                                        const float* __restrict__ w, float* __restrict__ xn, int ne, int hc, float eps, float* __restrict__ rstd) {
     __shared__ float part[32];
     int r = blockIdx.x, c = r / hc, h = r % hc;
     float ws = 2.0f * q4_sigmoid(inj[r]);
@@ -3127,6 +3128,7 @@ extern "C" __global__ void q4_post_norm(float* __restrict__ res, const float* __
     for (int i = threadIdx.x; i < ne; i += blockDim.x) { float v = x[i] + o[i] * ws; x[i] = v; ss += v * v; }
     if (w == nullptr) return;
     float inv = rsqrtf(block_sum(ss, part) / (float)ne + eps);
+    if (rstd != nullptr) { if (threadIdx.x == 0) rstd[r] = inv; return; }   // consumers form (res * inv) * w themselves
     float* y = xn + (size_t)r * ne;
     for (int i = threadIdx.x; i < ne; i += blockDim.x) y[i] = x[i] * inv * w[h * ne + i];
 }
@@ -4968,7 +4970,8 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_i8(const Q81Block*
 // gridDim.z > 1 splits K; partial sums go to Y + z * T * N (summed by q4_sum_parts).
 // HC up-projection with the gated stream mean and the Q8_1 quantize in the epilogue (replaces gemm_q8r_h + hc_mixout_q8)
 extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_hmix(const float* __restrict__ X, const int8_t* __restrict__ Wq,
-        const uint16_t* __restrict__ Wd, const float* __restrict__ xn, float* __restrict__ mixed, Q81Block* __restrict__ mq8, int T, int N, int K) {
+        const uint16_t* __restrict__ Wd, const float* __restrict__ xn, float* __restrict__ mixed, Q81Block* __restrict__ mq8, int T, int N, int K,
+        const float* __restrict__ rstd, const float* __restrict__ nw) {
     __shared__ uint32_t Xs[2][64][17];
     __shared__ uint32_t Ws[2][128][17];
     __shared__ float dws[2][128];
@@ -5064,6 +5067,11 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_hmix(const float* 
                 if (tok < T) {
                     const float* xr = xn + (size_t)tok * hc * ne + i0 + il;
                     x0 = xr[(size_t)h * ne]; x1 = xr[(size_t)(h + 1) * ne];
+                    if (rstd != nullptr) {   // xn = (res * inv) * w, as q4_post_norm / q4_hc_norm would have written it
+                        const float* w_ = nw + i0 + il;
+                        x0 = (x0 * rstd[(size_t)tok * hc + h]) * w_[(size_t)h * ne];
+                        x1 = (x1 * rstd[(size_t)tok * hc + h + 1]) * w_[(size_t)(h + 1) * ne];
+                    }
                 }
                 float x2 = __shfl_xor_sync(0xffffffffu, x0, 1), x3 = __shfl_xor_sync(0xffffffffu, x1, 1);
                 float s2 = __shfl_xor_sync(0xffffffffu, s0, 1), s3 = __shfl_xor_sync(0xffffffffu, s1, 1);
@@ -5084,7 +5092,8 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_hmix(const float* 
 }
 
 extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_h(const float* __restrict__ X, const int8_t* __restrict__ Wq,
-        const uint16_t* __restrict__ Wd, float* __restrict__ Y, int T, int N, int K) {
+        const uint16_t* __restrict__ Wd, float* __restrict__ Y, int T, int N, int K,
+        const float* __restrict__ rstd, const float* __restrict__ nw, int nne) {
     __shared__ uint32_t Xs[2][64][17];
     __shared__ uint32_t Ws[2][128][17];
     __shared__ float dws[2][128];
@@ -5107,7 +5116,10 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_h(const float* __r
         for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
     float4 px0, px1; int4 pw; float pdw;
 #define Q8RH_LOAD(kb) { \
-        if (xv) { const float4* q = (const float4*)(xrow + (size_t)(kb) * 32 + xc); px0 = q[0]; px1 = q[1]; } \
+        if (xv) { const float4* q = (const float4*)(xrow + (size_t)(kb) * 32 + xc); px0 = q[0]; px1 = q[1]; \
+            if (rstd != nullptr) { int k_ = (kb) * 32 + xc; float iv = rstd[(size_t)(t0 + xr) * (K / nne) + k_ / nne]; const float* w_ = nw + k_; \
+                px0.x = (px0.x * iv) * w_[0]; px0.y = (px0.y * iv) * w_[1]; px0.z = (px0.z * iv) * w_[2]; px0.w = (px0.w * iv) * w_[3]; \
+                px1.x = (px1.x * iv) * w_[4]; px1.y = (px1.y * iv) * w_[5]; px1.z = (px1.z * iv) * w_[6]; px1.w = (px1.w * iv) * w_[7]; } } \
         else { px0 = make_float4(0.f, 0.f, 0.f, 0.f); px1 = px0; } \
         pw = wv ? __ldg((const int4*)(wrow + (size_t)(kb) * 32 + wc)) : make_int4(0, 0, 0, 0); \
         pdw = wv ? f16_to_f32(wdrow[kb]) : 0.0f; }
@@ -7607,7 +7619,7 @@ pub struct Resident {
     ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
     pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
     iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc, apart: GpuAlloc,
-    res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, gate: GpuAlloc,
+    res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
     qkvz: GpuAlloc, ba: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
     qf: GpuAlloc, kk: GpuAlloc, vv: GpuAlloc, qbuf: GpuAlloc, sc: GpuAlloc,
@@ -7764,7 +7776,7 @@ impl<'a> Model<'a> {
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
             isc: z(((64usize << 20) / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
-            res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?,
+            res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?,
             gate: z(t * hcd * 4)?, mixed: z(t * ne * 4)?, mq8: z(t * q8b(ne))?, out: z(t * ne * 4)?,
             qkvz: z(t * 16384 * 4)?, ba: z(t * 128 * 4)?, co: z(t * ch * 4)?, o: z(t * 8192 * 4)?, oq8: z(t * q8b(8192))?,
             qf: z(t * (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4)?, kk: z(t * 1024 * 4)?, vv: z(t * 1024 * 4)?,
@@ -7843,7 +7855,7 @@ impl<'a> Model<'a> {
                 while nblk * ks < 184 && ks < 16 && w.n_in / 32 >= ks * 2 * 4 && (ks * 2) * nc * w.n_out * 4 <= r.gate.bytes { ks *= 2; }
                 let yp0 = if ks > 1 { r.gate.ptr } else { y };
                 let (mut xp, mut wq, mut wdp, mut yp, mut t, mut n, mut kk) = (x_f32, w.dev, wd, yp0, nc as i32, w.n_out as i32, w.n_in as i32);
-                self.rl(r.f.gemm_q8r_h, (((w.n_out + 127) / 128) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk)]);
+                self.rl(r.f.gemm_q8r_h, (((w.n_out + 127) / 128) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut 0u64), cp(&mut 0u64), cp(&mut 0i32)]);
                 if ks > 1 {
                     let tot = nc * w.n_out;
                     let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
@@ -8100,7 +8112,49 @@ impl<'a> Model<'a> {
     fn r_norm(&self, r: &Resident, res: u64, norm: u64, t: usize) {
         let ne = self.hp.n_embd;
         let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps) = (res, norm, r.xn.ptr, ne as i32, HC as i32, self.hp.eps);
-        self.rl(r.f.hc_norm, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut pres), cp(&mut pw), cp(&mut pxn), cp(&mut ine), cp(&mut ihc), cp(&mut eps)]);
+        self.rl(r.f.hc_norm, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut pres), cp(&mut pw), cp(&mut pxn), cp(&mut ine), cp(&mut ihc), cp(&mut eps), cp(&mut 0u64)]);
+    }
+
+    /// Lazy xn (prefill): the norm kernels store 1/rms per (token, stream) in r.rstd instead of writing xn, and the
+    /// HC down-projection's loader and the up/mix epilogue form xn = (res * inv) * w themselves (bit-identical).
+    fn xn_lazy(&self, w: &HcW, t: usize) -> bool {
+        t >= 32 && HC == 4 && hc_perm() && w.down.dev_ty == Q8R && w.up.dev_ty == Q8R && w.down.n_in % 32 == 0
+            && (HC * self.hp.n_embd) % 128 == 0 && envv("QWEN4_XN_EAGER").is_none() && envv("QWEN4_NO_GEMM").is_none() && envv("QWEN4_NO_Q8RH").is_none()
+    }
+    fn r_norm_lazy(&self, r: &Resident, res: u64, norm: u64, t: usize) {
+        let ne = self.hp.n_embd;
+        let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps, mut prs) = (res, norm, 0u64, ne as i32, HC as i32, self.hp.eps, r.rstd.ptr);
+        self.rl(r.f.hc_norm, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut pres), cp(&mut pw), cp(&mut pxn), cp(&mut ine), cp(&mut ihc), cp(&mut eps), cp(&mut prs)]);
+    }
+    fn r_post_norm_lazy(&self, r: &Resident, norm: u64, t: usize) {
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
+            (r.res.ptr, r.out.ptr, r.inj.ptr, norm, 0u64, self.hp.n_embd as i32, HC as i32, self.hp.eps, r.rstd.ptr);
+        self.rl(r.f.post_norm, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+    }
+    fn r_hc_mix_lazy(&self, r: &Resident, w: &HcW, norm: u64, t: usize) {
+        let ne = self.hp.n_embd;
+        let dw = &w.down;
+        // down-projection exactly as rmv routes it (split K into r.gate when the output is narrow), xn formed on load
+        let nblk = ((dw.n_out + 127) / 128) * ((t + 63) / 64);
+        let mut ks = 1usize;
+        while nblk * ks < 184 && ks < 16 && dw.n_in / 32 >= ks * 2 * 4 && (ks * 2) * t * dw.n_out * 4 <= r.gate.bytes { ks *= 2; }
+        let yp0 = if ks > 1 { r.gate.ptr } else { r.lo.ptr };
+        let (mut xp, mut wq, mut wdp, mut yp, mut tt, mut n, mut kk, mut prs, mut pnw, mut nne) =
+            (r.res.ptr, dw.dev, dw.dev + (dw.n_out * dw.n_in) as u64, yp0, t as i32, dw.n_out as i32, dw.n_in as i32, r.rstd.ptr, norm, ne as i32);
+        self.rl(r.f.gemm_q8r_h, (((dw.n_out + 127) / 128) as u32, ((t + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut tt), cp(&mut n), cp(&mut kk),
+            cp(&mut prs), cp(&mut pnw), cp(&mut nne)]);
+        if ks > 1 {
+            let tot = t * dw.n_out;
+            let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, r.lo.ptr, tot as i32, ks as i32);
+            self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
+        }
+        let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (r.lo.ptr, r.act.ptr, r.inj.ptr, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
+        self.rl(r.f.hc_act, (t as u32, 1, 1), 256, &mut [cp(&mut plo), cp(&mut pact), cp(&mut pinj), cp(&mut nd), cp(&mut nlo), cp(&mut ihc2)]);
+        let (n, kk) = (w.up.n_out, w.up.n_in);
+        let (mut xp, mut wq, mut wdp, mut px, mut pm, mut pq, mut tt, mut nn, mut ki, mut prs, mut pnw) =
+            (r.act.ptr, w.up.dev, w.up.dev + (n * kk) as u64, r.res.ptr, r.mixed.ptr, r.mq8.ptr, t as i32, n as i32, kk as i32, r.rstd.ptr, norm);
+        self.rl(r.f.gemm_q8r_hmix, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut px), cp(&mut pm), cp(&mut pq), cp(&mut tt), cp(&mut nn), cp(&mut ki),
+            cp(&mut prs), cp(&mut pnw)]);
     }
 
     /// HC mixer from r.xn (already normalised): F16 down-projection, then the fused up/mix/quantize kernel.
@@ -8115,7 +8169,7 @@ impl<'a> Model<'a> {
                 // up-projection, gated mean over the streams and Q8_1 in one tensor-core kernel
                 let (n, kk) = (w.up.n_out, w.up.n_in);
                 let (mut xp, mut wq, mut wdp, mut px, mut pm, mut pq, mut tt, mut nn, mut ki) = (r.act.ptr, w.up.dev, w.up.dev + (n * kk) as u64, r.xn.ptr, r.mixed.ptr, r.mq8.ptr, t as i32, n as i32, kk as i32);
-                self.rl(r.f.gemm_q8r_hmix, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut px), cp(&mut pm), cp(&mut pq), cp(&mut tt), cp(&mut nn), cp(&mut ki)]);
+                self.rl(r.f.gemm_q8r_hmix, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut px), cp(&mut pm), cp(&mut pq), cp(&mut tt), cp(&mut nn), cp(&mut ki), cp(&mut 0u64), cp(&mut 0u64)]);
                 return;
             }
             self.rmv(&w.up, r.act.ptr, 0, r.gate.ptr, t);
@@ -8142,7 +8196,7 @@ impl<'a> Model<'a> {
     fn r_post_norm(&self, r: &Resident, norm: u64, t: usize) {
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
             (r.res.ptr, r.out.ptr, r.inj.ptr, norm, r.xn.ptr, self.hp.n_embd as i32, HC as i32, self.hp.eps);
-        self.rl(r.f.post_norm, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+        self.rl(r.f.post_norm, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut 0u64)]);
     }
 
     fn r_moe_post_norm(&self, r: &Resident, norm: u64, t: usize) {
@@ -9329,11 +9383,21 @@ impl<'a> Model<'a> {
                             if prog { eprintln!("[qwen4] PLE gather layer {} tokens {}..{}: {:.1} ms", il, pos_base + c0, pos_base + c0 + len, tpg.elapsed().as_secs_f64() * 1e3); }
                             self.r_ple(r, e, len, false)?;
                         }
-                        self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
-                        self.r_hc_mix(r, &l.hc_attn, len);
+                        if self.xn_lazy(&l.hc_attn, len) {
+                            self.r_norm_lazy(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
+                            self.r_hc_mix_lazy(r, &l.hc_attn, gl.hc_attn_norm.ptr, len);
+                        } else {
+                            self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
+                            self.r_hc_mix(r, &l.hc_attn, len);
+                        }
                         if hp.recr[il] { self.r_gdn(r, l, gl, len, false); } else { self.r_attn(r, l, gl, pos_base + c0, len)?; }
-                        self.r_post_norm(r, gl.hc_ffn_norm.ptr, len);
-                        self.r_hc_mix(r, &l.hc_ffn, len);
+                        if self.xn_lazy(&l.hc_ffn, len) {
+                            self.r_post_norm_lazy(r, gl.hc_ffn_norm.ptr, len);
+                            self.r_hc_mix_lazy(r, &l.hc_ffn, gl.hc_ffn_norm.ptr, len);
+                        } else {
+                            self.r_post_norm(r, gl.hc_ffn_norm.ptr, len);
+                            self.r_hc_mix(r, &l.hc_ffn, len);
+                        }
                         self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, len);
                         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
                             (r.logits.ptr, nx as i32, k as i32, ids_all + (c0 * k * 4) as u64, wts_all + (c0 * k * 4) as u64, gl.gsh.ptr, r.mixed.ptr, ne as i32, sg_all + (c0 * 4) as u64);
@@ -9561,7 +9625,7 @@ impl<'a> Model<'a> {
                             (ed_all, d_inv, wts_all, k as i32, ed_all + (pairs * ne * 4) as u64, sg_all, out_all, ne as i32);
                         self.rl(r.f.combine_perm, (((ne + 255) / 256) as u32, n as u32, 1), 256, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7)]);
                         let (mut p0, mut p1, mut p2, mut p3, mut p4, mut p5, mut p6, mut p7) = (res_all, out_all, inj_all, 0u64, r.xn.ptr, ne as i32, HC as i32, hp.eps);
-                        self.rl(r.f.post_norm, ((n * HC) as u32, 1, 1), 1024, &mut [cp(&mut p0), cp(&mut p1), cp(&mut p2), cp(&mut p3), cp(&mut p4), cp(&mut p5), cp(&mut p6), cp(&mut p7)]);
+                        self.rl(r.f.post_norm, ((n * HC) as u32, 1, 1), 1024, &mut [cp(&mut p0), cp(&mut p1), cp(&mut p2), cp(&mut p3), cp(&mut p4), cp(&mut p5), cp(&mut p6), cp(&mut p7), cp(&mut 0u64)]);
                     } else {
                     let hid = r.h_ids.get() as *mut u8;
                     let w0 = l.gate_exps.expert(0, ff);
@@ -9840,7 +9904,7 @@ impl<'a> Model<'a> {
         eprintln!("[benchgemm] mixer {}x{} T {}: gemm_q8r_i8v2 {:6.1} us {:6.1} TOPS", n, k, t, us, 2.0 * (n * k * t) as f64 / (us as f64 * 1e6));
         let us = time(&|| {
             let (mut xp, mut wq, mut wdp, mut yp, mut tt, mut nn, mut kk) = (xf.ptr, q8r.dev, wd, y.ptr, t as i32, n as i32, k as i32);
-            self.rl(r.f.gemm_q8r_h, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut tt), cp(&mut nn), cp(&mut kk)]);
+            self.rl(r.f.gemm_q8r_h, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut tt), cp(&mut nn), cp(&mut kk), cp(&mut 0u64), cp(&mut 0u64), cp(&mut 0i32)]);
         });
         eprintln!("[benchgemm] mixer {}x{} T {}: gemm_q8r_h  {:8.1} us {:6.1} TFLOPS", n, k, t, us, 2.0 * (n * k * t) as f64 / (us as f64 * 1e6));
         // experts
