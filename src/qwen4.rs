@@ -23,6 +23,8 @@ const HC: usize = 4;
 const Q8R: GgmlType = GgmlType::Q8_1;
 
 /// HC weights in VRAM as Q8R (file values, half the bytes of F16) unless QWEN4_HC_F16 is set.
+/// HC up-projections uploaded stream-minor (see upload_q8r_hcperm); QWEN4_NO_HCPERM keeps the file order
+fn hc_perm() -> bool { envv("QWEN4_NO_HCPERM").is_none() }
 fn hc_q8r() -> bool {
     envv("QWEN4_HC_F16").is_none()
 }
@@ -706,6 +708,28 @@ impl Gpu {
         Ok(())
     }
     /// Q8_0 matrix in the Q8R layout: int8 rows [N][K], then f16 scales [N][K/32]. dev_ty Q8R marks it.
+    /// as upload_q8r, rows of an HC up-projection [hc*ne] reordered stream-minor (row h*ne + i -> i*hc + h), so a
+    /// GEMM tile holds every stream of its elements (fused gated mean in the epilogue)
+    fn upload_q8r_hcperm(&mut self, m: &mut Mat, hc: usize) -> Result<(), String> {
+        if m.ty != GgmlType::Q8_0 || m.n_in % 32 != 0 || m.n_out % hc != 0 { return self.upload_q8r(m); }
+        let (n, k, nb, ne) = (m.n_out, m.n_in, m.n_in / 32, m.n_out / hc);
+        let mut b = vec![0u8; n * k + n * nb * 2];
+        let (qs, ds) = b.split_at_mut(n * k);
+        for r in 0..n {
+            let rr = (r % ne) * hc + r / ne;
+            for j in 0..nb {
+                let blk = &m.data[r * m.rb + j * 34..r * m.rb + j * 34 + 34];
+                ds[(rr * nb + j) * 2..(rr * nb + j) * 2 + 2].copy_from_slice(&blk[0..2]);
+                qs[rr * k + j * 32..rr * k + j * 32 + 32].copy_from_slice(&blk[2..34]);
+            }
+        }
+        let a = GpuAlloc::from_bytes(&self.cu, &b)?;
+        m.dev = a.ptr;
+        m.dev_ty = Q8R;
+        self.bytes += b.len();
+        self.keep.push(a);
+        Ok(())
+    }
     fn upload_q8r(&mut self, m: &mut Mat) -> Result<(), String> {
         if m.ty != GgmlType::Q8_0 || m.n_in % 32 != 0 {
             return self.upload_f16(m);
@@ -1184,8 +1208,11 @@ impl<'a> Model<'a> {
         }
         let mtp_layer = self.mtp.as_mut().map(|m| &mut m.layer);
         for l in self.layers.iter_mut().chain(mtp_layer) {
-            for m in [&mut l.hc_attn.down, &mut l.hc_attn.up, &mut l.hc_ffn.down, &mut l.hc_ffn.up] {
+            for m in [&mut l.hc_attn.down, &mut l.hc_ffn.down] {
                 if !hc_f16 { g.upload(m)?; } else if hc_q8r() { g.upload_q8r(m)?; } else { g.upload_f16(m)?; }
+            }
+            for m in [&mut l.hc_attn.up, &mut l.hc_ffn.up] {
+                if !hc_f16 { g.upload(m)?; } else if hc_q8r() { if hc_perm() { g.upload_q8r_hcperm(m, HC)?; } else { g.upload_q8r(m)?; } } else { g.upload_f16(m)?; }
             }
             g.upload(&mut l.gate_inp)?;
             g.upload(&mut l.down_sh)?;
@@ -1214,7 +1241,7 @@ impl<'a> Model<'a> {
         }
         if hc_f16 && hc_q8r() {
             g.upload_q8r(&mut self.head.down)?;
-            g.upload_q8r(&mut self.head.up)?;
+            if hc_perm() { g.upload_q8r_hcperm(&mut self.head.up, HC)?; } else { g.upload_q8r(&mut self.head.up)?; }
         } else if hc_f16 {
             g.upload_f16(&mut self.head.down)?;
             g.upload_f16(&mut self.head.up)?;
@@ -1225,7 +1252,7 @@ impl<'a> Model<'a> {
         g.upload(&mut self.output)?;
         if let Some(mt) = self.mtp.as_mut() {
             g.upload(&mut mt.eh)?;
-            if hc_f16 && hc_q8r() { g.upload_q8r(&mut mt.head.down)?; g.upload_q8r(&mut mt.head.up)?; } else if hc_f16 { g.upload_f16(&mut mt.head.down)?; g.upload_f16(&mut mt.head.up)?; } else { g.upload(&mut mt.head.down)?; g.upload(&mut mt.head.up)?; }
+            if hc_f16 && hc_q8r() { g.upload_q8r(&mut mt.head.down)?; if hc_perm() { g.upload_q8r_hcperm(&mut mt.head.up, HC)?; } else { g.upload_q8r(&mut mt.head.up)?; } } else if hc_f16 { g.upload_f16(&mut mt.head.down)?; g.upload_f16(&mut mt.head.up)?; } else { g.upload(&mut mt.head.down)?; g.upload(&mut mt.head.up)?; }
         }
         if let Some(p) = self.ple.as_mut() {
             g.upload(&mut p.key)?;
@@ -2401,6 +2428,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let pf = tp.elapsed().as_secs_f32();
     eprintln!("[qwen4] prefill {} tok in {:.2}s ({:.2} tok/s)", ids.len(), pf, ids.len() as f32 / pf);
     let mut logits = logits.unwrap();
+    if envv("QWEN4_PFHASH").is_some() {
+        // FNV-1a over the bits of the prefill logits (or top-K candidates): equal hashes = bit-identical prefill output
+        let mut h = 0xcbf29ce484222325u64;
+        for v in &logits { for b in v.to_bits().to_le_bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); } }
+        eprintln!("[qwen4] prefill logits hash {:016x} ({} values)", h, logits.len());
+    }
     if top_show > 0 {
         let (idx, lv) = cands(&logits, top_show);
         for (j, &i) in idx.iter().enumerate() {
@@ -2676,7 +2709,7 @@ extern "C" __global__ void q4_hc_mixout_q8(const float* __restrict__ xn, const f
     int c = blockIdx.x;
     for (int i = threadIdx.x; i < ne; i += blockDim.x) {
         float s = 0.0f;
-        for (int h = 0; h < hc; ++h) { size_t o = ((size_t)c * hc + h) * ne + i; s += xn[o] * q4_sigmoid(gate[o]); }
+        for (int h = 0; h < hc; ++h) { size_t o = ((size_t)c * hc + h) * ne + i; s = fmaf(xn[o], q4_sigmoid(gate[o]), s); }
         float m = s / (float)hc;
         mixed[(size_t)c * ne + i] = m;
         q8_1_put_warp(mq8 + (size_t)c * (ne >> 5), i, m);
@@ -4705,6 +4738,123 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_i8(const Q81Block*
 // f16 (as a cuBLAS f16 GEMM does), int8 weights exact in f16, the per-32 weight scale applied in f32 after each
 // k = 32 step. Block tile 64 tokens x 128 rows, 8 warps (2 x 4, 32 x 32 each), double-buffered shared tiles.
 // gridDim.z > 1 splits K; partial sums go to Y + z * T * N (summed by q4_sum_parts).
+// HC up-projection with the gated stream mean and the Q8_1 quantize in the epilogue (replaces gemm_q8r_h + hc_mixout_q8)
+extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_hmix(const float* __restrict__ X, const int8_t* __restrict__ Wq,
+        const uint16_t* __restrict__ Wd, const float* __restrict__ xn, float* __restrict__ mixed, Q81Block* __restrict__ mq8, int T, int N, int K) {
+    __shared__ uint32_t Xs[2][64][17];
+    __shared__ uint32_t Ws[2][128][17];
+    __shared__ float dws[2][128];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 2, wn = warp & 3;
+    int t0 = blockIdx.y * 64, n0 = blockIdx.x * 128;
+    int nkb_all = K >> 5, ks = gridDim.z;
+    int kb0 = (int)blockIdx.z * nkb_all / ks, kb1 = ((int)blockIdx.z + 1) * nkb_all / ks;
+    int xr = tid >> 2, xc = (tid & 3) * 8;
+    int wr = tid >> 1, wc = (tid & 1) * 16;
+    bool xv = t0 + xr < T, wv = n0 + wr < N;
+    const float* xrow = X + (size_t)(xv ? t0 + xr : 0) * K;
+    const int8_t* wrow = Wq + (size_t)(wv ? n0 + wr : 0) * K;
+    const uint16_t* wdrow = Wd + (size_t)(wv ? n0 + wr : 0) * nkb_all;
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+    float4 px0, px1; int4 pw; float pdw;
+#define Q8RH_LOAD(kb) { \
+        if (xv) { const float4* q = (const float4*)(xrow + (size_t)(kb) * 32 + xc); px0 = q[0]; px1 = q[1]; } \
+        else { px0 = make_float4(0.f, 0.f, 0.f, 0.f); px1 = px0; } \
+        pw = wv ? __ldg((const int4*)(wrow + (size_t)(kb) * 32 + wc)) : make_int4(0, 0, 0, 0); \
+        pdw = wv ? f16_to_f32(wdrow[kb]) : 0.0f; }
+#define Q8RH_W2(v, j) q4_pack_h2((float)(int8_t)(((v) >> (16 * (j))) & 0xFF), (float)(int8_t)(((v) >> (16 * (j) + 8)) & 0xFF))
+#define Q8RH_STORE(b) { \
+        uint32_t* xs = &Xs[b][xr][xc >> 1]; \
+        xs[0] = q4_pack_h2(px0.x, px0.y); xs[1] = q4_pack_h2(px0.z, px0.w); xs[2] = q4_pack_h2(px1.x, px1.y); xs[3] = q4_pack_h2(px1.z, px1.w); \
+        uint32_t* ws = &Ws[b][wr][wc >> 1]; \
+        ws[0] = Q8RH_W2(pw.x, 0); ws[1] = Q8RH_W2(pw.x, 1); ws[2] = Q8RH_W2(pw.y, 0); ws[3] = Q8RH_W2(pw.y, 1); \
+        ws[4] = Q8RH_W2(pw.z, 0); ws[5] = Q8RH_W2(pw.z, 1); ws[6] = Q8RH_W2(pw.w, 0); ws[7] = Q8RH_W2(pw.w, 1); \
+        if ((tid & 1) == 0) dws[b][wr] = pdw; }
+    if (kb0 < kb1) {
+        Q8RH_LOAD(kb0);
+        Q8RH_STORE(0);
+    }
+    __syncthreads();
+    for (int kb = kb0; kb < kb1; ++kb) {
+        int b = (kb - kb0) & 1;
+        if (kb + 1 < kb1) Q8RH_LOAD(kb + 1);
+        uint32_t af[2][2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            int r0 = wm * 32 + mt * 16 + grp;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                af[mt][c][0] = Xs[b][r0][c * 8 + tig]; af[mt][c][1] = Xs[b][r0 + 8][c * 8 + tig];
+                af[mt][c][2] = Xs[b][r0][c * 8 + tig + 4]; af[mt][c][3] = Xs[b][r0 + 8][c * 8 + tig + 4];
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int c0 = wn * 32 + nt * 8;
+            uint32_t bf[2][2];
+#pragma unroll
+            for (int c = 0; c < 2; ++c) { bf[c][0] = Ws[b][c0 + grp][c * 8 + tig]; bf[c][1] = Ws[b][c0 + grp][c * 8 + tig + 4]; }
+            float dB0 = dws[b][c0 + tig * 2], dB1 = dws[b][c0 + tig * 2 + 1];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                float c_0 = 0.f, c_1 = 0.f, c_2 = 0.f, c_3 = 0.f;
+#pragma unroll
+                for (int c = 0; c < 2; ++c)
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(c_0), "+f"(c_1), "+f"(c_2), "+f"(c_3)
+                        : "r"(af[mt][c][0]), "r"(af[mt][c][1]), "r"(af[mt][c][2]), "r"(af[mt][c][3]), "r"(bf[c][0]), "r"(bf[c][1]));
+                acc[mt][nt][0] += c_0 * dB0; acc[mt][nt][1] += c_1 * dB1;
+                acc[mt][nt][2] += c_2 * dB0; acc[mt][nt][3] += c_3 * dB1;
+            }
+        }
+        if (kb + 1 < kb1) Q8RH_STORE(b ^ 1);
+        __syncthreads();
+    }
+#undef Q8RH_LOAD
+#undef Q8RH_W2
+#undef Q8RH_STORE
+    // epilogue: columns are (element i, stream h) interleaved (rows of W permuted at upload), so this tile holds 32
+    // elements x 4 streams. Lanes tig = 2m, 2m+1 hold streams (0,1) and (2,3) of one element; the even lane sums
+    // ((t0 + t1) + t2) + t3 with t_h = xn * sigmoid(gate), the order of q4_hc_mixout, then / hc.
+    const int hc = 4, ne = N / hc, i0 = n0 / hc;
+    float* ms = (float*)&Xs[0][0][0];   // [64][32] mixed values of this tile
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                int rl = wm * 32 + mt * 16 + grp + hf * 8, tok = t0 + rl;
+                int c = wn * 32 + nt * 8 + tig * 2;       // local column of acc[..][hf*2]
+                int il = c >> 2, h = c & 3;              // h is 0 (even tig) or 2 (odd tig)
+                float g0 = acc[mt][nt][hf * 2], g1 = acc[mt][nt][hf * 2 + 1];
+                float x0 = 0.f, x1 = 0.f, s0 = q4_sigmoid(g0), s1 = q4_sigmoid(g1);
+                if (tok < T) {
+                    const float* xr = xn + (size_t)tok * hc * ne + i0 + il;
+                    x0 = xr[(size_t)h * ne]; x1 = xr[(size_t)(h + 1) * ne];
+                }
+                float x2 = __shfl_xor_sync(0xffffffffu, x0, 1), x3 = __shfl_xor_sync(0xffffffffu, x1, 1);
+                float s2 = __shfl_xor_sync(0xffffffffu, s0, 1), s3 = __shfl_xor_sync(0xffffffffu, s1, 1);
+                if ((tig & 1) == 0) {
+                    float sm = fmaf(x0, s0, 0.0f);
+                    sm = fmaf(x1, s1, sm); sm = fmaf(x2, s2, sm); sm = fmaf(x3, s3, sm);
+                    ms[rl * 32 + il] = sm / (float)hc;
+                }
+            }
+    __syncthreads();
+    for (int rl = warp; rl < 64; rl += 8) {
+        int tok = t0 + rl;
+        if (tok >= T) break;
+        float m = ms[rl * 32 + lane];
+        mixed[(size_t)tok * ne + i0 + lane] = m;
+        q8_1_put_warp(mq8 + (size_t)tok * (ne >> 5), i0 + lane, m);
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_h(const float* __restrict__ X, const int8_t* __restrict__ Wq,
         const uint16_t* __restrict__ Wd, float* __restrict__ Y, int T, int N, int K) {
     __shared__ uint32_t Xs[2][64][17];
@@ -5058,7 +5208,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_mv_q8r_q8(const int8_t* __r
 // q4_hc_up_mix2 with Q8R up weights (rows of 256 int8 + 8 scales)
 extern "C" __global__ void __launch_bounds__(512) q4_hc_up_mix2q(const float* __restrict__ lo, int nd, int nlo, const int8_t* __restrict__ Wq,
                                         const float* __restrict__ xn, float* __restrict__ mixed, Q81Block* __restrict__ mq8,
-                                        float* __restrict__ inj, int ne, int hc, int T) {
+                                        float* __restrict__ inj, int ne, int hc, int T, int perm) {
     __shared__ float xs[8][8][32];
     __shared__ float gs[8][4][32];
     const uint16_t* Wd = (const uint16_t*)(Wq + (size_t)hc * ne * 256);
@@ -5074,7 +5224,7 @@ extern "C" __global__ void __launch_bounds__(512) q4_hc_up_mix2q(const float* __
     __syncthreads();
     for (int rr = warp; rr < hc * 32; rr += nw) {
         int h = rr >> 5, li = rr & 31;
-        size_t row = (size_t)(h * ne + i0 + li);
+        size_t row = perm ? (size_t)(i0 + li) * hc + h : (size_t)(h * ne + i0 + li);
         uint2 wv = ((const uint2*)(Wq + row * 256))[lane];
         float d = f16_to_f32(Wd[row * 8 + (lane >> 2)]);
         const int8_t* qb = (const int8_t*)&wv;
@@ -6931,7 +7081,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
 }
 
 enum GMix {
@@ -7043,7 +7193,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -7437,6 +7587,13 @@ impl<'a> Model<'a> {
             // prefill: silu(lo/hc) -> tensor-core up-projection -> gated mean over streams -> Q8_1
             let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (r.lo.ptr, r.act.ptr, r.inj.ptr, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
             self.rl(r.f.hc_act, (t as u32, 1, 1), 256, &mut [cp(&mut plo), cp(&mut pact), cp(&mut pinj), cp(&mut nd), cp(&mut nlo), cp(&mut ihc2)]);
+            if w.up.dev_ty == Q8R && hc_perm() && HC == 4 && (HC * ne) % 128 == 0 && w.up.n_in % 32 == 0 {
+                // up-projection, gated mean over the streams and Q8_1 in one tensor-core kernel
+                let (n, kk) = (w.up.n_out, w.up.n_in);
+                let (mut xp, mut wq, mut wdp, mut px, mut pm, mut pq, mut tt, mut nn, mut ki) = (r.act.ptr, w.up.dev, w.up.dev + (n * kk) as u64, r.xn.ptr, r.mixed.ptr, r.mq8.ptr, t as i32, n as i32, kk as i32);
+                self.rl(r.f.gemm_q8r_hmix, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut px), cp(&mut pm), cp(&mut pq), cp(&mut tt), cp(&mut nn), cp(&mut ki)]);
+                return;
+            }
             self.rmv(&w.up, r.act.ptr, 0, r.gate.ptr, t);
             let (mut pxn2, mut pg, mut pm, mut ine2, mut ihc3) = (r.xn.ptr, r.gate.ptr, r.mixed.ptr, ne as i32, HC as i32);
             if ne % 256 == 0 && envv("QWEN4_NO_MIXQ8").is_none() {
@@ -7450,11 +7607,11 @@ impl<'a> Model<'a> {
         }
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
             (r.lo.ptr, w.down.n_out as i32, w.up.n_in as i32, w.up.dev, r.xn.ptr, r.mixed.ptr, r.mq8.ptr, r.inj.ptr);
-        let (mut b0, mut b1, mut b2) = (ne as i32, HC as i32, t as i32);
+        let (mut b0, mut b1, mut b2, mut b3) = (ne as i32, HC as i32, t as i32, (w.up.dev_ty == Q8R && hc_perm()) as i32);
         let v1 = (envv("QWEN4_V1").is_some() || envv("QWEN4_V1MIX").is_some() || w.up.n_in != 256) && w.up.dev_ty != Q8R;
         assert!(w.up.dev_ty != Q8R || w.up.n_in == 256);
         self.rl(if w.up.dev_ty == Q8R { r.f.hc_up_mix2q } else if v1 { r.f.hc_up_mix } else { r.f.hc_up_mix2 }, ((ne / 32) as u32, ((t + 7) / 8) as u32, 1), if v1 { 256 } else { 512 }, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
-            cp(&mut b0), cp(&mut b1), cp(&mut b2)]);
+            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3)]);
     }
 
     /// res += out * 2 sigmoid(inject); xn = grouped RMSNorm(res) with `norm` (0 = no norm)
