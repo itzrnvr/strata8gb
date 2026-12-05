@@ -20,6 +20,14 @@ use std::time::{Duration, Instant};
 // =====================================================================================================================
 // SECTION 1: Win32 Native Primitives, High-Resolution Clock, Memory-Mapped File IO
 // =====================================================================================================================
+// Qwen4-35B-A3B (issue 81): CPU reference ops, wired into the engine in later steps.
+mod qwen4_cpu;
+mod qwen4_gdn;
+mod qwen4_hc;
+mod qwen4_ple;
+mod qwen4_qsa;
+mod qwen4;
+
 mod win {
     use super::*;
 
@@ -296,6 +304,7 @@ mod cu {
         pub cu_event_create: extern "system" fn(*mut CuEvent, c_uint) -> CuResult,
         pub cu_event_record: extern "system" fn(CuEvent, CuStream) -> CuResult,
         pub cu_event_sync: extern "system" fn(CuEvent) -> CuResult,
+        pub cu_event_query: extern "system" fn(CuEvent) -> CuResult,
         pub cu_event_elapsed_time: extern "system" fn(*mut f32, CuEvent, CuEvent) -> CuResult,
         pub cu_event_destroy: extern "system" fn(CuEvent) -> CuResult,
         pub cu_mem_alloc: extern "system" fn(*mut CuDevPtr, usize) -> CuResult,
@@ -456,6 +465,7 @@ mod cu {
                     cu_event_create: std::mem::transmute(win::load_sym(nvcuda, "cuEventCreate")?),
                     cu_event_record: std::mem::transmute(win::load_sym(nvcuda, "cuEventRecord")?),
                     cu_event_sync: std::mem::transmute(win::load_sym(nvcuda, "cuEventSynchronize")?),
+                    cu_event_query: std::mem::transmute(win::load_sym(nvcuda, "cuEventQuery")?),
                     cu_event_elapsed_time: std::mem::transmute(win::load_sym(nvcuda, "cuEventElapsedTime")?),
                     cu_event_destroy: std::mem::transmute(win::load_sym(nvcuda, "cuEventDestroy_v2")?),
                     cu_mem_alloc: std::mem::transmute(win::load_sym(nvcuda, "cuMemAlloc_v2")?),
@@ -1917,6 +1927,56 @@ mod quant {
                     let o = &mut dst[ib * 32..ib * 32 + 32];
                     for j in 0..32 {
                         o[j] = (b[2 + j] as i8) as f32 * d;
+                    }
+                }
+            }
+            GgmlType::Q4_K => {
+                // ggml block_q4_K: d, dmin (f16), scales[12], qs[128] = 144 bytes
+                for ib in 0..n / 256 {
+                    let b = &src[ib * 144..ib * 144 + 144];
+                    let d = f16_to_f32(rd_u16(b));
+                    let dmin = f16_to_f32(rd_u16(&b[2..4]));
+                    let sc = &b[4..16];
+                    let scale_min = |j: usize| -> (f32, f32) {
+                        if j < 4 {
+                            ((sc[j] & 63) as f32, (sc[j + 4] & 63) as f32)
+                        } else {
+                            (((sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4)) as f32,
+                             ((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)) as f32)
+                        }
+                    };
+                    let qs = &b[16..144];
+                    let o = &mut dst[ib * 256..ib * 256 + 256];
+                    for j in 0..4 {
+                        let (s1, m1) = scale_min(2 * j);
+                        let (s2, m2) = scale_min(2 * j + 1);
+                        let (d1, m1) = (d * s1, dmin * m1);
+                        let (d2, m2) = (d * s2, dmin * m2);
+                        for l in 0..32 {
+                            let q = qs[j * 32 + l];
+                            o[j * 64 + l] = d1 * ((q & 0x0F) as f32) - m1;
+                            o[j * 64 + 32 + l] = d2 * ((q >> 4) as f32) - m2;
+                        }
+                    }
+                }
+            }
+            GgmlType::IQ4_XS => {
+                // ggml block_iq4_xs: d (f16), scales_h (u16), scales_l[4], qs[128] = 136 bytes
+                for ib in 0..n / 256 {
+                    let b = &src[ib * 136..ib * 136 + 136];
+                    let d = f16_to_f32(rd_u16(b));
+                    let sh = rd_u16(&b[2..4]) as u32;
+                    let sl = &b[4..8];
+                    let qs = &b[8..136];
+                    let o = &mut dst[ib * 256..ib * 256 + 256];
+                    for k in 0..8 {
+                        let ls = (((sl[k / 2] >> (4 * (k % 2))) & 0x0F) as u32) | (((sh >> (2 * k)) & 3) << 4);
+                        let dl = d * (ls as i32 - 32) as f32;
+                        for j in 0..16 {
+                            let q = qs[k * 16 + j];
+                            o[k * 32 + j] = dl * KVALUES_IQ4NL[(q & 0x0F) as usize] as f32;
+                            o[k * 32 + 16 + j] = dl * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
+                        }
                     }
                 }
             }
@@ -4404,7 +4464,116 @@ mod tok {
         out
     }
 
+    /// Qwen3.5 / Qwen4 pre-tokenizer (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35):
+    /// (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}
+    /// | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    pub fn qwen35_split(s: &str) -> Vec<&str> {
+        let lm = |ch: char| (ucd_flags(ch) & (F_L | F_M)) != 0;
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < s.len() {
+            let ch0 = s[pos..].chars().next().unwrap();
+            let f0 = ucd_flags(ch0);
+            let next0 = pos + ch0.len_utf8();
+            // Arm 1: contraction
+            if ch0 == '\'' {
+                let t = s[next0..].as_bytes();
+                let lw = |i: usize| t.get(i).map(|b| b.to_ascii_lowercase());
+                let n = match (lw(0), lw(1)) {
+                    (Some(b's'), _) | (Some(b't'), _) | (Some(b'm'), _) | (Some(b'd'), _) => 1,
+                    (Some(b'r'), Some(b'e')) | (Some(b'v'), Some(b'e')) | (Some(b'l'), Some(b'l')) => 2,
+                    _ => 0,
+                };
+                if n > 0 {
+                    out.push(&s[pos..next0 + n]);
+                    pos = next0 + n;
+                    continue;
+                }
+            }
+            // Arm 2: [^\r\n\p{L}\p{N}]? [\p{L}\p{M}]+
+            let run_lm = |from: usize| -> usize {
+                let mut e = from;
+                for ch in s[from..].chars() {
+                    if !lm(ch) { break; }
+                    e += ch.len_utf8();
+                }
+                e
+            };
+            let prefix_ok = ch0 != '\r' && ch0 != '\n' && (f0 & (F_L | F_N)) == 0;
+            if prefix_ok {
+                let e = run_lm(next0);
+                if e > next0 {
+                    out.push(&s[pos..e]);
+                    pos = e;
+                    continue;
+                }
+            }
+            if lm(ch0) {
+                let e = run_lm(pos);
+                out.push(&s[pos..e]);
+                pos = e;
+                continue;
+            }
+            // Arm 3: \p{N} (one digit)
+            if (f0 & F_N) != 0 {
+                out.push(&s[pos..next0]);
+                pos = next0;
+                continue;
+            }
+            // Arm 4: ' '?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+            let other = |ch: char| (ucd_flags(ch) & (F_S | F_L | F_M | F_N)) == 0;
+            let ps = if ch0 == ' ' {
+                s[next0..].chars().next().filter(|&c| other(c)).map(|_| next0)
+            } else if other(ch0) {
+                Some(pos)
+            } else {
+                None
+            };
+            if let Some(ps) = ps {
+                let mut end = ps;
+                for ch in s[ps..].chars() {
+                    if !other(ch) { break; }
+                    end += ch.len_utf8();
+                }
+                for ch in s[end..].chars() {
+                    if ch == '\r' || ch == '\n' { end += 1; } else { break; }
+                }
+                out.push(&s[pos..end]);
+                pos = end;
+                continue;
+            }
+            // Arms 5-7: whitespace
+            if (f0 & F_S) != 0 {
+                let mut ws_end = next0;
+                let mut last_nl_end: Option<usize> = if ch0 == '\r' || ch0 == '\n' { Some(next0) } else { None };
+                let mut prev_ws_end = pos;
+                for ch in s[next0..].chars() {
+                    if (ucd_flags(ch) & F_S) == 0 { break; }
+                    let nxt = ws_end + ch.len_utf8();
+                    if ch == '\r' || ch == '\n' { last_nl_end = Some(nxt); }
+                    prev_ws_end = ws_end;
+                    ws_end = nxt;
+                }
+                if let Some(nl_end) = last_nl_end {
+                    out.push(&s[pos..nl_end]);
+                    pos = nl_end;
+                } else if ws_end < s.len() && prev_ws_end > pos {
+                    out.push(&s[pos..prev_ws_end]);
+                    pos = prev_ws_end;
+                } else {
+                    out.push(&s[pos..ws_end]);
+                    pos = ws_end;
+                }
+                continue;
+            }
+            out.push(&s[pos..next0]);
+            pos = next0;
+        }
+        out
+    }
+
     pub struct Tokenizer {
+        pub qwen35_pre: bool,
         pub tokens: Vec<String>,
         pub token_types: Vec<i32>,
         pub ids: HashMap<String, i32>,
@@ -4499,9 +4668,11 @@ mod tok {
             let eot_id = g.meta.get("tokenizer.ggml.eot_token_id").and_then(|v| v.as_i64()).unwrap_or(eos_id as i64) as i32;
             let pad_id = g.meta.get("tokenizer.ggml.padding_token_id").and_then(|v| v.as_i64()).unwrap_or(199999) as i32;
             let pre = g.meta.get("tokenizer.ggml.pre").and_then(|v| v.as_str()).unwrap_or("inkling2");
-            let ignore_merges = matches!(pre, "inkling2" | "glm4" | "glm5" | "lfm2");
+            let ignore_merges = matches!(pre, "inkling2" | "glm4" | "glm5" | "lfm2" | "qwen4");
+            let qwen35_pre = matches!(pre, "qwen35" | "qwen4");
 
             Ok(Self {
+                qwen35_pre,
                 tokens,
                 token_types,
                 ids,
@@ -4643,7 +4814,8 @@ mod tok {
         }
 
         fn encode_plain(&self, text: &str, out: &mut Vec<i32>) -> Result<(), String> {
-            for p in gpt4o_split(text) {
+            let pieces = if self.qwen35_pre { qwen35_split(text) } else { gpt4o_split(text) };
+            for p in pieces {
                 out.extend(self.bpe_piece(p)?);
             }
             Ok(())
@@ -5748,6 +5920,8 @@ __device__ __forceinline__ size_t type_row_bytes_dev(int ty, int n_in) {
     if (ty == 39) return (size_t)(n_in >> 5) * 17;
     if (ty == 21) return (size_t)(n_in >> 8) * 110;
     if (ty == 22) return (size_t)(n_in >> 8) * 82;
+    if (ty == 12) return (size_t)(n_in >> 8) * 144;
+    if (ty == 23) return (size_t)(n_in >> 8) * 136;
     if (ty == 13) return (size_t)(n_in >> 8) * 176;
     if (ty == 14) return (size_t)(n_in >> 8) * 210;
     return 0;
@@ -5761,10 +5935,11 @@ __device__ __forceinline__ void mmvq_compute_row_t(
 #pragma unroll
     for (int c = 0; c < NCOLS; ++c) acc[c] = 0.0f;
 
-    if (ty == 0 || ty == 30) {
+    if (ty == 0 || ty == 30 || ty == 1) {
         const float* xf = (const float*)x_act;
         for (int i = lane; i < n_in; i += 32) {
-            float wv = (ty == 0) ? ((const float*)w_row)[i] : bf16_to_f32(((const uint16_t*)w_row)[i]);
+            float wv = (ty == 0) ? ((const float*)w_row)[i]
+                     : (ty == 30) ? bf16_to_f32(((const uint16_t*)w_row)[i]) : f16_to_f32(((const uint16_t*)w_row)[i]);
 #pragma unroll
             for (int c = 0; c < NCOLS; ++c) acc[c] += wv * xf[(size_t)c * n_in + i];
         }
@@ -5947,11 +6122,10 @@ uint64_t gv = __ldg(&d_iq2s_grid[qs[l0 >> 1] | ((qh << (8 - l0)) & 0x300)]);
             int j = bq8_offset / 2, jm = j & 1;
             uint32_t s0 = sc16[jm], s2 = sc16[jm + 2], s4 = sc16[jm + 4];
             uint32_t hi = (uint32_t)-(int32_t)(j >= 2);
-            uint16_t aux[2];
-            aux[0] = (uint16_t)(((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi));
-            aux[1] = (uint16_t)(((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi));
-            const uint8_t* sc = (const uint8_t*)aux;
-            const uint8_t* mn = sc + 2;
+            uint32_t aux0 = (((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi)) & 0xffffu;
+            uint32_t aux1 = (((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi)) & 0xffffu;
+            const int sc[2] = { (int)(aux0 & 0xffu), (int)(aux0 >> 8) };
+            const int mn[2] = { (int)(aux1 & 0xffu), (int)(aux1 >> 8) };
             int v0_0 = (vl0 & 0x0f0f0f0f) | ((vh0 << 4) & 0x10101010);
             int v1_0 = (vl1 & 0x0f0f0f0f) | ((vh1 << 4) & 0x10101010);
             int v0_1 = ((vl0 >> 4) & 0x0f0f0f0f) | (((vh0 >> 1) << 4) & 0x10101010);
@@ -5971,6 +6145,76 @@ uint64_t gv = __ldg(&d_iq2s_grid[qs[l0 >> 1] | ((qh << (8 - l0)) & 0x300)]);
                 int dot2_1 = __dp4a(0x01010101, u0_1, __dp4a(0x01010101, u1_1, 0));
                 acc[c] += dw * (d8_0 * (float)(dot1_0 * sc[0]) + d8_1 * (float)(dot1_1 * sc[1]))
                         - dm * (d8_0 * (float)(dot2_0 * mn[0]) + d8_1 * (float)(dot2_1 * mn[1]));
+            }
+        }
+    } else if (ty == 12) {
+        // Q4_K: d, dmin, scales[12], qs[128] = 144 B; two Q8_1 blocks per thread step (VDR 2)
+        int nb = n_in >> 8;
+        for (int t = lane; t < nb * 16; t += 32) {
+            int kbx = t >> 4, iqs = (t & 15) * 2;
+            const uint8_t* b = (const uint8_t*)w_row + (size_t)kbx * 144;
+            float dw = f16_to_f32(*(const uint16_t*)b);
+            float dm = f16_to_f32(*(const uint16_t*)(b + 2));
+            const int bq8_offset = 2 * ((iqs / 2) / 4);
+            const int w = (iqs / 2) % 4;
+            const int* q4p = (const int*)(b + 16 + 16 * bq8_offset); // Q4_K blocks are 144 B: 4-byte aligned
+            int vl0 = q4p[w];
+            int vl1 = q4p[w + 4];
+            const uint16_t* sc16 = (const uint16_t*)(b + 4);
+            int j = bq8_offset / 2, jm = j & 1;
+            uint32_t s0 = sc16[jm], s2 = sc16[jm + 2], s4 = sc16[jm + 4];
+            uint32_t hi = (uint32_t)-(int32_t)(j >= 2);
+            uint32_t aux0 = (((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi)) & 0xffffu;
+            uint32_t aux1 = (((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi)) & 0xffffu;
+            const int sc[2] = { (int)(aux0 & 0xffu), (int)(aux0 >> 8) };
+            const int mn[2] = { (int)(aux1 & 0xffu), (int)(aux1 >> 8) };
+            int v0_0 = vl0 & 0x0f0f0f0f, v1_0 = vl1 & 0x0f0f0f0f;
+            int v0_1 = (vl0 >> 4) & 0x0f0f0f0f, v1_1 = (vl1 >> 4) & 0x0f0f0f0f;
+#pragma unroll
+            for (int c = 0; c < NCOLS; ++c) {
+                const Q81Block* ybase = x_q8 + (size_t)c * x_stride_b + kbx * 8 + bq8_offset;
+                float d8_0 = f16_to_f32(ybase[0].d);
+                const int* q8_0 = (const int*)ybase[0].qs + w;
+                int u0_0 = q8_0[0], u1_0 = q8_0[4];
+                int dot1_0 = __dp4a(v0_0, u0_0, __dp4a(v1_0, u1_0, 0));
+                int dot2_0 = __dp4a(0x01010101, u0_0, __dp4a(0x01010101, u1_0, 0));
+                float d8_1 = f16_to_f32(ybase[1].d);
+                const int* q8_1 = (const int*)ybase[1].qs + w;
+                int u0_1 = q8_1[0], u1_1 = q8_1[4];
+                int dot1_1 = __dp4a(v0_1, u0_1, __dp4a(v1_1, u1_1, 0));
+                int dot2_1 = __dp4a(0x01010101, u0_1, __dp4a(0x01010101, u1_1, 0));
+                acc[c] += dw * (d8_0 * (float)(dot1_0 * sc[0]) + d8_1 * (float)(dot1_1 * sc[1]))
+                        - dm * (d8_0 * (float)(dot2_0 * mn[0]) + d8_1 * (float)(dot2_1 * mn[1]));
+            }
+        }
+    } else if (ty == 23) {
+        // IQ4_XS: d, scales_h (u16), scales_l[4], qs[128] = 136 B; one 32-value sub-block per thread step
+        int nb = n_in >> 8;
+        for (int t = lane; t < nb * 8; t += 32) {
+            int kbx = t >> 3, ib = t & 7;
+            const uint8_t* b = (const uint8_t*)w_row + (size_t)kbx * 136;
+            float dw = f16_to_f32(*(const uint16_t*)b);
+            uint32_t sh = *(const uint16_t*)(b + 2);
+            int ls = (int)(((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0x0F) | (((sh >> (2 * ib)) & 3) << 4)) - 32;
+            // IQ4_XS blocks are 136 B: the 16 quant bytes of a sub-block are 8-byte aligned
+            const uint2* qp = (const uint2*)(b + 8 + ib * 16);
+            uint2 qa = qp[0], qb = qp[1];
+            int2 v[4];
+            v[0] = table16_lookup(c_kvalues_iq4nl, (int)qa.x);
+            v[1] = table16_lookup(c_kvalues_iq4nl, (int)qa.y);
+            v[2] = table16_lookup(c_kvalues_iq4nl, (int)qb.x);
+            v[3] = table16_lookup(c_kvalues_iq4nl, (int)qb.y);
+#pragma unroll
+            for (int c = 0; c < NCOLS; ++c) {
+                const Q81Block* yc = x_q8 + (size_t)c * x_stride_b + kbx * 8 + ib;
+                const int* q8 = (const int*)yc->qs;
+                int sumi = 0;
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {
+                    sumi = __dp4a(v[jj].x, q8[jj], sumi);
+                    sumi = __dp4a(v[jj].y, q8[jj + 4], sumi);
+                }
+                acc[c] += dw * f16_to_f32(yc->d) * (float)(sumi * ls);
             }
         }
     } else if (ty == 14) {
@@ -28937,6 +29181,14 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a == "--qwen4").unwrap_or(false) {
+        // Qwen4-35B-A3B path (issue 81): strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]
+        if let Err(e) = qwen4::cli(&args[2..]) {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
     let cfg = match server::parse_cli(&args) {
         Ok(c) => c,
         Err(e) => {
