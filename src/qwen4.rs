@@ -2281,7 +2281,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             (n_attn * (cells + kvc + (ctx / hp.kpool.max(1) + 1) * hp.idx_dim * 2)) as f64 / 1e9
         };
         let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + if use_mtp { 0.5 } else { 0.0 };
-        cache_gb = (4.2 - extra).max(1.0);
+        cache_gb = (4.17 - extra).max(1.0); // ~30 MB margin: an over-full card fails launches (error 2) or pages
         if extra > 0.0 {
             eprintln!("[qwen4] expert cache {:.2} GB (context {} / MTP take {:.2} GB of the 4.2 GB default)", cache_gb, max_ctx, extra);
         }
