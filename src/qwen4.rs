@@ -4619,7 +4619,22 @@ extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* _
     __shared__ int is_last;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
     int row = blockIdx.x * nw + warp;
-    if (row < nx) {
+    if (row < nx && t == 2) {
+        // both verify tokens in one pass over the weight row (each token's sum in the same order as below)
+        const float4* w4 = (const float4*)(W + (size_t)row * ne);
+        const float4* x0 = (const float4*)x;
+        const float4* x1 = (const float4*)(x + (size_t)ne);
+        float a = 0.0f, b = 0.0f;
+#pragma unroll 4
+        for (int i = lane; i < (ne >> 2); i += 32) {
+            float4 wv = w4[i], xv = x0[i], yv = x1[i];
+            a += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+            b += wv.x * yv.x + wv.y * yv.y + wv.z * yv.z + wv.w * yv.w;
+        }
+        a = warp_sum(a);
+        b = warp_sum(b);
+        if (lane == 0) { logits[row] = a; logits[nx + row] = b; }
+    } else if (row < nx) {
         const float4* w4 = (const float4*)(W + (size_t)row * ne);
         for (int c = 0; c < t; ++c) {
             const float4* x4 = (const float4*)(x + (size_t)c * ne);
