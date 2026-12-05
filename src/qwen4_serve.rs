@@ -1,5 +1,6 @@
 //! Qwen4 server mode (issue 81): `strata8gb --qwen4 <model.gguf> --serve [--host H] [--port P] [--api-key K]`.
-//! OpenAI-compatible endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (SSE when "stream": true).
+//! OpenAI-compatible endpoints: GET /health (also /v1/kv/status), GET /v1/models, POST /v1/chat/completions (SSE when
+//! "stream": true) and POST /v1/completions (raw prompt).
 //! One model, one request at a time: a listener thread answers health/model queries at once and hands chat requests
 //! to the thread that owns the model. Each request starts from a fresh state (no prefix reuse across requests).
 
@@ -22,7 +23,18 @@ struct Req {
     body: Vec<u8>,
 }
 
+/// Engine facts for the Studio status panel (its EngineKv fields).
+pub struct Info {
+    pub kv_format: String,
+    pub kv_vram_bytes: u64,
+    pub kv_host_bytes: u64,
+    pub expert_slots: usize,
+    pub total_experts: usize,
+}
+
 struct Shared {
+    drafts: AtomicU64,
+    accepted: AtomicU64,
     busy: AtomicBool,
     requests: AtomicU64,
     prompt_tokens: AtomicU64,
@@ -215,25 +227,33 @@ impl Splitter {
     }
 }
 
-fn handle_chat(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8], max_ctx: usize, use_mtp: bool, chunk: usize, sh: &Shared) {
+/// `raw`: POST /v1/completions (the prompt as given, a text_completion reply); otherwise chat.
+fn handle_chat(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8], max_ctx: usize, use_mtp: bool, chunk: usize, sh: &Shared, raw: bool) {
     let req = match std::str::from_utf8(body).map_err(|_| "body is not UTF-8".to_string()).and_then(json::parse) {
         Ok(v) => v,
         Err(e) => return respond_err(s, "400 Bad Request", &e),
     };
-    let msgs = match req.get("messages").and_then(|m| m.as_arr()) {
-        Some(m) if !m.is_empty() => m.to_vec(),
-        _ => return respond_err(s, "400 Bad Request", "missing 'messages'"),
-    };
-    let effort = match chat_effort(&req) {
-        Ok(e) => e,
-        Err(e) => return respond_err(s, "400 Bad Request", &e),
+    let (text, effort) = if raw {
+        match req.get("prompt").and_then(|p| p.as_str()) {
+            Some(p) if !p.is_empty() => (p.to_string(), "off".to_string()),
+            _ => return respond_err(s, "400 Bad Request", "missing 'prompt'"),
+        }
+    } else {
+        let msgs = match req.get("messages").and_then(|m| m.as_arr()) {
+            Some(m) if !m.is_empty() => m.to_vec(),
+            _ => return respond_err(s, "400 Bad Request", "missing 'messages'"),
+        };
+        let effort = match chat_effort(&req) {
+            Ok(e) => e,
+            Err(e) => return respond_err(s, "400 Bad Request", &e),
+        };
+        (render(&msgs, &effort), effort)
     };
     let max_new = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|v| v.as_i64()).unwrap_or(1024).max(1) as usize;
     let temp = req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
     let top_p = req.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
     let seed = req.get("seed").and_then(|v| v.as_i64()).unwrap_or(42) as u64;
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let text = render(&msgs, &effort);
     let ids = match tok.encode(&text, true) {
         Ok(v) => v,
         Err(e) => return respond_err(s, "400 Bad Request", &format!("tokenizer: {}", e)),
@@ -247,6 +267,16 @@ fn handle_chat(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8
     let created = now_unix();
     let stop = [tok.eos_id, tok.eot_id, 248044];
     let chunk_val = |delta: Val, finish: Val| {
+        if raw {
+            let text = delta.get("content").cloned().unwrap_or(Val::Str(String::new()));
+            return obj(vec![
+                ("id", Val::Str(id.clone())),
+                ("object", Val::Str("text_completion".into())),
+                ("created", Val::Num(created as f64)),
+                ("model", Val::Str(MODEL_ID.into())),
+                ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("text", text), ("finish_reason", finish)])])),
+            ]);
+        }
         obj(vec![
             ("id", Val::Str(id.clone())),
             ("object", Val::Str("chat.completion.chunk".into())),
@@ -313,6 +343,8 @@ fn handle_chat(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8
     sh.prompt_tokens.fetch_add(np as u64, Ordering::Relaxed);
     sh.completion_tokens.fetch_add(ng as u64, Ordering::Relaxed);
     sh.last_pos.store((np + ng) as u64, Ordering::Relaxed);
+    sh.drafts.fetch_add(dr as u64, Ordering::Relaxed);
+    sh.accepted.fetch_add(acc as u64, Ordering::Relaxed);
     let finish = if ng >= max_new { "length" } else { "stop" };
     let line = format!(
         "request {}: prompt {} tok, prefill {:.2}s ({:.0} tok/s); {} tok in {:.2}s ({:.1} tok/s){}",
@@ -330,15 +362,34 @@ fn handle_chat(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8
         ("decode_tokens_per_second", Val::Num((ng as f32 / dt.max(1e-6)) as f64)),
         ("prefill_tokens_per_second", Val::Num((np as f32 / pf.max(1e-6)) as f64)),
     ]);
+    let timings = obj(vec![
+        ("prefill_ms", Val::Num(pf as f64 * 1e3)),
+        ("decode_ms", Val::Num(dt as f64 * 1e3)),
+        ("dflash2_drafted", Val::Num(dr as f64)),
+        ("dflash2_accepted", Val::Num(acc as f64)),
+    ]);
     if stream {
         let mut last = chunk_val(obj(vec![]), Val::Str(finish.into()));
         if let Val::Obj(f) = &mut last {
             f.push(("usage".into(), usage));
+            f.push(("timings".into(), timings));
         }
         sse(s, &last);
         let _ = s.write_all(b"data: [DONE]\n\n");
         let _ = s.flush();
     } else {
+        if raw {
+            let v = obj(vec![
+                ("id", Val::Str(id.clone())),
+                ("object", Val::Str("text_completion".into())),
+                ("created", Val::Num(created as f64)),
+                ("model", Val::Str(MODEL_ID.into())),
+                ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("text", Val::Str(content)), ("finish_reason", Val::Str(finish.into()))])])),
+                ("usage", usage),
+                ("timings", timings),
+            ]);
+            return respond_json(s, "200 OK", &v);
+        }
         let mut message = vec![("role", Val::Str("assistant".into())), ("content", Val::Str(content))];
         if !reasoning.is_empty() {
             message.push(("reasoning_content", Val::Str(reasoning)));
@@ -350,12 +401,13 @@ fn handle_chat(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8
             ("model", Val::Str(MODEL_ID.into())),
             ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("message", obj(message)), ("finish_reason", Val::Str(finish.into()))])])),
             ("usage", usage),
+            ("timings", timings),
         ]);
         respond_json(s, "200 OK", &v);
     }
 }
 
-pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &str, max_ctx: usize, use_mtp: bool, chunk: usize) -> Result<(), String> {
+pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &str, max_ctx: usize, use_mtp: bool, chunk: usize, info: Info) -> Result<(), String> {
     let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
     if !loopback && api_key.is_empty() {
         return Err("refusing to bind a non-loopback host without --api-key".into());
@@ -363,6 +415,8 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
     let addr = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {}: {}", addr, e))?;
     let sh = Arc::new(Shared {
+        drafts: AtomicU64::new(0),
+        accepted: AtomicU64::new(0),
         busy: AtomicBool::new(false),
         requests: AtomicU64::new(0),
         prompt_tokens: AtomicU64::new(0),
@@ -370,7 +424,7 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
         last_pos: AtomicU64::new(0),
         last: std::sync::Mutex::new(String::new()),
     });
-    let (tx, rx) = mpsc::channel::<(TcpStream, Vec<u8>)>();
+    let (tx, rx) = mpsc::channel::<(TcpStream, Vec<u8>, bool)>();
     let key = api_key.to_string();
     let sh2 = Arc::clone(&sh);
     let started = now_unix();
@@ -392,18 +446,42 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                 continue;
             }
             match (req.method.as_str(), req.path.as_str()) {
-                // /v1/kv/status: the Studio proxy's liveness probe (same fields)
+                // /v1/kv/status: the Studio proxy's liveness probe; the fields of its status panel (EngineKv). This server
+                // keeps no checkpoints or parked sessions and reuses no prefix; MTP drafts fill the draft-model fields.
                 ("GET", "/health") | ("GET", "/v1/kv/status") => {
+                    let n = |x: u64| Val::Num(x as f64);
+                    let pos = sh2.last_pos.load(Ordering::Relaxed);
                     let v = obj(vec![
                         ("status", Val::Str("ok".into())),
                         ("model", Val::Str(MODEL_ID.into())),
                         ("busy", Val::Bool(sh2.busy.load(Ordering::Relaxed))),
-                        ("max_context", Val::Num(max_ctx as f64)),
-                        ("pos", Val::Num(sh2.last_pos.load(Ordering::Relaxed) as f64)),
+                        ("pos", n(pos)),
+                        ("max_context", n(max_ctx as u64)),
+                        ("kv_format", Val::Str(info.kv_format.clone())),
+                        ("kv_vram_bytes", n(info.kv_vram_bytes)),
+                        ("kv_host_bytes", n(info.kv_host_bytes)),
+                        ("zha_enabled", Val::Bool(false)),
+                        ("zha_chunks_built", n(0)),
+                        ("session_reuse", Val::Bool(false)),
+                        ("active_tokens", n(pos)),
+                        ("checkpoints", Val::Arr(vec![])),
+                        ("parked_sessions", Val::Arr(vec![])),
+                        ("park_budget_bytes", n(0)),
+                        ("prefix_hits", n(0)),
+                        ("prefix_tokens_saved", n(0)),
+                        ("moe_gpu_slots", n(info.expert_slots as u64)),
+                        ("moe_total_experts", n(info.total_experts as u64)),
+                        ("moe_swaps", n(0)),
+                        ("free_vram_bytes", n(0)),
+                        ("dflash2_enabled", Val::Bool(use_mtp)),
+                        ("dflash2_vram_bytes", n(0)),
+                        ("dflash2_drafts", n(sh2.drafts.load(Ordering::Relaxed))),
+                        ("dflash2_accepted", n(sh2.accepted.load(Ordering::Relaxed))),
+                        ("dflash2_rounds", n(sh2.drafts.load(Ordering::Relaxed))),
                         ("mtp", Val::Bool(use_mtp)),
-                        ("requests", Val::Num(sh2.requests.load(Ordering::Relaxed) as f64)),
-                        ("total_prompt_tokens", Val::Num(sh2.prompt_tokens.load(Ordering::Relaxed) as f64)),
-                        ("total_completion_tokens", Val::Num(sh2.completion_tokens.load(Ordering::Relaxed) as f64)),
+                        ("requests", n(sh2.requests.load(Ordering::Relaxed))),
+                        ("total_prompt_tokens", n(sh2.prompt_tokens.load(Ordering::Relaxed))),
+                        ("total_completion_tokens", n(sh2.completion_tokens.load(Ordering::Relaxed))),
                         ("last_request", Val::Str(sh2.last.lock().unwrap().clone())),
                     ]);
                     respond_json(&mut s, "200 OK", &v);
@@ -419,7 +497,12 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                     respond_json(&mut s, "200 OK", &obj(vec![("object", Val::Str("list".into())), ("data", Val::Arr(vec![m]))]));
                 }
                 ("POST", "/v1/chat/completions") => {
-                    if tx.send((s, req.body)).is_err() {
+                    if tx.send((s, req.body, false)).is_err() {
+                        break;
+                    }
+                }
+                ("POST", "/v1/completions") => {
+                    if tx.send((s, req.body, true)).is_err() {
                         break;
                     }
                 }
@@ -428,9 +511,9 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
         }
     }).map_err(|e| e.to_string())?;
     eprintln!("[qwen4-serve] listening on http://{} ({} tokens of context, MTP {}, auth {})", addr, max_ctx, if use_mtp { "on" } else { "off" }, if api_key.is_empty() { "off" } else { "bearer" });
-    for (mut s, body) in rx {
+    for (mut s, body, raw) in rx {
         let _ = s.set_read_timeout(None);
-        handle_chat(model, tok, &mut s, &body, max_ctx, use_mtp, chunk, &sh);
+        handle_chat(model, tok, &mut s, &body, max_ctx, use_mtp, chunk, &sh, raw);
     }
     Ok(())
 }
