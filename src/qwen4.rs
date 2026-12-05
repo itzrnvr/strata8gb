@@ -2662,6 +2662,19 @@ extern "C" __global__ void q4_hc_mixout(const float* __restrict__ xn, const floa
     }
 }
 
+// hc_mixout + Q8_1 in one pass (ne % blockDim == 0, so every warp holds 32 consecutive elements)
+extern "C" __global__ void q4_hc_mixout_q8(const float* __restrict__ xn, const float* __restrict__ gate,
+                                           float* __restrict__ mixed, Q81Block* __restrict__ mq8, int ne, int hc) {
+    int c = blockIdx.x;
+    for (int i = threadIdx.x; i < ne; i += blockDim.x) {
+        float s = 0.0f;
+        for (int h = 0; h < hc; ++h) { size_t o = ((size_t)c * hc + h) * ne + i; s += xn[o] * q4_sigmoid(gate[o]); }
+        float m = s / (float)hc;
+        mixed[(size_t)c * ne + i] = m;
+        q8_1_put_warp(mq8 + (size_t)c * (ne >> 5), i, m);
+    }
+}
+
 extern "C" __global__ void q4_hc_post(float* __restrict__ res, const float* __restrict__ out,
                                       const float* __restrict__ inj, int ne, int hc) {
     int r = blockIdx.x, c = r / hc;
@@ -6093,7 +6106,7 @@ extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __
 "#;
 
 struct Fns {
-    hc_norm: usize, hc_act: usize, hc_mixout: usize, hc_post: usize,
+    hc_norm: usize, hc_act: usize, hc_mixout: usize, hc_mixout_q8: usize, hc_post: usize,
     gdn_conv: usize, gdn_l2: usize, gdn_rec: usize,
     attn_prep: usize, attn: usize, attn2p: usize, idx_prep: usize, idx_pool: usize, idx_score: usize, idx_select: usize,
     moe_route: usize, silu_mul: usize, moe_combine: usize,
@@ -6203,7 +6216,7 @@ impl<'a> Model<'a> {
             Ok(f as usize)
         };
         let f = Fns {
-            hc_norm: get("q4_hc_norm")?, hc_act: get("q4_hc_act")?, hc_mixout: get("q4_hc_mixout")?, hc_post: get("q4_hc_post")?,
+            hc_norm: get("q4_hc_norm")?, hc_act: get("q4_hc_act")?, hc_mixout: get("q4_hc_mixout")?, hc_mixout_q8: get("q4_hc_mixout_q8")?, hc_post: get("q4_hc_post")?,
             gdn_conv: get("q4_gdn_conv")?, gdn_l2: get("q4_gdn_l2")?, gdn_rec: get("q4_gdn_rec")?,
             attn_prep: get("q4_attn_prep")?, attn: get("q4_attn")?, attn2p: get("q4_attn2p")?,
             idx_prep: get("q4_idx_prep")?, idx_pool: get("q4_idx_pool")?, idx_score: get("q4_idx_score")?, idx_select: get("q4_idx_select")?,
@@ -6596,8 +6609,13 @@ impl<'a> Model<'a> {
             self.rl(r.f.hc_act, (t as u32, 1, 1), 256, &mut [cp(&mut plo), cp(&mut pact), cp(&mut pinj), cp(&mut nd), cp(&mut nlo), cp(&mut ihc2)]);
             self.rmv(&w.up, r.act.ptr, 0, r.gate.ptr, t);
             let (mut pxn2, mut pg, mut pm, mut ine2, mut ihc3) = (r.xn.ptr, r.gate.ptr, r.mixed.ptr, ne as i32, HC as i32);
-            self.rl(r.f.hc_mixout, (t as u32, 1, 1), 256, &mut [cp(&mut pxn2), cp(&mut pg), cp(&mut pm), cp(&mut ine2), cp(&mut ihc3)]);
-            self.rq8(r.mixed.ptr, r.mq8.ptr, ne, t);
+            if ne % 256 == 0 && envv("QWEN4_NO_MIXQ8").is_none() {
+                let mut pq = r.mq8.ptr;
+                self.rl(r.f.hc_mixout_q8, (t as u32, 1, 1), 256, &mut [cp(&mut pxn2), cp(&mut pg), cp(&mut pm), cp(&mut pq), cp(&mut ine2), cp(&mut ihc3)]);
+            } else {
+                self.rl(r.f.hc_mixout, (t as u32, 1, 1), 256, &mut [cp(&mut pxn2), cp(&mut pg), cp(&mut pm), cp(&mut ine2), cp(&mut ihc3)]);
+                self.rq8(r.mixed.ptr, r.mq8.ptr, ne, t);
+            }
             return;
         }
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
