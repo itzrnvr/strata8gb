@@ -39,6 +39,12 @@ fn pc_bounce(g: &Gpu) -> (usize, usize) {
 const ISEL_TN: usize = 8;          // decode calls (tokens a call) that use the two-step QSA selection
 const ISEL_STRIDE: usize = 32768;  // candidate slots a token (nchunk * ntop at most)
 static ISEL_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const PF_TOP: usize = 4096;   // look-ahead: the top 4096 cells (1024 blocks of 4) of each decode token go to the cache
+// events of the block-cache look-ahead: [0] scores read, [1] main-stream join, [2 + layer % 64] per-layer done
+static KVC_PF_EV: OnceLock<Vec<usize>> = OnceLock::new();
+fn gl_idx_of(layers: &[GLayer], kv: &Kvc) -> usize {
+    layers.iter().position(|gl| matches!(&gl.mix, GMix::Attn { kvc: Some(k), .. } if std::ptr::eq(k, kv))).unwrap_or(0)
+}
 static GDN_CK_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// HC up-projections uploaded stream-minor (see upload_q8r_hcperm); QWEN4_NO_HCPERM keeps the file order
 fn hc_perm() -> bool { envv("QWEN4_NO_HCPERM").is_none() }
@@ -2641,6 +2647,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             eprintln!("[prof] {:11} {:8.1} ms ({:4.1}%)", PROF_NAMES[i], v as f64 / 1e3, 100.0 * v as f64 / tot.max(1) as f64);
         }
     }
+    if envv("QWEN4_KVC_STATS").is_some() { model.kvc_stats(); }
     if let Some(c) = model.gpu.as_ref().and_then(|g| g.experts.as_ref()) {
         let c = c.lock().unwrap();
         eprintln!("[qwen4] expert cache: {} hits, {} misses ({:.1}% hit)", c.hits, c.misses, 100.0 * c.hits as f64 / (c.hits + c.misses).max(1) as f64);
@@ -7851,7 +7858,7 @@ pub struct Resident {
     ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
     pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
     iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc, apart: GpuAlloc,
-    res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, isel: GpuAlloc, gate: GpuAlloc,
+    res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, isel: GpuAlloc, pfsel: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
     qkvz: GpuAlloc, ba: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
     qf: GpuAlloc, kk: GpuAlloc, vv: GpuAlloc, qbuf: GpuAlloc, sc: GpuAlloc,
@@ -8008,7 +8015,7 @@ impl<'a> Model<'a> {
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
             isc: z(((64usize << 20) / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
-            res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?,
+            res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?, pfsel: z(2 * (PF_TOP * 4 + 8) * 4 + 64)?,
             gate: z(t * hcd * 4)?, mixed: z(t * ne * 4)?, mq8: z(t * q8b(ne))?, out: z(t * ne * 4)?,
             qkvz: z(t * 16384 * 4)?, ba: z(t * 128 * 4)?, co: z(t * ch * 4)?, o: z(t * 8192 * 4)?, oq8: z(t * q8b(8192))?,
             qf: z(t * (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4)?, kk: z(t * 1024 * 4)?, vv: z(t * 1024 * 4)?,
@@ -8609,6 +8616,8 @@ impl<'a> Model<'a> {
             let mut c0 = 0;
             while c0 < t {
                 let tn = (t - c0).min((r.isc.bytes / (max_pools * 4)).max(16));
+                // the look-ahead below reads r.isc on the side stream: wait until it has
+                if t <= 2 { if let Some(&e) = KVC_PF_EV.get().map(|v| &v[0]) { let g = self.gpu.as_ref().unwrap(); unsafe { let _ = (g.cu.api.cu_stream_wait_event)(g.cu.st_main, e as crate::cu::CuEvent, 0); } } }
                 let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) =
                     (r.iqv.ptr + (c0 * idh * idd * 4) as u64, pk.ptr, r.isc.ptr, max_pools as i32, (pos0 + c0) as i32, kp as i32, idh as i32, idd as i32);
                 let nvb = (pos0 + c0 + tn) / kp;
@@ -8670,6 +8679,15 @@ impl<'a> Model<'a> {
         // VRAM block cache over host K/V: stamp this call's blocks, slot the uncached ones, copy them over PCIe
         let (kv_tab, kv_k, kv_v) = match kvc {
             Some(kv) => {
+                // opt-in: lossless (same decode text) but no measurable gain at 58K: copies per layer rose ~3x (the extra blocks
+                // evict ones that get reused), decode 37-38 vs 35-40 tok/s
+                let pf_on = t <= 2 && use_sel && envv("QWEN4_KVC_PF").map(|v| v == "1").unwrap_or(false);
+                let g = self.gpu.as_ref().unwrap();
+                let api = &g.cu.api;
+                let evs = KVC_PF_EV.get_or_init(|| (0..2 + 64).map(|_| { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (api.cu_event_create)(&mut e, 0) }; e as usize }).collect());
+                let lev = evs[2 + (gl_idx_of(&r.layers, kv) % 64)] as crate::cu::CuEvent;
+                // this layer's look-ahead from the previous token must have finished with the cache tables
+                unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, lev, 0), "kvc pf wait").unwrap(); }
                 let ep = kv.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let (mut n0, mut n1, mut n2, mut n3, mut n4) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, pos0 as i32, hp.kpool as i32);
                 let (mut n5, mut n6, mut n7, mut n8, mut n9, mut n10) = (kv.bneed.ptr, kv.btab.ptr, ep, kv.mlist.ptr, kv.ctr.ptr, kv.c as i32);
@@ -8681,6 +8699,32 @@ impl<'a> Model<'a> {
                 let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut f8) = (kv.mlist.ptr, kv.mslot.ptr, kv.ctr.ptr, kc.ptr, vc.ptr, kv.kcache.ptr, kv.vcache.ptr, kblk as i32, vblk as i32);
                 let fg = if t <= 2 { 128 } else { 1024 };
                 self.rl(r.f.kvc_fill, (fg, 1, 1), 256, &mut [cp(&mut f0), cp(&mut f1), cp(&mut f2), cp(&mut f3), cp(&mut f4), cp(&mut f5), cp(&mut f6), cp(&mut f7), cp(&mut f8)]);
+                if pf_on {
+                    // look-ahead (lossless: the cache only decides where a block is read from): on the side stream, this
+                    // token's top PF_TOP blocks; the uncached ones among them are slotted (same epoch: nothing this token
+                    // needs is evicted) and copied while the main stream runs attention and the next layers
+                    let st2 = g.cu.st_swap;
+                    let e1 = evs[1] as crate::cu::CuEvent;
+                    unsafe { api.ck((api.cu_event_record)(e1, g.cu.st_main), "kvc pf rec").unwrap(); api.ck((api.cu_stream_wait_event)(st2, e1, 0), "kvc pf join").unwrap(); }
+                    let msel2 = PF_TOP * hp.kpool + hp.kpool;
+                    let (cells2, cnt2) = (r.pfsel.ptr, r.pfsel.ptr + (t * msel2 * 4) as u64);
+                    let launch = |f: usize, grid: (u32, u32, u32), block: u32, params: &mut [*mut c_void]| {
+                        g.k.launch(&g.cu, f as crate::cu::CuFunction, grid, (block, 1, 1), 0, st2, params).unwrap();
+                    };
+                    let (mut u0, mut u1, mut u2, mut u3, mut u4, mut u5, mut u6, mut u7) =
+                        (r.isc.ptr, max_pools as i32, cells2, msel2 as i32, cnt2, pos0 as i32, hp.kpool as i32, (PF_TOP / hp.kpool.max(1)).max(1) as i32);
+                    // ntop in blocks: PF_TOP cells / kpool
+                    launch(r.f.idx_select, (t as u32, 1, 1), 1024, &mut [cp(&mut u0), cp(&mut u1), cp(&mut u2), cp(&mut u3), cp(&mut u4), cp(&mut u5), cp(&mut u6), cp(&mut u7)]);
+                    unsafe { api.ck((api.cu_event_record)(evs[0] as crate::cu::CuEvent, st2), "isc free").unwrap(); }
+                    let (mut n0, mut n1, mut n2, mut n3, mut n4) = (cells2, msel2 as i32, cnt2, pos0 as i32, hp.kpool as i32);
+                    let (mut n5, mut n6, mut n7, mut n8, mut n9, mut n10) = (kv.bneed.ptr, kv.btab.ptr, ep, kv.mlist.ptr, kv.ctr.ptr, kv.c as i32);
+                    launch(r.f.kvc_need, (t as u32, 1, 1), 256, &mut [cp(&mut n0), cp(&mut n1), cp(&mut n2), cp(&mut n3), cp(&mut n4), cp(&mut n5), cp(&mut n6), cp(&mut n7), cp(&mut n8), cp(&mut n9), cp(&mut n10)]);
+                    let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (kv.mlist.ptr, kv.mslot.ptr, kv.ctr.ptr, kv.c as i32, kv.sown.ptr, kv.btab.ptr, kv.bneed.ptr, ep, kv.c as i32);
+                    launch(r.f.kvc_alloc, (1, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+                    let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut f8) = (kv.mlist.ptr, kv.mslot.ptr, kv.ctr.ptr, kc.ptr, vc.ptr, kv.kcache.ptr, kv.vcache.ptr, kblk as i32, vblk as i32);
+                    launch(r.f.kvc_fill, (128, 1, 1), 256, &mut [cp(&mut f0), cp(&mut f1), cp(&mut f2), cp(&mut f3), cp(&mut f4), cp(&mut f5), cp(&mut f6), cp(&mut f7), cp(&mut f8)]);
+                    unsafe { api.ck((api.cu_event_record)(lev, st2), "kvc pf done").unwrap(); }
+                }
                 (kv.btab.ptr, kv.kcache.ptr, kv.vcache.ptr)
             }
             None => (0u64, 0u64, 0u64),
@@ -9566,6 +9610,20 @@ impl<'a> Model<'a> {
                 cand.len(), bytes as f64 / 1e9, WARM_W.min(toks_len), tw.elapsed().as_secs_f64());
             }
         Ok(())
+    }
+
+    /// per attention layer: VRAM block-cache misses so far and how many of them stayed in host memory
+    pub fn kvc_stats(&self) {
+        let (Some(g), Some(r)) = (self.gpu.as_ref(), self.res_gpu.as_ref()) else { return };
+        let _ = g.cu.sync();
+        for (il, gl) in r.layers.iter().enumerate() {
+            if let GMix::Attn { kvc: Some(kv), .. } = &gl.mix {
+                let mut b = vec![0u8; 16];
+                if g.cu.dtoh(&mut b, kv.ctr.ptr).is_err() { continue; }
+                let v = |i: usize| i32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+                eprintln!("[qwen4] block cache layer {}: {} misses, {} left in host memory (epoch {})", il, v(3), v(2), kv.epoch.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
     }
 
     /// Prompt cache (BasinKV-style reuse of a prefix): the GPU-resident state after a prefill, as host buffers in a
