@@ -305,6 +305,19 @@ pub struct CpuMoe {
     ev_evict: usize, // after the last table update that evicted a slot: promotion DMAs wait for it
     pending: Mutex<Vec<(usize, usize)>>, // (layer, expert) misses queued for promotion
     mask: std::sync::atomic::AtomicU32,   // CPU-computed pairs of the current layer, for the fused combine
+    warm: Mutex<Option<Warm>>,            // asynchronous warm start after a prefill
+}
+
+/// Warm start in the background: a CPU thread stages one layer's hot experts at a time in a pinned half; the decode
+/// thread (poll) DMAs a staged layer and publishes its slots once the copy has landed.
+struct WarmJob { dsts: Vec<(u64, usize, usize, (u16, u16), usize)>, half: usize, ev: usize, st: u8 } // (slot ptr, staging off, bytes, key, slot); 0 copying, 1 staged, 2 dma, 3 done
+struct Warm {
+    jobs: Vec<WarmJob>,
+    staged: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>>,
+    free: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>>, // job i may use its half (job i-2 done)
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    stage: usize, half_bytes: usize, t0: Instant, bytes: usize,
 }
 
 const STAGE_BYTES: usize = 256 << 20; // two halves, double-buffered
@@ -431,6 +444,50 @@ pub struct HostTier {
 }
 
 impl CpuMoe {
+    fn warm_poll(&self, g: &Gpu, c: &mut ExpertCache) {
+        use std::sync::atomic::Ordering;
+        let mut wg = self.warm.lock().unwrap();
+        let Some(w) = wg.as_mut() else { return };
+        let mut all_done = true;
+        for i in 0..w.jobs.len() {
+            let j = &mut w.jobs[i];
+            if j.st == 0 && w.staged[i].load(Ordering::Acquire) {
+                let base = w.stage + j.half * w.half_bytes;
+                for &(p, so, m, _, _) in &j.dsts {
+                    g.cu.htod_async(p, unsafe { std::slice::from_raw_parts((base + so) as *const u8, m) }, g.cu.st_swap).unwrap();
+                }
+                unsafe { g.cu.api.ck((g.cu.api.cu_event_record)(j.ev as crate::cu::CuEvent, g.cu.st_swap), "warm rec").unwrap() };
+                j.st = 2;
+            }
+            if j.st == 2 && unsafe { (g.cu.api.cu_event_query)(j.ev as crate::cu::CuEvent) } == 0 {
+                for &(_, _, m, key, sl) in &j.dsts {
+                    c.commit(key, sl);
+                    self.tab_set(g, key, c.base + (sl * c.slot_bytes) as u64);
+                    w.bytes += m;
+                }
+                j.st = 3;
+                if i + 2 < w.free.len() { w.free[i + 2].store(true, Ordering::Release); }
+            }
+            if j.st != 3 { all_done = false; }
+        }
+        if all_done {
+            if let Some(t) = w.thread.take() { let _ = t.join(); }
+            if envv("QWEN4_PROGRESS").is_some() {
+                eprintln!("[qwen4] warm start (background): {:.2} GB of hot experts in VRAM {:.2}s after the prefill", w.bytes as f64 / 1e9, w.t0.elapsed().as_secs_f64());
+            }
+            *wg = None;
+        }
+    }
+    /// Stop a background warm start (a new prefill reuses its staging and the cache memory)
+    fn warm_cancel(&self, g: &Gpu, c: &mut ExpertCache) {
+        let mut wg = self.warm.lock().unwrap();
+        if let Some(mut w) = wg.take() {
+            w.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(t) = w.thread.take() { let _ = t.join(); }
+            let _ = g.cu.sync();
+            for j in &w.jobs { if j.st != 3 { for &(_, _, _, _, sl) in &j.dsts { c.release(sl); } } }
+        }
+    }
     fn new(g: &Gpu, slot_bytes: usize, ne: usize) -> Result<Self, String> {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let nt = envv("QWEN4_CPU_THREADS").and_then(|v| v.parse().ok()).unwrap_or(8usize);
@@ -476,13 +533,14 @@ impl CpuMoe {
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
             cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
             miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
-            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU32::new(0),
+            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU32::new(0), warm: Mutex::new(None),
         })
     }
 
     /// Advance promotions: staged ones get their DMA, finished DMAs become cache hits.
     fn poll(&self, g: &Gpu, c: &mut ExpertCache) {
         use std::sync::atomic::Ordering;
+        self.warm_poll(g, c);
         let mut st = self.st.lock().unwrap();
         // finished DMAs, oldest first; stop at the first one still running
         loop {
@@ -6833,6 +6891,7 @@ impl<'a> Model<'a> {
         if let Some(cm) = g.cpu.as_ref() {
             // promotions write into the cache memory, which this prefill uses as scratch
             let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+            cm.warm_cancel(g, &mut c);
             cm.drain(g, &mut c);
         }
         let sub = r.tb.min(512);
@@ -7232,6 +7291,66 @@ impl<'a> Model<'a> {
             cand.sort_by(|a, b| b.0.cmp(&a.0));
             cand.truncate(c.n_slots);
             let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); hp.n_layer];
+            if g.cpu.is_some() && envv("QWEN4_ASYNC_WARM").is_some() {
+                // background: reserve the slots now (invisible until published), stage on a CPU thread, DMA + publish
+                // from the decode thread's poll; 64 slots stay free for promotions
+                cand.truncate(c.n_slots.saturating_sub(64));
+                for &(_, il, e) in &cand { by_layer[il].push(e); }
+                let cm = g.cpu.as_ref().unwrap();
+                let mut jobs: Vec<WarmJob> = Vec::new();
+                let mut pieces_all: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+                for il in 0..hp.n_layer {
+                    if by_layer[il].is_empty() { continue; }
+                    let half = jobs.len() % 2;
+                    let mut pieces = Vec::new();
+                    let mut dsts = Vec::new();
+                    let mut o = 0usize;
+                    for &e in &by_layer[il] {
+                        let (sl, _) = c.reserve();
+                        let pr = parts(il, e);
+                        let mut d = o;
+                        for part in pr {
+                            let mut a = 0;
+                            while a < part.len() {
+                                let m = (256usize << 10).min(part.len() - a);
+                                pieces.push((part.as_ptr() as usize + a, half * lay_bytes + d + a, m));
+                                a += m;
+                            }
+                            d += part.len();
+                        }
+                        dsts.push((c.base + (sl * c.slot_bytes) as u64, o, d - o, (il as u16, e as u16), sl));
+                        o = d;
+                    }
+                    let ev = { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (api.cu_event_create)(&mut e, 0) }; e as usize };
+                    jobs.push(WarmJob { dsts, half, ev, st: 0 });
+                    pieces_all.push(pieces);
+                }
+                let nj = jobs.len();
+                let staged = std::sync::Arc::new((0..nj).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>());
+                let free = std::sync::Arc::new((0..nj).map(|i| std::sync::atomic::AtomicBool::new(i < 2)).collect::<Vec<_>>());
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // the staging halves must not be overwritten while this prefill's last DMAs may still read them
+                for e in ev_dma { unsafe { api.ck((api.cu_event_sync)(e), "stage idle")? }; }
+                let (st2, fr2, sp2, base) = (staged.clone(), free.clone(), stop.clone(), hst);
+                let thread = std::thread::spawn(move || {
+                    use std::sync::atomic::Ordering;
+                    for (i, pieces) in pieces_all.into_iter().enumerate() {
+                        while !fr2[i].load(Ordering::Acquire) {
+                            if sp2.load(Ordering::Relaxed) { return; }
+                            std::thread::sleep(std::time::Duration::from_micros(200));
+                        }
+                        if sp2.load(Ordering::Relaxed) { return; }
+                        for (src, dst, m) in pieces {
+                            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, (base + dst) as *mut u8, m) };
+                        }
+                        st2[i].store(true, Ordering::Release);
+                    }
+                });
+                c.hits = 0;
+                c.misses = 0;
+                *cm.warm.lock().unwrap() = Some(Warm { jobs, staged, free, stop, thread: Some(thread), stage: hst, half_bytes: lay_bytes, t0: Instant::now(), bytes: 0 });
+                eprintln!("[qwen4] warm start: {} experts used by the last {} prompt tokens stream into VRAM in the background", cand.len(), WARM_W.min(toks.len()));
+            } else {
             for &(_, il, e) in &cand { by_layer[il].push(e); }
             let mut half = 0usize;
             let mut bytes = 0usize;
@@ -7280,6 +7399,7 @@ impl<'a> Model<'a> {
             c.misses = 0;
             eprintln!("[qwen4] warm start: {} experts ({:.2} GB) used by the last {} prompt tokens back in VRAM in {:.2}s",
                 cand.len(), bytes as f64 / 1e9, WARM_W.min(toks.len()), tw.elapsed().as_secs_f64());
+            }
         }
         Ok(logits)
     }
