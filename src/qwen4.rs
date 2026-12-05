@@ -3815,6 +3815,100 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_i8(const Q81Block*
         }
 }
 
+// ---- prefill GEMM, Q8R weights x f32 activations on f16 tensor cores (the HC projections): activations rounded to
+// f16 (as a cuBLAS f16 GEMM does), int8 weights exact in f16, the per-32 weight scale applied in f32 after each
+// k = 32 step. Block tile 64 tokens x 128 rows, 8 warps (2 x 4, 32 x 32 each), double-buffered shared tiles.
+// gridDim.z > 1 splits K; partial sums go to Y + z * T * N (summed by q4_sum_parts).
+extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_h(const float* __restrict__ X, const int8_t* __restrict__ Wq,
+        const uint16_t* __restrict__ Wd, float* __restrict__ Y, int T, int N, int K) {
+    __shared__ uint32_t Xs[2][64][17];
+    __shared__ uint32_t Ws[2][128][17];
+    __shared__ float dws[2][128];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 2, wn = warp & 3;
+    int t0 = blockIdx.y * 64, n0 = blockIdx.x * 128;
+    int nkb_all = K >> 5, ks = gridDim.z;
+    int kb0 = (int)blockIdx.z * nkb_all / ks, kb1 = ((int)blockIdx.z + 1) * nkb_all / ks;
+    Y += (size_t)blockIdx.z * T * N;
+    int xr = tid >> 2, xc = (tid & 3) * 8;
+    int wr = tid >> 1, wc = (tid & 1) * 16;
+    bool xv = t0 + xr < T, wv = n0 + wr < N;
+    const float* xrow = X + (size_t)(xv ? t0 + xr : 0) * K;
+    const int8_t* wrow = Wq + (size_t)(wv ? n0 + wr : 0) * K;
+    const uint16_t* wdrow = Wd + (size_t)(wv ? n0 + wr : 0) * nkb_all;
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+    float4 px0, px1; int4 pw; float pdw;
+#define Q8RH_LOAD(kb) { \
+        if (xv) { const float4* q = (const float4*)(xrow + (size_t)(kb) * 32 + xc); px0 = q[0]; px1 = q[1]; } \
+        else { px0 = make_float4(0.f, 0.f, 0.f, 0.f); px1 = px0; } \
+        pw = wv ? __ldg((const int4*)(wrow + (size_t)(kb) * 32 + wc)) : make_int4(0, 0, 0, 0); \
+        pdw = wv ? f16_to_f32(wdrow[kb]) : 0.0f; }
+#define Q8RH_W2(v, j) q4_pack_h2((float)(int8_t)(((v) >> (16 * (j))) & 0xFF), (float)(int8_t)(((v) >> (16 * (j) + 8)) & 0xFF))
+#define Q8RH_STORE(b) { \
+        uint32_t* xs = &Xs[b][xr][xc >> 1]; \
+        xs[0] = q4_pack_h2(px0.x, px0.y); xs[1] = q4_pack_h2(px0.z, px0.w); xs[2] = q4_pack_h2(px1.x, px1.y); xs[3] = q4_pack_h2(px1.z, px1.w); \
+        uint32_t* ws = &Ws[b][wr][wc >> 1]; \
+        ws[0] = Q8RH_W2(pw.x, 0); ws[1] = Q8RH_W2(pw.x, 1); ws[2] = Q8RH_W2(pw.y, 0); ws[3] = Q8RH_W2(pw.y, 1); \
+        ws[4] = Q8RH_W2(pw.z, 0); ws[5] = Q8RH_W2(pw.z, 1); ws[6] = Q8RH_W2(pw.w, 0); ws[7] = Q8RH_W2(pw.w, 1); \
+        if ((tid & 1) == 0) dws[b][wr] = pdw; }
+    if (kb0 < kb1) {
+        Q8RH_LOAD(kb0);
+        Q8RH_STORE(0);
+    }
+    __syncthreads();
+    for (int kb = kb0; kb < kb1; ++kb) {
+        int b = (kb - kb0) & 1;
+        if (kb + 1 < kb1) Q8RH_LOAD(kb + 1);
+        uint32_t af[2][2][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            int r0 = wm * 32 + mt * 16 + grp;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                af[mt][c][0] = Xs[b][r0][c * 8 + tig]; af[mt][c][1] = Xs[b][r0 + 8][c * 8 + tig];
+                af[mt][c][2] = Xs[b][r0][c * 8 + tig + 4]; af[mt][c][3] = Xs[b][r0 + 8][c * 8 + tig + 4];
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int c0 = wn * 32 + nt * 8;
+            uint32_t bf[2][2];
+#pragma unroll
+            for (int c = 0; c < 2; ++c) { bf[c][0] = Ws[b][c0 + grp][c * 8 + tig]; bf[c][1] = Ws[b][c0 + grp][c * 8 + tig + 4]; }
+            float dB0 = dws[b][c0 + tig * 2], dB1 = dws[b][c0 + tig * 2 + 1];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                float c_0 = 0.f, c_1 = 0.f, c_2 = 0.f, c_3 = 0.f;
+#pragma unroll
+                for (int c = 0; c < 2; ++c)
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(c_0), "+f"(c_1), "+f"(c_2), "+f"(c_3)
+                        : "r"(af[mt][c][0]), "r"(af[mt][c][1]), "r"(af[mt][c][2]), "r"(af[mt][c][3]), "r"(bf[c][0]), "r"(bf[c][1]));
+                acc[mt][nt][0] += c_0 * dB0; acc[mt][nt][1] += c_1 * dB1;
+                acc[mt][nt][2] += c_2 * dB0; acc[mt][nt][3] += c_3 * dB1;
+            }
+        }
+        if (kb + 1 < kb1) Q8RH_STORE(b ^ 1);
+        __syncthreads();
+    }
+#undef Q8RH_LOAD
+#undef Q8RH_W2
+#undef Q8RH_STORE
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int ra = t0 + wm * 32 + mt * 16 + grp, rb = ra + 8;
+            int cc = n0 + wn * 32 + nt * 8 + tig * 2;
+            if (ra < T) { if (cc < N) Y[(size_t)ra * N + cc] = acc[mt][nt][0]; if (cc + 1 < N) Y[(size_t)ra * N + cc + 1] = acc[mt][nt][1]; }
+            if (rb < T) { if (cc < N) Y[(size_t)rb * N + cc] = acc[mt][nt][2]; if (cc + 1 < N) Y[(size_t)rb * N + cc + 1] = acc[mt][nt][3]; }
+        }
+}
+
 // ---- exact FP32 GEMM for F32 / BF16 / F16 weights (router, indexer, PLE projections) in prefill: 64x64 tiles,
 // 4x4 outputs a thread; weights widened to f32 (no tensor-core rounding: the router decides the experts)
 extern "C" __global__ void __launch_bounds__(256) q4_gemm_fp(const float* __restrict__ X, const void* __restrict__ W,
@@ -4324,7 +4418,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize,
 }
 
 enum GMix {
@@ -4422,7 +4516,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -4562,6 +4656,21 @@ impl<'a> Model<'a> {
                 return;
             }
             assert!(x_f32 != 0, "Q8R matrices take f32 activations");
+            if nc >= 16 && w.n_in % 32 == 0 && envv("QWEN4_NO_GEMM").is_none() && envv("QWEN4_NO_Q8RH").is_none() {
+                // f16 tensor cores; split K when the output is narrow (HC down-projection: 8192 -> 260)
+                let nblk = ((w.n_out + 127) / 128) * ((nc + 63) / 64);
+                let mut ks = 1usize;
+                while nblk * ks < 184 && ks < 16 && w.n_in / 32 >= ks * 2 * 4 && (ks * 2) * nc * w.n_out * 4 <= r.gate.bytes { ks *= 2; }
+                let yp0 = if ks > 1 { r.gate.ptr } else { y };
+                let (mut xp, mut wq, mut wdp, mut yp, mut t, mut n, mut kk) = (x_f32, w.dev, wd, yp0, nc as i32, w.n_out as i32, w.n_in as i32);
+                self.rl(r.f.gemm_q8r_h, (((w.n_out + 127) / 128) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk)]);
+                if ks > 1 {
+                    let tot = nc * w.n_out;
+                    let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                    self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
+                }
+                return;
+            }
             if nc >= 16 && envv("QWEN4_NO_GEMM").is_none() {
                 let nblk = ((w.n_out + 63) / 64) * ((nc + 63) / 64);
                 if nblk < 128 && w.n_in >= 2048 {
@@ -5550,7 +5659,7 @@ impl<'a> Model<'a> {
     /// Layer-major prefill of a long prompt: super-chunks of PRE_S tokens; every layer loads each expert once per
     /// super-chunk (double-buffered in the VRAM expert-cache region, filled by a helper thread + the copy stream).
     pub fn prefill_lm(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
-        const PRE_S: usize = 8192;
+        const PRE_MAX: usize = 32768;
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
@@ -5569,6 +5678,17 @@ impl<'a> Model<'a> {
             (c.base, c.slot_bytes, c.slot_bytes * c.n_slots)
         };
         let lay_bytes = nx * slot;
+        // super-chunk size: as many tokens as the cache memory left after two layer buffers holds (every super-chunk
+        // streams all experts over PCIe once), balanced so the last chunk is not a short one
+        let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4 + (k + 1) * (q8b(ne) + 2 * ff * 4 + q8b(ff) + ne * 4) + ne * 4 + 2 * k * 4;
+        let avail = cbytes.saturating_sub(2 * lay_bytes + 16 * 256 + 8192);
+        let s_cap = ((avail / per_tok) / 256 * 256).min(PRE_MAX).max(512);
+        let s_cap = envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()).map(|v| v.min(s_cap)).unwrap_or(s_cap);
+        let nch = (toks.len() + s_cap - 1) / s_cap;
+        let PRE_S = ((toks.len() + nch.max(1) - 1) / nch.max(1)).max(1);
+        if envv("QWEN4_PROGRESS").is_some() {
+            eprintln!("[qwen4] layer-major prefill: {} tokens in {} super-chunk(s) of <= {} (cap {})", toks.len(), nch, PRE_S, s_cap);
+        }
         let mut off = 2 * lay_bytes;
         let mut carve = |n: usize| { let p = cbase + off as u64; off += (n + 255) / 256 * 256; p };
         let res_all = carve(PRE_S * hcd * 4);
@@ -5589,7 +5709,7 @@ impl<'a> Model<'a> {
         }
         // pinned staging for one layer of experts, two halves
         static TABH: OnceLock<usize> = OnceLock::new();
-        let tabh = *TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_S * 8 + 1024) * 4).unwrap(); h as usize });
+        let tabh = *TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
         static STAGE: OnceLock<(usize, usize)> = OnceLock::new();
         let (hst, _) = *STAGE.get_or_init(|| { let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (h as usize, d as usize) });
         let parts = |il: usize, e: usize| -> [&[u8]; 3] {
