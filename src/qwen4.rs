@@ -2314,6 +2314,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut use_mtp = false;
     let mut max_ctx = 16384usize;
     let mut chunk = 512usize;
+    let mut prompt_cache: Option<String> = None;
+    let mut pc_prefix = 0usize; // save the state after this many prompt tokens (0: the whole prompt)
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -2345,6 +2347,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             }
             "--ctx" => max_ctx = val()?.parse().map_err(|_| "bad --ctx")?,
             "--chunk" => chunk = val()?.parse().map_err(|_| "bad --chunk")?,
+            "--prompt-cache" => prompt_cache = Some(val()?.to_string()),
+            "--prompt-cache-prefix" => pc_prefix = val()?.parse().map_err(|_| "bad --prompt-cache-prefix")?,
             "--batch" => batch = val()?.parse::<usize>().map_err(|_| "bad --batch")?.clamp(1, 8),
             "--expert-cache-gb" => { cache_gb = val()?.parse().map_err(|_| "bad --expert-cache-gb")?; cache_set = true; }
             "--host-cache-gb" => host_gb = val()?.parse().map_err(|_| "bad --host-cache-gb")?,
@@ -2425,13 +2429,35 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut st = State::new(&model);
     let tp = Instant::now();
     let mut logits = None;
-    let chunks: Vec<&[i32]> = ids.chunks(if fast { chunk.max(1) } else { batch }).collect();
     let use_mtp = fast && use_mtp && model.mtp.is_some();
-    let mut c0 = 0usize;
+    // prompt cache: restore a saved prefix of this prompt, prefill only the rest
+    let mut pc_skip = 0usize;
+    if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp) {
+        if let Some((n, lg)) = model.prompt_cache_load(&mut st, pcp, &ids)? {
+            pc_skip = n;
+            if lg.is_some() { logits = lg; }
+        }
+    }
+    // first run with --prompt-cache-prefix N: prefill N tokens, save them, then go on with the rest
+    let mut pc_saved = false;
+    if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp && pc_skip == 0 && pc_prefix > 0 && pc_prefix < ids.len()) {
+        let pre = &ids[..pc_prefix];
+        if pre.len() >= 2048 && envv("QWEN4_NO_LM").is_none() { model.prefill_lm(&mut st, pre, false)?; }
+        else { for ch in pre.chunks(chunk.max(1)) { model.step_fast(&mut st, ch, false)?; } }
+        model.prompt_cache_save(&st, pcp, None)?;
+        pc_skip = pc_prefix;
+        pc_saved = true;
+    }
+    let rest: &[i32] = &ids[pc_skip..];
+    let chunks: Vec<&[i32]> = rest.chunks(if fast { chunk.max(1) } else { batch }).collect();
+    let mut c0 = pc_skip;
     let mut last_len = 0usize;
-    let lm = fast && !use_mtp && ids.len() >= 2048 && envv("QWEN4_NO_LM").is_none();
+    // after a cache restore the remainder goes through the layer-major prefill from 256 tokens on (the chunked path
+    // runs missed experts on the CPU and is several times slower)
+    let lm_min = if pc_skip > 0 { 256 } else { 2048 };
+    let lm = fast && !use_mtp && rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none();
     if lm {
-        logits = model.prefill_lm(&mut st, &ids, true)?;
+        logits = model.prefill_lm(&mut st, rest, true)?;
     }
     for (k, ch) in chunks.iter().enumerate() {
         if lm { break; }
@@ -2447,7 +2473,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         last_len = ch.len();
     }
     let pf = tp.elapsed().as_secs_f32();
-    eprintln!("[qwen4] prefill {} tok in {:.2}s ({:.2} tok/s)", ids.len(), pf, ids.len() as f32 / pf);
+    eprintln!("[qwen4] prefill {} tok in {:.2}s ({:.2} tok/s){}", ids.len(), pf, ids.len() as f32 / pf,
+        if pc_skip > 0 && !pc_saved { format!(" ({} from the prompt cache)", pc_skip) } else { String::new() });
+    if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp && pc_skip < ids.len() && !pc_saved && pc_prefix == 0) {
+        model.prompt_cache_save(&st, pcp, logits.as_ref())?;
+    }
     let mut logits = logits.unwrap();
     if envv("QWEN4_PFHASH").is_some() {
         // FNV-1a over the bits of the prefill logits (or top-K candidates): equal hashes = bit-identical prefill output
@@ -9205,6 +9235,99 @@ impl<'a> Model<'a> {
 
     /// Layer-major prefill of a long prompt: super-chunks of PRE_S tokens; every layer loads each expert once per
     /// super-chunk (double-buffered in the VRAM expert-cache region, filled by a helper thread + the copy stream).
+    /// Prompt cache (BasinKV-style reuse of a prefix): the GPU-resident state after a prefill, as host buffers in a
+    /// fixed order. GDN conv + recurrent state and the PLE history whole; per attention layer the first `pos` K/V
+    /// cells, the raw-key ring and the pooled keys of the filled blocks. Restoring it is lossless: the decode/prefill
+    /// that follows sees exactly the state the original prefill left.
+    fn state_buffers(&self, pos: usize) -> Vec<(u64, usize)> {
+        let hp = &self.hp;
+        let r = self.res_gpu.as_ref().unwrap();
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let (krow, vrow) = (hp.n_head_kv * hb(self.kv_fmt.0), hp.n_head_kv * hb(self.kv_fmt.1));
+        let mut v = Vec::new();
+        for gl in &r.layers {
+            match &gl.mix {
+                GMix::Gdn { st, s, .. } => { v.push((st.ptr, st.bytes)); v.push((s.ptr, s.bytes)); }
+                GMix::Attn { kc, vc, rk, pk, .. } => {
+                    v.push((kc.ptr, pos * krow));
+                    v.push((vc.ptr, pos * vrow));
+                    v.push((rk.ptr, rk.bytes));
+                    v.push((pk.ptr, ((pos / hp.kpool.max(1) + 1) * hp.idx_dim * 2).min(pk.bytes)));
+                }
+            }
+        }
+        if let Some(t) = r.ple.as_ref() { v.push((t.9.ptr, t.9.bytes)); }
+        v
+    }
+
+    pub fn prompt_cache_save(&self, st: &State, path: &str, logits: Option<&Vec<f32>>) -> Result<(), String> {
+        let g = self.gpu.as_ref().ok_or("no GPU")?;
+        g.cu.sync()?;
+        let t0 = Instant::now();
+        let bufs = self.state_buffers(st.pos);
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"Q4PC1\0\0\0");
+        for x in [st.pos as u64, st.tokens.len() as u64, bufs.len() as u64, self.hp.n_layer as u64, self.hp.n_embd as u64, self.kv_fmt.0 as u64, self.kv_fmt.1 as u64] {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        for t in &st.tokens { out.extend_from_slice(&t.to_le_bytes()); }
+        for &(p, n) in &bufs {
+            out.extend_from_slice(&(n as u64).to_le_bytes());
+            let o = out.len();
+            out.resize(o + n, 0);
+            g.cu.dtoh(&mut out[o..o + n], p)?;
+        }
+        let lg: &[f32] = logits.map(|l| l.as_slice()).unwrap_or(&[]);
+        out.extend_from_slice(&(lg.len() as u64).to_le_bytes());
+        for f in lg { out.extend_from_slice(&f.to_le_bytes()); }
+        let tmp = format!("{}.tmp", path);
+        std::fs::write(&tmp, &out).map_err(|e| format!("prompt cache write: {}", e))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("prompt cache rename: {}", e))?;
+        eprintln!("[qwen4] prompt cache: saved {} tokens ({:.1} MB) to {} in {:.2}s", st.tokens.len(), out.len() as f64 / 1e6, path, t0.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    /// Restore a saved prefix if its tokens start `ids`; returns (tokens restored, logits if the whole prompt matched).
+    pub fn prompt_cache_load(&self, st: &mut State, path: &str, ids: &[i32]) -> Result<Option<(usize, Option<Vec<f32>>)>, String> {
+        let Ok(b) = std::fs::read(path) else { return Ok(None) };
+        let t0 = Instant::now();
+        if b.len() < 64 || &b[..8] != b"Q4PC1\0\0\0" { return Ok(None); }
+        let u = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
+        let (pos, nt, nb) = (u(8), u(16), u(24));
+        if u(32) != self.hp.n_layer || u(40) != self.hp.n_embd || u(48) as i32 != self.kv_fmt.0 || u(56) as i32 != self.kv_fmt.1 { return Ok(None); }
+        let mut o = 64;
+        let toks: Vec<i32> = (0..nt).map(|i| i32::from_le_bytes(b[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect();
+        o += 4 * nt;
+        if nt == 0 || nt > ids.len() || toks[..] != ids[..nt] || pos != nt { return Ok(None); }
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        if pos > r.max_ctx { return Ok(None); }
+        let bufs = self.state_buffers(pos);
+        if bufs.len() != nb { return Ok(None); }
+        let g = self.gpu.as_ref().ok_or("no GPU")?;
+        g.cu.sync()?;
+        for &(p, n) in &bufs {
+            let m = u(o); o += 8;
+            if m != n { return Err(format!("prompt cache {}: buffer size {} != {}", path, m, n)); }
+            g.cu.htod(p, &b[o..o + n])?;
+            o += n;
+        }
+        // the VRAM block cache over host K/V holds no valid blocks now
+        for gl in &r.layers {
+            if let GMix::Attn { kvc: Some(kv), .. } = &gl.mix {
+                let neg = vec![0xFFu8; kv.btab.bytes.max(kv.sown.bytes)];
+                g.cu.htod(kv.btab.ptr, &neg[..kv.btab.bytes])?;
+                g.cu.htod(kv.sown.ptr, &neg[..kv.sown.bytes])?;
+                g.cu.htod(kv.ctr.ptr, &vec![0u8; kv.ctr.bytes])?;
+            }
+        }
+        let nl = u(o); o += 8;
+        let lg: Vec<f32> = (0..nl).map(|i| f32::from_le_bytes(b[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect();
+        st.tokens = toks;
+        st.pos = pos;
+        eprintln!("[qwen4] prompt cache: restored {} of {} prompt tokens from {} in {:.2}s", nt, ids.len(), path, t0.elapsed().as_secs_f64());
+        Ok(Some((nt, if nt == ids.len() && nl > 0 { Some(lg) } else { None })))
+    }
+
     /// allocate the prefill's pinned staging now (load time) instead of on the first long prompt
     pub fn prefill_prealloc(&self) {
         let Some(g) = self.gpu.as_ref() else { return };
