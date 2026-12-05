@@ -5264,6 +5264,75 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_fp(const float* __rest
     }
 }
 
+// ---- exact FP32 GEMM v2: 64 tokens x 128 outputs a CTA, 4 x 8 outputs a thread (float4 shared reads), next k-tile
+// prefetched into registers during the FMAs. Same K slices (gridDim.z) and the same ascending-k FMA chain per output
+// as q4_gemm_fp, so results are bit-identical to it.
+extern "C" __global__ void __launch_bounds__(256) q4_gemm_fp2(const float* __restrict__ X, const void* __restrict__ W,
+        float* __restrict__ Y, int T, int N, int K, int wty, int ksl) {
+    __shared__ __align__(16) float As[16][68];
+    __shared__ __align__(16) float Bs[16][132];
+    int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    int n0 = blockIdx.x * 128, t0 = blockIdx.y * 64;
+    int kbeg = blockIdx.z * ksl, kend = min(K, kbeg + ksl);
+    Y += (size_t)blockIdx.z * T * N;
+    float acc[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+    float pa[4], pb[8];
+    auto load = [&](int k0) {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int q = tid + u * 256, row = q >> 4, kk = q & 15, k = k0 + kk, t = t0 + row;
+            pa[u] = (t < T && k < kend) ? X[(size_t)t * K + k] : 0.0f;
+        }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            int q = tid + u * 256, row = q >> 4, kk = q & 15, k = k0 + kk, n = n0 + row;
+            float wv = 0.0f;
+            if (n < N && k < kend) {
+                size_t ix = (size_t)n * K + k;
+                if (wty == 0) wv = ((const float*)W)[ix];
+                else if (wty == 1) wv = __uint_as_float((uint32_t)((const uint16_t*)W)[ix] << 16);
+                else wv = f16_to_f32(((const uint16_t*)W)[ix]);
+            }
+            pb[u] = wv;
+        }
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) { int q = tid + u * 256; As[q & 15][q >> 4] = pa[u]; }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) { int q = tid + u * 256; Bs[q & 15][q >> 4] = pb[u]; }
+    };
+    if (kbeg < kend) { load(kbeg); store(); }
+    __syncthreads();
+    for (int k0 = kbeg; k0 < kend; k0 += 16) {
+        bool more = k0 + 16 < kend;
+        if (more) load(k0 + 16);
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            float4 a = *(const float4*)&As[kk][ty * 4];
+            float4 b0 = *(const float4*)&Bs[kk][tx * 8], b1 = *(const float4*)&Bs[kk][tx * 8 + 4];
+            float av[4] = {a.x, a.y, a.z, a.w}, bv[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] += av[i] * bv[j];
+        }
+        __syncthreads();
+        if (more) { store(); __syncthreads(); }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int t = t0 + ty * 4 + i;
+        if (t >= T) continue;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { int n = n0 + tx * 8 + j; if (n < N) Y[(size_t)t * N + n] = acc[i][j]; }
+    }
+}
+
 // ---- Q8R: Q8_0 weights repacked as int8 rows [N][K] then f16 block scales [N][K/32] (16-byte aligned loads).
 // f32 activations: same weights as the file, no activation rounding (HC precision), half the bytes of F16.
 extern "C" __global__ void __launch_bounds__(256) q4_mv_q8r(const int8_t* __restrict__ Wq, const uint16_t* __restrict__ Wd,
@@ -7246,7 +7315,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck2: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck2: usize, gemm_fp2: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
 }
 
 enum GMix {
@@ -7358,7 +7427,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck2: get("q4_gdn_ck2")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck2: get("q4_gdn_ck2")?, gemm_fp2: get("q4_gemm_fp2")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -7605,7 +7674,13 @@ impl<'a> Model<'a> {
                     let mut ks = 1usize;
                     while nblk * ks < 184 && ks < 8 && w.n_in >= ks * 2 * 256 && (ks * 2) * nc * w.n_out * 4 <= r.gate.bytes && envv("QWEN4_FP_NOSPLIT").is_none() { ks *= 2; }
                     if ks > 1 { yp = r.gate.ptr; }
-                    self.rl(r.f.gemm_fp, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut wt)]);
+                    if envv("QWEN4_FP2").is_some() {
+                        // same K slices as q4_gemm_fp (bit-identical), bigger tiles; slower here (half the CTAs: worse wave balance on 46 SMs)
+                        let mut ksl = (((w.n_in + 15) / 16 + ks - 1) / ks * 16) as i32;
+                        self.rl(r.f.gemm_fp2, (((w.n_out + 127) / 128) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut wt), cp(&mut ksl)]);
+                    } else {
+                        self.rl(r.f.gemm_fp, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut wt)]);
+                    }
                     if ks > 1 {
                         let tot = nc * w.n_out;
                         let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
@@ -9423,7 +9498,7 @@ impl<'a> Model<'a> {
             unsafe { (api.cu_event_elapsed_time)(&mut ms, e0, e1) };
             ms * 1000.0 / 30.0
         };
-        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("moe_mma5", r.f.moe_mma5)] {
+        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("moe_mma5", r.f.moe_mma5)] {
             let at = |a: i32| -> i32 { let mut v = 0i32; unsafe { (api.cu_func_get_attribute)(&mut v, a, f as crate::cu::CuFunction) }; v };
             eprintln!("[benchgemm] {:14} regs {:3}  static smem {:6} B  local (spill) {:4} B", name, at(4), at(1), at(3));
         }
