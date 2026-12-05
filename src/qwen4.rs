@@ -3603,10 +3603,10 @@ extern "C" __global__ void __launch_bounds__(256) q4_attn_g(const float* __restr
 // masked. Writes the same partial records as q4_attn_g (one split), finished by q4_attn_merge.
 #define ATC_MAXB 10240
 __device__ __forceinline__ uint32_t q4_pack_h2(float lo, float hi);
-extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __restrict__ qbuf, const uint16_t* __restrict__ kc,
-        const uint16_t* __restrict__ vc, float* __restrict__ part, int pos0, int T, int nh, int nkv,
+extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __restrict__ qbuf, const uint8_t* __restrict__ kc,
+        const uint8_t* __restrict__ vc, float* __restrict__ part, int pos0, int T, int nh, int nkv,
         const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt, int win,
-        const int* __restrict__ btab, const uint16_t* __restrict__ kcache, const uint16_t* __restrict__ vcache) {
+        const int* __restrict__ btab, const uint8_t* __restrict__ kcache, const uint8_t* __restrict__ vcache, int kf, int vf) {
     const int HD = 256, GS = 8, KP = 4;
     __shared__ unsigned int mark[ATC_MAXB / 2];       // 16 token bits a block, two blocks a word (one window)
     __shared__ unsigned int ul[256];                  // compacted (block << 16 | token mask)
@@ -3689,16 +3689,33 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
                 unsigned int e = ui < nu ? ul[ui] : 0u;
                 int cell = (w0 + (int)(e >> 16)) * KP + (cl & 3);
                 int cs = (btab != nullptr && ui < nu) ? btab[cell >> 2] : -1;   // VRAM block cache (host-resident K/V)
-                size_t ro = cs >= 0 ? ((size_t)(cs * 4 + (cell & 3)) * nkv + g) * HD : ((size_t)cell * nkv + g) * HD;
-                const uint4* kr = (const uint4*)((cs >= 0 ? kcache : kc) + ro + part16 * 16);
-                const uint4* vr = (const uint4*)((cs >= 0 ? vcache : vc) + ro + part16 * 16);
-                uint4 k0 = kr[0], k1 = kr[1], v0 = vr[0], v1 = vr[1];
-                *(uint4*)&Ks[cl][part16 * 16] = k0;
-                *(uint4*)&Ks[cl][part16 * 16 + 8] = k1;
-                const uint16_t* vh0 = (const uint16_t*)&v0;
-                const uint16_t* vh1 = (const uint16_t*)&v1;
+                size_t rc = cs >= 0 ? (size_t)(cs * 4 + (cell & 3)) * nkv + g : (size_t)cell * nkv + g;
+                const uint8_t* krow = (cs >= 0 ? kcache : kc) + rc * kv_head_bytes(kf, HD);
+                const uint8_t* vrow = (cs >= 0 ? vcache : vc) + rc * kv_head_bytes(vf, HD);
+                if (kf == 0) {
+                    const uint4* kr = (const uint4*)(krow + part16 * 32);
+                    *(uint4*)&Ks[cl][part16 * 16] = kr[0];
+                    *(uint4*)&Ks[cl][part16 * 16 + 8] = kr[1];
+                } else {
+                    // fused dequantisation (fp8 / q8_0 / q4_0) into the f16 tile
 #pragma unroll
-                for (int q = 0; q < 8; ++q) { Vt[part16 * 16 + q][cl] = vh0[q]; Vt[part16 * 16 + 8 + q][cl] = vh1[q]; }
+                    for (int q = 0; q < 16; q += 2)
+                        *(uint32_t*)&Ks[cl][part16 * 16 + q] = q4_pack_h2(kv_get(kf, krow, part16 * 16 + q), kv_get(kf, krow, part16 * 16 + q + 1));
+                }
+                if (vf == 0) {
+                    const uint4* vr = (const uint4*)(vrow + part16 * 32);
+                    uint4 v0 = vr[0], v1 = vr[1];
+                    const uint16_t* vh0 = (const uint16_t*)&v0;
+                    const uint16_t* vh1 = (const uint16_t*)&v1;
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) { Vt[part16 * 16 + q][cl] = vh0[q]; Vt[part16 * 16 + 8 + q][cl] = vh1[q]; }
+                } else {
+#pragma unroll
+                    for (int q = 0; q < 16; q += 2) {
+                        uint32_t h2 = q4_pack_h2(kv_get(vf, vrow, part16 * 16 + q), kv_get(vf, vrow, part16 * 16 + q + 1));
+                        Vt[part16 * 16 + q][cl] = (uint16_t)(h2 & 0xFFFFu); Vt[part16 * 16 + q + 1][cl] = (uint16_t)(h2 >> 16);
+                    }
+                }
             }
             __syncthreads();
             // a warp whose two tokens selected none of these 16 cells skips the MMAs (exact: their scores are -inf)
@@ -5490,7 +5507,7 @@ impl<'a> Model<'a> {
                 let (mut q0, mut p0) = (g0 + (c0 * nh * hd * 4) as u64, g3);
                 let mut pp = (pos0 + c0) as i32;
                 let (mut s9, mut s11) = (g9 + (c0 * r.max_sel * 4) as u64, if use_sel { g11 + (c0 * 4) as u64 } else { 0u64 });
-                let tc = tn >= 16 && kf2 == 0 && vf2 == 0 && hd == 256 && hp.kpool == 4 && envv("QWEN4_NO_ATTN_TC").is_none();
+                let tc = tn >= 16 && hd == 256 && hp.kpool == 4 && envv("QWEN4_NO_ATTN_TC").is_none();
                 let mut win = envv("QWEN4_ATC_WIN").and_then(|v| v.parse::<i32>().ok()).unwrap_or(10240);
                 let (mut kt0, mut kk0, mut kv0) = (kv_tab, kv_k, kv_v);
                 if tc {
@@ -5500,7 +5517,7 @@ impl<'a> Model<'a> {
                     let mut tns = envv("QWEN4_ATC_NS").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).max(1);
                     while tns > 1 && tn * nh * tns * (hd + 2) * 4 > r.apart.bytes { tns /= 2; }
                     self.rl(r.f.attn_tc, (nkv as u32, ((tn + 15) / 16) as u32, tns as u32), 256, &mut [cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut x5), cp(&mut x6), cp(&mut x7),
-                        cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0)]);
+                        cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0), cp(&mut kf2), cp(&mut vf2)]);
                     let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, r.qf.ptr + (c0 * qs * 4) as u64, qs as i32, r.o.ptr + (c0 * nh * hd * 4) as u64, r.oq8.ptr + (c0 * q8b(nh * hd)) as u64);
                     let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, tns as i32);
                     self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
@@ -5512,7 +5529,7 @@ impl<'a> Model<'a> {
                         g.cu.dtoh(&mut a2, m3).unwrap();
                         let mut one = 1u32;
                         self.rl(r.f.attn_tc, (nkv as u32, ((tn + 15) / 16) as u32, one), 256, &mut [cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut x5), cp(&mut x6), cp(&mut x7),
-                            cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0)]);
+                            cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0), cp(&mut kf2), cp(&mut vf2)]);
                         let mut m8b = 1i32;
                         self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8b)]);
                         let mut a1 = vec![0u8; n_o * 4];
