@@ -1511,8 +1511,9 @@ impl<'a> Model<'a> {
                     let (mut g0, mut g1, mut g2, mut g3) = (dq.ptr, dk.ptr, dv.ptr, part.ptr);
                     let (mut g4, mut g5, mut g6, mut g7, mut g8) = ((n - tt) as i32, nh as i32, nkv as i32, hd as i32, scale);
                     let (mut g9, mut g10, mut g11, mut g12, mut g13, mut g14) = (0u64, 0i32, 0u64, 0i32, 0i32, ns as i32);
+                    let (mut z0, mut z1, mut z2) = (0u64, 0u64, 0u64);
                     self.rl(r.f.attn_g, (nkv as u32, tt as u32, ns as u32), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2), cp(&mut g3), cp(&mut g4), cp(&mut g5), cp(&mut g6), cp(&mut g7), cp(&mut g8),
-                        cp(&mut g9), cp(&mut g10), cp(&mut g11), cp(&mut g12), cp(&mut g13), cp(&mut g14)]);
+                        cp(&mut g9), cp(&mut g10), cp(&mut g11), cp(&mut g12), cp(&mut g13), cp(&mut g14), cp(&mut z0), cp(&mut z1), cp(&mut z2)]);
                     let (mut m0, mut m1, mut m2, mut m3, mut m4) = (part.ptr, dqf.ptr, (nh * 2 * hd) as i32, dout.ptr, 0u64);
                     let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, ns as i32);
                     self.rl(r.f.attn_merge, (nh as u32, tt as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
@@ -3224,6 +3225,84 @@ extern "C" __global__ void __launch_bounds__(128) q4_moe_ids4(int ty, const uint
     for (int r = 0; r < 4; ++r) { float sm = warp_sum(acc[r]); if (lane == 0) y[(size_t)pr * n_out + row0 + r] = sm; }
 }
 
+// ---- lossless VRAM block cache for host-resident K/V (BasinKV-style). A pool block (4 cells) is cached only once
+// complete, and cells never change after they are written, so a cached block is an exact copy. Per call:
+// kvc_need stamps the blocks the tokens attend (epoch) and lists the uncached ones; kvc_alloc gives each a slot
+// whose block is not needed by this call (clock hand); kvc_fill copies them over PCIe. Blocks without a slot (more
+// misses than free slots) are simply read from host memory by the attention kernels.
+extern "C" __global__ void q4_fill_i32(int* __restrict__ p, int n, int v) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) p[i] = v;
+}
+__device__ __forceinline__ void kvc_touch(int b, int* bneed, const int* btab, int epoch, int* mlist, int* ctr, int maxmiss) {
+    if (atomicExch(&bneed[b], epoch) != epoch && btab[b] < 0) {
+        int i = atomicAdd(&ctr[0], 1);
+        if (i < maxmiss) mlist[i] = b;
+    }
+}
+extern "C" __global__ void q4_kvc_need(const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt, int pos0, int kp,
+        int* __restrict__ bneed, const int* __restrict__ btab, int epoch, int* __restrict__ mlist, int* __restrict__ ctr, int maxmiss) {
+    int c = blockIdx.x, pos = pos0 + c;
+    int cnt = selcnt != nullptr ? selcnt[c] : -1;
+    if (cnt < 0) {
+        int nb = (pos + 1) / kp;  // complete blocks
+        for (int b = threadIdx.x; b < nb; b += blockDim.x) kvc_touch(b, bneed, btab, epoch, mlist, ctr, maxmiss);
+    } else {
+        const int* sel = selc + (size_t)c * max_sel;
+        int nb = cnt / kp;        // the selected blocks (complete); tail cells stay in host memory
+        for (int j = threadIdx.x; j < nb; j += blockDim.x) kvc_touch(sel[j * kp] / kp, bneed, btab, epoch, mlist, ctr, maxmiss);
+    }
+}
+extern "C" __global__ void __launch_bounds__(1024) q4_kvc_alloc(const int* __restrict__ mlist, int* __restrict__ mslot, int* __restrict__ ctr,
+        int maxmiss, int* __restrict__ sown, int* __restrict__ btab, const int* __restrict__ bneed, int epoch, int C) {
+    __shared__ int wsum[32];
+    __shared__ int s_tot;
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    int m = min(ctr[0], maxmiss);
+    int hand = ctr[1];
+    int assigned = 0, scanned = 0;
+    while (assigned < m && scanned < C) {
+        int q = scanned + tid;
+        int sl = (hand + q) % C;
+        int own = q < C ? sown[sl] : 0;
+        bool fr = q < C && (own < 0 || bneed[own] != epoch);
+        unsigned bal = __ballot_sync(0xffffffffu, fr);
+        if (lane == 0) wsum[warp] = __popc(bal);
+        __syncthreads();
+        int off = 0, tot = 0;
+        for (int w2 = 0; w2 < nw; ++w2) { if (w2 < warp) off += wsum[w2]; tot += wsum[w2]; }
+        int rank = off + __popc(bal & ((1u << lane) - 1u));
+        if (fr && assigned + rank < m) {
+            int k = assigned + rank, b = mlist[k];
+            if (own >= 0) btab[own] = -1;
+            sown[sl] = b; btab[b] = sl; mslot[k] = sl;
+        }
+        if (tid == 0) s_tot = tot;
+        __syncthreads();
+        assigned = min(m, assigned + s_tot);
+        scanned += blockDim.x;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        ctr[1] = (hand + min(scanned, C)) % C;
+        ctr[5] = assigned;          // blocks to fill
+        ctr[2] += ctr[0] - assigned; // misses left in host memory (statistics)
+        ctr[3] += ctr[0];            // misses (statistics)
+        ctr[0] = 0;
+    }
+}
+extern "C" __global__ void q4_kvc_fill(const int* __restrict__ mlist, const int* __restrict__ mslot, const int* __restrict__ ctr,
+        const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc, uint8_t* __restrict__ kcache, uint8_t* __restrict__ vcache,
+        int kblk, int vblk) {
+    int n = ctr[5];
+    for (int k = blockIdx.x; k < n; k += gridDim.x) {
+        size_t b = (size_t)mlist[k], s = (size_t)mslot[k];
+        const uint4* ks = (const uint4*)(kc + b * kblk); uint4* kd = (uint4*)(kcache + s * kblk);
+        for (int i = threadIdx.x; i < (kblk >> 4); i += blockDim.x) kd[i] = ks[i];
+        const uint4* vs = (const uint4*)(vc + b * vblk); uint4* vd = (uint4*)(vcache + s * vblk);
+        for (int i = threadIdx.x; i < (vblk >> 4); i += blockDim.x) vd[i] = vs[i];
+    }
+}
+
 // ---- fused decode MoE (t <= 2). Router: logits = W . x (F32 weights, exact) by every block; the last block to
 // finish (atomic ticket) does softmax / top-k (ties to the lower id) / renormalise and the shared-expert gate.
 // Every block also exports its slice of x, and the last block the ids, to host-mapped memory (hybrid MoE).
@@ -3359,7 +3438,8 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_down5(int ty, const uin
 #define QA_TILE 64
 extern "C" __global__ void __launch_bounds__(256) q4_attn_g(const float* __restrict__ qbuf, const uint8_t* __restrict__ kc,
         const uint8_t* __restrict__ vc, float* __restrict__ part, int pos0, int nh, int nkv, int hd, float scale,
-        const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt, int kf, int vf, int nsplit) {
+        const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt, int kf, int vf, int nsplit,
+        const int* __restrict__ btab, const uint8_t* __restrict__ kcache, const uint8_t* __restrict__ vcache) {
     __shared__ float q[8][256];
     __shared__ float st[8][QA_TILE];
     __shared__ float mh[8], ch[8], sh[8];
@@ -3379,7 +3459,8 @@ extern "C" __global__ void __launch_bounds__(256) q4_attn_g(const float* __restr
         int tn = min(QA_TILE, b1 - t0);
         for (int tt = warp; tt < tn; tt += 8) {
             int cell = sel ? sel[t0 + tt] : t0 + tt;
-            const uint8_t* kr = kc + ((size_t)cell * nkv + g) * kb;
+            int kslot = btab ? btab[cell >> 2] : -1;   // VRAM block cache (host-resident K/V)
+            const uint8_t* kr = kslot >= 0 ? kcache + ((size_t)(kslot * 4 + (cell & 3)) * nkv + g) * kb : kc + ((size_t)cell * nkv + g) * kb;
             float a[8];
 #pragma unroll
             for (int h = 0; h < 8; ++h) a[h] = 0.0f;
@@ -3408,7 +3489,8 @@ extern "C" __global__ void __launch_bounds__(256) q4_attn_g(const float* __restr
         for (int h = 0; h < gs; ++h) { acc[h] *= ch[h]; l[h] = l[h] * ch[h] + sh[h]; }
         for (int tt = 0; tt < tn; ++tt) {
             int cell = sel ? sel[t0 + tt] : t0 + tt;
-            float v = kv_get(vf, vc + ((size_t)cell * nkv + g) * vb, tid);
+            int vslot = btab ? btab[cell >> 2] : -1;
+            float v = kv_get(vf, vslot >= 0 ? vcache + ((size_t)(vslot * 4 + (cell & 3)) * nkv + g) * vb : vc + ((size_t)cell * nkv + g) * vb, tid);
 #pragma unroll
             for (int h = 0; h < 8; ++h) acc[h] += st[h][tt] * v;
         }
@@ -3432,7 +3514,8 @@ extern "C" __global__ void __launch_bounds__(256) q4_attn_g(const float* __restr
 __device__ __forceinline__ uint32_t q4_pack_h2(float lo, float hi);
 extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __restrict__ qbuf, const uint16_t* __restrict__ kc,
         const uint16_t* __restrict__ vc, float* __restrict__ part, int pos0, int T, int nh, int nkv,
-        const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt, int win) {
+        const int* __restrict__ selc, int max_sel, const int* __restrict__ selcnt, int win,
+        const int* __restrict__ btab, const uint16_t* __restrict__ kcache, const uint16_t* __restrict__ vcache) {
     const int HD = 256, GS = 8, KP = 4;
     __shared__ unsigned int mark[ATC_MAXB / 2];       // 16 token bits a block, two blocks a word (one window)
     __shared__ unsigned int ul[256];                  // compacted (block << 16 | token mask)
@@ -3511,8 +3594,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
                 int ui = u0 + (cl >> 2);
                 unsigned int e = ui < nu ? ul[ui] : 0u;
                 int cell = (w0 + (int)(e >> 16)) * KP + (cl & 3);
-                const uint4* kr = (const uint4*)(kc + ((size_t)cell * nkv + g) * HD + part16 * 16);
-                const uint4* vr = (const uint4*)(vc + ((size_t)cell * nkv + g) * HD + part16 * 16);
+                int cs = (btab != nullptr && ui < nu) ? btab[cell >> 2] : -1;   // VRAM block cache (host-resident K/V)
+                size_t ro = cs >= 0 ? ((size_t)(cs * 4 + (cell & 3)) * nkv + g) * HD : ((size_t)cell * nkv + g) * HD;
+                const uint4* kr = (const uint4*)((cs >= 0 ? kcache : kc) + ro + part16 * 16);
+                const uint4* vr = (const uint4*)((cs >= 0 ? vcache : vc) + ro + part16 * 16);
                 uint4 k0 = kr[0], k1 = kr[1], v0 = vr[0], v1 = vr[1];
                 *(uint4*)&Ks[cl][part16 * 16] = k0;
                 *(uint4*)&Ks[cl][part16 * 16 + 8] = k1;
@@ -4635,12 +4720,24 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
 }
 
 enum GMix {
     Gdn { conv: GpuAlloc, dt: GpuAlloc, a: GpuAlloc, norm: GpuAlloc, st: GpuAlloc, s: GpuAlloc },
-    Attn { qn: GpuAlloc, kn: GpuAlloc, kc: GpuAlloc, vc: GpuAlloc, iqn: GpuAlloc, ikn: GpuAlloc, rk: GpuAlloc, pk: GpuAlloc },
+    Attn { qn: GpuAlloc, kn: GpuAlloc, kc: GpuAlloc, vc: GpuAlloc, iqn: GpuAlloc, ikn: GpuAlloc, rk: GpuAlloc, pk: GpuAlloc, kvc: Option<Kvc> },
+}
+
+/// VRAM block cache over host-resident K/V (see q4_kvc_*): `c` slots of one pool block (4 cells) each
+struct Kvc {
+    kcache: GpuAlloc, vcache: GpuAlloc,
+    btab: GpuAlloc,  // [blocks] slot or -1
+    bneed: GpuAlloc, // [blocks] epoch of the last call that needed the block
+    sown: GpuAlloc,  // [c] block or -1
+    mlist: GpuAlloc, mslot: GpuAlloc, // [c] this call's misses and their slots
+    ctr: GpuAlloc,   // [8] misses, hand, misses left in host memory, total misses, -, blocks to fill
+    c: usize,
+    epoch: std::sync::atomic::AtomicI32,
 }
 
 struct GLayer {
@@ -4733,7 +4830,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -4781,7 +4878,20 @@ impl<'a> Model<'a> {
                         (z(kcells)?, z(vcells)?)
                     };
                     kv_bytes += rkb + pkb;
-                    GMix::Attn { qn: up(qn)?, kn: up(kn)?, kc, vc, iqn: up(iqn)?, ikn: up(ikn)?, rk: z(rkb)?, pk: z(pkb)? }
+                    let kvc = if kv_host && envv("QWEN4_KVC").map(|v| v != "0").unwrap_or(true) {
+                        let c = envv("QWEN4_KVC").and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(4096);
+                        let blocks = max_ctx / hp.kpool.max(1) + 2;
+                        let kblk = hp.kpool * hp.n_head_kv * hb(self.kv_fmt.0);
+                        let vblk = hp.kpool * hp.n_head_kv * hb(self.kv_fmt.1);
+                        let kv = Kvc { kcache: z(c * kblk)?, vcache: z(c * vblk)?, btab: z(blocks * 4)?, bneed: z(blocks * 4)?, sown: z(c * 4)?,
+                            mlist: z(c * 4)?, mslot: z(c * 4)?, ctr: z(64)?, c, epoch: std::sync::atomic::AtomicI32::new(0) };
+                        let neg = vec![0xFFu8; blocks.max(c) * 4];
+                        cu.htod(kv.btab.ptr, &neg[..blocks * 4])?;
+                        cu.htod(kv.sown.ptr, &neg[..c * 4])?;
+                        kv_bytes += c * (kblk + vblk) + blocks * 8 + c * 12;
+                        Some(kv)
+                    } else { None };
+                    GMix::Attn { qn: up(qn)?, kn: up(kn)?, kc, vc, iqn: up(iqn)?, ikn: up(ikn)?, rk: z(rkb)?, pk: z(pkb)?, kvc }
                 }
             };
             let _ = il;
@@ -5166,7 +5276,7 @@ impl<'a> Model<'a> {
     fn r_attn(&self, r: &Resident, l: &Layer, gl: &GLayer, pos0: usize, t: usize) -> Result<(), String> {
         let hp = &self.hp;
         let ow = match &l.mixer { Mixer::Attn { o, .. } => o, _ => unreachable!() };
-        let (qn, kn, kc, vc, iqn, ikn, rk, pk) = match &gl.mix { GMix::Attn { qn, kn, kc, vc, iqn, ikn, rk, pk } => (qn, kn, kc, vc, iqn, ikn, rk, pk), _ => unreachable!() };
+        let (qn, kn, kc, vc, iqn, ikn, rk, pk, kvc) = match &gl.mix { GMix::Attn { qn, kn, kc, vc, iqn, ikn, rk, pk, kvc } => (qn, kn, kc, vc, iqn, ikn, rk, pk, kvc), _ => unreachable!() };
         if pos0 + t > r.max_ctx {
             return Err(format!("context {} exceeds --ctx {}", pos0 + t, r.max_ctx));
         }
@@ -5210,6 +5320,24 @@ impl<'a> Model<'a> {
                 c0 += tn;
             }
         }
+        // VRAM block cache over host K/V: stamp this call's blocks, slot the uncached ones, copy them over PCIe
+        let (kv_tab, kv_k, kv_v) = match kvc {
+            Some(kv) => {
+                let ep = kv.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let (mut n0, mut n1, mut n2, mut n3, mut n4) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, pos0 as i32, hp.kpool as i32);
+                let (mut n5, mut n6, mut n7, mut n8, mut n9, mut n10) = (kv.bneed.ptr, kv.btab.ptr, ep, kv.mlist.ptr, kv.ctr.ptr, kv.c as i32);
+                self.rl(r.f.kvc_need, (t as u32, 1, 1), 256, &mut [cp(&mut n0), cp(&mut n1), cp(&mut n2), cp(&mut n3), cp(&mut n4), cp(&mut n5), cp(&mut n6), cp(&mut n7), cp(&mut n8), cp(&mut n9), cp(&mut n10)]);
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (kv.mlist.ptr, kv.mslot.ptr, kv.ctr.ptr, kv.c as i32, kv.sown.ptr, kv.btab.ptr, kv.bneed.ptr, ep, kv.c as i32);
+                self.rl(r.f.kvc_alloc, (1, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+                let hb = |f: i32| match f { 0 => hd * 2, 1 => hd, 2 => hd / 32 * 34, _ => hd / 32 * 18 };
+                let (kblk, vblk) = (hp.kpool * nkv * hb(self.kv_fmt.0), hp.kpool * nkv * hb(self.kv_fmt.1));
+                let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut f8) = (kv.mlist.ptr, kv.mslot.ptr, kv.ctr.ptr, kc.ptr, vc.ptr, kv.kcache.ptr, kv.vcache.ptr, kblk as i32, vblk as i32);
+                let fg = if t <= 2 { 128 } else { 1024 };
+                self.rl(r.f.kvc_fill, (fg, 1, 1), 256, &mut [cp(&mut f0), cp(&mut f1), cp(&mut f2), cp(&mut f3), cp(&mut f4), cp(&mut f5), cp(&mut f6), cp(&mut f7), cp(&mut f8)]);
+                (kv.btab.ptr, kv.kcache.ptr, kv.vcache.ptr)
+            }
+            None => (0u64, 0u64, 0u64),
+        };
         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (r.qbuf.ptr, r.qf.ptr, kc.ptr, vc.ptr, r.sc.ptr, r.max_ctx as i32, r.o.ptr);
         let (mut d0, mut d1, mut d2, mut d3, mut d4) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
         let (mut x0, mut x1, mut x2, mut x3, mut x4) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, qs as i32, r.oq8.ptr);
@@ -5234,12 +5362,13 @@ impl<'a> Model<'a> {
                 let (mut s9, mut s11) = (g9 + (c0 * r.max_sel * 4) as u64, if use_sel { g11 + (c0 * 4) as u64 } else { 0u64 });
                 let tc = tn >= 16 && kf2 == 0 && vf2 == 0 && hd == 256 && hp.kpool == 4 && envv("QWEN4_NO_ATTN_TC").is_none();
                 let mut win = envv("QWEN4_ATC_WIN").and_then(|v| v.parse::<i32>().ok()).unwrap_or(10240);
+                let (mut kt0, mut kk0, mut kv0) = (kv_tab, kv_k, kv_v);
                 if tc {
                     // tensor-core tiles of 16 tokens sharing one pass over the union of their selected cells
                     let (mut x0, mut x1, mut x2, mut x3, mut x4, mut x5, mut x6, mut x7) = (q0, g1, g2, p0, pp, tn as i32, g5, g6);
                     let (mut x8, mut x9, mut x10) = (s9, g10, s11);
                     self.rl(r.f.attn_tc, (nkv as u32, ((tn + 15) / 16) as u32, 1), 256, &mut [cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut x5), cp(&mut x6), cp(&mut x7),
-                        cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win)]);
+                        cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0)]);
                     let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, r.qf.ptr + (c0 * qs * 4) as u64, qs as i32, r.o.ptr + (c0 * nh * hd * 4) as u64, r.oq8.ptr + (c0 * q8b(nh * hd)) as u64);
                     let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, 1i32);
                     self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
@@ -5247,7 +5376,7 @@ impl<'a> Model<'a> {
                     continue;
                 }
                 self.rl(r.f.attn_g, (nkv as u32, tn as u32, ns as u32), 256, &mut [cp(&mut q0), cp(&mut g1), cp(&mut g2), cp(&mut p0), cp(&mut pp), cp(&mut g5), cp(&mut g6), cp(&mut g7), cp(&mut g8),
-                    cp(&mut s9), cp(&mut g10), cp(&mut s11), cp(&mut g12), cp(&mut g13), cp(&mut g14)]);
+                    cp(&mut s9), cp(&mut g10), cp(&mut s11), cp(&mut g12), cp(&mut g13), cp(&mut g14), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0)]);
                 let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, r.qf.ptr + (c0 * qs * 4) as u64, qs as i32, r.o.ptr + (c0 * nh * hd * 4) as u64, r.oq8.ptr + (c0 * q8b(nh * hd)) as u64);
                 let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, ns as i32);
                 self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
