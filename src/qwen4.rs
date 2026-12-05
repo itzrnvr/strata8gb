@@ -2924,6 +2924,10 @@ extern "C" __global__ void __launch_bounds__(256) q4_idx_score_tc(const float* _
         float* __restrict__ sc, int max_pools, int pos0, int kp, int T) {
     const int NH = 4, D = 128;
     __shared__ __align__(16) uint16_t Ks[128][D + 8];
+    {   // 16-token tile blockIdx.y
+        int cb = blockIdx.y * 16;
+        iq += (size_t)cb * NH * D; sc += (size_t)cb * max_pools; pos0 += cb; T = min(16, T - cb);
+    }
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
     int b0 = blockIdx.x * 128;
     int nvb = (pos0 + T) / kp;   // blocks complete for the last token
@@ -5844,7 +5848,7 @@ impl<'a> Model<'a> {
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
-            isc: z(16 * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
+            isc: z(((64usize << 20) / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?,
             gate: z(t * hcd * 4)?, mixed: z(t * ne * 4)?, mq8: z(t * q8b(ne))?, out: z(t * ne * 4)?,
@@ -6247,13 +6251,13 @@ impl<'a> Model<'a> {
             // scores need a [tokens][pools] buffer: work in sub-batches of 16 tokens so it stays small at 1M
             let mut c0 = 0;
             while c0 < t {
-                let tn = (t - c0).min(16);
+                let tn = (t - c0).min((r.isc.bytes / (max_pools * 4)).max(16));
                 let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) =
                     (r.iqv.ptr + (c0 * idh * idd * 4) as u64, pk.ptr, r.isc.ptr, max_pools as i32, (pos0 + c0) as i32, kp as i32, idh as i32, idd as i32);
                 let nvb = (pos0 + c0 + tn) / kp;
                 if idh == 4 && idd == 128 && envv("QWEN4_NO_IDXTC").is_none() {
                     let (mut z0, mut z1, mut z2, mut z3, mut z4, mut z5, mut z6) = (s0, s1, s2, s3, s4, s5, tn as i32);
-                    self.rl(r.f.idx_score_tc, (((nvb + 127) / 128) as u32, 1, 1), 256, &mut [cp(&mut z0), cp(&mut z1), cp(&mut z2), cp(&mut z3), cp(&mut z4), cp(&mut z5), cp(&mut z6)]);
+                    self.rl(r.f.idx_score_tc, (((nvb + 127) / 128) as u32, ((tn + 15) / 16) as u32, 1), 256, &mut [cp(&mut z0), cp(&mut z1), cp(&mut z2), cp(&mut z3), cp(&mut z4), cp(&mut z5), cp(&mut z6)]);
                     if envv("QWEN4_IDX_CHECK").is_some() && pos0 > 16384 && c0 == 0 {
                         let g = self.gpu.as_ref().unwrap();
                         let n = tn * max_pools;
