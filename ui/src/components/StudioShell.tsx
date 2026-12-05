@@ -114,8 +114,14 @@ export function StudioShell() {
           {phase !== "idle" ? (
             <span className="hidden items-center gap-1.5 text-xs text-primary sm:flex" aria-live="off">
               <span className="size-1.5 animate-pulse rounded-full bg-primary" />
-              <span className="metric">{liveTps.toFixed(1)}</span>
-              <span className="text-muted-foreground">tok/s</span>
+              {phase === "prefill" ? (
+                <span className="text-muted-foreground">reading…</span>
+              ) : (
+                <>
+                  <span className="metric">{liveTps.toFixed(1)}</span>
+                  <span className="text-muted-foreground">tok/s</span>
+                </>
+              )}
             </span>
           ) : null}
 

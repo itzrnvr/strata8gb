@@ -43,6 +43,10 @@ export async function streamChat(
       signal,
     });
   } catch (e) {
+    if ((e as Error).name === "AbortError") {
+      h.onDone?.("aborted");
+      return;
+    }
     h.onError?.(String(e));
     return;
   }
@@ -81,6 +85,7 @@ export async function streamChat(
       }
     }
   } catch (e) {
+    // A stop is not an error: end the turn so the message settles instead of hanging on "streaming".
     if ((e as Error).name !== "AbortError") h.onError?.(String(e));
   } finally {
     reader.releaseLock();

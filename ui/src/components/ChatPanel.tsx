@@ -1,6 +1,5 @@
-import { useEffect, useRef, useCallback } from "react";
-import { MessagesSquare, RefreshCw, ServerCrash } from "lucide-react";
-import { ScrollArea } from "@/components/ui/scroll-area";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowDown, RefreshCw, ServerCrash, Sparkles, WifiOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MessageItem } from "./MessageItem";
 import { Composer } from "./Composer";
@@ -8,20 +7,28 @@ import { useStudio, uid } from "@/lib/store";
 import { useEngineInfo } from "@/lib/engineInfo";
 import { streamChat, type StreamTimings } from "@/lib/api";
 import type { ChatMessage } from "@/lib/types";
+import { cn } from "cn";
 
 type Wire = { role: string; content: string }[];
 
+const SUGGESTIONS = [
+  "Explain what a tensor core is in two short sentences.",
+  "Write a Python function that merges two sorted lists.",
+  "What is the difference between prefill and decode?",
+];
+
 export function ChatPanel() {
   const activeId = useStudio((s) => s.activeId);
-  const session = useStudio((s) => s.sessions.find((x) => x.id === s.activeId));
-  const params = useStudio((s) => s.params);
+  const messages = useStudio((s) => s.sessions.find((x) => x.id === s.activeId)?.messages);
   const systemPrompt = useStudio((s) => s.systemPrompt);
+  const params = useStudio((s) => s.params);
   const engineUp = useStudio((s) => s.engineUp);
   const phase = useStudio((s) => s.phase);
   const refreshing = useStudio((s) => s.refreshing);
   const refreshStats = useStudio((s) => s.refreshStats);
   const addMessage = useStudio((s) => s.addMessage);
   const patchMessage = useStudio((s) => s.patchMessage);
+  const truncateFrom = useStudio((s) => s.truncateFrom);
   const setPhase = useStudio((s) => s.setPhase);
   const pushTps = useStudio((s) => s.pushTps);
   const resetTps = useStudio((s) => s.resetTps);
@@ -29,32 +36,52 @@ export function ChatPanel() {
   const engine = useEngineInfo();
 
   const abortRef = useRef<AbortController | null>(null);
+  const scrollerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
   const metricRef = useRef({ send: 0, first: 0, count: 0, lastPush: 0 });
+  const [atBottom, setAtBottom] = useState(true);
 
+  const busy = phase !== "idle";
+  const msgs = messages ?? [];
+  const last = msgs[msgs.length - 1];
+  const lastLen = last?.content.length ?? 0;
+  const modelName = engine.displayName ?? "the engine";
+
+  /** Follow the stream only while the reader is already at the bottom. */
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [session?.messages.length, session?.messages[session.messages.length - 1]?.content]);
+    if (stickRef.current) bottomRef.current?.scrollIntoView({ block: "end" });
+  }, [msgs.length, lastLen]);
 
-  /** Stream one assistant message into `aid`. Shared by send and retry. */
+  const onScroll = () => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
+    stickRef.current = near;
+    setAtBottom(near);
+  };
+
+  const jumpToBottom = () => {
+    stickRef.current = true;
+    setAtBottom(true);
+    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  };
+
+  /** Stream one assistant message into `aid`. Shared by send, edit-and-resend and regenerate. */
   const startStream = useCallback(
-    (sid: string, aid: string, messages: Wire, clear: boolean) => {
+    (sid: string, aid: string, wire: Wire, clear: boolean) => {
       const ctrl = new AbortController();
       abortRef.current = ctrl;
       metricRef.current = { send: performance.now(), first: 0, count: 0, lastPush: 0 };
       resetTps();
       setPhase("prefill");
-      if (clear) {
-        patchMessage(sid, aid, {
-          content: "",
-          reasoning: "",
-          error: undefined,
-          timings: undefined,
-          streaming: true,
-        });
-      } else {
-        patchMessage(sid, aid, { streaming: true, error: undefined });
-      }
+      stickRef.current = true;
+      patchMessage(sid, aid, {
+        streaming: true,
+        error: undefined,
+        timings: undefined,
+        ...(clear ? { content: "", reasoning: "" } : {}),
+      });
 
       const tick = () => {
         const m = metricRef.current;
@@ -68,23 +95,24 @@ export function ChatPanel() {
         }
       };
 
+      const read = (mid: string, key: "content" | "reasoning") =>
+        useStudio.getState().sessions.find((s) => s.id === sid)?.messages.find((m) => m.id === mid)?.[key] ?? "";
+
       let usage: { prompt_tokens?: number; completion_tokens?: number; cached_tokens?: number } = {};
       let timings: StreamTimings = {};
       streamChat(
-        messages,
+        wire,
         params,
         {
           onReasoning: (chunk) => {
             setPhase("decode");
             tick();
-            const cur = useStudio.getState().sessions.find((s) => s.id === sid)?.messages.find((m) => m.id === aid);
-            patchMessage(sid, aid, { reasoning: (cur?.reasoning ?? "") + chunk });
+            patchMessage(sid, aid, { reasoning: read(aid, "reasoning") + chunk });
           },
           onContent: (chunk) => {
             setPhase("decode");
             tick();
-            const cur = useStudio.getState().sessions.find((s) => s.id === sid)?.messages.find((m) => m.id === aid);
-            patchMessage(sid, aid, { content: (cur?.content ?? "") + chunk });
+            patchMessage(sid, aid, { content: read(aid, "content") + chunk });
           },
           onUsage: (u) => {
             usage = u;
@@ -125,101 +153,172 @@ export function ChatPanel() {
     [params, patchMessage, setPhase, pushTps, resetTps, setLiveTps],
   );
 
-  const onSend = useCallback(
-    (text: string) => {
-      const sid = activeId;
+  /** Append the user turn and stream the answer. */
+  const runTurn = useCallback(
+    (sid: string, text: string) => {
       const userMsg: ChatMessage = { id: uid(), role: "user", content: text, createdAt: Date.now() };
       const aid = uid();
-      const asstMsg: ChatMessage = { id: aid, role: "assistant", content: "", reasoning: "", createdAt: Date.now(), streaming: true };
+      const asstMsg: ChatMessage = {
+        id: aid,
+        role: "assistant",
+        content: "",
+        reasoning: "",
+        createdAt: Date.now(),
+        streaming: true,
+      };
       addMessage(sid, userMsg);
       addMessage(sid, asstMsg);
 
       const history: Wire = (useStudio.getState().sessions.find((s) => s.id === sid)?.messages ?? [])
-        .filter((m) => m.id !== aid)
+        .filter((m) => m.id !== aid && !m.error)
         .map((m) => ({ role: m.role, content: m.content }));
-      const messages: Wire = systemPrompt.trim()
-        ? [{ role: "system", content: systemPrompt.trim() }, ...history]
-        : history;
-
-      startStream(sid, aid, messages, false);
+      const wire: Wire = systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }, ...history] : history;
+      startStream(sid, aid, wire, false);
     },
-    [activeId, systemPrompt, addMessage, startStream],
+    [systemPrompt, addMessage, startStream],
   );
 
-  /** Re-run the turn that produced a failed message, in place (no duplicate user bubble). */
-  const onRetry = useCallback(
+  /** Re-run the turn that produced a message, in place. */
+  const regenerate = useCallback(
     (messageId: string) => {
       const sid = activeId;
-      const msgs = useStudio.getState().sessions.find((s) => s.id === sid)?.messages ?? [];
-      const idx = msgs.findIndex((m) => m.id === messageId);
-      if (idx <= 0) return;
-      const history: Wire = msgs.slice(0, idx).map((m) => ({ role: m.role, content: m.content }));
-      const messages: Wire = systemPrompt.trim()
-        ? [{ role: "system", content: systemPrompt.trim() }, ...history]
-        : history;
-      startStream(sid, messageId, messages, true);
+      const all = useStudio.getState().sessions.find((s) => s.id === sid)?.messages ?? [];
+      const idx = all.findIndex((m) => m.id === messageId);
+      if (idx < 0) return;
+      const history: Wire = all.slice(0, idx).map((m) => ({ role: m.role, content: m.content }));
+      const wire: Wire = systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }, ...history] : history;
+      startStream(sid, messageId, wire, true);
     },
     [activeId, systemPrompt, startStream],
   );
 
+  /** Edit a user turn: drop it and everything after it, then send the edited text. */
+  const editAndResend = useCallback(
+    (messageId: string, text: string) => {
+      truncateFrom(activeId, messageId);
+      runTurn(activeId, text);
+    },
+    [activeId, truncateFrom, runTurn],
+  );
+
   const onStop = useCallback(() => {
     abortRef.current?.abort();
+    abortRef.current = null;
     setPhase("idle");
   }, [setPhase]);
 
-  const msgs = session?.messages ?? [];
-  const modelName = engine.displayName ?? "the engine";
+  const liveStatus = phase === "prefill" ? "Thinking" : phase === "decode" ? "Writing the answer" : "";
 
   return (
-    <div className="flex h-full flex-col">
-      {!engineUp && (
-        <div className="flex items-start gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-2.5 text-xs text-destructive">
-          <ServerCrash className="mt-0.5 size-4 shrink-0" />
-          <div className="flex min-w-0 flex-1 flex-col gap-1">
-            <span className="font-medium">Engine offline — {modelName} is not answering.</span>
-            <span className="text-destructive/80">
-              {engine.external
-                ? `The engine is started outside Studio${engine.engineBase ? ` (${engine.engineBase})` : ""}; it restarts on its own or by whoever runs it.`
-                : "Load it from the Config panel, or retry once it is back."}
-            </span>
+    <div className="flex h-full min-h-0 flex-col">
+      <p aria-live="polite" className="sr-only">
+        {liveStatus}
+      </p>
+
+      {!engineUp ? (
+        <div
+          role="alert"
+          className="mx-auto flex w-full max-w-[42rem] shrink-0 items-start gap-2.5 px-4 pt-3 sm:px-6"
+        >
+          <div className="flex w-full flex-col gap-2 rounded-xl border border-warning/35 bg-warning/10 px-3.5 py-2.5 text-[13px] text-warning sm:flex-row sm:items-center">
+            <ServerCrash className="mt-0.5 size-4 shrink-0 sm:mt-0" />
+            <div className="min-w-0 flex-1">
+              <span className="font-medium">Engine offline.</span>{" "}
+              <span className="text-warning/85">
+                {engine.external
+                  ? `${modelName} runs outside Studio${engine.engineBase ? ` (${engine.engineBase})` : ""}; it comes back on its own.`
+                  : `${modelName} is not answering. Load it in Config, or retry.`}
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 shrink-0 gap-1.5 border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
+              onClick={() => void refreshStats()}
+              disabled={refreshing}
+            >
+              <RefreshCw className={cn("size-3.5", refreshing && "animate-spin")} /> Retry
+            </Button>
           </div>
-          <Button
-            size="sm"
-            variant="outline"
-            className="h-7 shrink-0 gap-1.5 border-destructive/40 text-destructive hover:text-destructive"
-            onClick={() => void refreshStats()}
-            disabled={refreshing}
-          >
-            <RefreshCw className={refreshing ? "size-3.5 animate-spin" : "size-3.5"} /> Retry
-          </Button>
         </div>
-      )}
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="mx-auto max-w-3xl px-5 py-4">
-          {msgs.length === 0 ? (
-            <div className="flex h-[50vh] flex-col items-center justify-center gap-3 text-center">
-              <div className="flex size-12 items-center justify-center rounded-2xl border border-border/60 bg-card/60">
-                <MessagesSquare className="size-5 text-primary" />
-              </div>
-              <div>
-                <p className="text-sm font-medium text-foreground/80">Strata Studio</p>
-                <p className="mt-1 max-w-sm text-[13px] text-muted-foreground">
-                  Send a prompt to test {modelName}. Watch live tok/s, context use and expert residency in the right
-                  rail.
+      ) : null}
+
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={scrollerRef}
+          onScroll={onScroll}
+          className="h-full overflow-y-auto overscroll-contain"
+          role="log"
+          aria-label="Conversation"
+        >
+          <div className="mx-auto w-full max-w-[42rem] px-4 pb-6 sm:px-6">
+            {msgs.length === 0 ? (
+              <div className="flex min-h-[calc(100dvh-19rem)] flex-col items-center justify-center py-10 text-center">
+                <div className="flex size-12 items-center justify-center rounded-2xl border border-primary/25 bg-primary/10 text-primary">
+                  <Sparkles className="size-5" />
+                </div>
+                <h1 className="mt-4 text-[22px] font-semibold tracking-tight text-foreground">
+                  Ask {modelName} anything
+                </h1>
+                <p className="mt-1.5 max-w-sm text-[14px] leading-relaxed text-muted-foreground">
+                  Running on this machine — the answer appears as tokens arrive.
                 </p>
+                <div className="mt-6 flex w-full max-w-md flex-col gap-2">
+                  {SUGGESTIONS.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      disabled={!engineUp}
+                      onClick={() => runTurn(activeId, s)}
+                      className="rounded-xl border border-border/60 bg-card/40 px-3.5 py-2.5 text-left text-[13.5px] text-muted-foreground transition-colors hover:border-border hover:bg-card hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          ) : (
-            <div className="divide-y divide-border/40">
-              {msgs.map((m) => (
-                <MessageItem key={m.id} message={m} onRetry={m.error ? () => onRetry(m.id) : undefined} />
-              ))}
-            </div>
-          )}
-          <div ref={bottomRef} />
+            ) : (
+              <div className="flex flex-col divide-y divide-border/40">
+                {msgs.map((m, i) => (
+                  <MessageItem
+                    key={m.id}
+                    message={m}
+                    author={engine.displayName ?? "Assistant"}
+                    drafting={engine.mtp}
+                    busy={busy}
+                    showAuthor={m.role === "assistant" && msgs[i - 1]?.role !== "assistant"}
+                    onRetry={m.error ? () => regenerate(m.id) : undefined}
+                    onRegenerate={m.role === "assistant" && !m.error ? () => regenerate(m.id) : undefined}
+                    onEditAndResend={m.role === "user" ? (text) => editAndResend(m.id, text) : undefined}
+                  />
+                ))}
+              </div>
+            )}
+            <div ref={bottomRef} className="h-1" />
+          </div>
         </div>
-      </ScrollArea>
-      <Composer onSend={onSend} onStop={onStop} busy={phase !== "idle"} disabled={!engineUp} />
+
+        {!atBottom && msgs.length > 0 ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={jumpToBottom}
+              className="pointer-events-auto h-8 gap-1.5 rounded-full border border-border/60 shadow-lg"
+            >
+              <ArrowDown className="size-3.5" /> Jump to latest
+            </Button>
+          </div>
+        ) : null}
+      </div>
+
+      <Composer onSend={(text) => runTurn(activeId, text)} onStop={onStop} busy={busy} disabled={!engineUp} />
+
+      {!engineUp ? (
+        <div className="flex items-center justify-center gap-1.5 pb-2 text-[11.5px] text-warning/80">
+          <WifiOff className="size-3" /> You can keep typing — Send resumes when the engine answers.
+        </div>
+      ) : null}
     </div>
   );
 }

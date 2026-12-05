@@ -40,6 +40,8 @@ interface StudioState {
   active: () => Session | undefined;
   addMessage: (sid: string, m: ChatMessage) => void;
   patchMessage: (sid: string, mid: string, patch: Partial<ChatMessage>) => void;
+  /** Drop a message and everything after it (edit-and-resend). */
+  truncateFrom: (sid: string, mid: string) => void;
   setParams: (p: Partial<Params>) => void;
   setStats: (s: Stats | null) => void;
   setEngineUp: (b: boolean) => void;
@@ -122,6 +124,14 @@ export const useStudio = create<StudioState>()(
                 ? { ...s, messages: s.messages.map((m) => (m.id === mid ? { ...m, ...patch } : m)), updatedAt: Date.now() }
                 : s,
             ),
+          })),
+        truncateFrom: (sid, mid) =>
+          set((st) => ({
+            sessions: st.sessions.map((s) => {
+              if (s.id !== sid) return s;
+              const i = s.messages.findIndex((m) => m.id === mid);
+              return i < 0 ? s : { ...s, messages: s.messages.slice(0, i), updatedAt: Date.now() };
+            }),
           })),
         setParams: (p) => set((st) => ({ params: { ...st.params, ...p } })),
         setStats: (s) => set({ stats: s }),
