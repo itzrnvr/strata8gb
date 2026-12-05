@@ -2205,6 +2205,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut dense = false;
     let mut kv_fmt = (0i32, 0i32);
     let mut kv_host = false;
+    let mut kv_vram = false;
     let mut use_mtp = false;
     let mut max_ctx = 16384usize;
     let mut chunk = 512usize;
@@ -2228,6 +2229,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--slow" => fast = false,
             "--dense-attn" => dense = true,
             "--kv-host" => kv_host = true,
+            "--kv-vram" => kv_vram = true,
             "--no-mtp" => use_mtp = false,
             "--mtp" => use_mtp = true,
             "--kv" => {
@@ -2254,6 +2256,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let path = model_path.ok_or("usage: strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]")?;
+    // past 32K cells K/V live in pinned host RAM: the VRAM block cache (decode) and per-layer staging (prefill) keep
+    // them fast, and the expert cache keeps its full size
+    if max_ctx > 32768 && !kv_vram { kv_host = true; }
     let t0 = Instant::now();
     let g = GgufFile::open(&path)?;
     let tok = Tokenizer::from_gguf(&g)?;
@@ -2266,11 +2271,16 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         let hp = &model.hp;
         let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
         let n_attn = (0..hp.n_layer).filter(|&il| !hp.recr[il]).count();
-        let kv = |ctx: usize| -> f64 {
-            let cells = if kv_host { 0 } else { ctx * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1)) };
-            (n_attn * (cells + (ctx / hp.kpool.max(1) + 1) * hp.idx_dim * 2)) as f64 / 1e9
+        let kv = |ctx: usize, host: bool| -> f64 {
+            let cells = if host { 0 } else { ctx * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1)) };
+            // host K/V: the VRAM block cache and its tables instead
+            let kvc = if host {
+                let c = envv("QWEN4_KVC").and_then(|v| v.parse::<usize>().ok()).unwrap_or(4096);
+                c * hp.kpool * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1)) + (ctx / hp.kpool.max(1) + 2) * 8 + c * 12
+            } else { 0 };
+            (n_attn * (cells + kvc + (ctx / hp.kpool.max(1) + 1) * hp.idx_dim * 2)) as f64 / 1e9
         };
-        let extra = (kv(max_ctx) - kv(16384)).max(0.0) + if use_mtp { 0.5 } else { 0.0 };
+        let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + if use_mtp { 0.5 } else { 0.0 };
         cache_gb = (4.2 - extra).max(1.0);
         if extra > 0.0 {
             eprintln!("[qwen4] expert cache {:.2} GB (context {} / MTP take {:.2} GB of the 4.2 GB default)", cache_gb, max_ctx, extra);
@@ -3230,6 +3240,9 @@ extern "C" __global__ void __launch_bounds__(128) q4_moe_ids4(int ty, const uint
 // kvc_need stamps the blocks the tokens attend (epoch) and lists the uncached ones; kvc_alloc gives each a slot
 // whose block is not needed by this call (clock hand); kvc_fill copies them over PCIe. Blocks without a slot (more
 // misses than free slots) are simply read from host memory by the attention kernels.
+extern "C" __global__ void q4_copy_u4(uint4* __restrict__ dst, const uint4* __restrict__ src, long long n) {
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) dst[i] = src[i];
+}
 extern "C" __global__ void q4_fill_i32(int* __restrict__ p, int n, int v) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) p[i] = v;
 }
@@ -3551,8 +3564,11 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
     // the block range in windows of `win` blocks (the token masks of one window fit in shared memory); the online
     // softmax state carries across windows, so any context length takes this kernel
     if (win <= 0 || win > ATC_MAXB) win = ATC_MAXB;
-    for (int w0 = 0; w0 < nvmax; w0 += win) {
-    int wn = min(win, nvmax - w0);
+    // split sp of gridDim.z takes an equal share of the block range (partials merged by q4_attn_merge)
+    int nsp = gridDim.z, sp = blockIdx.z;
+    int r0 = (int)((long long)nvmax * sp / nsp), r1 = (int)((long long)nvmax * (sp + 1) / nsp);
+    for (int w0 = r0; w0 < r1; w0 += win) {
+    int wn = min(win, r1 - w0);
     for (int i = tid; i < (wn + 1) / 2; i += 256) mark[i] = 0u;
     __syncthreads();
     // mark every token's blocks that fall in this window
@@ -3607,6 +3623,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
                 for (int q = 0; q < 8; ++q) { Vt[part16 * 16 + q][cl] = vh0[q]; Vt[part16 * 16 + 8 + q][cl] = vh1[q]; }
             }
             __syncthreads();
+            // a warp whose two tokens selected none of these 16 cells skips the MMAs (exact: their scores are -inf)
+            bool any = false;
+#pragma unroll
+            for (int q2 = 0; q2 < 4; ++q2) {
+                unsigned int e2 = u0 + q2 < nu ? ul[u0 + q2] : 0u;
+                any |= (va && ((e2 >> bitA) & 1u)) || (vb && ((e2 >> bitB) & 1u));
+            }
+            if (any) {
             // S = Q K^T: two n-tiles of 8 cells
             float sc[2][4];
 #pragma unroll
@@ -3664,6 +3688,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
                     : "+f"(o[nt][0]), "+f"(o[nt][1]), "+f"(o[nt][2]), "+f"(o[nt][3])
                     : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(b0), "r"(b1));
             }
+            }
             __syncthreads();
         }
     }
@@ -3673,13 +3698,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
     lB += __shfl_xor_sync(0xffffffffu, lB, 1); lB += __shfl_xor_sync(0xffffffffu, lB, 2);
     // partial records [token][group][split 0][head] -> (m, l, acc[256])
     if (va) {
-        float* pr = part + (((size_t)ta * nkv + g) * GS + grp) * (HD + 2);
+        float* pr = part + ((((size_t)ta * nkv + g) * nsp + sp) * GS + grp) * (HD + 2);
         if (tig == 0) { pr[0] = mA; pr[1] = lA; }
 #pragma unroll
         for (int nt = 0; nt < 32; ++nt) { pr[2 + nt * 8 + tig * 2] = o[nt][0]; pr[2 + nt * 8 + tig * 2 + 1] = o[nt][1]; }
     }
     if (vb) {
-        float* pr = part + (((size_t)tb * nkv + g) * GS + grp) * (HD + 2);
+        float* pr = part + ((((size_t)tb * nkv + g) * nsp + sp) * GS + grp) * (HD + 2);
         if (tig == 0) { pr[0] = mB; pr[1] = lB; }
 #pragma unroll
         for (int nt = 0; nt < 32; ++nt) { pr[2 + nt * 8 + tig * 2] = o[nt][2]; pr[2 + nt * 8 + tig * 2 + 1] = o[nt][3]; }
@@ -4720,7 +4745,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, copy_u4: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
 }
 
 enum GMix {
@@ -4751,6 +4776,8 @@ struct GLayer {
 
 /// Device buffers for up to 8 tokens and the per-layer recurrent/KV state of one sequence.
 pub struct Resident {
+    kv_host: bool,
+    kv_over: [std::sync::atomic::AtomicU64; 2], // prefill: this layer's K/V staged in VRAM (0 = none)
     f: Fns,
     layers: Vec<GLayer>,
     head_norm: GpuAlloc,
@@ -4830,7 +4857,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, copy_u4: get("q4_copy_u4")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -4921,11 +4948,12 @@ impl<'a> Model<'a> {
             xg: z(t * hp.n_used * q8b(ne))?,
             hm: z(t * hcd * 4)?, me: z(t * ne * 4)?, mx: z(if use_mtp { t * HC * 2 * ne * 4 } else { 16 })?, mxq: z(if use_mtp { t * HC * q8b(2 * ne) } else { 16 })?,
             m_norms: match self.mtp.as_ref() { Some(m) => Some((up(&m.enorm)?, up(&m.hnorm)?, up(&m.head.norm)?)), None => None },
+            kv_host, kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
             isc: z(16 * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
-            apart: z(t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
+            apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?,
             gate: z(t * hcd * 4)?, mixed: z(t * ne * 4)?, mq8: z(t * q8b(ne))?, out: z(t * ne * 4)?,
             qkvz: z(t * 16384 * 4)?, ba: z(t * 128 * 4)?, co: z(t * ch * 4)?, o: z(t * 8192 * 4)?, oq8: z(t * q8b(8192))?,
@@ -5276,7 +5304,11 @@ impl<'a> Model<'a> {
     fn r_attn(&self, r: &Resident, l: &Layer, gl: &GLayer, pos0: usize, t: usize) -> Result<(), String> {
         let hp = &self.hp;
         let ow = match &l.mixer { Mixer::Attn { o, .. } => o, _ => unreachable!() };
-        let (qn, kn, kc, vc, iqn, ikn, rk, pk, kvc) = match &gl.mix { GMix::Attn { qn, kn, kc, vc, iqn, ikn, rk, pk, kvc } => (qn, kn, kc, vc, iqn, ikn, rk, pk, kvc), _ => unreachable!() };
+        let (qn, kn, kc0, vc0, iqn, ikn, rk, pk, kvc) = match &gl.mix { GMix::Attn { qn, kn, kc, vc, iqn, ikn, rk, pk, kvc } => (qn, kn, kc, vc, iqn, ikn, rk, pk, kvc), _ => unreachable!() };
+        // prefill with host K/V: the layer's K/V staged in VRAM (no block cache needed)
+        struct P { ptr: u64 }
+        let ov = r.kv_over[0].load(std::sync::atomic::Ordering::Relaxed);
+        let (kc, vc, kvc) = if ov != 0 { (P { ptr: ov }, P { ptr: r.kv_over[1].load(std::sync::atomic::Ordering::Relaxed) }, &None) } else { (P { ptr: kc0.ptr }, P { ptr: vc0.ptr }, kvc) };
         if pos0 + t > r.max_ctx {
             return Err(format!("context {} exceeds --ctx {}", pos0 + t, r.max_ctx));
         }
@@ -5367,11 +5399,34 @@ impl<'a> Model<'a> {
                     // tensor-core tiles of 16 tokens sharing one pass over the union of their selected cells
                     let (mut x0, mut x1, mut x2, mut x3, mut x4, mut x5, mut x6, mut x7) = (q0, g1, g2, p0, pp, tn as i32, g5, g6);
                     let (mut x8, mut x9, mut x10) = (s9, g10, s11);
-                    self.rl(r.f.attn_tc, (nkv as u32, ((tn + 15) / 16) as u32, 1), 256, &mut [cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut x5), cp(&mut x6), cp(&mut x7),
+                    let mut tns = envv("QWEN4_ATC_NS").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).max(1);
+                    while tns > 1 && tn * nh * tns * (hd + 2) * 4 > r.apart.bytes { tns /= 2; }
+                    self.rl(r.f.attn_tc, (nkv as u32, ((tn + 15) / 16) as u32, tns as u32), 256, &mut [cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut x5), cp(&mut x6), cp(&mut x7),
                         cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0)]);
                     let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, r.qf.ptr + (c0 * qs * 4) as u64, qs as i32, r.o.ptr + (c0 * nh * hd * 4) as u64, r.oq8.ptr + (c0 * q8b(nh * hd)) as u64);
-                    let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, 1i32);
+                    let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, tns as i32);
                     self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
+                    if tns > 1 && envv("QWEN4_ATC_CHECK").is_some() && pos0 > 8192 {
+                        // the same tile with one split: relative error of the attention output
+                        let g = self.gpu.as_ref().unwrap();
+                        let n_o = tn * nh * hd;
+                        let mut a2 = vec![0u8; n_o * 4];
+                        g.cu.dtoh(&mut a2, m3).unwrap();
+                        let mut one = 1u32;
+                        self.rl(r.f.attn_tc, (nkv as u32, ((tn + 15) / 16) as u32, one), 256, &mut [cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut x5), cp(&mut x6), cp(&mut x7),
+                            cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0)]);
+                        let mut m8b = 1i32;
+                        self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8b)]);
+                        let mut a1 = vec![0u8; n_o * 4];
+                        g.cu.dtoh(&mut a1, m3).unwrap();
+                        let f = |v: &[u8]| -> Vec<f32> { v.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+                        let (v1, v2) = (f(&a1), f(&a2));
+                        let num: f64 = v1.iter().zip(&v2).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+                        let den: f64 = v1.iter().map(|a| (*a as f64).powi(2)).sum();
+                        let mx = v1.iter().zip(&v2).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                        eprintln!("[check] attn_tc pos {} {} splits vs 1: rel err {:.2e}, max abs {:.2e}", pos0 + c0, tns, (num / den).sqrt(), mx);
+                        let _ = one; one = 0; let _ = one;
+                    }
                     c0 += tn;
                     continue;
                 }
@@ -6068,7 +6123,16 @@ impl<'a> Model<'a> {
         // super-chunk size: as many tokens as the cache memory left after two layer buffers holds (every super-chunk
         // streams all experts over PCIe once), balanced so the last chunk is not a short one
         let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4 + (k + 1) * (q8b(ne) + 2 * ff * 4 + q8b(ff) + ne * 4) + ne * 4 + 2 * k * 4;
-        let avail = cbytes.saturating_sub(2 * lay_bytes + 16 * 256 + 8192);
+        // host K/V: room for one layer's whole K/V (the layer-major prefill needs one layer at a time)
+        let hbf = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let (krow, vrow) = (hp.n_head_kv * hbf(self.kv_fmt.0), hp.n_head_kv * hbf(self.kv_fmt.1));
+        let cells_end = st.pos + toks.len();
+        let stage_kv = r.kv_host && envv("QWEN4_NO_KVSTAGE").is_none() && {
+            let need = cells_end * (krow + vrow) + 4096;
+            cbytes.saturating_sub(2 * lay_bytes + 16 * 256 + 8192) >= need + 4096 * per_tok
+        };
+        let kv_stage_bytes = if stage_kv { (cells_end * krow + 255) / 256 * 256 + (cells_end * vrow + 255) / 256 * 256 } else { 0 };
+        let avail = cbytes.saturating_sub(2 * lay_bytes + 16 * 256 + 8192 + kv_stage_bytes);
         let s_cap = ((avail / per_tok) / 256 * 256).min(PRE_MAX).max(512);
         let s_cap = envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()).map(|v| v.min(s_cap)).unwrap_or(s_cap);
         let nch = (toks.len() + s_cap - 1) / s_cap;
@@ -6090,7 +6154,8 @@ impl<'a> Model<'a> {
         let aq_all = carve((pmax + PRE_S) * q8b(ff));
         let ed_all = carve((pmax + PRE_S) * ne * 4);
         let out_all = carve(PRE_S * ne * 4);
-        let tab = carve(4096 + (2 * pmax + 1024) * 4); // [u64 shared gate|up, u64 shared down][seg_start 256][seg_cnt 256][sh start, sh cnt][perm][inv]
+        let tab = carve(4096 + (2 * pmax + 1024) * 4);
+        let (kst, vst) = if stage_kv { (carve(cells_end * krow), carve(cells_end * vrow)) } else { (0u64, 0u64) }; // [u64 shared gate|up, u64 shared down][seg_start 256][seg_cnt 256][sh start, sh cnt][perm][inv]
         if off > cbytes {
             return Err("expert cache too small for layer-major prefill".into());
         }
@@ -6182,6 +6247,20 @@ impl<'a> Model<'a> {
                         tb_ += tl.elapsed().as_secs_f64();
                         tl = Instant::now();
                     }
+                    // host K/V: stage this layer's existing cells in VRAM for the phase-A attention
+                    let staged = stage_kv && !hp.recr[il];
+                    if staged {
+                        if let GMix::Attn { kc, vc, .. } = &gl.mix {
+                            for (dst, src, bytes) in [(kst, kc.ptr, pos_base * krow), (vst, vc.ptr, pos_base * vrow)] {
+                                if bytes > 0 {
+                                    let (mut a0, mut a1, mut a2) = (dst, src, (bytes / 16) as i64);
+                                    self.rl(r.f.copy_u4, (512, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
+                                }
+                            }
+                        }
+                        r.kv_over[1].store(vst, std::sync::atomic::Ordering::Relaxed);
+                        r.kv_over[0].store(kst, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // ---- phase A: everything up to the routing, per sub-chunk
                     let mut c0 = 0;
                     while c0 < n {
@@ -6205,6 +6284,17 @@ impl<'a> Model<'a> {
                         g.cu.dtod_async(inj_all + (c0 * HC * 4) as u64, r.inj.ptr, len * HC * 4, g.cu.st_main)?;
                         g.cu.dtod_async(rs, r.res.ptr, len * hcd * 4, g.cu.st_main)?;
                         c0 += len;
+                    }
+                    if staged {
+                        // the new cells back to host memory
+                        r.kv_over[0].store(0, std::sync::atomic::Ordering::Relaxed);
+                        r.kv_over[1].store(0, std::sync::atomic::Ordering::Relaxed);
+                        if let GMix::Attn { kc, vc, .. } = &gl.mix {
+                            for (dst, src, bytes) in [(kc.ptr + (pos_base * krow) as u64, kst + (pos_base * krow) as u64, n * krow), (vc.ptr + (pos_base * vrow) as u64, vst + (pos_base * vrow) as u64, n * vrow)] {
+                                let (mut a0, mut a1, mut a2) = (dst, src, (bytes / 16) as i64);
+                                self.rl(r.f.copy_u4, (512, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
+                            }
+                        }
                     }
                     if prog {
                         g.cu.sync()?;
