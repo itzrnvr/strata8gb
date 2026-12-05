@@ -7445,7 +7445,7 @@ impl<'a> Model<'a> {
             cand.sort_by(|a, b| b.0.cmp(&a.0));
             cand.truncate(c.n_slots);
             let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); hp.n_layer];
-            if g.cpu.is_some() && envv("QWEN4_ASYNC_WARM").is_some() {
+            if g.cpu.is_some() && envv("QWEN4_SYNC_WARM").is_none() {
                 // background: reserve the slots now (invisible until published), stage on a CPU thread, DMA + publish
                 // from the decode thread's poll; 64 slots stay free for promotions
                 cand.truncate(c.n_slots.saturating_sub(64));
@@ -7494,9 +7494,20 @@ impl<'a> Model<'a> {
                             std::thread::sleep(std::time::Duration::from_micros(200));
                         }
                         if sp2.load(Ordering::Relaxed) { return; }
-                        for (src, dst, m) in pieces {
-                            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, (base + dst) as *mut u8, m) };
-                        }
+                        // 6 copy threads (the decode thread and its CPU-expert pool keep the other cores)
+                        let pr = &pieces;
+                        std::thread::scope(|ws| {
+                            for w in 0..6usize {
+                                ws.spawn(move || {
+                                    let mut q = w;
+                                    while q < pr.len() {
+                                        let (src, dst, m) = pr[q];
+                                        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, (base + dst) as *mut u8, m) };
+                                        q += 6;
+                                    }
+                                });
+                            }
+                        });
                         st2[i].store(true, Ordering::Release);
                     }
                 });
