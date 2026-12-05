@@ -36,6 +36,9 @@ fn pc_bounce(g: &Gpu) -> (usize, usize) {
     const N: usize = 64 << 20;
     (*B.get_or_init(|| g.cu.alloc_pinned(N).unwrap().0 as usize), N)
 }
+const ISEL_TN: usize = 8;          // decode calls (tokens a call) that use the two-step QSA selection
+const ISEL_STRIDE: usize = 32768;  // candidate slots a token (nchunk * ntop at most)
+static ISEL_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static GDN_CK_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// HC up-projections uploaded stream-minor (see upload_q8r_hcperm); QWEN4_NO_HCPERM keeps the file order
 fn hc_perm() -> bool { envv("QWEN4_NO_HCPERM").is_none() }
@@ -3108,6 +3111,8 @@ extern "C" __global__ void __launch_bounds__(256) q4_idx_score_tc(const float* _
     }
 }
 
+__device__ __forceinline__ void q4_pick_bin(const unsigned int* hist, unsigned int k, unsigned int prefix, int shift, unsigned int* s_pk, int* s_best);
+__device__ __forceinline__ int q4_bscan_excl(int v, int* wtmp, int& total);
 // QSA part 4: per token, the cells to attend: the top `ntop` blocks (exact, ties to lower index) and the tail.
 // cnt[c] = -1 means dense (every block selected).
 extern "C" __global__ void q4_idx_select(const float* __restrict__ sc, int max_pools, int* __restrict__ cells,
@@ -3128,12 +3133,11 @@ extern "C" __global__ void q4_idx_select(const float* __restrict__ sc, int max_p
             if ((v & mask) == prefix) atomicAdd(&hist[(v >> shift) & 255u], 1u);
         }
         __syncthreads();
-        if (tid == 0) {
-            unsigned int acc = 0;
-            int b = 255;
-            for (; b > 0; --b) { if (acc + hist[b] >= k) break; acc += hist[b]; }
-            s_prefix = prefix | ((unsigned int)b << shift);
-            s_k = k - acc;
+        {
+            __shared__ unsigned int s_pk3[3];
+            q4_pick_bin(hist, k, prefix, shift, s_pk3, (int*)&s_pk3[2]);
+            __syncthreads();
+            s_prefix = s_pk3[0]; s_k = s_pk3[1];
         }
         __syncthreads();
         prefix = s_prefix; k = s_k; mask |= 255u << shift;
@@ -3143,16 +3147,13 @@ extern "C" __global__ void q4_idx_select(const float* __restrict__ sc, int max_p
     int per = (nv + nt - 1) / nt, j0 = tid * per, j1 = min(nv, j0 + per);
     int gt = 0, eq = 0;
     for (int j = j0; j < j1; ++j) { unsigned int v = bits[j]; gt += v > thr; eq += v == thr; }
-    s_off[tid] = gt; s_eq[tid] = eq;
-    __syncthreads();
-    if (tid == 0) {
-        int a = 0, e = 0;
-        for (int t = 0; t < nt; ++t) { int g2 = s_off[t], e2 = s_eq[t]; s_off[t] = a; s_eq[t] = e; a += g2; e += e2; }
-        s_gt = (unsigned int)a;
-    }
+    __shared__ int wtmp_s[32];
+    int tgt_s, teq_s;
+    int o_gt = q4_bscan_excl(gt, wtmp_s, tgt_s);   // exclusive scans (same integers as the old serial loop)
+    int o_eq = q4_bscan_excl(eq, wtmp_s, teq_s);
+    if (tid == 0) s_gt = (unsigned int)tgt_s;
     __syncthreads();
     int need_eq = (int)k;                 // ties still to take
-    int o_gt = s_off[tid], o_eq = s_eq[tid];
     int base_eq = (int)s_gt;              // ties are written after all strictly greater blocks
     int* out = cells + (size_t)c * max_sel;
     for (int j = j0; j < j1; ++j) {
@@ -3170,6 +3171,149 @@ extern "C" __global__ void q4_idx_select(const float* __restrict__ sc, int max_p
     }
 }
 
+
+// ---- QSA selection for long contexts in two steps (exact, same output as q4_idx_select). Step 1: the scores are cut
+// into nchunk ranges, one CTA each keeps its own top `ntop` (ties to the lower index), written in index order. The
+// global top ntop is contained in the union of the local ones (a chunk can hold at most ntop - 1 values strictly above
+// the global threshold, and the global ties are the lowest-index ones, a prefix of each chunk's ties). Step 2 runs
+// q4_idx_select's algorithm over the candidates (index order kept), so the cell list is identical.
+// the radix bin holding the k-th largest: largest b with sum(hist[b..255]) >= k (b = 0 if none), and the count above
+// it; 256 threads scan the bins in parallel (same result as the serial loop from the top bin down)
+__device__ __forceinline__ void q4_pick_bin(const unsigned int* hist, unsigned int k, unsigned int prefix, int shift,
+                                            unsigned int* s_pk, int* s_best) {
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (tid == 0) *s_best = 256;
+    __shared__ unsigned int wsum8[8];
+    unsigned int h = 0, x = 0;
+    if (tid < 256) {
+        h = hist[255 - tid];
+        x = h;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { unsigned int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+        if (lane == 31) wsum8[warp] = x;
+    }
+    __syncthreads();
+    if (tid < 256) {
+        unsigned int before = 0;
+        for (int w = 0; w < warp; ++w) before += wsum8[w];
+        x += before;                                  // sum of hist[255 - tid .. 255]
+        if (x >= k && 255 - tid > 0) atomicMin(s_best, tid);
+    }
+    __syncthreads();
+    if (tid < 256) {
+        int bt = *s_best;                             // first (from the top) bin reaching k; 256: none above bin 0
+        int b = bt < 256 ? 255 - bt : 0;
+        if (tid == 255 - b) {                         // this thread holds bin b: count strictly above = x - h
+            s_pk[0] = prefix | ((unsigned int)b << shift);
+            s_pk[1] = k - (x - h);
+        }
+    }
+}
+__device__ __forceinline__ int q4_bscan_excl(int v, int* wtmp, int& total) {   // blockDim.x multiple of 32, <= 1024
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    if (lane == 31) wtmp[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        int t = lane < nw ? wtmp[lane] : 0;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { int y = __shfl_up_sync(0xffffffffu, t, o); if (lane >= o) t += y; }
+        if (lane < nw) wtmp[lane] = t;
+    }
+    __syncthreads();
+    int before = warp > 0 ? wtmp[warp - 1] : 0;
+    total = wtmp[nw - 1];
+    __syncthreads();
+    return before + x - v;
+}
+// radix select over vals[0..n) (or a strided accessor): the k-th largest value and how many of its ties to take
+template <typename F>
+__device__ __forceinline__ void q4_radix_kth(F val, int n, unsigned int k, unsigned int* hist, unsigned int* s_pk, unsigned int& thr, unsigned int& krem) {
+    int tid = threadIdx.x, nt = blockDim.x;
+    unsigned int prefix = 0, mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int b = tid; b < 256; b += nt) hist[b] = 0;
+        __syncthreads();
+        for (int j = tid; j < n; j += nt) {
+            unsigned int v = val(j);
+            if ((v & mask) == prefix) atomicAdd(&hist[(v >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        q4_pick_bin(hist, k, prefix, shift, s_pk, (int*)&s_pk[2]);
+        __syncthreads();
+        prefix = s_pk[0]; k = s_pk[1]; mask |= 255u << shift;
+        __syncthreads();
+    }
+    thr = prefix; krem = k;
+}
+extern "C" __global__ void __launch_bounds__(1024) q4_isel_local(const float* __restrict__ sc, int max_pools, unsigned int* __restrict__ candv,
+        int* __restrict__ candi, int cand_stride, int pos0, int kp, int ntop, int nchunk) {
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int s_pk[3];
+    __shared__ int wtmp[32];
+    int ch = blockIdx.x, c = blockIdx.y, tid = threadIdx.x, nt = blockDim.x;
+    int pos = pos0 + c, nv = (pos + 1) / kp;
+    if (nv <= ntop) return;
+    int per_c = (nv + nchunk - 1) / nchunk, jc0 = min(nv, ch * per_c), jc1 = min(nv, jc0 + per_c), len = jc1 - jc0;
+    if (len <= 0) return;
+    const unsigned int* bits = (const unsigned int*)(sc + (size_t)c * max_pools);
+    bool all = len <= ntop;
+    unsigned int thr = 0, krem = 0;
+    if (!all) q4_radix_kth([&](int j) { return bits[jc0 + j]; }, len, (unsigned int)ntop, hist, s_pk, thr, krem);
+    int per = (len + nt - 1) / nt, j0 = jc0 + tid * per, j1 = min(jc1, j0 + per);
+    int gt = 0, eq = 0;
+    for (int j = j0; j < j1; ++j) { unsigned int v = bits[j]; if (all || v > thr) ++gt; else if (v == thr) ++eq; }
+    int tot;
+    int eqoff = q4_bscan_excl(eq, wtmp, tot);
+    int take_eq = all ? 0 : max(0, min(eq, (int)krem - eqoff));
+    int o = q4_bscan_excl(gt + take_eq, wtmp, tot);
+    size_t base = (size_t)c * cand_stride + (size_t)ch * min(ntop, per_c);
+    int eqseen = eqoff;
+    for (int j = j0; j < j1; ++j) {
+        unsigned int v = bits[j];
+        bool take = all || v > thr;
+        if (!take && v == thr) { take = eqseen < (int)krem; ++eqseen; }
+        if (take) { candv[base + o] = v; candi[base + o] = j; ++o; }
+    }
+}
+extern "C" __global__ void __launch_bounds__(1024) q4_isel_merge(const unsigned int* __restrict__ candv, const int* __restrict__ candi, int cand_stride,
+        int nchunk, int* __restrict__ cells, int max_sel, int* __restrict__ cnt, int pos0, int kp, int ntop) {
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int s_pk[3];
+    __shared__ int wtmp[32];
+    int c = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+    int pos = pos0 + c, nv = (pos + 1) / kp;
+    if (nv <= ntop) { if (tid == 0) cnt[c] = -1; return; }
+    int per_c = (nv + nchunk - 1) / nchunk, n = 0;
+    for (int ch = 0; ch < nchunk; ++ch) { int jc0 = min(nv, ch * per_c), len = min(nv, jc0 + per_c) - jc0; n += min(ntop, max(len, 0)); }
+    const unsigned int* bits = candv + (size_t)c * cand_stride;
+    const int* idx = candi + (size_t)c * cand_stride;
+    unsigned int thr, k;
+    q4_radix_kth([&](int j) { return bits[j]; }, n, (unsigned int)ntop, hist, s_pk, thr, k);
+    int per = (n + nt - 1) / nt, j0 = tid * per, j1 = min(n, j0 + per);
+    int gt = 0, eq = 0;
+    for (int j = j0; j < j1; ++j) { unsigned int v = bits[j]; gt += v > thr; eq += v == thr; }
+    int tgt, teq;
+    int o_gt = q4_bscan_excl(gt, wtmp, tgt);
+    int o_eq = q4_bscan_excl(eq, wtmp, teq);
+    int need_eq = (int)k, base_eq = tgt;
+    int* out = cells + (size_t)c * max_sel;
+    for (int j = j0; j < j1; ++j) {
+        unsigned int v = bits[j];
+        int slot = -1;
+        if (v > thr) slot = o_gt++;
+        else if (v == thr) { if (o_eq < need_eq) slot = base_eq + o_eq; o_eq++; }
+        if (slot >= 0) { int J = idx[j]; for (int m = 0; m < kp; ++m) out[slot * kp + m] = J * kp + m; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int nn = ntop * kp, tail = (pos + 1) % kp;
+        for (int m = 0; m < tail; ++m) out[nn++] = pos - m;
+        cnt[c] = nn;
+    }
+}
 
 // ---------------- fused kernels (one launch where the unfused path used several) ----------------
 
@@ -7655,7 +7799,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck2: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck2: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
 }
 
 enum GMix {
@@ -7707,7 +7851,7 @@ pub struct Resident {
     ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
     pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
     iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc, apart: GpuAlloc,
-    res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, gate: GpuAlloc,
+    res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, isel: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
     qkvz: GpuAlloc, ba: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
     qf: GpuAlloc, kk: GpuAlloc, vv: GpuAlloc, qbuf: GpuAlloc, sc: GpuAlloc,
@@ -7767,7 +7911,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck2: get("q4_gdn_ck2")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck2: get("q4_gdn_ck2")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -7864,7 +8008,7 @@ impl<'a> Model<'a> {
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
             isc: z(((64usize << 20) / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
-            res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?,
+            res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?,
             gate: z(t * hcd * 4)?, mixed: z(t * ne * 4)?, mq8: z(t * q8b(ne))?, out: z(t * ne * 4)?,
             qkvz: z(t * 16384 * 4)?, ba: z(t * 128 * 4)?, co: z(t * ch * 4)?, o: z(t * 8192 * 4)?, oq8: z(t * q8b(8192))?,
             qf: z(t * (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4)?, kk: z(t * 1024 * 4)?, vv: z(t * 1024 * 4)?,
@@ -8491,7 +8635,35 @@ impl<'a> Model<'a> {
                 }
                 let (mut u0, mut u1, mut u2, mut u3, mut u4, mut u5, mut u6, mut u7) =
                     (r.isc.ptr, max_pools as i32, r.selc.ptr + (c0 * r.max_sel * 4) as u64, r.max_sel as i32, r.selcnt.ptr + (c0 * 4) as u64, (pos0 + c0) as i32, kp as i32, ntop as i32);
-                self.rl(r.f.idx_select, (tn as u32, 1, 1), 1024, &mut [cp(&mut u0), cp(&mut u1), cp(&mut u2), cp(&mut u3), cp(&mut u4), cp(&mut u5), cp(&mut u6), cp(&mut u7)]);
+                let nv_max = (pos0 + c0 + tn) / kp;
+                // equal to the one-block kernel at 58K (24 us each); it scales with the chunk count, so it takes over from 128K on
+                if tn <= ISEL_TN && nv_max > 32768 && envv("QWEN4_ISEL1").is_none() {
+                    // long context, decode: chunked local top-k, then the exact merge (same cells as idx_select)
+                    let nchunk = ((nv_max + 2047) / 2048).clamp(2, ISEL_STRIDE / ntop);
+                    let (cv, ci) = (r.isel.ptr, r.isel.ptr + (ISEL_TN * ISEL_STRIDE * 4) as u64);
+                    let (mut l0, mut l1, mut l2, mut l3, mut l4, mut l5, mut l6, mut l7, mut l8) =
+                        (r.isc.ptr, max_pools as i32, cv, ci, ISEL_STRIDE as i32, (pos0 + c0) as i32, kp as i32, ntop as i32, nchunk as i32);
+                    self.rl(r.f.isel_local, (nchunk as u32, tn as u32, 1), 1024, &mut [cp(&mut l0), cp(&mut l1), cp(&mut l2), cp(&mut l3), cp(&mut l4), cp(&mut l5), cp(&mut l6), cp(&mut l7), cp(&mut l8)]);
+                    let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7, mut m8, mut m9) =
+                        (cv, ci, ISEL_STRIDE as i32, nchunk as i32, u2, u3, u4, u5, u6, u7);
+                    self.rl(r.f.isel_merge, (tn as u32, 1, 1), 1024, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8), cp(&mut m9)]);
+                    if envv("QWEN4_ISEL_CHECK").is_some() && ISEL_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                        let g = self.gpu.as_ref().unwrap();
+                        g.cu.sync().unwrap();
+                        let nb = tn * r.max_sel * 4;
+                        let mut a1 = vec![0u8; nb]; g.cu.dtoh(&mut a1, u2).unwrap();
+                        let mut n1 = vec![0u8; tn * 4]; g.cu.dtoh(&mut n1, u4).unwrap();
+                        self.rl(r.f.idx_select, (tn as u32, 1, 1), 1024, &mut [cp(&mut u0), cp(&mut u1), cp(&mut u2), cp(&mut u3), cp(&mut u4), cp(&mut u5), cp(&mut u6), cp(&mut u7)]);
+                        g.cu.sync().unwrap();
+                        let mut a2 = vec![0u8; nb]; g.cu.dtoh(&mut a2, u2).unwrap();
+                        let mut n2 = vec![0u8; tn * 4]; g.cu.dtoh(&mut n2, u4).unwrap();
+                        let cn = i32::from_le_bytes([n2[0], n2[1], n2[2], n2[3]]).max(0) as usize;
+                        eprintln!("[check] QSA select two-step vs one-block at pos {} ({} blocks, {} chunks): counts {} / {}, cells identical {}",
+                            pos0 + c0, nv_max, nchunk, i32::from_le_bytes([n1[0], n1[1], n1[2], n1[3]]), cn as i32, n1 == n2 && a1[..cn * 4] == a2[..cn * 4]);
+                    }
+                } else {
+                    self.rl(r.f.idx_select, (tn as u32, 1, 1), 1024, &mut [cp(&mut u0), cp(&mut u1), cp(&mut u2), cp(&mut u3), cp(&mut u4), cp(&mut u5), cp(&mut u6), cp(&mut u7)]);
+                }
                 c0 += tn;
             }
         }
