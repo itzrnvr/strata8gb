@@ -5474,6 +5474,232 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_mma3(int ty, const uint
         }
 }
 
+// ---- bench-only ablations of mma3 (wrong results on purpose): x2 no per-block scaling, x3 also no weight unpack
+extern "C" __global__ void __launch_bounds__(256) q4_moe_x2(int ty, const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, int N, int K, const int* __restrict__ tiles) {
+    __shared__ __align__(16) int Xs[2][64][20];
+    __shared__ uint32_t Xh[2][2][64];
+    __shared__ __align__(16) int Ws[2][128][20];
+    __shared__ float dws[2][2][128], mws[2][2][128];
+    int e, t0;
+    if (tiles != nullptr) { if ((int)blockIdx.y >= tiles[0]) return; e = tiles[2 + 2 * blockIdx.y]; t0 = tiles[3 + 2 * blockIdx.y]; }
+    else { e = blockIdx.z; t0 = blockIdx.y * 64; }
+    int cnt = seg_cnt[e];
+    if (t0 >= cnt) return;
+    const uint8_t* W = (const uint8_t*)(uintptr_t)slots[e];
+    int r0 = seg_start[e];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 2, wn = warp & 3;
+    int n0 = blockIdx.x * 128;
+    int nkb = K >> 5, nst = nkb >> 1;
+    size_t rb = type_row_bytes_dev(ty, K);
+    int wr = tid >> 1, wj = tid & 1;
+    bool wv = n0 + wr < N;
+    const uint8_t* wrow = W + (size_t)(wv ? n0 + wr : 0) * rb;
+    bool has_min = ty == 12 || ty == 13;
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+    int ia[2][4][4] = {};
+    int w8[8]; float pdw = 0.f, pmw = 0.f;
+    auto xload = [&](int st, int buf) {
+        int kb = st * 2;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int idx = tid + i * 256;              // 0..1023
+            int row = idx >> 4, j = (idx >> 3) & 1, q = idx & 7;
+            bool v = t0 + row < cnt;
+            const Q81Block* xb = X + (size_t)(r0 + (v ? t0 + row : 0)) * nkb + kb + j;
+            q4_cpa4(&Xs[buf][row][j * 8 + q], (const int*)xb->qs + q, v);
+        }
+        if (tid < 128) {
+            int row = tid >> 1, j = tid & 1;
+            bool v = t0 + row < cnt;
+            const Q81Block* xb = X + (size_t)(r0 + (v ? t0 + row : 0)) * nkb + kb + j;
+            q4_cpa4(&Xh[buf][j][row], xb, v);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    auto wload = [&](int st) {
+        int kb = st * 2 + wj;
+        if (wv) {
+            kq_unpack8(ty, wrow, kb, w8);
+            kq_dm(ty, wrow, kb, pdw, pmw);
+        } else {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) w8[q] = 0;
+            pdw = pmw = 0.f;
+        }
+    };
+    auto wstore = [&](int buf) {
+        int4* d = (int4*)&Ws[buf][wr][wj * 8];
+        d[0] = make_int4(w8[0], w8[1], w8[2], w8[3]); d[1] = make_int4(w8[4], w8[5], w8[6], w8[7]);
+        dws[buf][wj][wr] = pdw; mws[buf][wj][wr] = pmw;
+    };
+    xload(0, 0);
+    wload(0);
+    wstore(0);
+    for (int st = 0; st < nst; ++st) {
+        int buf = st & 1;
+        if (st + 1 < nst) { xload(st + 1, buf ^ 1); wload(st + 1); asm volatile("cp.async.wait_group 1;\n" ::); }
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int af[2][4]; float dA[2][2], sA[2][2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                int rr = wm * 32 + mt * 16 + grp;
+                af[mt][0] = Xs[buf][rr][j * 8 + tig]; af[mt][1] = Xs[buf][rr + 8][j * 8 + tig];
+                af[mt][2] = Xs[buf][rr][j * 8 + tig + 4]; af[mt][3] = Xs[buf][rr + 8][j * 8 + tig + 4];
+                uint32_t ha = Xh[buf][j][rr], hb = Xh[buf][j][rr + 8];
+                dA[mt][0] = f16_to_f32((uint16_t)(ha & 0xFFFFu)); dA[mt][1] = f16_to_f32((uint16_t)(hb & 0xFFFFu));
+                sA[mt][0] = f16_to_f32((uint16_t)(ha >> 16)); sA[mt][1] = f16_to_f32((uint16_t)(hb >> 16));
+            }
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int c0 = wn * 32 + nt * 8;
+                int b0 = Ws[buf][c0 + grp][j * 8 + tig], b1 = Ws[buf][c0 + grp][j * 8 + tig + 4];
+                float dB0 = dws[buf][j][c0 + tig * 2], dB1 = dws[buf][j][c0 + tig * 2 + 1];
+                float mB0 = mws[buf][j][c0 + tig * 2], mB1 = mws[buf][j][c0 + tig * 2 + 1];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    int& c_0 = ia[mt][nt][0]; int& c_1 = ia[mt][nt][1]; int& c_2 = ia[mt][nt][2]; int& c_3 = ia[mt][nt][3];
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
+                }
+            }
+        }
+        __syncthreads();
+        if (st + 1 < nst) wstore(buf ^ 1);
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            for (int q = 0; q < 4; ++q) acc[mt][nt][q] = (float)ia[mt][nt][q];
+            int ra = t0 + wm * 32 + mt * 16 + grp, rb2 = ra + 8;
+            int cc = n0 + wn * 32 + nt * 8 + tig * 2;
+            if (ra < cnt) { float* y = Y + (size_t)(r0 + ra) * N + cc; if (cc < N) y[0] = acc[mt][nt][0]; if (cc + 1 < N) y[1] = acc[mt][nt][1]; }
+            if (rb2 < cnt) { float* y = Y + (size_t)(r0 + rb2) * N + cc; if (cc < N) y[0] = acc[mt][nt][2]; if (cc + 1 < N) y[1] = acc[mt][nt][3]; }
+        }
+}
+
+extern "C" __global__ void __launch_bounds__(256) q4_moe_x3(int ty, const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, int N, int K, const int* __restrict__ tiles) {
+    __shared__ __align__(16) int Xs[2][64][20];
+    __shared__ uint32_t Xh[2][2][64];
+    __shared__ __align__(16) int Ws[2][128][20];
+    __shared__ float dws[2][2][128], mws[2][2][128];
+    int e, t0;
+    if (tiles != nullptr) { if ((int)blockIdx.y >= tiles[0]) return; e = tiles[2 + 2 * blockIdx.y]; t0 = tiles[3 + 2 * blockIdx.y]; }
+    else { e = blockIdx.z; t0 = blockIdx.y * 64; }
+    int cnt = seg_cnt[e];
+    if (t0 >= cnt) return;
+    const uint8_t* W = (const uint8_t*)(uintptr_t)slots[e];
+    int r0 = seg_start[e];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 2, wn = warp & 3;
+    int n0 = blockIdx.x * 128;
+    int nkb = K >> 5, nst = nkb >> 1;
+    size_t rb = type_row_bytes_dev(ty, K);
+    int wr = tid >> 1, wj = tid & 1;
+    bool wv = n0 + wr < N;
+    const uint8_t* wrow = W + (size_t)(wv ? n0 + wr : 0) * rb;
+    bool has_min = ty == 12 || ty == 13;
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+    int ia[2][4][4] = {};
+    int w8[8]; float pdw = 0.f, pmw = 0.f;
+    auto xload = [&](int st, int buf) {
+        int kb = st * 2;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int idx = tid + i * 256;              // 0..1023
+            int row = idx >> 4, j = (idx >> 3) & 1, q = idx & 7;
+            bool v = t0 + row < cnt;
+            const Q81Block* xb = X + (size_t)(r0 + (v ? t0 + row : 0)) * nkb + kb + j;
+            q4_cpa4(&Xs[buf][row][j * 8 + q], (const int*)xb->qs + q, v);
+        }
+        if (tid < 128) {
+            int row = tid >> 1, j = tid & 1;
+            bool v = t0 + row < cnt;
+            const Q81Block* xb = X + (size_t)(r0 + (v ? t0 + row : 0)) * nkb + kb + j;
+            q4_cpa4(&Xh[buf][j][row], xb, v);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    auto wload = [&](int st) {
+        int kb = st * 2 + wj;
+        if (wv) {
+            const int4* rp = (const int4*)(wrow + (size_t)kb * 16); int4 r0_ = rp[0], r1_ = rp[1];
+            w8[0] = r0_.x; w8[1] = r0_.y; w8[2] = r0_.z; w8[3] = r0_.w; w8[4] = r1_.x; w8[5] = r1_.y; w8[6] = r1_.z; w8[7] = r1_.w;
+            pdw = 1.f; pmw = 0.f;
+        } else {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) w8[q] = 0;
+            pdw = pmw = 0.f;
+        }
+    };
+    auto wstore = [&](int buf) {
+        int4* d = (int4*)&Ws[buf][wr][wj * 8];
+        d[0] = make_int4(w8[0], w8[1], w8[2], w8[3]); d[1] = make_int4(w8[4], w8[5], w8[6], w8[7]);
+        dws[buf][wj][wr] = pdw; mws[buf][wj][wr] = pmw;
+    };
+    xload(0, 0);
+    wload(0);
+    wstore(0);
+    for (int st = 0; st < nst; ++st) {
+        int buf = st & 1;
+        if (st + 1 < nst) { xload(st + 1, buf ^ 1); wload(st + 1); asm volatile("cp.async.wait_group 1;\n" ::); }
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int af[2][4]; float dA[2][2], sA[2][2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                int rr = wm * 32 + mt * 16 + grp;
+                af[mt][0] = Xs[buf][rr][j * 8 + tig]; af[mt][1] = Xs[buf][rr + 8][j * 8 + tig];
+                af[mt][2] = Xs[buf][rr][j * 8 + tig + 4]; af[mt][3] = Xs[buf][rr + 8][j * 8 + tig + 4];
+                uint32_t ha = Xh[buf][j][rr], hb = Xh[buf][j][rr + 8];
+                dA[mt][0] = f16_to_f32((uint16_t)(ha & 0xFFFFu)); dA[mt][1] = f16_to_f32((uint16_t)(hb & 0xFFFFu));
+                sA[mt][0] = f16_to_f32((uint16_t)(ha >> 16)); sA[mt][1] = f16_to_f32((uint16_t)(hb >> 16));
+            }
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int c0 = wn * 32 + nt * 8;
+                int b0 = Ws[buf][c0 + grp][j * 8 + tig], b1 = Ws[buf][c0 + grp][j * 8 + tig + 4];
+                float dB0 = dws[buf][j][c0 + tig * 2], dB1 = dws[buf][j][c0 + tig * 2 + 1];
+                float mB0 = mws[buf][j][c0 + tig * 2], mB1 = mws[buf][j][c0 + tig * 2 + 1];
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    int& c_0 = ia[mt][nt][0]; int& c_1 = ia[mt][nt][1]; int& c_2 = ia[mt][nt][2]; int& c_3 = ia[mt][nt][3];
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
+                }
+            }
+        }
+        __syncthreads();
+        if (st + 1 < nst) wstore(buf ^ 1);
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            for (int q = 0; q < 4; ++q) acc[mt][nt][q] = (float)ia[mt][nt][q];
+            int ra = t0 + wm * 32 + mt * 16 + grp, rb2 = ra + 8;
+            int cc = n0 + wn * 32 + nt * 8 + tig * 2;
+            if (ra < cnt) { float* y = Y + (size_t)(r0 + ra) * N + cc; if (cc < N) y[0] = acc[mt][nt][0]; if (cc + 1 < N) y[1] = acc[mt][nt][1]; }
+            if (rb2 < cnt) { float* y = Y + (size_t)(r0 + rb2) * N + cc; if (cc < N) y[0] = acc[mt][nt][2]; if (cc + 1 < N) y[1] = acc[mt][nt][3]; }
+        }
+}
+
 extern "C" __global__ void __launch_bounds__(256) q4_moe_mma5(int ty, const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
         const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, int N, int K) {
     __shared__ __align__(16) int Xs[2][128][20];
@@ -6112,7 +6338,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_x2: usize, moe_x3: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
 }
 
 enum GMix {
@@ -6224,7 +6450,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -8268,7 +8494,7 @@ impl<'a> Model<'a> {
         let xe = carve(m * q8b(ne.max(ff)));
         let ye = carve(m * (2 * ff).max(ne) * 4);
         for (name, ty, sl, nn, kk) in [("gate|up", l.gate_exps.ty as i32, dtab.ptr, 2 * ff, ne), ("down   ", l.down_exps.ty as i32, dtab.ptr + (ex * 8) as u64, ne, ff)] {
-            for (kn, f, bx, th, by) in [("mma3", r.f.moe_mma3, 128usize, 256u32, 64usize), ("mma5", r.f.moe_mma5, 128usize, 256u32, 128usize)] {
+            for (kn, f, bx, th, by) in [("mma3", r.f.moe_mma3, 128usize, 256u32, 64usize), ("x2-noscale", r.f.moe_x2, 128usize, 256u32, 64usize), ("x3-noscale-nounpack", r.f.moe_x3, 128usize, 256u32, 64usize)] {
                 let us = time(&|| {
                     let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty, sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, nn as i32, kk as i32, 0u64);
                     self.rl(f, (((nn + bx - 1) / bx) as u32, (rows / by) as u32, ex as u32), th, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
