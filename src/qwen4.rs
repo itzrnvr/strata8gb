@@ -8220,8 +8220,8 @@ __device__ __forceinline__ void q4_moe_mma8_body(const uint64_t* __restrict__ sl
         {
 
         constexpr int buf = 0;
-        int st = st;
-        if (st + 1 < nst) { xload(buf ^ 1); raw_load(st + 1); asm volatile("cp.async.wait_group 1;\n" ::); }
+        const int ss = st;
+        if (ss + 1 < nst) { xload(buf ^ 1); raw_load(ss + 1); asm volatile("cp.async.wait_group 1;\n" ::); }
         else asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();
 #pragma unroll
@@ -8263,13 +8263,13 @@ __device__ __forceinline__ void q4_moe_mma8_body(const uint64_t* __restrict__ sl
             }
         }
         __syncthreads();
-        if (st + 1 < nst) { raw_kb = (st + 1) * 2 + wj; wstore(buf ^ 1); }
+        if (ss + 1 < nst) { raw_kb = (ss + 1) * 2 + wj; wstore(buf ^ 1); }
         }
         if (st + 1 < nst) {
 
         constexpr int buf = 1;
-        int st = st + 1;
-        if (st + 1 < nst) { xload(buf ^ 1); raw_load(st + 1); asm volatile("cp.async.wait_group 1;\n" ::); }
+        const int ss = st + 1;
+        if (ss + 1 < nst) { xload(buf ^ 1); raw_load(ss + 1); asm volatile("cp.async.wait_group 1;\n" ::); }
         else asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();
 #pragma unroll
@@ -8311,7 +8311,7 @@ __device__ __forceinline__ void q4_moe_mma8_body(const uint64_t* __restrict__ sl
             }
         }
         __syncthreads();
-        if (st + 1 < nst) { raw_kb = (st + 1) * 2 + wj; wstore(buf ^ 1); }
+        if (ss + 1 < nst) { raw_kb = (ss + 1) * 2 + wj; wstore(buf ^ 1); }
         }
     }
     if (SILU) {
@@ -11785,13 +11785,9 @@ impl<'a> Model<'a> {
             unsafe { (api.cu_event_elapsed_time)(&mut ms, e0, e1) };
             ms * 1000.0 / 30.0
         };
-
-        let occ: extern "system" fn(crate::cu::CuFunction, *mut i32, i32, usize) -> crate::cu::CuResult = unsafe {
-            std::mem::transmute(crate::win::load_dll(&["nvcuda.dll"]).and_then(|h| unsafe { crate::win::load_sym(h, "cuOccupancyMaxActiveBlocksPerMultiprocessor") }).unwrap())
-        };        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("gemm_fp3", r.f.gemm_fp3), ("gdn_rec6", r.f.gdn_rec6), ("moe_mma5", r.f.moe_mma5), ("mma8s23", r.f.moe_mma8s23), ("mma8s12", r.f.moe_mma8s12), ("mma8p23", r.f.moe_mma8p23), ("mma8p12", r.f.moe_mma8p12), ("mma8p13", r.f.moe_mma8p13)] {
+        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("gemm_fp3", r.f.gemm_fp3), ("gdn_rec6", r.f.gdn_rec6), ("moe_mma5", r.f.moe_mma5), ("mma8s23", r.f.moe_mma8s23), ("mma8s12", r.f.moe_mma8s12), ("mma8p23", r.f.moe_mma8p23), ("mma8p12", r.f.moe_mma8p12), ("mma8p13", r.f.moe_mma8p13)] {
             let at = |a: i32| -> i32 { let mut v = 0i32; unsafe { (api.cu_func_get_attribute)(&mut v, a, f as crate::cu::CuFunction) }; v };
-            let mut nb = 0i32; let orc = unsafe { (g.cu.api.cu_ctx_set_current)(g.cu.ctx); occ(f as crate::cu::CuFunction, &mut nb, 256, 0) }; if orc != 0 { nb = -orc; }
-            eprintln!("[benchgemm] {:14} regs {:3}  static smem {:6} B  local (spill) {:4} B  blocks/SM {}", name, at(4), at(1), at(3), nb);
+            eprintln!("[benchgemm] {:14} regs {:3}  static smem {:6} B  local (spill) {:4} B", name, at(4), at(1), at(3));
         }
         let (k, n, t) = (q8r.n_in, q8r.n_out, 512usize);
         // scratch from the expert-cache memory (its contents do not matter here; new allocations would oversubscribe)
