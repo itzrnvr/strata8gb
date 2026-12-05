@@ -4645,16 +4645,20 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_fp(const float* __rest
     __shared__ float Bs[16][68];
     int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
     int n0 = blockIdx.x * 64, t0 = blockIdx.y * 64;
+    // gridDim.z > 1: split K (16-aligned slices), partial sums to Y + z * T * N
+    int ksl = ((K + 15) / 16 + gridDim.z - 1) / gridDim.z * 16;
+    int kbeg = blockIdx.z * ksl, kend = min(K, kbeg + ksl);
+    Y += (size_t)blockIdx.z * T * N;
     float acc[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) { acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f; }
-    for (int k0 = 0; k0 < K; k0 += 16) {
+    for (int k0 = kbeg; k0 < kend; k0 += 16) {
         for (int q = threadIdx.x; q < 1024; q += 256) {
             int row = q >> 4, kk = q & 15, k = k0 + kk;
             int t = t0 + row, n = n0 + row;
-            As[kk][row] = (t < T && k < K) ? X[(size_t)t * K + k] : 0.0f;
+            As[kk][row] = (t < T && k < kend) ? X[(size_t)t * K + k] : 0.0f;
             float wv = 0.0f;
-            if (n < N && k < K) {
+            if (n < N && k < kend) {
                 size_t ix = (size_t)n * K + k;
                 if (wty == 0) wv = ((const float*)W)[ix];
                 else if (wty == 1) wv = __uint_as_float((uint32_t)((const uint16_t*)W)[ix] << 16);
@@ -6045,7 +6049,16 @@ impl<'a> Model<'a> {
                 if matches!(w.dev_ty, GgmlType::F32 | GgmlType::BF16) && x_f32 != 0 && envv("QWEN4_NO_GEMMFP").is_none() {
                     let wty = if w.dev_ty == GgmlType::F32 { 0i32 } else { 1i32 };
                     let (mut xp, mut wp, mut yp, mut t, mut n, mut kk, mut wt) = (x_f32, w.dev, y, nc as i32, w.n_out as i32, w.n_in as i32, wty);
-                    self.rl(r.f.gemm_fp, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut wt)]);
+                    let nblk = ((w.n_out + 63) / 64) * ((nc + 63) / 64);
+                    let mut ks = 1usize;
+                    while nblk * ks < 184 && ks < 8 && w.n_in >= ks * 2 * 256 && (ks * 2) * nc * w.n_out * 4 <= r.gate.bytes && envv("QWEN4_FP_NOSPLIT").is_none() { ks *= 2; }
+                    if ks > 1 { yp = r.gate.ptr; }
+                    self.rl(r.f.gemm_fp, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut wt)]);
+                    if ks > 1 {
+                        let tot = nc * w.n_out;
+                        let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                        self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
+                    }
                     return;
                 }
                 if let Some((f, x)) = f {
