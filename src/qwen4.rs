@@ -3582,6 +3582,45 @@ extern "C" __global__ void q4_expand_hc(const float* __restrict__ e, float* __re
         for (int h = 0; h < hc; ++h) res[(c * hc + h) * ne + j] = v;
     }
 }
+// ---- expert sort for the prefill MoE on the GPU (no host round trip): histogram, one-block scan (segment starts and
+// the list of 64-row tiles), atomic scatter (row order inside an expert does not change any result)
+extern "C" __global__ void q4_sort_hist(const int* __restrict__ ids, int pairs, int* __restrict__ cnt) {
+    __shared__ int h[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) h[i] = 0;
+    __syncthreads();
+    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < pairs; p += gridDim.x * blockDim.x) atomicAdd(&h[ids[p]], 1);
+    __syncthreads();
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) if (h[i]) atomicAdd(&cnt[i], h[i]);
+}
+extern "C" __global__ void __launch_bounds__(256) q4_sort_scan(const int* __restrict__ cnt, int* __restrict__ start, int* __restrict__ fill, int* __restrict__ tiles, int nx) {
+    __shared__ int a[256], b[256];
+    int e = threadIdx.x;
+    int c = e < nx ? cnt[e] : 0, nt = (c + 63) / 64;
+    a[e] = c; b[e] = nt;
+    __syncthreads();
+    for (int o = 1; o < 256; o <<= 1) {
+        int va = e >= o ? a[e - o] : 0, vb = e >= o ? b[e - o] : 0;
+        __syncthreads();
+        a[e] += va; b[e] += vb;
+        __syncthreads();
+    }
+    int st = a[e] - c, ts = b[e] - nt;
+    if (e < nx) {
+        start[e] = st; fill[e] = st;
+        for (int t = 0; t < nt; ++t) { tiles[2 + 2 * (ts + t)] = e; tiles[3 + 2 * (ts + t)] = t * 64; }
+    }
+    if (e == 255) tiles[0] = b[255];
+}
+extern "C" __global__ void q4_sort_scatter(const int* __restrict__ ids, int pairs, int k, int* __restrict__ fill, int* __restrict__ perm, int* __restrict__ inv) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= pairs) return;
+    int rank = atomicAdd(&fill[ids[p]], 1);
+    perm[rank] = p / k; inv[p] = rank;
+}
+extern "C" __global__ void q4_hot_count(const int* __restrict__ ids, int p0, int pairs, int* __restrict__ hot) {
+    int p = p0 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (p < pairs) atomicAdd(&hot[ids[p]], 1);
+}
 extern "C" __global__ void q4_fill_i32(int* __restrict__ p, int n, int v) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) p[i] = v;
 }
@@ -5307,13 +5346,15 @@ extern "C" __global__ void __launch_bounds__(256) q4_topk2(const float* __restri
 // cp.async, weight blocks decoded in registers for the next stage while this one computes; 80-byte padded rows
 __device__ __forceinline__ void q4_cpa4(void* s, const void* g, bool v);
 extern "C" __global__ void __launch_bounds__(256) q4_moe_mma3(int ty, const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
-        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, int N, int K) {
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, int N, int K, const int* __restrict__ tiles) {
     __shared__ __align__(16) int Xs[2][64][20];
     __shared__ uint32_t Xh[2][2][64];
     __shared__ __align__(16) int Ws[2][128][20];
     __shared__ float dws[2][2][128], mws[2][2][128];
-    int e = blockIdx.z, cnt = seg_cnt[e];
-    int t0 = blockIdx.y * 64;
+    int e, t0;
+    if (tiles != nullptr) { if ((int)blockIdx.y >= tiles[0]) return; e = tiles[2 + 2 * blockIdx.y]; t0 = tiles[3 + 2 * blockIdx.y]; }
+    else { e = blockIdx.z; t0 = blockIdx.y * 64; }
+    int cnt = seg_cnt[e];
     if (t0 >= cnt) return;
     const uint8_t* W = (const uint8_t*)(uintptr_t)slots[e];
     int r0 = seg_start[e];
@@ -5535,14 +5576,16 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_mma5(int ty, const uint
 }
 
 extern "C" __global__ void __launch_bounds__(256) q4_moe_mma3s(int ty, const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
-        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, Q81Block* __restrict__ AQ, int ff, int K) {
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, Q81Block* __restrict__ AQ, int ff, int K, const int* __restrict__ tiles) {
     const int N = 2 * ff;
     __shared__ __align__(16) int Xs[2][64][20];
     __shared__ uint32_t Xh[2][2][64];
     __shared__ __align__(16) int Ws[2][128][20];
     __shared__ float dws[2][2][128], mws[2][2][128];
-    int e = blockIdx.z, cnt = seg_cnt[e];
-    int t0 = blockIdx.y * 64;
+    int e, t0;
+    if (tiles != nullptr) { if ((int)blockIdx.y >= tiles[0]) return; e = tiles[2 + 2 * blockIdx.y]; t0 = tiles[3 + 2 * blockIdx.y]; }
+    else { e = blockIdx.z; t0 = blockIdx.y * 64; }
+    int cnt = seg_cnt[e];
     if (t0 >= cnt) return;
     const uint8_t* W = (const uint8_t*)(uintptr_t)slots[e];
     int r0 = seg_start[e];
@@ -6056,7 +6099,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, attn_tc2: usize, moe_mma3: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
 }
 
 enum GMix {
@@ -6168,7 +6211,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -7512,6 +7555,12 @@ impl<'a> Model<'a> {
         let ed_all = carve((pmax + PRE_S) * ne * 4);
         let out_all = carve(PRE_S * ne * 4);
         let tab = carve(4096 + (2 * pmax + 1024) * 4);
+        let ntile_max = (pmax + 63) / 64 + nx + 1;
+        let srt = carve((512 + 2 + 2 * ntile_max) * 4);          // [fill 256 | pad][tiles: n, -, (e, t0)...]
+        let hot_d = carve(hp.n_layer * nx * 4);
+        let dslots2 = carve(hp.n_layer * 3 * nx * 8);             // slot tables per layer (its buffer, its expert sizes)
+        let shp = carve(hp.n_layer * 16);                          // per layer: shared gate|up, shared down
+        let gpu_sort = envv("QWEN4_HOST_SORT").is_none();
         let (kst, vst) = if stage_kv { (carve(cells_end * krow), carve(cells_end * vrow)) } else { (0u64, 0u64) }; // [u64 shared gate|up, u64 shared down][seg_start 256][seg_cnt 256][sh start, sh cnt][perm][inv]
         if off > cbytes {
             return Err("expert cache too small for layer-major prefill".into());
@@ -7528,6 +7577,22 @@ impl<'a> Model<'a> {
         let ev = |_: ()| -> crate::cu::CuEvent { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (api.cu_event_create)(&mut e, 0) }; e };
         let ev_dma = [ev(()), ev(())];
         let ev_used = [ev(()), ev(())];
+        if gpu_sort {
+            let mut t2 = vec![0u64; hp.n_layer * 3 * nx];
+            for il in 0..hp.n_layer {
+                let vb = cbase + ((il % 2) * lay_bytes) as u64;
+                for e in 0..nx {
+                    let pr = parts(il, e);
+                    t2[il * 3 * nx + e] = vb + (e * slot) as u64;
+                    t2[il * 3 * nx + 2 * nx + e] = vb + (e * slot + pr[0].len() + pr[1].len()) as u64;
+                }
+            }
+            g.cu.htod(dslots2, unsafe { std::slice::from_raw_parts(t2.as_ptr() as *const u8, t2.len() * 8) })?;
+            let sh: Vec<u64> = (0..hp.n_layer).flat_map(|il| [self.layers[il].cat_sh.dev, self.layers[il].down_sh.dev]).collect();
+            g.cu.htod(shp, unsafe { std::slice::from_raw_parts(sh.as_ptr() as *const u8, sh.len() * 8) })?;
+            let (mut z0, mut z1, mut z2) = (hot_d, (hp.n_layer * nx) as i32, 0i32);
+            self.rl(r.f.fill_i32, (64, 1, 1), 256, &mut [cp(&mut z0), cp(&mut z1), cp(&mut z2)]);
+        }
         let mut logits = None;
         // routed-expert use of the last prompt tokens, per (layer, expert): the warm set for decode
         const WARM_W: usize = 1024;
@@ -7715,7 +7780,8 @@ impl<'a> Model<'a> {
                             *hs.add(2 * nx + e) = vb + (e * slot + pr[0].len() + pr[1].len()) as u64;
                         }
                     }
-                    g.cu.htod_async(r.d_slots.ptr, unsafe { std::slice::from_raw_parts(hs as *const u8, 3 * nx * 8) }, g.cu.st_main)?;
+                    if !gpu_sort { g.cu.htod_async(r.d_slots.ptr, unsafe { std::slice::from_raw_parts(hs as *const u8, 3 * nx * 8) }, g.cu.st_main)?; }
+                    let dsl = if gpu_sort { dslots2 + (il * 3 * nx * 8) as u64 } else { r.d_slots.ptr };
                     let tw0 = Instant::now();
                     unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, ev_dma[b], 0), "dma join")? };
                     if prog { g.cu.sync()?; tw_ += tw0.elapsed().as_secs_f64(); }
@@ -7727,6 +7793,55 @@ impl<'a> Model<'a> {
                         let th = tabh as *mut u8;
                         let ids_h = unsafe { (th as *mut i32).add(1024 + 2 * pmax) }; // scratch after the tables
                         let _ = ids_h;
+                        let (d_sl_sh, d_start, d_cnt, d_sh_seg, d_perm, d_inv, maxc, tiles_p) = if gpu_sort {
+                            let (d_start, d_cnt, d_sh_seg, d_perm) = (tab + 4096, tab + 4096 + 1024, tab + 4096 + 2048, tab + 4096 + 4096);
+                            let d_inv = d_perm + (pairs * 4) as u64;
+                            let (fill_p, tiles_p) = (srt, srt + 2048);
+                            let (mut z0, mut z1, mut z2) = (d_cnt, nx as i32, 0i32);
+                            self.rl(r.f.fill_i32, (1, 1, 1), 256, &mut [cp(&mut z0), cp(&mut z1), cp(&mut z2)]);
+                            let (mut z0, mut z1, mut z2) = (d_sh_seg, 1i32, pairs as i32);
+                            self.rl(r.f.fill_i32, (1, 1, 1), 32, &mut [cp(&mut z0), cp(&mut z1), cp(&mut z2)]);
+                            let (mut z0, mut z1, mut z2) = (d_sh_seg + 4, 1i32, n as i32);
+                            self.rl(r.f.fill_i32, (1, 1, 1), 32, &mut [cp(&mut z0), cp(&mut z1), cp(&mut z2)]);
+                            let (mut h0, mut h1, mut h2) = (ids_all, pairs as i32, d_cnt);
+                            self.rl(r.f.sort_hist, (64, 1, 1), 256, &mut [cp(&mut h0), cp(&mut h1), cp(&mut h2)]);
+                            let (mut s0, mut s1, mut s2, mut s3, mut s4) = (d_cnt, d_start, fill_p, tiles_p, nx as i32);
+                            self.rl(r.f.sort_scan, (1, 1, 1), 256, &mut [cp(&mut s0), cp(&mut s1), cp(&mut s2), cp(&mut s3), cp(&mut s4)]);
+                            let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_) = (ids_all, pairs as i32, k as i32, fill_p, d_perm, d_inv);
+                            self.rl(r.f.sort_scatter, (((pairs + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut c0_), cp(&mut c1_), cp(&mut c2_), cp(&mut c3_), cp(&mut c4_), cp(&mut c5_)]);
+                            if c_start + n >= toks.len().saturating_sub(WARM_W) {
+                                let from = (toks.len().saturating_sub(WARM_W)).saturating_sub(c_start).min(n);
+                                let (mut w0_, mut w1_, mut w2_, mut w3_) = (ids_all, (from * k) as i32, pairs as i32, hot_d + (il * nx * 4) as u64);
+                                self.rl(r.f.hot_count, (((pairs - from * k + 255) / 256).max(1) as u32, 1, 1), 256, &mut [cp(&mut w0_), cp(&mut w1_), cp(&mut w2_), cp(&mut w3_)]);
+                            }
+                            if envv("QWEN4_SORT_CHECK").is_some() {
+                                let rd = |p: u64, nn: usize| -> Vec<i32> { let mut b = vec![0u8; nn * 4]; g.cu.dtoh(&mut b, p).unwrap(); b.chunks(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+                                let (ids, st_, cn, pe, iv, tl, sh) = (rd(ids_all, pairs), rd(d_start, nx), rd(d_cnt, nx), rd(d_perm, pairs), rd(d_inv, pairs), rd(tiles_p, 2 + 2 * ntile_max), rd(d_sh_seg, 2));
+                                let mut bad = 0;
+                                let mut hc = vec![0i32; nx];
+                                for &e in &ids { hc[e as usize] += 1; }
+                                for e in 0..nx { if hc[e] != cn[e] { bad += 1; } }
+                                let mut acc = 0; for e in 0..nx { if st_[e] != acc { bad += 1; } acc += hc[e]; }
+                                for p in 0..pairs { let rk = iv[p] as usize; let e = ids[p] as usize; if pe[rk] != (p / k) as i32 || iv[p] < st_[e] || iv[p] >= st_[e] + cn[e] { bad += 1; } }
+                                let nt: i32 = hc.iter().map(|c| (c + 63) / 64).sum();
+                                if bad > 0 || tl[0] != nt || il == 39 { eprintln!("[check] gpu sort layer {}: pairs {} bad {} tiles {} (want {}) sh {:?}", il, pairs, bad, tl[0], nt, sh); }
+                                let mut b8 = vec![0u8; 3 * nx * 8]; g.cu.dtoh(&mut b8, dsl).unwrap();
+                                let gs: Vec<u64> = b8.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+                                let hsv: Vec<u64> = (0..3 * nx).map(|i| unsafe { *(r.h_slots as *const u64).add(i) }).collect();
+                                let nd = (0..nx).filter(|&e| gs[e] != hsv[e] || gs[2 * nx + e] != hsv[2 * nx + e]).count();
+                                let mut b16 = vec![0u8; 16]; g.cu.dtoh(&mut b16, shp).unwrap();
+                                let mut b16 = vec![0u8; 16]; g.cu.dtoh(&mut b16, shp + (il * 16) as u64).unwrap();
+                                let shok = u64::from_le_bytes(b16[0..8].try_into().unwrap()) == l.cat_sh.dev && u64::from_le_bytes(b16[8..16].try_into().unwrap()) == l.down_sh.dev;
+                                if nd > 0 || !shok { eprintln!("[check] layer {} slot tables differ {}, shared ok {}", il, nd, shok); }
+                            }
+                            if envv("QWEN4_NOTILES").is_some() {
+                                let mut b = vec![0u8; nx * 4]; g.cu.dtoh(&mut b, d_cnt)?;
+                                let mc = b.chunks(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).max().unwrap() as usize;
+                                (shp + (il * 16) as u64, d_start, d_cnt, d_sh_seg, d_perm, d_inv, mc, 0u64)
+                            } else {
+                            (shp + (il * 16) as u64, d_start, d_cnt, d_sh_seg, d_perm, d_inv, 0usize, tiles_p)
+                            }
+                        } else {
                         // ids of every pair (pinned scratch: reuse the tail of tabh is too small -> use a Vec)
                         let mut ids = vec![0i32; pairs];
                         g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, pairs * 4) }, ids_all, g.cu.st_main)?;
@@ -7763,6 +7878,8 @@ impl<'a> Model<'a> {
                         g.cu.htod_async(tab, unsafe { std::slice::from_raw_parts(th, 4096 + (1024 + 2 * pairs) * 4) }, g.cu.st_main)?;
                         let (d_sl_sh, d_start, d_cnt, d_sh_seg, d_perm, d_inv) =
                             (tab, tab + 4096, tab + 4096 + 1024, tab + 4096 + 2048, tab + 4096 + 4096, tab + 4096 + 4096 + (pairs * 4) as u64);
+                        (d_sl_sh, d_start, d_cnt, d_sh_seg, d_perm, d_inv, maxc, 0u64)
+                        };
                         // sorted token rows, then the n token rows for the shared expert
                         let (mut q0, mut q1, mut q2, mut q3) = (mq8_all, d_perm, xg_all, (ne / 32) as i32);
                         self.rl(r.f.gather_q8, (pairs as u32, 1, 1), 128, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
@@ -7770,31 +7887,33 @@ impl<'a> Model<'a> {
                         if prog { g.cu.sync()?; }
                         let tg0 = Instant::now();
                         let mma1 = envv("QWEN4_MOE_MMA1").is_some();
-                        let mma = |ty: GgmlType, slots: u64, st_: u64, cn: u64, x: u64, y: u64, nn: usize, kk: usize, ny: usize, nz: usize| {
-                            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (ty as i32, slots, st_, cn, x, y, nn as i32, kk as i32);
+                        let mma = |ty: GgmlType, slots: u64, st_: u64, cn: u64, x: u64, y: u64, nn: usize, kk: usize, ny: usize, nz: usize, tl: u64| {
+                            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty as i32, slots, st_, cn, x, y, nn as i32, kk as i32, tl);
                             if mma1 {
                                 self.rl(r.f.moe_mma, ((nn / 64) as u32, ny as u32, nz as u32), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
                             } else {
                                 let fk = if kk % 64 == 0 && envv("QWEN4_MMA2").is_none() { r.f.moe_mma3 } else { r.f.moe_mma2 };
-                                self.rl(fk, (((nn + 127) / 128) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+                                let fk = if tl != 0 { r.f.moe_mma3 } else { fk };
+                                self.rl(fk, (((nn + 127) / 128) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
                             }
                         };
                         let w0 = l.gate_exps.expert(0, ff);
                         let wd = l.down_exps.expert(0, ne);
                         if ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none() {
                             // gate|up with silu*up -> Q8_1 in the epilogue (no f32 gate|up round trip)
-                            let mma_s = |ty: GgmlType, slots: u64, st_: u64, cn: u64, ny: usize, nz: usize| {
-                                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (ty as i32, slots, st_, cn, xg_all, aq_all, ff as i32, ne as i32);
-                                self.rl(r.f.moe_mma3s, ((ff / 64) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+                            let mma_s = |ty: GgmlType, slots: u64, st_: u64, cn: u64, ny: usize, nz: usize, tl: u64| {
+                                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty as i32, slots, st_, cn, xg_all, aq_all, ff as i32, ne as i32, tl);
+                                self.rl(r.f.moe_mma3s, ((ff / 64) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
                             };
-                            mma_s(w0.dev_ty, r.d_slots.ptr, d_start, d_cnt, (maxc + 63) / 64, nx);
-                            mma_s(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, (n + 63) / 64, 1);
+                            if tiles_p != 0 { mma_s(w0.dev_ty, dsl, d_start, d_cnt, (pairs + 63) / 64 + nx, 1, tiles_p); }
+                            else { mma_s(w0.dev_ty, dsl, d_start, d_cnt, (maxc + 63) / 64, nx, 0); }
+                            mma_s(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, (n + 63) / 64, 1, 0);
                             if envv("QWEN4_SILU_CHECK").is_some() && il < 3 {
                                 let nb = (pairs + n) * q8b(ff);
                                 let mut f1 = vec![0u8; nb];
                                 g.cu.dtoh(&mut f1, aq_all)?;
-                                mma(w0.dev_ty, r.d_slots.ptr, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, (maxc + 63) / 64, nx);
-                                mma(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, xg_all, gu_all, 2 * ff, ne, (n + 63) / 64, 1);
+                                mma(w0.dev_ty, dsl, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, (maxc + 63) / 64, nx, 0);
+                                mma(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, xg_all, gu_all, 2 * ff, ne, (n + 63) / 64, 1, 0);
                                 for r0_ in (0..pairs + n).step_by(32768) {
                                     let nr_ = (pairs + n - r0_).min(32768);
                                     let (mut g0, mut g1, mut g2) = (gu_all + (r0_ * 2 * ff * 4) as u64, ff as i32, aq_all + (r0_ * q8b(ff)) as u64);
@@ -7812,8 +7931,9 @@ impl<'a> Model<'a> {
                                 eprintln!("[check] fused silu layer {}: {} blocks, d differs {}, s differs {}, qs differ {} (max {})", il, nb / 36, dd, ds, dq, maxq);
                             }
                         } else {
-                        mma(w0.dev_ty, r.d_slots.ptr, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, (maxc + 63) / 64, nx);
-                        mma(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, xg_all, gu_all, 2 * ff, ne, (n + 63) / 64, 1);
+                        if tiles_p != 0 { mma(w0.dev_ty, dsl, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, (pairs + 63) / 64 + nx, 1, tiles_p); }
+                        else { mma(w0.dev_ty, dsl, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, (maxc + 63) / 64, nx, 0); }
+                        mma(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, xg_all, gu_all, 2 * ff, ne, (n + 63) / 64, 1, 0);
                         // grid y is limited to 65535 rows: routed rows and shared rows in two launches
                         let tot_r = pairs + n;
                         for r0_ in (0..tot_r).step_by(32768) {
@@ -7822,8 +7942,9 @@ impl<'a> Model<'a> {
                             self.rl(r.f.silu_q8, ((ff / 256) as u32, nr_ as u32, 1), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2)]);
                         }
                         }
-                        mma(wd.dev_ty, r.d_slots.ptr + (2 * nx * 8) as u64, d_start, d_cnt, aq_all, ed_all, ne, ff, (maxc + 63) / 64, nx);
-                        mma(l.down_sh.dev_ty, d_sl_sh + 8, d_sh_seg, d_sh_seg + 4, aq_all, ed_all, ne, ff, (n + 63) / 64, 1);
+                        if tiles_p != 0 { mma(wd.dev_ty, dsl + (2 * nx * 8) as u64, d_start, d_cnt, aq_all, ed_all, ne, ff, (pairs + 63) / 64 + nx, 1, tiles_p); }
+                        else { mma(wd.dev_ty, dsl + (2 * nx * 8) as u64, d_start, d_cnt, aq_all, ed_all, ne, ff, (maxc + 63) / 64, nx, 0); }
+                        mma(l.down_sh.dev_ty, d_sl_sh + 8, d_sh_seg, d_sh_seg + 4, aq_all, ed_all, ne, ff, (n + 63) / 64, 1, 0);
                         if prog { g.cu.sync()?; tg_ += tg0.elapsed().as_secs_f64(); }
                         let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7) =
                             (ed_all, d_inv, wts_all, k as i32, ed_all + (pairs * ne * 4) as u64, sg_all, out_all, ne as i32);
@@ -7924,7 +8045,13 @@ impl<'a> Model<'a> {
             // warm start: the experts the last prompt tokens used most go straight back into VRAM (decode would
             // otherwise start from an empty cache and run most experts on the CPU for its first ~100 tokens)
             let tw = Instant::now();
-            let h = hot.into_inner().unwrap();
+            let mut h = hot.into_inner().unwrap();
+            if gpu_sort {
+                // counts were kept on the GPU (scratch memory: read before the warm start reuses it)
+                let mut hb = vec![0u8; hp.n_layer * nx * 4];
+                g.cu.dtoh(&mut hb, hot_d)?;
+                for (i, c) in hb.chunks(4).enumerate() { h[i] += u32::from_le_bytes([c[0], c[1], c[2], c[3]]); }
+            }
             let mut cand: Vec<(u32, usize, usize)> = (0..hp.n_layer * nx).filter(|&i| h[i] > 0).map(|i| (h[i], i / nx, i % nx)).collect();
             cand.sort_by(|a, b| b.0.cmp(&a.0));
             cand.truncate(c.n_slots);
@@ -8125,8 +8252,8 @@ impl<'a> Model<'a> {
         for (name, ty, sl, nn, kk) in [("gate|up", l.gate_exps.ty as i32, dtab.ptr, 2 * ff, ne), ("down   ", l.down_exps.ty as i32, dtab.ptr + (ex * 8) as u64, ne, ff)] {
             for (kn, f, bx, th, by) in [("mma3", r.f.moe_mma3, 128usize, 256u32, 64usize), ("mma5", r.f.moe_mma5, 128usize, 256u32, 128usize)] {
                 let us = time(&|| {
-                    let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (ty, sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, nn as i32, kk as i32);
-                    self.rl(f, (((nn + bx - 1) / bx) as u32, (rows / by) as u32, ex as u32), th, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+                    let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty, sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, nn as i32, kk as i32, 0u64);
+                    self.rl(f, (((nn + bx - 1) / bx) as u32, (rows / by) as u32, ex as u32), th, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
                 });
                 eprintln!("[benchgemm] experts {} {}x{} M {} ty {}: {} {:8.1} us {:6.1} TOPS", name, nn, kk, m, ty, kn, us, 2.0 * (nn * kk * m) as f64 / (us as f64 * 1e6));
             }
