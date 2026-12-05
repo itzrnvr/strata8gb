@@ -610,11 +610,32 @@ pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, e
     abs_blocks(&sc.xq, &mut sc.xa);
     let m = ex.len();
     sc.gu.resize(m * 2 * ff, 0.0);
+    // the same expert for several tokens (MTP verify): one work item per weight row computes every token's dot, so
+    // the row comes from DRAM once (same dot function, same results). QWEN4_NO_CPUSHARE: one item per pair.
+    let share = std::env::var_os("QWEN4_NO_CPUSHARE").is_none();
+    let mut grp: Vec<(usize, usize)> = Vec::with_capacity(m); // (first member in `mem`, count)
+    let mut mem: Vec<usize> = Vec::with_capacity(m);
+    {
+        let mut done = vec![false; m];
+        for k in 0..m {
+            if done[k] { continue; }
+            let st = mem.len();
+            for j in k..m {
+                if !done[j] && (j == k || (share && ex[j].gate.as_ptr() == ex[k].gate.as_ptr() && ex[j].down.as_ptr() == ex[k].down.as_ptr())) {
+                    done[j] = true;
+                    mem.push(j);
+                }
+            }
+            grp.push((st, mem.len() - st));
+        }
+    }
+    let nu = grp.len();
     // phase 1: gate and up rows of every expert, in CHUNK-row work items
     {
-        let rows = m * 2 * ff;
+        let rows = nu * 2 * ff;
         let gu = P(sc.gu.as_mut_ptr());
         let (xq, xa) = (&sc.xq, &sc.xa);
+        let (grp, mem) = (&grp, &mem);
         let next = AtomicUsize::new(0);
         pool.run(&|_tid| {
             let gu = gu;
@@ -624,18 +645,21 @@ pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, e
                     break;
                 }
                 for r in r0..(r0 + CHUNK).min(rows) {
-                    let (k, rr) = (r / (2 * ff), r % (2 * ff));
-                    let e = &ex[k];
-                    let (y, ya) = (&xq[e.x * bx..(e.x + 1) * bx], &xa[e.x * bx..(e.x + 1) * bx]);
-                    let v = if rr < ff {
-                        let rb = e.tg.row_bytes(ne);
-                        dot_a(e.tg, &e.gate[rr * rb..(rr + 1) * rb], y, ya)
-                    } else {
-                        let rb = e.tu.row_bytes(ne);
-                        let q = rr - ff;
-                        dot_a(e.tu, &e.up[q * rb..(q + 1) * rb], y, ya)
-                    };
-                    unsafe { *gu.0.add(r) = v };
+                    let (u, rr) = (r / (2 * ff), r % (2 * ff));
+                    let (st, cnt) = grp[u];
+                    for &k in &mem[st..st + cnt] {
+                        let e = &ex[k];
+                        let (y, ya) = (&xq[e.x * bx..(e.x + 1) * bx], &xa[e.x * bx..(e.x + 1) * bx]);
+                        let v = if rr < ff {
+                            let rb = e.tg.row_bytes(ne);
+                            dot_a(e.tg, &e.gate[rr * rb..(rr + 1) * rb], y, ya)
+                        } else {
+                            let rb = e.tu.row_bytes(ne);
+                            let q = rr - ff;
+                            dot_a(e.tu, &e.up[q * rb..(q + 1) * rb], y, ya)
+                        };
+                        unsafe { *gu.0.add(k * 2 * ff + rr) = v };
+                    }
                 }
             }
         });
@@ -654,8 +678,9 @@ pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, e
     abs_blocks(&sc.hq, &mut sc.ha);
     // phase 2: down rows
     {
-        let rows = m * ne;
+        let rows = nu * ne;
         let (hq, ha) = (&sc.hq, &sc.ha);
+        let (grp, mem) = (&grp, &mem);
         let next = AtomicUsize::new(0);
         pool.run(&|_tid| loop {
             let r0 = next.fetch_add(2 * CHUNK, Ordering::Relaxed);
@@ -663,11 +688,14 @@ pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, e
                 break;
             }
             for r in r0..(r0 + 2 * CHUNK).min(rows) {
-                let (k, rr) = (r / ne, r % ne);
-                let e = &ex[k];
-                let rb = e.td.row_bytes(ff);
-                let v = dot_a(e.td, &e.down[rr * rb..(rr + 1) * rb], &hq[k * bh..(k + 1) * bh], &ha[k * bh..(k + 1) * bh]);
-                unsafe { *e.out.add(rr) = v };
+                let (u, rr) = (r / ne, r % ne);
+                let (st, cnt) = grp[u];
+                for &k in &mem[st..st + cnt] {
+                    let e = &ex[k];
+                    let rb = e.td.row_bytes(ff);
+                    let v = dot_a(e.td, &e.down[rr * rb..(rr + 1) * rb], &hq[k * bh..(k + 1) * bh], &ha[k * bh..(k + 1) * bh]);
+                    unsafe { *e.out.add(rr) = v };
+                }
             }
         });
     }
