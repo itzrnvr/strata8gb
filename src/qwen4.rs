@@ -3654,7 +3654,11 @@ __device__ __forceinline__ void q4_gdn_rec2_body(const float* __restrict__ co, c
                 float s0 = conv_state[i], s1 = conv_state[ch + i], s2 = conv_state[2 * ch + i];
                 float x = qkvz[i];
                 const float* w = conv_weight + 4 * i;
-                conv_value = w[3] * x + w[0] * s0 + w[1] * s1 + w[2] * s2;
+                // Match the split convolution: round w3*x first, then
+                // contract the other products in their original order.
+                conv_value = __fmaf_rn(w[0], s0, __fmul_rn(w[3], x));
+                conv_value = __fmaf_rn(w[1], s1, conv_value);
+                conv_value = __fmaf_rn(w[2], s2, conv_value);
                 conv_value *= q4_sigmoid(conv_value);
                 if (pt == 2 || h == hk) {
                     conv_next[i] = s1;
