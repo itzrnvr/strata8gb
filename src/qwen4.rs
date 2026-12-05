@@ -9856,6 +9856,7 @@ impl<'a> Model<'a> {
         // super-chunk size: as many tokens as the cache memory left after two layer buffers holds (every super-chunk
         // streams all experts over PCIe once), balanced so the last chunk is not a short one
         let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
+        let overlap_experts = envv("QWEN4_PREFILL_DMA_OVERLAP").as_deref() == Some("1");
         let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
         let check_silu = envv("QWEN4_SILU_CHECK").is_some();
         // The fused epilogue emits Q8_1 directly. Only the unfused or
@@ -10085,6 +10086,26 @@ impl<'a> Model<'a> {
                         tb_ += tl.elapsed().as_secs_f64();
                         tl = Instant::now();
                     }
+                    let b = il % 2;
+                    let vb = cbase + (b * lay_bytes) as u64;
+                    let submit_experts = || -> Result<(), String> {
+                        let got = done_rx.recv().map_err(|e| e.to_string())?;
+                        assert_eq!(got, il);
+                        unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_swap, ev_used[b], 0), "buffer free")? };
+                        let hb = hst + b * lay_bytes;
+                        g.cu.htod_async(vb, unsafe { std::slice::from_raw_parts(hb as *const u8, lay_bytes) }, g.cu.st_swap)?;
+                        unsafe { api.ck((api.cu_event_record)(ev_dma[b], g.cu.st_swap), "dma rec")? };
+                        // the staging half is free again once this DMA ran: ask for the next layer now (other half)
+                        if il + 1 < hp.n_layer && !(early1 && il == 0) {
+                            // the other staging half was read by the previous layer's DMA: wait for it before refilling
+                            unsafe { api.ck((api.cu_event_sync)(ev_dma[(il + 1) % 2]), "stage free")? };
+                            req_tx.send(il + 1).map_err(|e| e.to_string())?;
+                        }
+                        Ok(())
+                    };
+                    // Phase A uses dense weights and KV. The copy engine can
+                    // load routed experts while those kernels run.
+                    if overlap_experts { submit_experts()?; }
                     // host K/V: stage this layer's existing cells in VRAM for the phase-A attention
                     let staged = stage_kv && !hp.recr[il];
                     if staged {
@@ -10160,21 +10181,7 @@ impl<'a> Model<'a> {
                         ta += tl.elapsed().as_secs_f64();
                         tl = Instant::now();
                     }
-                    // ---- this layer's experts: wait for the helper's copy, DMA on the copy stream into buffer il%2
-                    let b = il % 2;
-                    let got = done_rx.recv().map_err(|e| e.to_string())?;
-                    assert_eq!(got, il);
-                    unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_swap, ev_used[b], 0), "buffer free")? };
-                    let vb = cbase + (b * lay_bytes) as u64;
-                    let hb = hst + b * lay_bytes;
-                    g.cu.htod_async(vb, unsafe { std::slice::from_raw_parts(hb as *const u8, lay_bytes) }, g.cu.st_swap)?;
-                    unsafe { api.ck((api.cu_event_record)(ev_dma[b], g.cu.st_swap), "dma rec")? };
-                    // the staging half is free again once this DMA ran: ask for the next layer now (other half)
-                    if il + 1 < hp.n_layer && !(early1 && il == 0) {
-                        // the other staging half was read by the previous layer's DMA: wait for it before refilling
-                        unsafe { api.ck((api.cu_event_sync)(ev_dma[(il + 1) % 2]), "stage free")? };
-                        req_tx.send(il + 1).map_err(|e| e.to_string())?;
-                    }
+                    if !overlap_experts { submit_experts()?; }
                     // slot tables: gate|up and down of every expert in buffer b
                     let hs = r.h_slots as *mut u64;
                     for e in 0..nx {
