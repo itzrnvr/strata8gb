@@ -2256,15 +2256,28 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let path = model_path.ok_or("usage: strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]")?;
-    // past 32K cells K/V live in pinned host RAM: the VRAM block cache (decode) and per-layer staging (prefill) keep
-    // them fast, and the expert cache keeps its full size
-    if max_ctx > 32768 && !kv_vram { kv_host = true; }
     let t0 = Instant::now();
     let g = GgufFile::open(&path)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let mut model = Model::load(&g, &path)?;
     model.dense_attn = dense;
     model.kv_fmt = kv_fmt;
+    let text = if raw {
+        prompt.clone()
+    } else {
+        let effort = if think { "high" } else { "off" };
+        let tail = if think { "<think>" } else { "<think></think>" };
+        format!("<|im_start|>system\nReasoning effort is set to {}.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n{}", effort, prompt, tail)
+    };
+    let ids = tok.encode(&text, true)?;
+    // K/V for the cells this run can use (prompt + generation), up to --ctx: a 1M --ctx with a short prompt does not
+    // pin gigabytes of host RAM the expert pages need
+    let ctx_req = max_ctx;
+    let max_ctx = if envv("QWEN4_CTX_FULL").is_some() { max_ctx } else { max_ctx.min(((ids.len() + n_gen + 256 + 4095) / 4096 * 4096).max(16384)) };
+    if max_ctx < ctx_req { eprintln!("[qwen4] K/V for {} cells (prompt {} + {} new; --ctx {})", max_ctx, ids.len(), n_gen, ctx_req); }
+    // past 16K cells K/V live in pinned host RAM: the VRAM block cache (decode) and per-layer staging (prefill) keep
+    // them fast, and the expert cache keeps its full size
+    if max_ctx > 16384 && !kv_vram { kv_host = true; }
     if use_gpu && fast && !cache_set {
         // VRAM budget: 4.2 GB of experts fits next to a 16K f16 KV cache. A longer context or MTP takes its VRAM
         // from the expert cache: an oversubscribed card pages under WDDM and runs several times slower.
@@ -2298,14 +2311,6 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         return model.check_kernels();
     }
     eprintln!("[qwen4] loaded {} layers in {:.1}s, {} threads", model.hp.n_layer, t0.elapsed().as_secs_f32(), n_threads());
-    let text = if raw {
-        prompt.clone()
-    } else {
-        let effort = if think { "high" } else { "off" };
-        let tail = if think { "<think>" } else { "<think></think>" };
-        format!("<|im_start|>system\nReasoning effort is set to {}.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n{}", effort, prompt, tail)
-    };
-    let ids = tok.encode(&text, true)?;
     if parity {
         return model.parity(&ids[..ids.len().min(8)]);
     }
