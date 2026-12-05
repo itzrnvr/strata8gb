@@ -2575,9 +2575,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     // after a cache restore the remainder goes through the layer-major prefill from 256 tokens on (the chunked path
     // runs missed experts on the CPU and is several times slower)
     let lm_min = if pc_skip > 0 { 256 } else { 2048 };
-    let lm = fast && !use_mtp && rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none();
+    // with MTP the layer-major prefill also fills the MTP layer's KV (QWEN4_MTP_CHUNKED: the old chunked path)
+    let mtp_lm = use_mtp && pc_skip == 0 && envv("QWEN4_MTP_CHUNKED").is_none();
+    let lm = fast && (!use_mtp || mtp_lm) && rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none();
     if lm {
-        logits = model.prefill_lm(&mut st, rest, true)?;
+        logits = model.prefill_lm2(&mut st, rest, true, use_mtp)?;
+        if use_mtp { last_len = 1; }
     }
     for (k, ch) in chunks.iter().enumerate() {
         if lm { break; }
@@ -8977,6 +8980,48 @@ impl<'a> Model<'a> {
         self.head_logits(r, 1)
     }
 
+    /// Prefill side of the MTP head: MTP KV cells pos0..pos0+t from trunk residuals at device address `h` (t rows)
+    /// and the next tokens. The prompt's MTP outputs are not used, so its MoE and head are skipped.
+    pub fn mtp_fill(&self, st: &mut State, next: &[i32], h: u64, pos0: usize) -> Result<(), String> {
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let mt = self.mtp.as_ref().ok_or("model has no MTP layer")?;
+        let g = self.gpu.as_ref().unwrap();
+        let hp = &self.hp;
+        let (ne, t) = (hp.n_embd, next.len());
+        if t == 0 { return Ok(()); }
+        let (en, hn, _) = r.m_norms.as_ref().unwrap();
+        let gl = &r.layers[hp.n_layer];
+        g.cu.sync()?; // the pinned staging buffer is reused
+        let hres = r.h_res.get();
+        if self.tok_embd.ty == GgmlType::IQ4_NL && ne % 32 == 0 {
+            let rb = self.tok_embd.rb;
+            for (c, &tk) in next.iter().enumerate() {
+                let row = &self.tok_embd.data[tk as usize * rb..(tk as usize + 1) * rb];
+                unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), (hres as *mut u8).add(c * rb), rb) };
+            }
+            g.cu.htod_async(r.gate.ptr, unsafe { std::slice::from_raw_parts(hres as *const u8, t * rb) }, g.cu.st_main)?;
+            let (mut x0, mut x1, mut x2, mut x3, mut x4) = (r.gate.ptr, r.me.ptr, ne as i32, 1i32, t as i32);
+            self.rl(r.f.embed_iq4nl, (((t * ne + 255) / 256).min(4096) as u32, 1, 1), 256, &mut [cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4)]);
+        } else {
+            let mut emb = vec![0.0; ne];
+            for (c, &tk) in next.iter().enumerate() {
+                self.tok_embd.row(tk as usize, &mut emb);
+                unsafe { std::ptr::copy_nonoverlapping(emb.as_ptr(), hres.add(c * ne), ne) };
+            }
+            g.cu.htod_async(r.me.ptr, unsafe { std::slice::from_raw_parts(hres as *const u8, t * ne * 4) }, g.cu.st_main)?;
+        }
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
+            (r.me.ptr, h, en.ptr, hn.ptr, r.mx.ptr, r.mxq.ptr, ne as i32, HC as i32, hp.eps);
+        self.rl(r.f.mtp_in, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+        self.rmv(&mt.eh, r.mx.ptr, r.mxq.ptr, r.res.ptr, t * HC);
+        let l = &mt.layer;
+        self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, t);
+        self.r_hc_mix(r, &l.hc_attn, t);
+        self.r_attn(r, l, gl, pos0, t)?;
+        st.mtp_pos = pos0 + t;
+        Ok(())
+    }
+
     /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back.
     pub fn rollback1(&self, st: &mut State) -> Result<(), String> {
         let r = self.res_gpu.as_ref().unwrap();
@@ -10478,6 +10523,12 @@ impl<'a> Model<'a> {
     }
 
     pub fn prefill_lm(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
+        self.prefill_lm2(st, toks, want_logits, false)
+    }
+
+    /// mtp: also fill the MTP layer's KV over the prompt (cell i from (h_i, token i+1)) and leave the last token's
+    /// trunk residual in hm row 0 for the first draft
+    pub fn prefill_lm2(&self, st: &mut State, toks: &[i32], want_logits: bool, mtp: bool) -> Result<Option<Vec<f32>>, String> {
         const PRE_MAX: usize = 32768;
         let t_pf = Instant::now();
         let pft = envv("QWEN4_PFT").is_some();
@@ -11113,6 +11164,20 @@ impl<'a> Model<'a> {
                     self.r_norm(r, last, r.head_norm.ptr, 1);
                     self.r_hc_mix(r, &self.head, 1);
                     logits = self.head_logits(r, 1)?;
+                }
+                if mtp {
+                    let last_sc = c_start + n == toks.len();
+                    let n_m = if last_sc { n - 1 } else { n };
+                    let mut c0 = 0;
+                    while c0 < n_m {
+                        let len = (n_m - c0).min(sub);
+                        let a = c_start + c0;
+                        self.mtp_fill(st, &toks[a + 1..a + 1 + len], res_all + (c0 * hcd * 4) as u64, pos_base + c0)?;
+                        c0 += len;
+                    }
+                    if last_sc {
+                        g.cu.dtod_async(r.hm.ptr, res_all + ((n - 1) * hcd * 4) as u64, hcd * 4, g.cu.st_main)?;
+                    }
                 }
                 if prog {
                     g.cu.sync()?;
