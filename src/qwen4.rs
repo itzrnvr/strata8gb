@@ -9335,9 +9335,9 @@ impl<'a> Model<'a> {
                         Ok(out)
                     }))
                 } else { None };
-                // streamed variant: the helper sends each slice's rows as soon as they are gathered, from the start of
-                // the super-chunk, so the PLE layer takes slice 0 without waiting for the rest
-                let ple_chan = if hp.ple_layer.is_some() && ple_pre.is_none() && envv("QWEN4_PLE_STREAM").is_some() {
+                // PLE rows streamed by a helper thread from the start of the super-chunk, one slice at a time (the PLE layer
+                // takes slice 0 without waiting for the rest); QWEN4_PLE_NOSTREAM gathers in place
+                let ple_chan = if hp.ple_layer.is_some() && ple_pre.is_none() && envv("QWEN4_PLE_NOSTREAM").is_none() {
                     let mut toks_v: Vec<i32> = st.tokens.clone();
                     toks_v.extend_from_slice(&toks[c_start..c_start + n]);
                     let me = &*self;
