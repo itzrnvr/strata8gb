@@ -25,6 +25,11 @@ const Q8R: GgmlType = GgmlType::Q8_1;
 /// HC weights in VRAM as Q8R (file values, half the bytes of F16) unless QWEN4_HC_F16 is set.
 static FPTC_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 thread_local! { static FPTC_REF: std::cell::RefCell<Option<(Vec<u8>, usize, usize)>> = std::cell::RefCell::new(None); }
+const PF_PRE_MAX: usize = 32768;
+// pinned host buffers of the layer-major prefill (tables; two halves of one layer's experts). Pinning ~0.8 GB takes
+// ~0.2 s, so they are allocated at load (prefill_prealloc), not on the first prompt.
+static PF_TABH: OnceLock<usize> = OnceLock::new();
+static PF_STAGE: OnceLock<(usize, usize)> = OnceLock::new();
 static GDN_CK_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// HC up-projections uploaded stream-minor (see upload_q8r_hcperm); QWEN4_NO_HCPERM keeps the file order
 fn hc_perm() -> bool { envv("QWEN4_NO_HCPERM").is_none() }
@@ -2403,6 +2408,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize, fast, host_gb, use_mtp)?;
         if fast {
             model.enable_resident(max_ctx, chunk, kv_host)?;
+            if envv("QWEN4_NO_PREALLOC").is_none() { model.prefill_prealloc(); }
         }
     } else {
         fast = false;
@@ -9199,8 +9205,19 @@ impl<'a> Model<'a> {
 
     /// Layer-major prefill of a long prompt: super-chunks of PRE_S tokens; every layer loads each expert once per
     /// super-chunk (double-buffered in the VRAM expert-cache region, filled by a helper thread + the copy stream).
+    /// allocate the prefill's pinned staging now (load time) instead of on the first long prompt
+    pub fn prefill_prealloc(&self) {
+        let Some(g) = self.gpu.as_ref() else { return };
+        let Some(ex) = g.experts.as_ref() else { return };
+        let lay_bytes = self.hp.n_expert * ex.lock().unwrap().slot_bytes;
+        PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PF_PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
+        PF_STAGE.get_or_init(|| { let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (h as usize, d as usize) });
+    }
+
     pub fn prefill_lm(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
         const PRE_MAX: usize = 32768;
+        let t_pf = Instant::now();
+        let pft = envv("QWEN4_PFT").is_some();
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
@@ -9266,10 +9283,8 @@ impl<'a> Model<'a> {
             return Err("expert cache too small for layer-major prefill".into());
         }
         // pinned staging for one layer of experts, two halves
-        static TABH: OnceLock<usize> = OnceLock::new();
-        let tabh = *TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
-        static STAGE: OnceLock<(usize, usize)> = OnceLock::new();
-        let (hst, _) = *STAGE.get_or_init(|| { let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (h as usize, d as usize) });
+        let tabh = *PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
+        let (hst, _) = *PF_STAGE.get_or_init(|| { let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (h as usize, d as usize) });
         let parts = |il: usize, e: usize| -> [&[u8]; 3] {
             let l = &self.layers[il];
             [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]
@@ -9377,6 +9392,7 @@ impl<'a> Model<'a> {
                 }
                 // embeddings -> res_all: one row a token built in parallel into the pinned buffer (compact, HC times fewer
                 // bytes), uploaded, then broadcast to the HC streams by a kernel
+                if pft { eprintln!("[pft] {:7.1} ms: embeddings start (super-chunk at {})", t_pf.elapsed().as_secs_f64() * 1e3, c_start); }
                 let hres = r.h_res.get() as usize;
                 let per = (r.tb * hcd / ne).max(1);   // tokens a compact batch holds
                 let mut c0 = 0;
@@ -9807,9 +9823,11 @@ impl<'a> Model<'a> {
                 c_start += n;
             }
             drop(req_tx);
+            if pft { eprintln!("[pft] {:7.1} ms: last launch queued", t_pf.elapsed().as_secs_f64() * 1e3); }
             Ok(())
         })?;
         g.cu.sync()?;
+        if pft { eprintln!("[pft] {:7.1} ms: GPU done", t_pf.elapsed().as_secs_f64() * 1e3); }
         // the expert cache memory was used as scratch: forget its contents
         let mut c = g.experts.as_ref().unwrap().lock().unwrap();
         c.map.clear();
@@ -9955,6 +9973,7 @@ impl<'a> Model<'a> {
                 cand.len(), bytes as f64 / 1e9, WARM_W.min(toks.len()), tw.elapsed().as_secs_f64());
             }
         }
+        if pft { eprintln!("[pft] {:7.1} ms: return", t_pf.elapsed().as_secs_f64() * 1e3); }
         Ok(logits)
     }
 
