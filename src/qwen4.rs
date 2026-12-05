@@ -2473,6 +2473,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         model.bench_mv()?;
         return Ok(());
     }
+    if envv("QWEN4_BENCHGEMM").is_some() {
+        model.bench_gemm()?;
+        return Ok(());
+    }
     if envv("QWEN4_BENCHDOWN").is_some() {
         model.bench_last_down()?;
     }
@@ -4273,6 +4277,109 @@ extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_h(const float* __r
         }
 }
 
+// ---- prefill GEMM v2, Q8R weights x Q8_1 activations on int8 tensor cores: block tile 128 tokens x 128 rows,
+// 8 warps (4 x 2, each 32 x 64), two Q8 blocks (k = 64) a stage, cp.async double buffering, rows padded to 80 bytes
+// (conflict-free fragment reads). Needs an even number of k-blocks.
+__device__ __forceinline__ void q4_cpa4(void* s, const void* g, bool v) {
+    unsigned sa = (unsigned)__cvta_generic_to_shared(s);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sa), "l"(g), "r"(v ? 4 : 0));
+}
+__device__ __forceinline__ void q4_cpa16(void* s, const void* g, bool v) {
+    unsigned sa = (unsigned)__cvta_generic_to_shared(s);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(g), "r"(v ? 16 : 0));
+}
+extern "C" __global__ void __launch_bounds__(256) q4_gemm_q8r_i8v2(const Q81Block* __restrict__ X, const int8_t* __restrict__ Wq,
+        const uint16_t* __restrict__ Wd, float* __restrict__ Y, int T, int N, int K) {
+    __shared__ __align__(16) int Xs[2][128][20];
+    __shared__ __align__(16) int Ws[2][128][20];
+    __shared__ uint32_t Xh[2][2][128];   // (d, s) halves per row and k-block
+    __shared__ uint32_t Wh[2][128];      // two f16 scales per row
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 1, wn = warp & 1;
+    int t0 = blockIdx.y * 128, n0 = blockIdx.x * 128;
+    int nkb = K >> 5, nst = nkb >> 1;
+    float acc[2][8][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 8; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+    auto load = [&](int st, int buf) {
+        int kb = st * 2;
+        // X: 128 rows x 2 blocks x 8 ints (+ header)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int idx = tid + i * 256;              // 0..2047
+            int row = idx >> 4, j = (idx >> 3) & 1, q = idx & 7;
+            bool v = t0 + row < T;
+            const Q81Block* xb = X + (size_t)(v ? t0 + row : 0) * nkb + kb + j;
+            q4_cpa4(&Xs[buf][row][j * 8 + q], (const int*)xb->qs + q, v);
+        }
+        {
+            int row = tid >> 1, j = tid & 1;
+            bool v = t0 + row < T;
+            const Q81Block* xb = X + (size_t)(v ? t0 + row : 0) * nkb + kb + j;
+            q4_cpa4(&Xh[buf][j][row], xb, v);
+        }
+        // W: 128 rows x 64 bytes
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int idx = tid + i * 256;              // 0..511
+            int row = idx >> 2, q = idx & 3;
+            bool v = n0 + row < N;
+            q4_cpa16(&Ws[buf][row][q * 4], Wq + (size_t)(v ? n0 + row : 0) * K + kb * 32 + q * 16, v);
+        }
+        if (tid < 128) {
+            bool v = n0 + tid < N;
+            q4_cpa4(&Wh[buf][tid], Wd + (size_t)(v ? n0 + tid : 0) * nkb + kb, v);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    load(0, 0);
+    for (int st = 0; st < nst; ++st) {
+        int buf = st & 1;
+        if (st + 1 < nst) { load(st + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;\n" ::); }
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int af[2][4]; float dA[2][2];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                int r0 = wm * 32 + mt * 16 + grp;
+                af[mt][0] = Xs[buf][r0][j * 8 + tig]; af[mt][1] = Xs[buf][r0 + 8][j * 8 + tig];
+                af[mt][2] = Xs[buf][r0][j * 8 + tig + 4]; af[mt][3] = Xs[buf][r0 + 8][j * 8 + tig + 4];
+                dA[mt][0] = f16_to_f32((uint16_t)(Xh[buf][j][r0] & 0xFFFFu));
+                dA[mt][1] = f16_to_f32((uint16_t)(Xh[buf][j][r0 + 8] & 0xFFFFu));
+            }
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                int c0 = wn * 64 + nt * 8;
+                int b0 = Ws[buf][c0 + grp][j * 8 + tig], b1 = Ws[buf][c0 + grp][j * 8 + tig + 4];
+                float dB0 = f16_to_f32((uint16_t)(Wh[buf][c0 + tig * 2] >> (16 * j)));
+                float dB1 = f16_to_f32((uint16_t)(Wh[buf][c0 + tig * 2 + 1] >> (16 * j)));
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    int c_0 = 0, c_1 = 0, c_2 = 0, c_3 = 0;
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+r"(c_0), "+r"(c_1), "+r"(c_2), "+r"(c_3) : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
+                    acc[mt][nt][0] += q4_i2f(c_0) * (dA[mt][0] * dB0); acc[mt][nt][1] += q4_i2f(c_1) * (dA[mt][0] * dB1);
+                    acc[mt][nt][2] += q4_i2f(c_2) * (dA[mt][1] * dB0); acc[mt][nt][3] += q4_i2f(c_3) * (dA[mt][1] * dB1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            int ra = t0 + wm * 32 + mt * 16 + grp, rb = ra + 8;
+            int cc = n0 + wn * 64 + nt * 8 + tig * 2;
+            if (ra < T) { if (cc < N) Y[(size_t)ra * N + cc] = acc[mt][nt][0]; if (cc + 1 < N) Y[(size_t)ra * N + cc + 1] = acc[mt][nt][1]; }
+            if (rb < T) { if (cc < N) Y[(size_t)rb * N + cc] = acc[mt][nt][2]; if (cc + 1 < N) Y[(size_t)rb * N + cc + 1] = acc[mt][nt][3]; }
+        }
+}
+
 // ---- exact FP32 GEMM for F32 / BF16 / F16 weights (router, indexer, PLE projections) in prefill: 64x64 tiles,
 // 4x4 outputs a thread; weights widened to f32 (no tensor-core rounding: the router decides the experts)
 extern "C" __global__ void __launch_bounds__(256) q4_gemm_fp(const float* __restrict__ X, const void* __restrict__ W,
@@ -4840,7 +4947,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, fill_i32: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_fill: usize,
 }
 
 enum GMix {
@@ -4952,7 +5059,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, fill_i32: get("q4_fill_i32")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_fill: get("q4_kvc_fill")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
@@ -5102,6 +5209,10 @@ impl<'a> Model<'a> {
             let wd = w.dev + (w.n_out * w.n_in) as u64;
             if nc >= 16 && x_q8 != 0 && envv("QWEN4_NO_GEMM").is_none() && envv("QWEN4_NO_Q8RI8").is_none() {
                 let (mut xp, mut wq, mut wdp, mut yp, mut t, mut n, mut kk) = (x_q8, w.dev, wd, y, nc as i32, w.n_out as i32, w.n_in as i32);
+                if (w.n_in / 32) % 2 == 0 && envv("QWEN4_I8V1").is_none() {
+                    self.rl(r.f.gemm_q8r_i8v2, (((w.n_out + 127) / 128) as u32, ((nc + 127) / 128) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk)]);
+                    return;
+                }
                 self.rl(r.f.gemm_q8r_i8, (((w.n_out + 127) / 128) as u32, ((nc + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk)]);
                 return;
             }
@@ -6674,6 +6785,86 @@ impl<'a> Model<'a> {
     }
 
     /// QWEN4_BENCHMV: decode GEMV variants on layer 0's GDN in-projection (Q8_0 engine mmvq vs Q8R kernels).
+    /// prefill GEMM microbench: layer 0 mixer in-projection (Q8R, int8 TC) at 512 tokens, and the expert GEMMs over
+    /// 32 experts x 256 sorted rows (gate|up and down)
+    pub fn bench_gemm(&mut self) -> Result<(), String> {
+        let (qkvz, ba) = match &self.layers[0].mixer { Mixer::Gdn { qkvz, ba, .. } => (*qkvz, *ba), _ => return Ok(()) };
+        let mut g = self.gpu.take().unwrap();
+        let q8r = g.upload_cat_q8r(&[&qkvz, &ba])?;
+        self.gpu = Some(g);
+        let g = self.gpu.as_ref().unwrap();
+        let r = self.res_gpu.as_ref().unwrap();
+        let api = &g.cu.api;
+        let ev = || -> crate::cu::CuEvent { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (api.cu_event_create)(&mut e, 0) }; e };
+        let (e0, e1) = (ev(), ev());
+        let time = |f: &dyn Fn()| -> f32 {
+            for _ in 0..5 { f(); }
+            unsafe { (api.cu_event_record)(e0, g.cu.st_main) };
+            for _ in 0..30 { f(); }
+            unsafe { (api.cu_event_record)(e1, g.cu.st_main) };
+            g.cu.sync().unwrap();
+            let mut ms = 0f32;
+            unsafe { (api.cu_event_elapsed_time)(&mut ms, e0, e1) };
+            ms * 1000.0 / 30.0
+        };
+        let (k, n, t) = (q8r.n_in, q8r.n_out, 512usize);
+        // scratch from the expert-cache memory (its contents do not matter here; new allocations would oversubscribe)
+        struct B { ptr: u64 }
+        let base = g.experts.as_ref().unwrap().lock().unwrap().base;
+        let mut off = 0u64;
+        let mut carve = |nb: usize| { let p = base + off; off += ((nb + 255) / 256 * 256) as u64; B { ptr: p } };
+        let xq = carve(t * q8b(k));
+        let xf = carve(t * k * 4);
+        let y = carve(t * n * 4);
+        let wd = q8r.dev + (n * k) as u64;
+        let us = time(&|| {
+            let (mut xp, mut wq, mut wdp, mut yp, mut tt, mut nn, mut kk) = (xq.ptr, q8r.dev, wd, y.ptr, t as i32, n as i32, k as i32);
+            self.rl(r.f.gemm_q8r_i8, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut tt), cp(&mut nn), cp(&mut kk)]);
+        });
+        eprintln!("[benchgemm] mixer {}x{} T {}: gemm_q8r_i8 {:8.1} us {:6.1} TOPS", n, k, t, us, 2.0 * (n * k * t) as f64 / (us as f64 * 1e6));
+        let us = time(&|| {
+            let (mut xp, mut wq, mut wdp, mut yp, mut tt, mut nn, mut kk) = (xq.ptr, q8r.dev, wd, y.ptr, t as i32, n as i32, k as i32);
+            self.rl(r.f.gemm_q8r_i8v2, (((n + 127) / 128) as u32, ((t + 127) / 128) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut tt), cp(&mut nn), cp(&mut kk)]);
+        });
+        eprintln!("[benchgemm] mixer {}x{} T {}: gemm_q8r_i8v2 {:6.1} us {:6.1} TOPS", n, k, t, us, 2.0 * (n * k * t) as f64 / (us as f64 * 1e6));
+        let us = time(&|| {
+            let (mut xp, mut wq, mut wdp, mut yp, mut tt, mut nn, mut kk) = (xf.ptr, q8r.dev, wd, y.ptr, t as i32, n as i32, k as i32);
+            self.rl(r.f.gemm_q8r_h, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut tt), cp(&mut nn), cp(&mut kk)]);
+        });
+        eprintln!("[benchgemm] mixer {}x{} T {}: gemm_q8r_h  {:8.1} us {:6.1} TFLOPS", n, k, t, us, 2.0 * (n * k * t) as f64 / (us as f64 * 1e6));
+        // experts
+        let l = &self.layers[1];
+        let (ne, ff) = (self.hp.n_embd, self.hp.n_ff_exp);
+        let ex = 32usize;
+        let rows = 256usize;
+        let parts = |e: usize| [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data];
+        let slot: usize = parts(0).iter().map(|p| p.len()).sum();
+        let wbuf = carve(ex * slot);
+        for e in 0..ex { let mut o = 0; for p in parts(e) { g.cu.htod(wbuf.ptr + (e * slot + o) as u64, p)?; o += p.len(); } }
+        let gu_off = (parts(0)[0].len() + parts(0)[1].len()) as u64;
+        let mut tabh = vec![0u64; 2 * ex];
+        for e in 0..ex { tabh[e] = wbuf.ptr + (e * slot) as u64; tabh[ex + e] = tabh[e] + gu_off; }
+        let mut ints = vec![0i32; 2 * ex];
+        for e in 0..ex { ints[e] = (e * rows) as i32; ints[ex + e] = rows as i32; }
+        let dtab = carve(2 * ex * 8);
+        let dint = carve(2 * ex * 4);
+        g.cu.htod(dtab.ptr, unsafe { std::slice::from_raw_parts(tabh.as_ptr() as *const u8, 2 * ex * 8) })?;
+        g.cu.htod(dint.ptr, unsafe { std::slice::from_raw_parts(ints.as_ptr() as *const u8, 2 * ex * 4) })?;
+        let m = ex * rows;
+        let xe = carve(m * q8b(ne.max(ff)));
+        let ye = carve(m * (2 * ff).max(ne) * 4);
+        for (name, ty, sl, nn, kk) in [("gate|up", l.gate_exps.ty as i32, dtab.ptr, 2 * ff, ne), ("down   ", l.down_exps.ty as i32, dtab.ptr + (ex * 8) as u64, ne, ff)] {
+            for (kn, f, bx, th) in [("mma1", r.f.moe_mma, 64usize, 128u32), ("mma2", r.f.moe_mma2, 128usize, 256u32)] {
+                let us = time(&|| {
+                    let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (ty, sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, nn as i32, kk as i32);
+                    self.rl(f, (((nn + bx - 1) / bx) as u32, (rows / 64) as u32, ex as u32), th, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+                });
+                eprintln!("[benchgemm] experts {} {}x{} M {} ty {}: {} {:8.1} us {:6.1} TOPS", name, nn, kk, m, ty, kn, us, 2.0 * (nn * kk * m) as f64 / (us as f64 * 1e6));
+            }
+        }
+        Ok(())
+    }
+
     pub fn bench_mv(&mut self) -> Result<(), String> {
         let (qkvz, ba) = match &self.layers[0].mixer { Mixer::Gdn { qkvz, ba, .. } => (*qkvz, *ba), _ => return Ok(()) };
         let mut g = self.gpu.take().unwrap();
