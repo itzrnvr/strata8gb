@@ -8884,10 +8884,19 @@ impl<'a> Model<'a> {
     }
 
     fn head_logits(&self, r: &Resident, nl: usize) -> Result<Option<Vec<f32>>, String> {
+        self.head_logits_n(r, nl, self.output.n_out)
+    }
+
+    /// Logits over the first `nv` vocabulary rows only (MTP drafts: the verify pass scores the full vocabulary, so a
+    /// draft restricted to frequent ids changes the acceptance rate, never the output)
+    fn head_logits_n(&self, r: &Resident, nl: usize, nv: usize) -> Result<Option<Vec<f32>>, String> {
         let g = self.gpu.as_ref().unwrap();
-        let n = self.output.n_out;
+        let o = &self.output;
+        let nv = if o.dev_ty == Q8R { o.n_out } else { nv.clamp(1, o.n_out) };
+        let n = nv;
         assert!(nl <= 4);
-        self.rmv(&self.output, r.mixed.ptr, r.mq8.ptr, r.out_logits.ptr, nl);
+        let w = Mat { dev: o.dev, dev_ty: o.dev_ty, ty: o.ty, data: o.data, n_in: o.n_in, n_out: nv, rb: o.rb };
+        self.rmv(&w, r.mixed.ptr, r.mq8.ptr, r.out_logits.ptr, nl);
         let hl = r.h_logits.get();
         if envv("QWEN4_FULL_LOGITS").is_none() {
             // top-K on the GPU; the host gets [tag, (idx, logit) x K] per row (see `cands`)
@@ -8977,7 +8986,9 @@ impl<'a> Model<'a> {
         }
         self.r_norm(r, r.res.ptr + ((t - 1) * hcd * 4) as u64, headn.ptr, 1);
         self.r_hc_mix(r, &mt.head, 1);
-        self.head_logits(r, 1)
+        // drafts score the first 32768 ids (QWEN4_DRAFT_VOCAB, 0 = all): draft 3.2 -> 2.2 ms, same output
+        let nv: usize = match envv("QWEN4_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(32768usize) { 0 => self.output.n_out, v => v };
+        self.head_logits_n(r, 1, nv)
     }
 
     /// Prefill side of the MTP head: MTP KV cells pos0..pos0+t from trunk residuals at device address `h` (t rows)
