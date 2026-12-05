@@ -9362,15 +9362,16 @@ impl<'a> Model<'a> {
                 while c0 < n {
                     let len = (n - c0).min(per);
                     let toks_c = &sc_toks[c0..c0 + len];
+                    let ew: usize = envv("QWEN4_EMB_THREADS").and_then(|v| v.parse().ok()).unwrap_or(8);
                     std::thread::scope(|es| {
-                        for w in 0..8usize {
+                        for w in 0..ew {
                             es.spawn(move || {
                                 let mut emb = vec![0.0f32; ne];
                                 let mut c = w;
                                 while c < len {
                                     self.tok_embd.row(toks_c[c] as usize, &mut emb);
                                     unsafe { std::ptr::copy_nonoverlapping(emb.as_ptr(), (hres as *mut f32).add(c * ne), ne) };
-                                    c += 8;
+                                    c += ew;
                                 }
                             });
                         }
