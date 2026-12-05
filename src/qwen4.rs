@@ -9323,6 +9323,19 @@ impl<'a> Model<'a> {
                         Ok(out)
                     }))
                 } else { None };
+                // streamed variant: the helper sends each slice's rows as soon as they are gathered, from the start of
+                // the super-chunk, so the PLE layer takes slice 0 without waiting for the rest
+                let ple_chan = if hp.ple_layer.is_some() && ple_pre.is_none() && envv("QWEN4_PLE_STREAM").is_some() {
+                    let mut toks_v: Vec<i32> = st.tokens.clone();
+                    toks_v.extend_from_slice(&toks[c_start..c_start + n]);
+                    let me = &*self;
+                    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<f32>, String>>();
+                    sc.spawn(move || {
+                        let mut c0 = 0;
+                        while c0 < n { let len = (n - c0).min(sub); if tx.send(me.ple_gather(&toks_v[..pos_base + c0 + len], len)).is_err() { break; } c0 += len; }
+                    });
+                    Some(rx)
+                } else { None };
                 let mut ple_pre = ple_pre;
                 let mut ple_rows: Option<std::collections::VecDeque<Vec<f32>>> = None;
                 st.tokens.extend_from_slice(sc_toks);
@@ -9396,7 +9409,13 @@ impl<'a> Model<'a> {
                             if ple_rows.is_none() {
                                 if let Some(h) = ple_pre.take() { ple_rows = Some(h.join().map_err(|_| "PLE thread panicked".to_string())??.into()); }
                             }
-                            let e = match ple_rows.as_mut().and_then(|q| q.pop_front()) { Some(e) => e, None => self.ple_gather(&st.tokens[..pos_base + c0 + len], len)? };
+                            let e = match ple_rows.as_mut().and_then(|q| q.pop_front()) {
+                                Some(e) => e,
+                                None => match ple_chan.as_ref() {
+                                    Some(rx) => rx.recv().map_err(|e| e.to_string())??,
+                                    None => self.ple_gather(&st.tokens[..pos_base + c0 + len], len)?,
+                                },
+                            };
                             if prog { eprintln!("[qwen4] PLE gather layer {} tokens {}..{}: {:.1} ms", il, pos_base + c0, pos_base + c0 + len, tpg.elapsed().as_secs_f64() * 1e3); }
                             self.r_ple(r, e, len, false)?;
                         }
@@ -10121,8 +10140,9 @@ impl<'a> Model<'a> {
         let ne = hp.n_embd;
         let _ = p;
         const PLE_HALF: usize = 48 << 20;
-        if (t > 2 || e.len() * 4 > 4 << 20) && e.len() * 4 <= PLE_HALF && envv("QWEN4_PLE_PRE").is_some() {
-            // pinned double buffer + events: no stream sync (a pageable upload synchronises the stream)
+        if (t > 2 || e.len() * 4 > 4 << 20) && e.len() * 4 <= PLE_HALF && envv("QWEN4_PLE_SYNC").is_none() {
+            // pinned double buffer + events: no stream sync (a pageable upload synchronises the stream), so the host
+            // gathers the next slice's rows while the GPU still runs this one
             static PST: OnceLock<(usize, [usize; 2], std::sync::atomic::AtomicUsize)> = OnceLock::new();
             let api = &g.cu.api;
             let (hb, evs, nx) = PST.get_or_init(|| {
