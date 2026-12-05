@@ -993,6 +993,8 @@ pub struct Model<'a> {
     pub dense_attn: bool,
     pub kv_fmt: (i32, i32), // K, V cache formats: 0 f16, 1 fp8, 2 q8_0, 3 q4_0
     force_cpu: std::sync::atomic::AtomicBool,
+    /// routed-expert use of the last prompt tokens of the latest prefill (layer-major), for warm starts after a cache restore
+    last_hot: Mutex<Option<Vec<u32>>>,
     trace: Mutex<Option<Vec<(String, Vec<f32>)>>>,
 }
 
@@ -1166,7 +1168,7 @@ impl<'a> Model<'a> {
                 })
             }
         };
-        Ok(Self { mtp, hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), trace: Mutex::new(None) })
+        Ok(Self { mtp, hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), last_hot: Mutex::new(None), trace: Mutex::new(None) })
     }
 }
 
@@ -2425,7 +2427,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         return model.parity(&ids[..ids.len().min(8)]);
     }
     eprintln!("[qwen4] prompt {} tokens: {:?}", ids.len(), &ids[..ids.len().min(48)]);
-    let stop: Vec<i32> = [tok.eos_id, tok.eot_id, model.ple.as_ref().map(|_| 248044).unwrap_or(-1)].to_vec();
+    // QWEN4_IGNORE_EOS: decode the full -n tokens (sustained decode measurements)
+    let stop: Vec<i32> = if envv("QWEN4_IGNORE_EOS").is_some() { Vec::new() } else { [tok.eos_id, tok.eot_id, model.ple.as_ref().map(|_| 248044).unwrap_or(-1)].to_vec() };
     let mut st = State::new(&model);
     let tp = Instant::now();
     let mut logits = None;
@@ -9235,6 +9238,158 @@ impl<'a> Model<'a> {
 
     /// Layer-major prefill of a long prompt: super-chunks of PRE_S tokens; every layer loads each expert once per
     /// super-chunk (double-buffered in the VRAM expert-cache region, filled by a helper thread + the copy stream).
+    /// Warm start: the experts the last prompt tokens used most go back into VRAM (background when the hybrid CPU MoE
+    /// is on). `h` = use counts per (layer, expert). Called after a layer-major prefill and after a prompt-cache restore.
+    fn warm_experts(&self, h: Vec<u32>, n_toks: usize, tw: Instant) -> Result<(), String> {
+        const WARM_W: usize = 1024;
+        let g = self.gpu.as_ref().ok_or("no GPU")?;
+        let api = &g.cu.api;
+        let hp = &self.hp;
+        let (ne, ff, nx) = (hp.n_embd, hp.n_ff_exp, hp.n_expert);
+        let toks_len = n_toks;
+        let (pft, t_pf) = (envv("QWEN4_PFT").is_some(), tw);
+        let mut c = g.experts.as_ref().ok_or("no expert cache")?.lock().unwrap();
+        let lay_bytes = nx * c.slot_bytes;
+        let hst = PF_STAGE.get_or_init(|| { let (hh, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (hh as usize, d as usize) }).0;
+        let parts = |il: usize, e: usize| -> [&[u8]; 3] {
+            let l = &self.layers[il];
+            [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]
+        };
+        static WEV: OnceLock<[usize; 2]> = OnceLock::new();
+        let wev = *WEV.get_or_init(|| { let ev = || { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (api.cu_event_create)(&mut e, 0) }; e as usize }; [ev(), ev()] });
+        let ev_dma = [wev[0] as crate::cu::CuEvent, wev[1] as crate::cu::CuEvent];
+        let _ = pft; let _ = t_pf;
+            let mut cand: Vec<(u32, usize, usize)> = (0..hp.n_layer * nx).filter(|&i| h[i] > 0).map(|i| (h[i], i / nx, i % nx)).collect();
+            cand.sort_by(|a, b| b.0.cmp(&a.0));
+            cand.truncate(c.n_slots);
+            let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); hp.n_layer];
+            if g.cpu.is_some() && envv("QWEN4_SYNC_WARM").is_none() {
+                // background: reserve the slots now (invisible until published), stage on a CPU thread, DMA + publish
+                // from the decode thread's poll; 64 slots stay free for promotions
+                cand.truncate(c.n_slots.saturating_sub(64));
+                for &(_, il, e) in &cand { by_layer[il].push(e); }
+                let cm = g.cpu.as_ref().unwrap();
+                let mut jobs: Vec<WarmJob> = Vec::new();
+                let mut warm_next = 0usize;
+                let mut pieces_all: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+                for il in 0..hp.n_layer {
+                    if by_layer[il].is_empty() { continue; }
+                    let half = jobs.len() % 2;
+                    let mut pieces = Vec::new();
+                    let mut dsts = Vec::new();
+                    let mut o = 0usize;
+                    for &e in &by_layer[il] {
+                        // the cache was just cleared (every slot free, stamp 0): reserve() would return the lowest free
+                        // index, so take slots in order instead of its O(slots) scan per expert
+                        let sl = warm_next; warm_next += 1; c.resv[sl] = true;
+                        let pr = parts(il, e);
+                        let mut d = o;
+                        for part in pr {
+                            let mut a = 0;
+                            while a < part.len() {
+                                let m = (256usize << 10).min(part.len() - a);
+                                pieces.push((part.as_ptr() as usize + a, half * lay_bytes + d + a, m));
+                                a += m;
+                            }
+                            d += part.len();
+                        }
+                        dsts.push((c.base + (sl * c.slot_bytes) as u64, o, d - o, (il as u16, e as u16), sl));
+                        o = d;
+                    }
+                    let ev = { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (api.cu_event_create)(&mut e, 0) }; e as usize };
+                    jobs.push(WarmJob { dsts, half, ev, st: 0 });
+                    pieces_all.push(pieces);
+                }
+                if pft { eprintln!("[pft] {:7.1} ms: warm jobs built", t_pf.elapsed().as_secs_f64() * 1e3); }
+                let nj = jobs.len();
+                let staged = std::sync::Arc::new((0..nj).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>());
+                let free = std::sync::Arc::new((0..nj).map(|i| std::sync::atomic::AtomicBool::new(i < 2)).collect::<Vec<_>>());
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // the staging halves must not be overwritten while this prefill's last DMAs may still read them
+                for e in ev_dma { unsafe { api.ck((api.cu_event_sync)(e), "stage idle")? }; }
+                let (st2, fr2, sp2, base) = (staged.clone(), free.clone(), stop.clone(), hst);
+                let thread = std::thread::spawn(move || {
+                    use std::sync::atomic::Ordering;
+                    for (i, pieces) in pieces_all.into_iter().enumerate() {
+                        while !fr2[i].load(Ordering::Acquire) {
+                            if sp2.load(Ordering::Relaxed) { return; }
+                            std::thread::sleep(std::time::Duration::from_micros(200));
+                        }
+                        if sp2.load(Ordering::Relaxed) { return; }
+                        // 6 copy threads (the decode thread and its CPU-expert pool keep the other cores)
+                        let pr = &pieces;
+                        std::thread::scope(|ws| {
+                            for w in 0..6usize {
+                                ws.spawn(move || {
+                                    let mut q = w;
+                                    while q < pr.len() {
+                                        let (src, dst, m) = pr[q];
+                                        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, (base + dst) as *mut u8, m) };
+                                        q += 6;
+                                    }
+                                });
+                            }
+                        });
+                        st2[i].store(true, Ordering::Release);
+                    }
+                });
+                c.hits = 0;
+                c.misses = 0;
+                *cm.warm.lock().unwrap() = Some(Warm { jobs, staged, free, stop, thread: Some(thread), stage: hst, half_bytes: lay_bytes, t0: Instant::now(), bytes: 0 });
+                eprintln!("[qwen4] warm start: {} experts used by the last {} prompt tokens stream into VRAM in the background", cand.len(), WARM_W.min(toks_len));
+            } else {
+            for &(_, il, e) in &cand { by_layer[il].push(e); }
+            let mut half = 0usize;
+            let mut bytes = 0usize;
+            for il in 0..hp.n_layer {
+                if by_layer[il].is_empty() { continue; }
+                let base = hst + half * lay_bytes;
+                unsafe { api.ck((api.cu_event_sync)(ev_dma[half]), "warm half")? };
+                let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
+                let mut dsts: Vec<(u64, usize, usize)> = Vec::new(); // (cache slot, staging offset, bytes)
+                let mut o = 0usize;
+                for &e in &by_layer[il] {
+                    let (p, _) = c.slot(il, e);
+                    let pr = parts(il, e);
+                    let mut d = o;
+                    for part in pr {
+                        let mut a = 0;
+                        while a < part.len() {
+                            let m = (256usize << 10).min(part.len() - a);
+                            pieces.push((part.as_ptr() as usize + a, base + d + a, m));
+                            a += m;
+                        }
+                        d += part.len();
+                    }
+                    dsts.push((p, o, d - o));
+                    o = d;
+                }
+                let nt = n_threads();
+                let pr = &pieces;
+                par(&|tid| {
+                    let mut i = tid;
+                    while i < pr.len() {
+                        let (src, dst, m) = pr[i];
+                        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, m) };
+                        i += nt;
+                    }
+                });
+                for &(p, so, m) in &dsts {
+                    g.cu.htod_async(p, unsafe { std::slice::from_raw_parts((base + so) as *const u8, m) }, g.cu.st_swap)?;
+                    bytes += m;
+                }
+                unsafe { api.ck((api.cu_event_record)(ev_dma[half], g.cu.st_swap), "warm rec")? };
+                half ^= 1;
+            }
+            for e in ev_dma { unsafe { api.ck((api.cu_event_sync)(e), "warm done")? }; }
+            c.hits = 0;
+            c.misses = 0;
+            eprintln!("[qwen4] warm start: {} experts ({:.2} GB) used by the last {} prompt tokens back in VRAM in {:.2}s",
+                cand.len(), bytes as f64 / 1e9, WARM_W.min(toks_len), tw.elapsed().as_secs_f64());
+            }
+        Ok(())
+    }
+
     /// Prompt cache (BasinKV-style reuse of a prefix): the GPU-resident state after a prefill, as host buffers in a
     /// fixed order. GDN conv + recurrent state and the PLE history whole; per attention layer the first `pos` K/V
     /// cells, the raw-key ring and the pooled keys of the filled blocks. Restoring it is lossless: the decode/prefill
@@ -9280,6 +9435,10 @@ impl<'a> Model<'a> {
         let lg: &[f32] = logits.map(|l| l.as_slice()).unwrap_or(&[]);
         out.extend_from_slice(&(lg.len() as u64).to_le_bytes());
         for f in lg { out.extend_from_slice(&f.to_le_bytes()); }
+        // expert use of the last prompt tokens (warm start after a restore)
+        let hot = self.last_hot.lock().unwrap().clone().unwrap_or_default();
+        out.extend_from_slice(&(hot.len() as u64).to_le_bytes());
+        for x in &hot { out.extend_from_slice(&x.to_le_bytes()); }
         let tmp = format!("{}.tmp", path);
         std::fs::write(&tmp, &out).map_err(|e| format!("prompt cache write: {}", e))?;
         std::fs::rename(&tmp, path).map_err(|e| format!("prompt cache rename: {}", e))?;
@@ -9289,8 +9448,8 @@ impl<'a> Model<'a> {
 
     /// Restore a saved prefix if its tokens start `ids`; returns (tokens restored, logits if the whole prompt matched).
     pub fn prompt_cache_load(&self, st: &mut State, path: &str, ids: &[i32]) -> Result<Option<(usize, Option<Vec<f32>>)>, String> {
-        let Ok(b) = std::fs::read(path) else { return Ok(None) };
         let t0 = Instant::now();
+        let Ok(b) = std::fs::read(path) else { return Ok(None) };
         if b.len() < 64 || &b[..8] != b"Q4PC1\0\0\0" { return Ok(None); }
         let u = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
         let (pos, nt, nb) = (u(8), u(16), u(24));
@@ -9322,8 +9481,27 @@ impl<'a> Model<'a> {
         }
         let nl = u(o); o += 8;
         let lg: Vec<f32> = (0..nl).map(|i| f32::from_le_bytes(b[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect();
+        o += 4 * nl;
+        let hot: Vec<u32> = if o + 8 <= b.len() {
+            let nh = u(o); o += 8;
+            if o + 4 * nh <= b.len() { (0..nh).map(|i| u32::from_le_bytes(b[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect() } else { Vec::new() }
+        } else { Vec::new() };
         st.tokens = toks;
         st.pos = pos;
+        if hot.len() == self.hp.n_layer * self.hp.n_expert && envv("QWEN4_NO_WARM").is_none() {
+            // the same warm start a prefill would have done: clear the cache, stream the hot experts back
+            {
+                let mut c = g.experts.as_ref().unwrap().lock().unwrap();
+                if let Some(cm) = g.cpu.as_ref() { cm.warm_cancel(g, &mut c); cm.drain(g, &mut c); }
+                c.map.clear();
+                c.owner.iter_mut().for_each(|o| *o = None);
+                c.stamp.iter_mut().for_each(|x| *x = 0);
+                c.resv.iter_mut().for_each(|x| *x = false);
+                if let Some(cm) = g.cpu.as_ref() { cm.dirty.store(true, std::sync::atomic::Ordering::Relaxed); }
+            }
+            *self.last_hot.lock().unwrap() = Some(hot.clone());
+            self.warm_experts(hot, nt, Instant::now())?;
+        }
         eprintln!("[qwen4] prompt cache: restored {} of {} prompt tokens from {} in {:.2}s", nt, ids.len(), path, t0.elapsed().as_secs_f64());
         Ok(Some((nt, if nt == ids.len() && nl > 0 { Some(lg) } else { None })))
     }
@@ -9973,134 +10151,9 @@ impl<'a> Model<'a> {
                 for (i, c) in hb.chunks(4).enumerate() { h[i] += u32::from_le_bytes([c[0], c[1], c[2], c[3]]); }
             }
             if pft { eprintln!("[pft] {:7.1} ms: warm counts read", t_pf.elapsed().as_secs_f64() * 1e3); }
-            let mut cand: Vec<(u32, usize, usize)> = (0..hp.n_layer * nx).filter(|&i| h[i] > 0).map(|i| (h[i], i / nx, i % nx)).collect();
-            cand.sort_by(|a, b| b.0.cmp(&a.0));
-            cand.truncate(c.n_slots);
-            let mut by_layer: Vec<Vec<usize>> = vec![Vec::new(); hp.n_layer];
-            if g.cpu.is_some() && envv("QWEN4_SYNC_WARM").is_none() {
-                // background: reserve the slots now (invisible until published), stage on a CPU thread, DMA + publish
-                // from the decode thread's poll; 64 slots stay free for promotions
-                cand.truncate(c.n_slots.saturating_sub(64));
-                for &(_, il, e) in &cand { by_layer[il].push(e); }
-                let cm = g.cpu.as_ref().unwrap();
-                let mut jobs: Vec<WarmJob> = Vec::new();
-                let mut warm_next = 0usize;
-                let mut pieces_all: Vec<Vec<(usize, usize, usize)>> = Vec::new();
-                for il in 0..hp.n_layer {
-                    if by_layer[il].is_empty() { continue; }
-                    let half = jobs.len() % 2;
-                    let mut pieces = Vec::new();
-                    let mut dsts = Vec::new();
-                    let mut o = 0usize;
-                    for &e in &by_layer[il] {
-                        // the cache was just cleared (every slot free, stamp 0): reserve() would return the lowest free
-                        // index, so take slots in order instead of its O(slots) scan per expert
-                        let sl = warm_next; warm_next += 1; c.resv[sl] = true;
-                        let pr = parts(il, e);
-                        let mut d = o;
-                        for part in pr {
-                            let mut a = 0;
-                            while a < part.len() {
-                                let m = (256usize << 10).min(part.len() - a);
-                                pieces.push((part.as_ptr() as usize + a, half * lay_bytes + d + a, m));
-                                a += m;
-                            }
-                            d += part.len();
-                        }
-                        dsts.push((c.base + (sl * c.slot_bytes) as u64, o, d - o, (il as u16, e as u16), sl));
-                        o = d;
-                    }
-                    let ev = { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (api.cu_event_create)(&mut e, 0) }; e as usize };
-                    jobs.push(WarmJob { dsts, half, ev, st: 0 });
-                    pieces_all.push(pieces);
-                }
-                if pft { eprintln!("[pft] {:7.1} ms: warm jobs built", t_pf.elapsed().as_secs_f64() * 1e3); }
-                let nj = jobs.len();
-                let staged = std::sync::Arc::new((0..nj).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>());
-                let free = std::sync::Arc::new((0..nj).map(|i| std::sync::atomic::AtomicBool::new(i < 2)).collect::<Vec<_>>());
-                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                // the staging halves must not be overwritten while this prefill's last DMAs may still read them
-                for e in ev_dma { unsafe { api.ck((api.cu_event_sync)(e), "stage idle")? }; }
-                let (st2, fr2, sp2, base) = (staged.clone(), free.clone(), stop.clone(), hst);
-                let thread = std::thread::spawn(move || {
-                    use std::sync::atomic::Ordering;
-                    for (i, pieces) in pieces_all.into_iter().enumerate() {
-                        while !fr2[i].load(Ordering::Acquire) {
-                            if sp2.load(Ordering::Relaxed) { return; }
-                            std::thread::sleep(std::time::Duration::from_micros(200));
-                        }
-                        if sp2.load(Ordering::Relaxed) { return; }
-                        // 6 copy threads (the decode thread and its CPU-expert pool keep the other cores)
-                        let pr = &pieces;
-                        std::thread::scope(|ws| {
-                            for w in 0..6usize {
-                                ws.spawn(move || {
-                                    let mut q = w;
-                                    while q < pr.len() {
-                                        let (src, dst, m) = pr[q];
-                                        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, (base + dst) as *mut u8, m) };
-                                        q += 6;
-                                    }
-                                });
-                            }
-                        });
-                        st2[i].store(true, Ordering::Release);
-                    }
-                });
-                c.hits = 0;
-                c.misses = 0;
-                *cm.warm.lock().unwrap() = Some(Warm { jobs, staged, free, stop, thread: Some(thread), stage: hst, half_bytes: lay_bytes, t0: Instant::now(), bytes: 0 });
-                eprintln!("[qwen4] warm start: {} experts used by the last {} prompt tokens stream into VRAM in the background", cand.len(), WARM_W.min(toks.len()));
-            } else {
-            for &(_, il, e) in &cand { by_layer[il].push(e); }
-            let mut half = 0usize;
-            let mut bytes = 0usize;
-            for il in 0..hp.n_layer {
-                if by_layer[il].is_empty() { continue; }
-                let base = hst + half * lay_bytes;
-                unsafe { api.ck((api.cu_event_sync)(ev_dma[half]), "warm half")? };
-                let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
-                let mut dsts: Vec<(u64, usize, usize)> = Vec::new(); // (cache slot, staging offset, bytes)
-                let mut o = 0usize;
-                for &e in &by_layer[il] {
-                    let (p, _) = c.slot(il, e);
-                    let pr = parts(il, e);
-                    let mut d = o;
-                    for part in pr {
-                        let mut a = 0;
-                        while a < part.len() {
-                            let m = (256usize << 10).min(part.len() - a);
-                            pieces.push((part.as_ptr() as usize + a, base + d + a, m));
-                            a += m;
-                        }
-                        d += part.len();
-                    }
-                    dsts.push((p, o, d - o));
-                    o = d;
-                }
-                let nt = n_threads();
-                let pr = &pieces;
-                par(&|tid| {
-                    let mut i = tid;
-                    while i < pr.len() {
-                        let (src, dst, m) = pr[i];
-                        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, m) };
-                        i += nt;
-                    }
-                });
-                for &(p, so, m) in &dsts {
-                    g.cu.htod_async(p, unsafe { std::slice::from_raw_parts((base + so) as *const u8, m) }, g.cu.st_swap)?;
-                    bytes += m;
-                }
-                unsafe { api.ck((api.cu_event_record)(ev_dma[half], g.cu.st_swap), "warm rec")? };
-                half ^= 1;
-            }
-            for e in ev_dma { unsafe { api.ck((api.cu_event_sync)(e), "warm done")? }; }
-            c.hits = 0;
-            c.misses = 0;
-            eprintln!("[qwen4] warm start: {} experts ({:.2} GB) used by the last {} prompt tokens back in VRAM in {:.2}s",
-                cand.len(), bytes as f64 / 1e9, WARM_W.min(toks.len()), tw.elapsed().as_secs_f64());
-            }
+            *self.last_hot.lock().unwrap() = Some(h.clone());
+            drop(c);
+            self.warm_experts(h, toks.len(), tw)?;
         }
         if pft { eprintln!("[pft] {:7.1} ms: return", t_pf.elapsed().as_secs_f64() * 1e3); }
         Ok(logits)
