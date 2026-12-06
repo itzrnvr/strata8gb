@@ -1,15 +1,5 @@
 import { memo, useCallback, useState } from "react";
-import {
-  AlertTriangle,
-  Brain,
-  Check,
-  ChevronDown,
-  Copy,
-  Pencil,
-  RotateCcw,
-  Sparkles,
-  X,
-} from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, Copy, Pencil, RotateCcw, Sparkles, X } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Markdown, InlineMarkdown, copyText } from "./Markdown";
@@ -22,7 +12,7 @@ function fmtMs(ms: number): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`;
 }
 
-/** A tooltip-free icon action; label shows from `sm` up, the icon alone on phones. */
+/** A quiet icon action; label shows from `sm` up, the icon alone on phones. */
 function Action({
   label,
   onClick,
@@ -41,7 +31,7 @@ function Action({
       title={label}
       disabled={disabled}
       onClick={onClick}
-      className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40 max-sm:h-10 max-sm:px-2.5"
+      className="inline-flex h-6 items-center gap-1.5 rounded-md px-1.5 text-[12px] font-medium text-[var(--ds-text-secondary)] transition-colors hover:bg-[var(--ds-fill-ghost-hover)] hover:text-foreground focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link disabled:pointer-events-none disabled:opacity-40 max-sm:h-10 max-sm:px-2.5"
     >
       {children}
       <span className="max-sm:sr-only">{label}</span>
@@ -147,7 +137,6 @@ export const MessageItem = memo(function MessageItem({
   const [editText, setEditText] = useState("");
   const hasReasoning = !!message.reasoning && message.reasoning.length > 0;
   const thinking = !!message.streaming && !message.content;
-  // While the model is still thinking, keep the thoughts open so the turn visibly progresses.
   const reasoningOpen = open || thinking;
 
   const startEdit = () => {
@@ -169,14 +158,14 @@ export const MessageItem = memo(function MessageItem({
       data-mid={message.id}
       aria-label={isUser ? "Your message" : `Answer from ${author}`}
       className={cn(
-        "group/msg relative py-5",
+        "group/msg relative",
         !message.streaming && "[content-visibility:auto] [contain-intrinsic-size:auto_9rem]",
       )}
     >
       {isUser ? (
         <div className="flex flex-col items-end gap-1">
           {editing ? (
-            <div className="w-full rounded-2xl border border-primary/40 bg-card/80 p-2.5">
+            <div className="w-full rounded-xl border border-line-accent bg-card p-2">
               <textarea
                 autoFocus
                 value={editText}
@@ -190,49 +179,42 @@ export const MessageItem = memo(function MessageItem({
                 }}
                 rows={Math.min(10, editText.split("\n").length + 1)}
                 aria-label="Edit your message"
-                className="w-full resize-none bg-transparent px-1 py-1 text-[15px] leading-[1.6] text-foreground focus:outline-none"
+                className="w-full resize-none bg-transparent px-1 py-1 text-[15px] leading-[21px] text-foreground focus:outline-none"
               />
               <div className="mt-1 flex items-center justify-end gap-1.5">
-                <Button size="sm" variant="ghost" className="h-7 gap-1" onClick={() => setEditing(false)}>
+                <Button size="sm" variant="ghost" className="h-7 gap-1 px-2.5" onClick={() => setEditing(false)}>
                   <X className="size-3.5" /> Cancel
                 </Button>
-                <Button size="sm" className="h-7 gap-1" onClick={saveEdit} disabled={!editText.trim()}>
+                <Button size="sm" className="h-7 gap-1 px-2.5" onClick={saveEdit} disabled={!editText.trim()}>
                   <Check className="size-3.5" /> Send
                 </Button>
               </div>
             </div>
           ) : (
-            <div className="max-w-[min(85%,42rem)] rounded-2xl rounded-br-md bg-secondary/90 px-4 py-2.5 text-foreground">
+            <div className="max-w-[min(85%,42rem)] rounded-xl bg-[var(--ds-bg-user-message)] px-3.5 py-2.5 text-foreground">
               <InlineMarkdown text={message.content} />
             </div>
           )}
           {!editing ? (
-            <div className="flex items-center gap-1 pr-1 opacity-100 transition-opacity md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100">
-              <MessageActions
-                message={message}
-                isUser
-                busy={busy}
-                onStartEdit={onEditAndResend ? startEdit : undefined}
-              />
+            <div className="flex items-center gap-1 pr-0.5 opacity-100 transition-opacity md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100">
+              <MessageActions message={message} isUser busy={busy} onStartEdit={onEditAndResend ? startEdit : undefined} />
             </div>
           ) : null}
         </div>
       ) : (
-        <div className="flex min-w-0 flex-col gap-2">
-          <div className="flex items-center gap-2">
-            <span className="flex size-5 items-center justify-center rounded-md bg-primary/15 text-primary">
-              <Sparkles className="size-3" />
-            </span>
-            <span className="truncate text-[12px] font-medium text-muted-foreground">
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <div className="flex min-h-6 items-center gap-2">
+            <Sparkles className="size-3.5 shrink-0 text-[var(--ds-text-muted)]" aria-hidden />
+            <span className="truncate text-[12px] font-medium text-[var(--ds-text-secondary)]">
               {showAuthor ? author : <span className="sr-only">{author}</span>}
             </span>
             {message.streaming ? (
-              <span className="flex items-center gap-1.5 text-[11.5px] text-primary">
-                <span className="size-1.5 animate-pulse rounded-full bg-primary" />
-                {message.content ? "streaming" : "thinking"}
+              <span className="flex items-center gap-1.5 text-[12px] text-link-text">
+                <span className="size-1.5 animate-pulse rounded-full bg-link" />
+                {message.content ? "writing" : "thinking"}
               </span>
             ) : message.stopped ? (
-              <span className="text-[11.5px] text-muted-foreground/80">stopped</span>
+              <span className="text-[12px] text-[var(--ds-text-muted)]">stopped</span>
             ) : null}
           </div>
 
@@ -240,34 +222,39 @@ export const MessageItem = memo(function MessageItem({
             <Collapsible open={reasoningOpen} onOpenChange={setOpen}>
               <CollapsibleTrigger
                 className={cn(
-                  "flex h-8 items-center gap-1.5 rounded-lg border border-border/50 bg-muted/25 pr-2 pl-2.5 text-[12px] text-muted-foreground transition-colors hover:border-border hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-sm:h-10",
-                  thinking && "text-primary",
+                  "fold-row h-7 w-fit pr-2 font-medium transition-colors focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link max-sm:h-10",
+                  thinking && "text-link-text",
                 )}
               >
-                <Brain className="size-3.5" />
                 <span>{thinking ? "Thinking" : "Thoughts"}</span>
-                <span className="metric text-[10.5px] text-muted-foreground/70">
+                <span className="metric text-[12px] font-normal text-[var(--ds-text-muted)]">
                   {message.reasoning!.length.toLocaleString()} chars
                 </span>
                 <ChevronDown className={cn("size-3.5 transition-transform", reasoningOpen && "rotate-180")} />
               </CollapsibleTrigger>
               <CollapsibleContent>
-                <div className="mt-2 max-h-[26rem] overflow-y-auto rounded-lg border-l-2 border-border/60 bg-muted/15 py-2 pr-3 pl-3.5 text-[13.5px] leading-[1.6] text-muted-foreground">
-                  <Markdown text={message.reasoning!} className="text-[13.5px] text-muted-foreground/90" />
+                <div className="mt-1.5 max-h-[26rem] overflow-y-auto rounded-[10px] bg-raised px-3.5 py-2.5 text-[13px] leading-[19px] text-[var(--ds-text-secondary)]">
+                  <Markdown text={message.reasoning!} className="text-[13px] leading-[19px] text-[var(--ds-text-secondary)]" />
                 </div>
               </CollapsibleContent>
             </Collapsible>
           ) : null}
 
           {message.error ? (
-            <div className="flex flex-col gap-2.5 rounded-xl border border-destructive/30 bg-destructive/8 p-3.5">
-              <div className="flex items-start gap-2.5 text-[14px] text-destructive" title={message.error}>
+            <div className="flex flex-col gap-2.5 rounded-[10px] bg-danger-tint px-3 py-2.5">
+              <div className="flex items-start gap-2.5 text-[13px] text-danger-text" title={message.error}>
                 <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                 <span className="break-words">{friendlyError(message.error)}</span>
               </div>
               {onRetry ? (
                 <div>
-                  <Button size="sm" variant="outline" className="h-8 gap-1.5" onClick={onRetry} disabled={busy}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 gap-1.5 px-2.5 text-danger-text max-sm:h-10"
+                    onClick={onRetry}
+                    disabled={busy}
+                  >
                     <RotateCcw className="size-3.5" /> Retry
                   </Button>
                 </div>
@@ -278,22 +265,22 @@ export const MessageItem = memo(function MessageItem({
               {message.content ? (
                 <Markdown text={message.content} />
               ) : !message.streaming ? (
-                <p className="text-[13.5px] text-muted-foreground">
+                <p className="text-[13px] text-[var(--ds-text-secondary)]">
                   {message.stopped ? "Stopped before the answer began." : "No answer was recorded."} Use Regenerate to try
                   again.
                 </p>
               ) : null}
               {message.streaming && message.content ? (
-                <span className="ml-0.5 inline-block h-[1.05em] w-[2px] translate-y-[0.15em] animate-pulse bg-primary align-middle" />
+                <span className="ml-0.5 inline-block h-[1.05em] w-[2px] translate-y-[0.15em] animate-pulse rounded-full bg-link align-middle" />
               ) : null}
             </div>
           )}
 
           {!message.streaming ? (
-            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
               {showStats ? (
-                <span className="metric flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground/80 [&>span+span]:before:mr-2 [&>span+span]:before:text-border [&>span+span]:before:content-['·']">
-                  <span className="text-muted-foreground">{stats.tps.toFixed(1)} tok/s</span>
+                <span className="metric flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[var(--ds-text-muted)] [&>span+span]:before:mr-2 [&>span+span]:before:text-[var(--ds-text-muted)] [&>span+span]:before:content-['·']">
+                  <span className="text-[var(--ds-text-secondary)]">{stats.tps.toFixed(1)} tok/s</span>
                   <span>prefill {fmtMs(stats.prefill_ms)}</span>
                   <span>decode {fmtMs(stats.decode_ms)}</span>
                   {stats.drafted > 0 ? (
@@ -308,13 +295,7 @@ export const MessageItem = memo(function MessageItem({
                 <span />
               )}
               <div className="ml-auto flex items-center gap-0.5 opacity-100 transition-opacity md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100">
-                <MessageActions
-                  message={message}
-                  isUser={false}
-                  busy={busy}
-                  onRetry={onRetry}
-                  onRegenerate={onRegenerate}
-                />
+                <MessageActions message={message} isUser={false} busy={busy} onRetry={onRetry} onRegenerate={onRegenerate} />
               </div>
             </div>
           ) : null}

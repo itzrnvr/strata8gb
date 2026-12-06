@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, RefreshCw, ServerCrash, Sparkles } from "lucide-react";
+import { ArrowDown, RefreshCw, ServerCrash } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MessageItem } from "./MessageItem";
 import { Composer } from "./Composer";
@@ -16,6 +16,16 @@ const SUGGESTIONS = [
   "Write a Python function that merges two sorted lists.",
   "What is the difference between prefill and decode?",
 ];
+
+/** The greeting is the one place the serif face is used. */
+function greeting(now = new Date()): string {
+  const h = now.getHours();
+  if (h < 5) return "Working late";
+  if (h < 12) return "Good morning";
+  if (h < 17) return "Good afternoon";
+  if (h < 22) return "Good evening";
+  return "Working late";
+}
 
 export function ChatPanel() {
   const activeId = useStudio((s) => s.activeId);
@@ -38,6 +48,7 @@ export function ChatPanel() {
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const metricRef = useRef({ send: 0, first: 0, count: 0, lastPush: 0 });
@@ -57,6 +68,21 @@ export function ChatPanel() {
   useEffect(() => {
     if (stickRef.current) bottomRef.current?.scrollIntoView({ block: "end" });
   }, [msgs.length, lastLen]);
+
+  /* content-visibility renders off-screen messages with an estimated height, so the first
+     scroll lands short of the real bottom. While the reader is following, re-pin to the bottom
+     whenever the thread's height settles (messages rendering, images loading, a new turn). */
+  useEffect(() => {
+    const thread = threadRef.current;
+    if (!thread || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (!stickRef.current) return;
+      const el = scrollerRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(thread);
+    return () => ro.disconnect();
+  }, []);
 
   const onScroll = () => {
     const el = scrollerRef.current;
@@ -253,15 +279,12 @@ export function ChatPanel() {
       </p>
 
       {!engineUp && !guardStopped ? (
-        <div
-          role="alert"
-          className="mx-auto flex w-full max-w-[42rem] shrink-0 items-start gap-2.5 px-4 pt-3 sm:px-6"
-        >
-          <div className="flex w-full flex-col gap-2 rounded-xl border border-warning/35 bg-warning/10 px-3.5 py-2.5 text-[13px] text-warning sm:flex-row sm:items-center">
+        <div role="alert" className="mx-auto w-full max-w-3xl shrink-0 px-4 pt-3 sm:px-6">
+          <div className="flex w-full flex-col gap-2 rounded-[10px] bg-warning-tint px-3 py-2.5 text-[13px] text-warning sm:flex-row sm:items-center">
             <ServerCrash className="mt-0.5 size-4 shrink-0 sm:mt-0" />
             <div className="min-w-0 flex-1">
               <span className="font-medium">Engine offline.</span>{" "}
-              <span className="text-warning/85">
+              <span className="opacity-90">
                 {engine.external
                   ? `${modelName} runs outside Studio${engine.engineBase ? ` (${engine.engineBase})` : ""}; it comes back on its own.`
                   : `${modelName} is not answering. Load a model from the Models panel, or retry.`}
@@ -270,7 +293,7 @@ export function ChatPanel() {
             <Button
               size="sm"
               variant="outline"
-              className="h-8 shrink-0 gap-1.5 border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
+              className="h-7 shrink-0 gap-1.5 border-[var(--ds-border-warning)] text-warning hover:bg-warning-tint hover:text-warning max-sm:h-10"
               onClick={() => void refreshStats()}
               disabled={refreshing}
             >
@@ -288,26 +311,23 @@ export function ChatPanel() {
           role="log"
           aria-label="Conversation"
         >
-          <div className="mx-auto w-full max-w-[42rem] px-4 pb-6 sm:px-6">
+          <div className="mx-auto w-full max-w-3xl px-4 pb-8 sm:px-6">
             {msgs.length === 0 ? (
-              <div className="flex min-h-[calc(100dvh-19rem)] flex-col items-center justify-center py-10 text-center">
-                <div className="flex size-12 items-center justify-center rounded-2xl border border-primary/25 bg-primary/10 text-primary">
-                  <Sparkles className="size-5" />
-                </div>
-                <h1 className="mt-4 text-[22px] font-semibold tracking-tight text-foreground">
-                  Ask {modelName} anything
+              <div className="flex min-h-[calc(100dvh-18rem)] flex-col items-center justify-end py-6 text-center">
+                <h1 className="font-serif text-[1.8rem] leading-tight font-[360] tracking-[-0.01em] text-foreground">
+                  {greeting()}
                 </h1>
-                <p className="mt-1.5 max-w-sm text-[14px] leading-relaxed text-muted-foreground">
-                  Running on this machine — the answer appears as tokens arrive.
+                <p className="mt-2 max-w-[39rem] text-sm text-[var(--ds-text-secondary)]">
+                  {engineUp ? `${modelName} is ready. Answers stream as tokens arrive.` : "The engine is offline. Load a model to start, or retry above."}
                 </p>
-                <div className="mt-6 flex w-full max-w-md flex-col gap-2">
+                <div className="mt-8 flex w-full max-w-[39rem] flex-col gap-1.5">
                   {SUGGESTIONS.map((s) => (
                     <button
                       key={s}
                       type="button"
                       disabled={!engineUp}
                       onClick={() => runTurn(activeId, s)}
-                      className="rounded-xl border border-border/60 bg-card/40 px-3.5 py-2.5 text-left text-[13.5px] text-muted-foreground transition-colors hover:border-border hover:bg-card hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
+                      className="rounded-lg border border-border bg-transparent px-3 py-2.5 text-left text-[13px] text-[var(--ds-text-secondary)] transition-colors hover:bg-[var(--ds-fill-ghost-hover)] hover:text-foreground focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link disabled:pointer-events-none disabled:opacity-50"
                     >
                       {s}
                     </button>
@@ -315,7 +335,7 @@ export function ChatPanel() {
                 </div>
               </div>
             ) : (
-              <div className="flex flex-col divide-y divide-border/40">
+              <div ref={threadRef} className="flex flex-col gap-5 pt-2">
                 {msgs.map((m, i) => (
                   <MessageItem
                     key={m.id}
@@ -341,7 +361,7 @@ export function ChatPanel() {
               size="sm"
               variant="secondary"
               onClick={jumpToBottom}
-              className="pointer-events-auto h-8 gap-1.5 rounded-full border border-border/60 shadow-lg"
+              className="pointer-events-auto h-7 gap-1.5 rounded-full bg-popover px-3 text-[var(--ds-text-secondary)] shadow-popover ring-1 ring-border hover:bg-[var(--ds-fill-ghost-hover)]"
             >
               <ArrowDown className="size-3.5" /> Jump to latest
             </Button>

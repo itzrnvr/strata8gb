@@ -42,7 +42,7 @@ export function InklingForm({
 
       <div className="grid grid-cols-1 gap-x-4 gap-y-4 @min-[420px]:grid-cols-2">
         <div className="flex flex-col gap-2">
-          <span className="text-[11px] font-normal tracking-wider text-muted-foreground uppercase">KV format</span>
+          <span className="text-[12px] font-normal text-muted-foreground">KV format</span>
           <Select value={value.kv} onValueChange={(v) => onChange({ kv: v ?? INKLING_DEFAULTS.kv })} disabled={disabled}>
             <SelectTrigger className="w-full" aria-label="KV format">
               <SelectValue />
@@ -58,7 +58,7 @@ export function InklingForm({
         </div>
 
         <div className="flex flex-col gap-2">
-          <span className="text-[11px] font-normal tracking-wider text-muted-foreground uppercase">
+          <span className="text-[12px] font-normal text-muted-foreground">
             Attention requant
           </span>
           <Select

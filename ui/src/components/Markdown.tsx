@@ -59,17 +59,15 @@ function CodeBlock({ language, code }: { language: string | null; code: string }
   }, [code]);
 
   return (
-    <div className="my-4 overflow-hidden rounded-xl border border-border/60 bg-muted/25">
-      <div className="flex items-center justify-between gap-2 border-b border-border/50 bg-muted/30 px-2.5 py-1">
-        <span className="metric pl-1 text-[11px] lowercase tracking-wide text-muted-foreground">
-          {language ?? "code"}
-        </span>
-        <div className="flex items-center gap-1">
+    <div className="group/code my-[0.75em] overflow-hidden rounded-xl border-[0.5px] border-border bg-[var(--ds-bg-neutral)]">
+      <div className="flex h-7 items-center justify-between gap-2 px-3.5">
+        <span className="metric text-[12px] text-[var(--ds-text-muted)]">{language ?? "code"}</span>
+        <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/code:opacity-100 group-focus-within/code:opacity-100 max-sm:opacity-100">
           {long ? (
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
-              className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-sm:h-10"
+              className="flex h-6 items-center gap-1 rounded-sm px-1.5 text-[12px] text-[var(--ds-text-secondary)] transition-colors hover:bg-[var(--ds-fill-ghost-hover)] hover:text-foreground focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link max-sm:h-10"
             >
               <ChevronDown className={cn("size-3.5 transition-transform", expanded && "rotate-180")} />
               {expanded ? "Collapse" : "Expand"}
@@ -78,7 +76,7 @@ function CodeBlock({ language, code }: { language: string | null; code: string }
           <button
             type="button"
             onClick={copy}
-            className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-sm:h-10"
+            className="flex h-6 items-center gap-1 rounded-sm px-1.5 text-[12px] text-[var(--ds-text-secondary)] transition-colors hover:bg-[var(--ds-fill-ghost-hover)] hover:text-foreground focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link max-sm:h-10"
             aria-label={copied ? "Copied" : `Copy ${language ?? "code"}`}
           >
             {copied ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
@@ -92,7 +90,7 @@ function CodeBlock({ language, code }: { language: string | null; code: string }
           !expanded && long ? "max-h-[22rem]" : "max-h-[44rem]",
         )}
       >
-        <pre className="px-3.5 py-3 text-[13px] leading-[1.6]">
+        <pre className="px-3.5 pt-0 pb-3.5 text-[13px] leading-[19px]">
           <code className="font-mono whitespace-pre">{code}</code>
         </pre>
       </div>
@@ -111,7 +109,7 @@ function Pre({ children }: { children?: ReactNode }) {
     return <CodeBlock language={language} code={code} />;
   }
   return (
-    <pre className="my-3 overflow-x-auto rounded-xl border border-border/60 bg-muted/30 p-3 text-[13px]">
+    <pre className="my-[0.75em] overflow-x-auto rounded-xl border-[0.5px] border-border bg-[var(--ds-bg-neutral)] px-3.5 py-3 text-[13px] leading-[19px]">
       {children}
     </pre>
   );
@@ -126,7 +124,7 @@ const components: Components = {
     return (
       <code
         className={cn(
-          "rounded-[5px] bg-white/[0.07] px-1.5 py-0.5 font-mono text-[0.875em] break-words text-foreground",
+          "rounded-[4px] bg-[var(--ds-fill-ghost-hover)] px-[0.35em] py-[0.15em] font-mono text-[0.9em] break-words text-foreground",
           className,
         )}
         {...inlineRest}
@@ -135,26 +133,32 @@ const components: Components = {
       </code>
     );
   },
-  p: ({ children }) => <p className="my-3 leading-[1.65] first:mt-0 last:mb-0">{children}</p>,
+  p: ({ children }) => <p className="my-[0.75em] leading-[21px] first:mt-0 last:mb-0">{children}</p>,
   h1: ({ children }) => (
-    <h1 className="mt-7 mb-3 text-[1.45rem] leading-tight font-semibold tracking-tight text-foreground first:mt-0">
+    <h1 className="mt-[1.7em] mb-[0.5em] text-[1.75em] leading-[1.25] font-[520] tracking-[-0.01em] text-foreground first:mt-0">
       {children}
     </h1>
   ),
   h2: ({ children }) => (
-    <h2 className="mt-6 mb-2.5 text-[1.2rem] leading-snug font-semibold tracking-tight text-foreground first:mt-0">
+    <h2 className="mt-[1.6em] mb-[0.45em] text-[1.375em] leading-[1.3] font-[520] tracking-[-0.01em] text-foreground first:mt-0">
       {children}
     </h2>
   ),
   h3: ({ children }) => (
-    <h3 className="mt-5 mb-2 text-[1.02rem] leading-snug font-semibold text-foreground first:mt-0">{children}</h3>
+    <h3 className="mt-[1.5em] mb-[0.4em] text-[1.125em] leading-[1.3] font-[520] text-foreground first:mt-0">{children}</h3>
   ),
   h4: ({ children }) => (
-    <h4 className="mt-4 mb-1.5 text-[0.95rem] font-semibold text-foreground first:mt-0">{children}</h4>
+    <h4 className="mt-[1.4em] mb-[0.35em] text-[1em] leading-[1.35] font-[520] text-foreground first:mt-0">{children}</h4>
   ),
-  ul: ({ children }) => <ul className="my-3 list-disc space-y-1.5 pl-5 marker:text-muted-foreground">{children}</ul>,
-  ol: ({ children }) => <ol className="my-3 list-decimal space-y-1.5 pl-5 marker:text-muted-foreground">{children}</ol>,
-  li: ({ children }) => <li className="leading-[1.65] [&>p]:my-0 [&>ul]:my-1.5 [&>ol]:my-1.5">{children}</li>,
+  ul: ({ children }) => (
+    <ul className="my-[0.75em] list-disc space-y-[0.25em] pl-[2em] marker:text-[var(--ds-text-muted)]">{children}</ul>
+  ),
+  ol: ({ children }) => (
+    <ol className="my-[0.75em] list-decimal space-y-[0.25em] pl-[2em] marker:text-[var(--ds-text-muted)]">{children}</ol>
+  ),
+  li: ({ children }) => (
+    <li className="pl-[0.5em] leading-[21px] [&>p]:my-0 [&>ul]:my-1 [&>ol]:my-1">{children}</li>
+  ),
   a: ({ children, href }) => {
     const url = safeHref(typeof href === "string" ? href : undefined);
     if (!url) return <span className="break-words">{children}</span>;
@@ -163,39 +167,39 @@ const components: Components = {
         href={url}
         target="_blank"
         rel="noreferrer noopener"
-        className="rounded-[2px] text-primary underline decoration-primary/40 underline-offset-2 transition-colors hover:decoration-primary focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+        className="rounded-[2px] text-link-text underline decoration-[color-mix(in_srgb,var(--ds-fill-accent)_40%,transparent)] underline-offset-2 transition-colors hover:decoration-[var(--ds-fill-accent)] focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link"
       >
         {children}
       </a>
     );
   },
-  strong: ({ children }) => <strong className="font-semibold text-foreground">{children}</strong>,
+  strong: ({ children }) => <strong className="font-[560] text-foreground">{children}</strong>,
   em: ({ children }) => <em className="italic">{children}</em>,
-  del: ({ children }) => <del className="text-muted-foreground line-through">{children}</del>,
+  del: ({ children }) => <del className="text-[var(--ds-text-muted)] line-through">{children}</del>,
   blockquote: ({ children }) => (
-    <blockquote className="my-3 border-l-2 border-primary/30 bg-muted/20 py-0.5 pr-3 pl-3.5 text-muted-foreground">
+    <blockquote className="my-[0.75em] border-l-4 border-[var(--ds-border-line-muted)] py-0 pr-3 pl-[1em] text-[var(--ds-text-secondary)]">
       {children}
     </blockquote>
   ),
-  hr: () => <hr className="my-6 border-border/50" />,
+  hr: () => <hr className="my-[1.5em] border-0 border-t border-border" />,
   table: ({ children }) => (
-    <div className="my-4 overflow-x-auto rounded-xl border border-border/60">
-      <table className="w-full border-collapse text-[13.5px]">{children}</table>
+    <div className="my-[0.75em] overflow-x-auto rounded-xl border border-border">
+      <table className="w-full border-collapse text-[13px] leading-[19px]">{children}</table>
     </div>
   ),
-  thead: ({ children }) => <thead className="bg-muted/50">{children}</thead>,
+  thead: ({ children }) => <thead className="bg-[var(--ds-bg-neutral)]">{children}</thead>,
   th: ({ children }) => (
-    <th className="border-b border-border/60 px-3 py-2 text-left text-[12px] font-medium tracking-wide text-muted-foreground uppercase">
+    <th className="border-b border-border px-3 py-2 text-left text-[12px] font-medium text-[var(--ds-text-secondary)]">
       {children}
     </th>
   ),
-  td: ({ children }) => <td className="border-b border-border/40 px-3 py-2 align-top last:border-b-0">{children}</td>,
+  td: ({ children }) => <td className="border-b border-border px-3 py-2 align-top last:border-b-0">{children}</td>,
   img: ({ src, alt }) => (
     <img
       src={typeof src === "string" ? src : undefined}
       alt={alt ?? ""}
       loading="lazy"
-      className="my-3 max-h-[28rem] max-w-full rounded-lg border border-border/50"
+      className="my-[0.75em] max-h-[28rem] max-w-full rounded-lg border border-border"
     />
   ),
 };
@@ -209,7 +213,7 @@ export const Markdown = memo(function Markdown({ text, className }: { text: stri
   return (
     <div
       className={cn(
-        "min-w-0 text-[15.5px] leading-[1.65] text-foreground/90 [overflow-wrap:anywhere]",
+        "min-w-0 text-[15px] leading-[21px] text-foreground [overflow-wrap:anywhere]",
         className,
       )}
     >
@@ -223,11 +227,13 @@ export const Markdown = memo(function Markdown({ text, className }: { text: stri
 /** Inline-only markdown for user bubbles: emphasis, inline code, links, strikethrough — no blocks. */
 const inlineComponents: Components = {
   p: ({ children }) => <p className="m-0 whitespace-pre-wrap">{children}</p>,
-  strong: ({ children }) => <strong className="font-semibold text-foreground">{children}</strong>,
+  strong: ({ children }) => <strong className="font-[560] text-foreground">{children}</strong>,
   em: ({ children }) => <em className="italic">{children}</em>,
   del: ({ children }) => <del className="opacity-70 line-through">{children}</del>,
   code: ({ children }) => (
-    <code className="rounded-[5px] bg-black/25 px-1.5 py-0.5 font-mono text-[0.875em]">{children}</code>
+    <code className="rounded-[4px] bg-[var(--ds-fill-ghost-selected)] px-[0.35em] py-[0.15em] font-mono text-[0.9em]">
+      {children}
+    </code>
   ),
   a: ({ children, href }) => {
     const url = safeHref(typeof href === "string" ? href : undefined);
@@ -243,7 +249,7 @@ const inlineComponents: Components = {
 
 export const InlineMarkdown = memo(function InlineMarkdown({ text }: { text: string }) {
   return (
-    <div className="min-w-0 text-[15px] leading-[1.6] [overflow-wrap:anywhere] whitespace-pre-wrap">
+    <div className="min-w-0 text-[15px] leading-[21px] [overflow-wrap:anywhere] whitespace-pre-wrap">
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
         components={inlineComponents}

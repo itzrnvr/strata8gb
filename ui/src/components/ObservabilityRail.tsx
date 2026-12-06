@@ -7,9 +7,9 @@ import { cn } from "cn";
 import type { Phase } from "../lib/types";
 
 const PHASE: Record<Phase, { label: string; className: string }> = {
-  idle: { label: "Idle", className: "border-border/60 bg-muted/50 text-muted-foreground" },
-  prefill: { label: "Reading", className: "border-warning/40 bg-warning/10 text-warning" },
-  decode: { label: "Writing", className: "border-primary/40 bg-primary/10 text-primary" },
+  idle: { label: "Idle", className: "border-border bg-muted text-muted-foreground" },
+  prefill: { label: "Reading", className: "border-[var(--ds-border-warning)] bg-warning-tint text-warning" },
+  decode: { label: "Writing", className: "border-line-accent bg-link-tint text-link-text" },
 };
 
 function tempTone(c: number | null | undefined, warn: number, danger: number) {
@@ -19,11 +19,18 @@ function tempTone(c: number | null | undefined, warn: number, danger: number) {
   return "default" as const;
 }
 
-/** "K f16 / V f16" -> "f16" reads faster; the full string stays in the title. */
+/** "K q8_0 / V q4_0" stays readable as a badge; both halves must survive. */
 function kvShort(format: string | null | undefined): string | null {
   if (!format) return null;
   const m = /K\s*([\w.]+)\s*\/\s*V\s*([\w.]+)/i.exec(format);
   return m ? `K ${m[1]} · V ${m[2]}` : format;
+}
+
+/** "q8_0 / q4_0" for the stat; a mixed cache is never shown as its key half alone. */
+function kvPair(format: string | null | undefined): string | null {
+  if (!format) return null;
+  const m = /K\s*([\w.]+)\s*\/\s*V\s*([\w.]+)/i.exec(format);
+  return m ? `${m[1]} / ${m[2]}` : format;
 }
 
 export function ObservabilityRail() {
@@ -54,9 +61,9 @@ export function ObservabilityRail() {
 
   return (
     <aside className="flex h-full min-h-0 w-full flex-col" aria-label="Engine metrics">
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4">
-        <span className="text-[11.5px] font-medium tracking-wider text-muted-foreground uppercase">Engine</span>
-        <Badge variant="outline" className={cn("gap-1.5 border-border/60 text-[11px]", PHASE[phase].className)}>
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
+        <span className="text-[12px] font-medium text-muted-foreground">Engine</span>
+        <Badge variant="secondary" className={cn("gap-1.5 text-[12px]", PHASE[phase].className)}>
           <span className="size-1.5 rounded-full bg-current" />
           {PHASE[phase].label}
         </Badge>
@@ -66,7 +73,7 @@ export function ObservabilityRail() {
         <div className="flex flex-col gap-2.5 p-3">
           {offline ? (
             <Card title="Engine" icon={<Activity />}>
-              <p className="text-[12.5px] leading-relaxed text-muted-foreground">
+              <p className="text-[13px] leading-relaxed text-muted-foreground">
                 {info.displayName ?? "The engine"} is not answering. Metrics resume by themselves when it comes back.
               </p>
             </Card>
@@ -77,14 +84,14 @@ export function ObservabilityRail() {
                 title="Speed"
                 icon={<Gauge />}
                 right={
-                  <span className="metric text-[11px] text-muted-foreground/80">
+                  <span className="metric text-[12px] text-[var(--ds-text-secondary)]">
                     {phase !== "idle" ? "live" : lastSample != null ? "last" : ""}
                   </span>
                 }
               >
                 <div className="flex min-h-[34px] items-baseline gap-1.5">
                   {phase === "prefill" ? (
-                    <span className="flex items-center gap-1.5 text-[12.5px] text-warning">
+                    <span className="flex items-center gap-1.5 text-[13px] text-warning">
                       <span className="size-1.5 animate-pulse rounded-full bg-warning" />
                       reading the prompt…
                     </span>
@@ -92,20 +99,20 @@ export function ObservabilityRail() {
                     <>
                       <span
                         className={cn(
-                          "metric text-[34px] leading-none tracking-tight",
-                          phase === "decode" ? "text-primary" : "text-foreground",
+                          "metric text-[30px] leading-none tracking-tight",
+                          phase === "decode" ? "text-link-text" : "text-foreground",
                         )}
                       >
                         {speed != null ? speed.toFixed(1) : "—"}
                       </span>
-                      {speed != null ? <span className="text-[11.5px] text-muted-foreground">tok/s</span> : null}
+                      {speed != null ? <span className="text-[12px] text-muted-foreground">tok/s</span> : null}
                     </>
                   )}
                 </div>
                 <MiniArea data={tpsHistory} />
                 {engine?.last_request ? (
                   <p
-                    className="line-clamp-2 border-t border-border/50 pt-2 text-[11px] leading-relaxed text-muted-foreground/90"
+                    className="line-clamp-2 border-t border-border pt-2 text-[12px] leading-relaxed text-[var(--ds-text-secondary)]"
                     title={engine.last_request}
                   >
                     {engine.last_request}
@@ -126,7 +133,7 @@ export function ObservabilityRail() {
                 icon={<Layers />}
                 right={
                   kv ? (
-                    <Badge variant="outline" className="border-border/60 text-[10.5px] font-normal text-muted-foreground">
+                    <Badge variant="outline" className="border-border text-[11px] font-normal text-muted-foreground">
                       {kv}
                     </Badge>
                   ) : null
@@ -144,8 +151,8 @@ export function ObservabilityRail() {
                   <Stat label="Free" value={freeTok != null ? `${compact(freeTok)} tok` : null} />
                   <Stat
                     label="KV cache"
-                    value={/K\s*([\w.]+)/i.exec(engine?.kv_format ?? "")?.[1] ?? null}
-                    sub="key + value"
+                    value={kvPair(engine?.kv_format ?? info.kvFormat)}
+                    sub="keys / values"
                   />
                 </div>
               </Card>
@@ -164,7 +171,7 @@ export function ObservabilityRail() {
                 />
 
                 {info.mtpReported || drafts ? (
-                  <div className="flex items-end justify-between gap-3 border-t border-border/50 pt-2.5">
+                  <div className="flex items-end justify-between gap-3 border-t border-border pt-2.5">
                     <Stat
                       label={info.mtpReported ? "MTP acceptance" : "Draft acceptance"}
                       value={acceptPct != null ? `${acceptPct.toFixed(1)}%` : null}
@@ -173,14 +180,14 @@ export function ObservabilityRail() {
                     />
                     <Badge
                       variant="outline"
-                      className={cn("mb-0.5 border-border/60 text-[10.5px]", engine?.dflash2_enabled ? "text-success" : "text-muted-foreground")}
+                      className={cn("mb-0.5 border-border text-[11px]", engine?.dflash2_enabled ? "text-success" : "text-muted-foreground")}
                     >
                       {engine?.dflash2_enabled ? "on" : "off"}
                     </Badge>
                   </div>
                 ) : null}
 
-                <div className="grid grid-cols-2 gap-x-3 gap-y-2.5 border-t border-border/50 pt-2.5">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-2.5 border-t border-border pt-2.5">
                   <Stat
                     label="GPU"
                     value={gpu ? `${Math.round(gpu.temp_c)} °C` : null}
@@ -227,7 +234,7 @@ export function ObservabilityRail() {
                 </Card>
               ) : null}
 
-              <p className="flex items-center gap-1.5 px-1 pt-0.5 text-[10.5px] text-muted-foreground/60">
+              <p className="flex items-center gap-1.5 px-1 pt-0.5 text-[11px] text-[var(--ds-text-muted)]">
                 <Zap className="size-3" />
                 Polls every 1.5 s
               </p>

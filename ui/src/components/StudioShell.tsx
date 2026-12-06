@@ -22,13 +22,14 @@ import { ChatPanel } from "./ChatPanel";
 import { ObservabilityRail } from "./ObservabilityRail";
 import { ConfigPanel } from "./ConfigPanel";
 import { BenchPanel } from "./BenchPanel";
+import { ThemeMenu } from "./ThemeMenu";
 import { useStudio } from "@/lib/store";
 import { useEngineInfo } from "@/lib/engineInfo";
 import { samplingKeyFor } from "@/lib/models";
 import { useIsPhone, useIsWide } from "@/hooks/useMediaQuery";
 import { cn } from "cn";
 
-/** Header icon button: 36 px on desktop, 40 px on phones (touch target). */
+/** Header icon button: 28 px on desktop, 40 px on phones (touch target). */
 function IconButton({
   label,
   active,
@@ -49,8 +50,8 @@ function IconButton({
       title={label}
       onClick={onClick}
       className={cn(
-        "size-9 shrink-0 text-muted-foreground hover:text-foreground max-md:size-10",
-        active && "bg-muted/70 text-foreground",
+        "size-7 shrink-0 rounded-lg text-[var(--ds-text-secondary)] hover:text-foreground max-md:size-10",
+        active && "bg-[var(--ds-fill-ghost-selected)] text-foreground",
       )}
     >
       {children}
@@ -65,7 +66,7 @@ function RailTabs({ reserveClose = false }: { reserveClose?: boolean }) {
   return (
     <div
       className={cn(
-        "flex shrink-0 items-center gap-1 border-b border-border/50 px-2 py-2",
+        "flex shrink-0 items-center gap-1 border-b border-border px-2 py-2",
         reserveClose && "pr-10",
       )}
     >
@@ -81,10 +82,10 @@ function RailTabs({ reserveClose = false }: { reserveClose?: boolean }) {
           aria-pressed={leftTab === id}
           onClick={() => setLeftTab(id)}
           className={cn(
-            "flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md text-[12px] transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-md:h-9",
+            "flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg text-[13px] transition-colors focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link max-md:h-10",
             leftTab === id
-              ? "bg-secondary text-foreground"
-              : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+              ? "bg-[var(--ds-fill-ghost-selected)] text-foreground"
+              : "text-[var(--ds-text-secondary)] hover:bg-[var(--ds-fill-ghost-hover)] hover:text-foreground",
           )}
         >
           <Icon className="size-3.5" aria-hidden />
@@ -177,7 +178,7 @@ export function StudioShell() {
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background">
-      <header className="flex h-14 shrink-0 items-center gap-1.5 border-b border-border/60 px-2.5 sm:gap-3 sm:px-4">
+      <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border px-2 sm:gap-1.5 sm:px-3">
         <IconButton
           label={leftOpen && leftTab === "sessions" ? "Hide side panel" : "Show sessions"}
           active={leftOpen && leftTab === "sessions"}
@@ -193,33 +194,33 @@ export function StudioShell() {
           <Boxes />
         </IconButton>
 
-        <div className="flex min-w-0 items-center gap-2">
-          <div className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary">
-            <Activity className="size-4" />
+        <div className="flex min-w-0 items-center gap-2 pl-1">
+          <div className="flex size-6 shrink-0 items-center justify-center rounded-md bg-brand text-on-brand">
+            <Activity className="size-3.5" />
           </div>
-          <span className="hidden text-sm font-semibold tracking-tight sm:inline">Strata Studio</span>
+          <span className="hidden text-[13px] font-medium sm:inline">Strata Studio</span>
         </div>
 
         {engine.chip ? (
           <Badge
             variant="outline"
-            className="min-w-0 max-w-[8rem] justify-start overflow-hidden border-border/60 font-normal text-muted-foreground sm:max-w-[16rem]"
+            className="ml-1 hidden min-w-0 max-w-[16rem] justify-start overflow-hidden font-normal sm:inline-flex"
             title={engine.chip}
           >
             <span className="truncate">{engine.chip}</span>
           </Badge>
         ) : null}
 
-        <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
           {phase !== "idle" ? (
-            <span className="hidden items-center gap-1.5 text-xs text-primary sm:flex" aria-live="off">
-              <span className="size-1.5 animate-pulse rounded-full bg-primary" />
+            <span className="hidden items-center gap-1.5 text-xs text-[var(--ds-text-secondary)] sm:flex" aria-live="off">
+              <span className="size-1.5 animate-pulse rounded-full bg-link" />
               {phase === "prefill" ? (
-                <span className="text-muted-foreground">reading…</span>
+                <span>reading…</span>
               ) : (
                 <>
-                  <span className="metric">{liveTps.toFixed(1)}</span>
-                  <span className="text-muted-foreground">tok/s</span>
+                  <span className="metric text-foreground">{liveTps.toFixed(1)}</span>
+                  <span>tok/s</span>
                 </>
               )}
             </span>
@@ -232,13 +233,13 @@ export function StudioShell() {
                   role="status"
                   aria-label={engineUp ? "Engine online" : "Engine offline"}
                   className={cn(
-                    "flex items-center gap-1.5 rounded-full border px-2 py-1 text-xs max-sm:px-1.5",
+                    "flex items-center gap-1.5 rounded-full px-2 py-1 text-xs max-sm:px-1.5",
                     engineUp
-                      ? "border-border/60 text-muted-foreground"
-                      : "border-destructive/40 bg-destructive/10 text-destructive",
+                      ? "text-[var(--ds-text-secondary)]"
+                      : "bg-danger-tint text-danger-text",
                   )}
                 >
-                  <CircleDot className={cn("size-3.5", engineUp ? "text-success" : "text-destructive")} />
+                  <CircleDot className={cn("size-3.5", engineUp ? "text-success" : "text-danger-text")} />
                   <span className="hidden sm:inline">{engineUp ? "Online" : "Offline"}</span>
                 </div>
               }
@@ -254,6 +255,7 @@ export function StudioShell() {
             </TooltipContent>
           </Tooltip>
 
+          <ThemeMenu />
           <IconButton
             label={rightOpen ? "Hide metrics" : "Show metrics"}
             active={rightOpen || obsDrawer}
@@ -266,7 +268,7 @@ export function StudioShell() {
 
       <div className="flex min-h-0 flex-1">
         {leftOpen ? (
-          <aside className="hidden w-64 shrink-0 flex-col border-r border-border/60 bg-sidebar/30 md:flex">
+          <aside className="hidden w-72 shrink-0 flex-col border-r border-border bg-sidebar md:flex">
             <RailTabs />
             <div className="min-h-0 flex-1">
               {leftTab === "sessions" ? <SessionsRail /> : <ModelsRail />}
@@ -281,15 +283,27 @@ export function StudioShell() {
             onValueChange={(v) => setCenterTab(v as "chat" | "bench" | "config")}
             className="flex h-full flex-col gap-0"
           >
-            <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border/60 px-2 sm:px-3">
-              <TabsList variant="line" className="h-8">
-                <TabsTrigger value="chat" className="gap-1.5 px-2 sm:px-3" aria-label="Chat">
+            <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-4 sm:px-5">
+              <TabsList variant="line" className="h-full gap-0">
+                <TabsTrigger
+                  value="chat"
+                  className="gap-1.5 px-2.5 after:bottom-0 sm:px-3"
+                  aria-label="Chat"
+                >
                   <MessagesSquare className="size-3.5" /> <span className="hidden sm:inline">Chat</span>
                 </TabsTrigger>
-                <TabsTrigger value="bench" className="gap-1.5 px-2 sm:px-3" aria-label="Bench">
+                <TabsTrigger
+                  value="bench"
+                  className="gap-1.5 px-2.5 after:bottom-0 sm:px-3"
+                  aria-label="Bench"
+                >
                   <FlaskConical className="size-3.5" /> <span className="hidden sm:inline">Bench</span>
                 </TabsTrigger>
-                <TabsTrigger value="config" className="gap-1.5 px-2 sm:px-3" aria-label="Config">
+                <TabsTrigger
+                  value="config"
+                  className="gap-1.5 px-2.5 after:bottom-0 sm:px-3"
+                  aria-label="Config"
+                >
                   <Settings2 className="size-3.5" /> <span className="hidden sm:inline">Config</span>
                 </TabsTrigger>
               </TabsList>
@@ -297,7 +311,7 @@ export function StudioShell() {
               <div className="ml-auto flex min-w-0 items-center gap-1">
                 <span
                   title={sessionTitle}
-                  className="hidden max-w-[18rem] truncate text-xs text-muted-foreground md:block"
+                  className="hidden max-w-[18rem] truncate text-xs text-[var(--ds-text-secondary)] md:block"
                 >
                   {sessionTitle}
                 </span>
@@ -322,7 +336,7 @@ export function StudioShell() {
         </main>
 
         {rightOpen ? (
-          <aside className="hidden w-80 shrink-0 border-l border-border/60 bg-card/20 xl:block">
+          <aside className="hidden w-80 shrink-0 border-l border-border bg-surface-deep xl:block">
             <ObservabilityRail />
           </aside>
         ) : null}
@@ -335,7 +349,7 @@ export function StudioShell() {
           if (o) void loadModels();
         }}
       >
-        <SheetContent side="left" className="w-[86vw] max-w-72 gap-0 p-0">
+        <SheetContent side="left" className="w-[86vw] max-w-72 gap-0 bg-sidebar p-0">
           <SheetTitle className="sr-only">{leftTab === "models" ? "Models" : "Sessions"}</SheetTitle>
           <RailTabs reserveClose />
           <div className="min-h-0 flex-1">
@@ -348,7 +362,7 @@ export function StudioShell() {
         </SheetContent>
       </Sheet>
       <Sheet open={obsDrawer} onOpenChange={setObsDrawer}>
-        <SheetContent side="right" className="w-[86vw] max-w-80 p-0">
+        <SheetContent side="right" className="w-[86vw] max-w-80 bg-surface-deep p-0">
           <SheetTitle className="sr-only">Engine metrics</SheetTitle>
           <ObservabilityRail />
         </SheetContent>

@@ -23,7 +23,7 @@ export function Section({
   return (
     <section className="flex flex-col gap-4">
       <div className="flex items-center justify-between gap-4">
-        <h3 className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">{title}</h3>
+        <h3 className="text-[12px] font-medium text-muted-foreground">{title}</h3>
         {action}
       </div>
       {children}
@@ -33,7 +33,7 @@ export function Section({
 
 export function FieldLabel({ htmlFor, children }: { htmlFor: string; children: React.ReactNode }) {
   return (
-    <Label htmlFor={htmlFor} className="text-[11px] font-normal tracking-wider text-muted-foreground uppercase">
+    <Label htmlFor={htmlFor} className="text-[13px] font-normal text-muted-foreground">
       {children}
     </Label>
   );
@@ -73,7 +73,7 @@ export function NumberField({
       <FieldLabel htmlFor={id}>{label}</FieldLabel>
       <Input
         id={id}
-        className="metric h-8 text-xs md:text-xs"
+        className="metric h-7 text-xs md:text-xs"
         inputMode="decimal"
         type="number"
         step={step}
@@ -97,7 +97,7 @@ export function NumberField({
           if (raw.trim() !== "" && Number.isFinite(parsed)) onChange(clamp(parsed));
         }}
       />
-      {hint ? <p className="text-[11px] text-muted-foreground/80">{hint}</p> : null}
+      {hint ? <p className="text-[12px] text-[var(--ds-text-secondary)]">{hint}</p> : null}
     </div>
   );
 }
@@ -123,7 +123,7 @@ export function PathField({
       <FieldLabel htmlFor={id}>{label}</FieldLabel>
       <Input
         id={id}
-        className="metric h-8 text-xs md:text-xs"
+        className="metric h-7 text-xs md:text-xs"
         value={value}
         title={value}
         placeholder={placeholder}
@@ -132,7 +132,7 @@ export function PathField({
         disabled={disabled}
         onChange={(e) => onChange(e.target.value)}
       />
-      {hint ? <p className="text-[11px] text-muted-foreground/80">{hint}</p> : null}
+      {hint ? <p className="text-[12px] text-[var(--ds-text-secondary)]">{hint}</p> : null}
     </div>
   );
 }
@@ -152,10 +152,10 @@ export function ToggleRow({
 }) {
   const id = useId();
   return (
-    <div className="flex items-start justify-between gap-4 rounded-lg border border-border/60 px-4 py-2">
+    <div className="flex items-start justify-between gap-4 rounded-lg border border-border px-4 py-2">
       <div className="flex min-w-0 flex-col gap-1">
         <FieldLabel htmlFor={id}>{label}</FieldLabel>
-        {hint ? <p className="text-[11px] text-muted-foreground/80">{hint}</p> : null}
+        {hint ? <p className="text-[12px] text-[var(--ds-text-secondary)]">{hint}</p> : null}
       </div>
       <Switch id={id} checked={checked} onCheckedChange={onChange} disabled={disabled} />
     </div>
@@ -184,7 +184,7 @@ export function SliderRow({
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-4">
-        <span className="text-[11px] font-normal tracking-wider text-muted-foreground uppercase">{label}</span>
+        <span className="text-[13px] font-normal text-muted-foreground">{label}</span>
         <span className="metric text-xs text-foreground">{display}</span>
       </div>
       <Slider value={[value]} onValueChange={(v) => onChange(firstNumber(v))} min={min} max={max} step={step} disabled={disabled} />
@@ -208,8 +208,8 @@ export function ReadOnlyRow({
   mono?: boolean;
 }) {
   return (
-    <div className="flex flex-col gap-1 rounded-lg border border-border/60 px-4 py-2.5 @min-[280px]:flex-row @min-[280px]:items-baseline @min-[280px]:justify-between @min-[280px]:gap-4">
-      <span className="text-[11px] font-normal tracking-wider text-muted-foreground uppercase">{label}</span>
+    <div className="flex flex-col gap-1 rounded-lg border border-border px-4 py-2.5 @min-[280px]:flex-row @min-[280px]:items-baseline @min-[280px]:justify-between @min-[280px]:gap-4">
+      <span className="text-[13px] font-normal text-muted-foreground">{label}</span>
       <span className={cn("min-w-0 break-words text-sm text-foreground", mono && "metric text-xs")}>{value}</span>
     </div>
   );
@@ -238,11 +238,11 @@ export function Fold({
       <CollapsibleTrigger
         id={id}
         aria-label={`${title}: ${summary}`}
-        className="flex min-h-9 w-full items-center gap-2 rounded-lg border border-border/60 bg-card/30 px-3 py-2 text-left transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-sm:min-h-10"
+        className="flex min-h-8 w-full items-center gap-2 rounded-lg border border-border bg-transparent px-3 py-2 text-left transition-colors hover:bg-muted focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link max-sm:min-h-10"
       >
         <ChevronRight className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", open && "rotate-90")} />
-        <span className="text-[12.5px] font-medium text-foreground">{title}</span>
-        <span className="ml-auto min-w-0 truncate text-[11px] text-muted-foreground" title={summary}>
+        <span className="text-[13px] font-medium text-foreground">{title}</span>
+        <span className="ml-auto min-w-0 truncate text-[12px] text-muted-foreground" title={summary}>
           {summary}
         </span>
       </CollapsibleTrigger>
@@ -278,10 +278,10 @@ export function Chip({
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        "min-h-8 rounded-md border px-2.5 text-[11.5px] whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 max-sm:min-h-9",
+        "min-h-7 rounded-md border px-2.5 text-[12px] whitespace-nowrap transition-colors focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link disabled:pointer-events-none disabled:opacity-50 max-sm:min-h-10",
         active
-          ? "border-primary/40 bg-primary/15 text-primary"
-          : "border-border/60 text-muted-foreground hover:text-foreground",
+          ? "border-line-accent bg-link-tint text-link-text"
+          : "border-border text-muted-foreground hover:text-foreground",
         className,
       )}
     >

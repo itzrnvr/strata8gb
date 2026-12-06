@@ -2,13 +2,14 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from
 import { ArrowUp, Brain, Settings2, Square, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useStudio } from "@/lib/store";
+import { useEngineInfo } from "@/lib/engineInfo";
 import { useIsPhone } from "@/hooks/useMediaQuery";
 import { EFFORTS } from "@/lib/types";
 import { samplingSummary } from "@/lib/sampling";
 import { EFFORT_LABEL, ResetSamplingButton, SamplingControls } from "./SamplingControls";
 import { cn } from "cn";
 
-const MAX_TEXTAREA_PX = 208; // ~8 lines at 15.5 px / 1.6
+const MAX_TEXTAREA_PX = 208; // ~8 lines at 15 px / 21 px
 
 function SettingsPanel({ onClose }: { onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -35,13 +36,13 @@ function SettingsPanel({ onClose }: { onClose: () => void }) {
       ref={ref}
       role="dialog"
       aria-label="Sampling settings"
-      className="absolute right-0 bottom-full z-50 mb-2 w-[min(22rem,calc(100vw-1.5rem))] overflow-hidden rounded-xl border border-border/70 bg-popover shadow-2xl"
+      className="absolute right-0 bottom-full z-50 mb-2 w-[min(22rem,calc(100vw-1.5rem))] overflow-hidden rounded-2xl bg-popover shadow-popover ring-1 ring-border"
     >
       <div className="flex max-h-[min(72dvh,34rem)] flex-col">
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3.5 py-2.5">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3.5 py-2.5">
           <div className="flex min-w-0 flex-col">
-            <h2 className="text-[13px] font-semibold">Sampling</h2>
-            <p className="text-[11px] text-muted-foreground">Applies to the next message</p>
+            <h2 className="text-[13px] font-medium">Sampling</h2>
+            <p className="text-[12px] text-[var(--ds-text-secondary)]">Applies to the next message</p>
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
             <ResetSamplingButton />
@@ -51,7 +52,7 @@ function SettingsPanel({ onClose }: { onClose: () => void }) {
               variant="ghost"
               onClick={onClose}
               aria-label="Close sampling settings"
-              className="text-muted-foreground"
+              className="text-[var(--ds-text-secondary)]"
             >
               <X className="size-3.5" />
             </Button>
@@ -82,6 +83,7 @@ export function Composer({
   const setParams = useStudio((s) => s.setParams);
   const activeId = useStudio((s) => s.activeId);
   const isPhone = useIsPhone();
+  const engine = useEngineInfo();
   const ref = useRef<HTMLTextAreaElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -124,12 +126,11 @@ export function Composer({
   const canSend = !disabled && !busy && draft.trim().length > 0;
 
   return (
-    <div className="shrink-0 border-t border-border/60 bg-background/85 px-3 pt-3 pb-2.5 backdrop-blur sm:px-6">
-      <div className="mx-auto w-full max-w-[42rem]">
+    <div className="shrink-0 px-3 pt-2 pb-3 sm:px-6 sm:pb-4">
+      <div className="mx-auto w-full max-w-[39rem]">
         <div
           className={cn(
-            "relative rounded-2xl border bg-card/70 shadow-sm transition-colors focus-within:border-primary/50",
-            disabled ? "border-warning/35" : "border-border/70",
+            "relative rounded-2xl bg-popover p-2 shadow-[0_4px_20px_var(--ds-shadow-color)] ring-1 ring-border transition-shadow",
           )}
         >
           <label htmlFor="composer" className="sr-only">
@@ -142,23 +143,26 @@ export function Composer({
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={onKey}
             rows={1}
-            placeholder={busy ? "Answering… press Stop to interrupt" : "Message the model…"}
+            placeholder={busy ? "Answering… press Stop to interrupt" : "How can I help today?"}
             aria-describedby="composer-hint"
-            className="max-h-[13rem] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[15.5px] leading-[1.6] text-foreground placeholder:text-muted-foreground/70 focus:outline-none"
+            className="max-h-[13rem] w-full resize-none bg-transparent px-2 pt-1 pb-2 text-[15px] leading-[21px] text-foreground placeholder:text-[var(--ds-text-muted)] focus:outline-none"
           />
 
-          <div className="flex items-center gap-1.5 px-2 pb-2 sm:gap-2">
+          <div className="flex items-center gap-1 px-0.5 pb-0.5">
             <div className="flex min-w-0 items-center gap-1">
-              <Brain className="ml-1 size-3.5 shrink-0 text-muted-foreground max-sm:hidden" aria-hidden />
-              <label htmlFor="effort" className="sr-only">
-                Reasoning effort
-              </label>
               <div className="relative">
+                <Brain
+                  className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-[var(--ds-text-secondary)] max-sm:hidden"
+                  aria-hidden
+                />
+                <label htmlFor="effort" className="sr-only">
+                  Reasoning effort
+                </label>
                 <select
                   id="effort"
                   value={effort}
                   onChange={(e) => setEffort(e.target.value)}
-                  className="h-8 cursor-pointer appearance-none rounded-lg border border-border/60 bg-transparent pr-6 pl-2 text-[12.5px] text-foreground transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-sm:h-9"
+                  className="h-7 cursor-pointer appearance-none rounded-lg bg-transparent py-0 pr-6 pl-7 text-[12px] text-[var(--ds-text-secondary)] transition-colors hover:bg-[var(--ds-fill-ghost-hover)] hover:text-foreground focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link max-sm:h-10 max-sm:pl-2"
                   aria-label={`Reasoning effort: ${EFFORT_LABEL[effort] ?? effort}`}
                 >
                   {EFFORTS.map((e) => (
@@ -168,7 +172,7 @@ export function Composer({
                   ))}
                 </select>
                 <svg
-                  className="pointer-events-none absolute top-1/2 right-1.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+                  className="pointer-events-none absolute top-1/2 right-1.5 size-3.5 -translate-y-1/2 text-[var(--ds-text-secondary)]"
                   viewBox="0 0 16 16"
                   fill="none"
                   aria-hidden
@@ -176,37 +180,45 @@ export function Composer({
                   <path d="M4 6l4 4 4-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
               </div>
-              <span className="hidden text-[11.5px] text-muted-foreground sm:inline">reasoning</span>
-            </div>
 
-            <Button
-              variant="ghost"
-              size="sm"
-              aria-expanded={settingsOpen}
-              aria-haspopup="dialog"
-              onClick={() => setSettingsOpen((v) => !v)}
-              className="h-8 gap-1.5 px-2 text-[12.5px] text-muted-foreground hover:text-foreground max-sm:h-9 max-sm:px-2.5"
-            >
-              <Settings2 className="size-3.5" />
-              <span className="max-sm:sr-only">Settings</span>
-            </Button>
+              {engine.displayName ? (
+                <span
+                  className="hidden max-w-[12rem] truncate rounded-lg px-2 text-[12px] text-[var(--ds-text-secondary)] sm:inline"
+                  title={engine.displayName}
+                >
+                  {engine.displayName}
+                </span>
+              ) : null}
+
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-expanded={settingsOpen}
+                aria-haspopup="dialog"
+                onClick={() => setSettingsOpen((v) => !v)}
+                className="h-7 gap-1.5 px-2 text-[12px] text-[var(--ds-text-secondary)] hover:text-foreground max-sm:h-10 max-sm:px-2.5"
+              >
+                <Settings2 className="size-3.5" />
+                <span className="max-sm:sr-only">Settings</span>
+              </Button>
+            </div>
 
             {busy ? (
               <Button
-                variant="outline"
+                variant="secondary"
                 onClick={onStop}
-                className="ml-auto h-9 gap-1.5 rounded-xl border-destructive/40 px-3.5 text-destructive hover:bg-destructive/10 hover:text-destructive md:ml-0"
+                className="ml-auto h-7 gap-1.5 rounded-lg px-2.5 max-sm:h-10"
               >
-                <Square className="size-3.5 fill-current" /> Stop
+                <Square className="size-3 fill-current" /> Stop
               </Button>
             ) : (
               <Button
                 onClick={submit}
                 disabled={!canSend}
                 aria-label="Send message"
-                className="ml-auto h-9 gap-1.5 rounded-xl px-3.5 font-medium shadow-sm md:ml-0"
+                className="ml-auto size-7 rounded-lg p-0 disabled:bg-transparent disabled:text-[var(--ds-text-muted)] max-sm:size-10"
               >
-                <ArrowUp className="size-4" /> Send
+                <ArrowUp className="size-4" />
               </Button>
             )}
           </div>
@@ -216,15 +228,15 @@ export function Composer({
 
         <div
           id="composer-hint"
-          className="mt-1.5 flex min-h-4 items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground/70"
+          className="mt-2 flex min-h-4 items-center justify-between gap-2 px-1 text-[12px] text-[var(--ds-text-muted)]"
         >
-          <span className="min-w-0 flex-1 truncate" title={summary}>
+          <span className="hidden min-w-0 flex-1 truncate sm:block" title={summary}>
             {summary}
           </span>
-          <span className="flex shrink-0 items-center gap-2">
+          <span className="ml-auto flex shrink-0 items-center gap-2">
             <span className="hidden md:inline">Enter to send · Shift+Enter for a new line</span>
             {disabled ? (
-              <span className="text-warning/90" role="status">
+              <span className="text-warning" role="status">
                 Engine offline
               </span>
             ) : (

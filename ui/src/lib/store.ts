@@ -3,6 +3,7 @@ import { persist } from "zustand/middleware";
 import { engineAction, getConfig, getModels, getStats, postConfig, type ConfigResponse, type EngineResponse } from "./api";
 import { loadedModel, normalizeProxyConfig } from "./models";
 import { normalizeParams } from "./sampling";
+import { DEFAULT_THEME, persistThemeMode, type ThemeMode } from "./theme";
 import type { BenchRun, ChatMessage, Params, Phase, ProxyConfig, Session, Stats, StudioModel } from "./types";
 import { DEFAULT_PARAMS } from "./types";
 
@@ -48,6 +49,9 @@ interface StudioState {
   tpsHistory: TpsPoint[];
   bench: BenchRun[];
   centerTab: "chat" | "bench" | "config";
+  /** Light, dark, or the operating system setting. */
+  themeMode: ThemeMode;
+  setThemeMode: (mode: ThemeMode) => void;
   showReasoning: boolean;
   systemPrompt: string;
   /** Desktop side panels. Remembered across reloads; phones use drawers instead. */
@@ -175,6 +179,11 @@ export const useStudio = create<StudioState>()(
         tpsHistory: [],
         bench: [],
         centerTab: "chat",
+        themeMode: DEFAULT_THEME,
+        setThemeMode: (mode) => {
+          persistThemeMode(mode);
+          set({ themeMode: mode });
+        },
         showReasoning: true,
         systemPrompt: "",
         panels: { sessions: true, obs: true },
@@ -449,6 +458,7 @@ export const useStudio = create<StudioState>()(
         paramsKey: s.paramsKey,
         paramsByModel: s.paramsByModel,
         bench: s.bench,
+        themeMode: s.themeMode,
         showReasoning: s.showReasoning,
         systemPrompt: s.systemPrompt,
         lastModelId: s.lastModelId,

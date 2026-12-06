@@ -25,7 +25,7 @@ export function Qwen4Form({
   onChange: (patch: Partial<Qwen4Config>) => void;
   disabled?: boolean;
 }) {
-  const kvHint = "How the KV cache is stored. 128K and more needs q8_0 on this PC.";
+  const kvHint = "How the KV cache is stored. At 128K and more, f16 is too large for this PC; q8_0 or k8v4 fit.";
 
   return (
     <div className="flex flex-col gap-4">
@@ -68,9 +68,9 @@ export function Qwen4Form({
             const n = Number(e.target.value);
             if (Number.isFinite(n) && n > 0) onChange({ max_context: Math.round(n) });
           }}
-          className="metric h-8 w-full rounded-lg border border-input bg-background/60 px-2.5 text-[13px] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none disabled:opacity-50"
+          className="metric h-7 w-full rounded-lg border border-transparent bg-field px-2.5 text-[13px] focus-visible:border-ring focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link disabled:opacity-50"
         />
-        <p className="text-[11px] leading-tight text-muted-foreground/80">
+        <p className="text-[12px] leading-tight text-[var(--ds-text-muted)]">
           Room for the conversation. More needs more VRAM; {formatContext(value.max_context)} is the current
           setting.
         </p>
@@ -78,7 +78,7 @@ export function Qwen4Form({
 
       <div className="grid grid-cols-1 gap-x-4 gap-y-4 @min-[420px]:grid-cols-2">
         <div className="flex flex-col gap-2">
-          <span className="text-[11px] font-normal tracking-wider text-muted-foreground uppercase">
+          <span className="text-[12px] font-normal text-muted-foreground">
             K/V cache type
           </span>
           <Select value={value.kv} onValueChange={(v) => onChange({ kv: v ?? "q8_0" })} disabled={disabled}>
@@ -93,7 +93,7 @@ export function Qwen4Form({
               ))}
             </SelectContent>
           </Select>
-          <p className="text-[11px] leading-tight text-muted-foreground/80">{kvHint}</p>
+          <p className="text-[12px] leading-tight text-[var(--ds-text-muted)]">{kvHint}</p>
         </div>
 
         <NumberField
@@ -193,7 +193,7 @@ function EnvEditor({
 
   return (
     <div className="@container flex flex-col gap-2">
-      <p className="text-[11px] leading-tight text-muted-foreground/80">
+      <p className="text-[12px] leading-tight text-[var(--ds-text-muted)]">
         Extra settings the engine reads at start. QWEN4_NO_KVSTAGE=1 is needed by the Qwen4 server so a second
         prompt does not break.
       </p>
@@ -210,7 +210,7 @@ function EnvEditor({
             aria-label={`Variable ${i + 1} name`}
             placeholder="NAME"
             onChange={(e) => commit(pairs.map((p, j) => (j === i ? { ...p, key: e.target.value } : p)))}
-            className="metric h-8 min-w-0 rounded-lg border border-input bg-background/60 px-2.5 text-[12px] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none disabled:opacity-50"
+            className="metric h-7 min-w-0 rounded-lg border border-transparent bg-field px-2.5 text-[12px] focus-visible:border-ring focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link disabled:opacity-50"
           />
           <input
             value={pair.value}
@@ -220,7 +220,7 @@ function EnvEditor({
             aria-label={`Variable ${i + 1} value`}
             placeholder="value"
             onChange={(e) => commit(pairs.map((p, j) => (j === i ? { ...p, value: e.target.value } : p)))}
-            className="metric h-8 min-w-0 rounded-lg border border-input bg-background/60 px-2.5 text-[12px] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none disabled:opacity-50"
+            className="metric h-7 min-w-0 rounded-lg border border-transparent bg-field px-2.5 text-[12px] focus-visible:border-ring focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link disabled:opacity-50"
           />
           <Button
             variant="ghost"
@@ -239,14 +239,14 @@ function EnvEditor({
         <Button
           variant="outline"
           size="sm"
-          className="h-8 gap-1.5"
+          className="h-7 gap-1.5"
           disabled={disabled}
           onClick={() => commit([...pairs, { key: "", value: "" }])}
         >
           <Plus className="size-3.5" /> Add variable
         </Button>
         {dupes.length > 0 ? (
-          <span className="text-[11px] text-warning" role="status">
+          <span className="text-[12px] text-warning" role="status">
             {dupes.join(", ")} is listed twice; the last value is used.
           </span>
         ) : null}

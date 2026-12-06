@@ -27,6 +27,12 @@ stop it, and it comes back in the same window.
 | `3517172` | 93 | Issue 81: Studio reads the live engine (name, external-engine card, offline state), chat-first layout | Build clean; browser check at 1440 / 1024 / 390 px |
 | `b600df6` | 94 | Issue 81: host K/V page-locked only as the context grows; routed-expert pages locked in RAM | 500K server, fresh start: first request 19.4 -> 61.0 tok/s; 3.6K-token prompt 20.2 -> 50.4 tok/s; SSD reads in that decode 1,000 to 2,700 -> 2 to 35 MB/s; the answer of the 4.8K-token recall prompt is unchanged |
 
+### Studio on the Claude desktop design system (issue #109, PR #112) — in review
+Branch `wt/issue109-claude-ui`. Chat surface, rails, Config and Bench restyled on the kit in
+`itzrnvr/designs@6ea2207` (tokens vendored verbatim), with Dark (default) / Light / System modes. `npm run build` and
+`oxlint` clean, 7/7 unit tests, screenshots at 390 / 768 / 1280 / 1440 px in both modes, no horizontal overflow.
+No engine, proxy or deploy change; the live server stayed up.
+
 Decode on 6 Dec: 61 tok/s on the first request after a start, 65 tok/s greedy and 50 tok/s sampled at a 3.6K-token
 prompt. The owner's own requests that day (11.1K-token prompts, sampled, answers of 41 to 52 tokens) ran at 32 to 36
 tok/s: 22 steps in 1.26 s, 57 ms a step against 27 ms at a 34-token prompt. Answered the same afternoon: the step time is flat with the context and the cost is the start of each answer (see

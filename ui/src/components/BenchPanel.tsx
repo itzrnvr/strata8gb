@@ -104,7 +104,7 @@ export function BenchPanel() {
         <div className="flex flex-col gap-8 p-4 sm:p-6">
           {/* ------------------------------------------------- Prompt */}
           <section className="flex flex-col gap-4">
-            <h3 className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+            <h3 className="text-[12px] font-medium text-muted-foreground">
               Benchmark
             </h3>
 
@@ -119,7 +119,7 @@ export function BenchPanel() {
                       setLabel(p.label);
                       setPrompt(p.prompt);
                     }}
-                    className={cn("h-8", active && "border-primary/50 text-primary")}
+                    className={cn("h-7", active && "border-line-accent text-link-text")}
                   >
                     {p.label}
                   </Button>
@@ -130,7 +130,7 @@ export function BenchPanel() {
             <div className="flex flex-col gap-2">
               <label
                 htmlFor="bench-prompt"
-                className="text-[11px] font-normal uppercase tracking-wider text-muted-foreground"
+                className="text-[12px] font-normal text-muted-foreground"
               >
                 Prompt
               </label>
@@ -153,7 +153,7 @@ export function BenchPanel() {
                 {running ? "Running…" : "Run benchmark"}
               </Button>
               {lastWallMs !== null ? (
-                <span className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                <span className="text-[12px] text-muted-foreground">
                   wall{" "}
                   <span className="metric ml-1 text-xs text-foreground">
                     {(lastWallMs / 1000).toFixed(2)} s
@@ -161,7 +161,7 @@ export function BenchPanel() {
                 </span>
               ) : null}
               {running ? (
-                <span className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                <span className="text-[12px] text-muted-foreground">
                   waiting for the engine
                 </span>
               ) : null}
@@ -173,7 +173,7 @@ export function BenchPanel() {
           {/* ------------------------------------------------ Results */}
           <section className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-4">
-              <h3 className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+              <h3 className="text-[12px] font-medium text-muted-foreground">
                 Results
               </h3>
               <Button
@@ -188,43 +188,43 @@ export function BenchPanel() {
             </div>
 
             {rows.length === 0 ? (
-              <div className="rounded-xl border border-border/60 px-4 py-6 text-center">
+              <div className="panel px-4 py-6 text-center">
                 <p className="text-sm text-muted-foreground">No benchmark runs yet.</p>
-                <p className="mt-1 text-xs text-muted-foreground/80">
+                <p className="mt-1 text-xs text-[var(--ds-text-muted)]">
                   Pick a preset above and run it to see prefill and decode rates.
                 </p>
               </div>
             ) : (
-              <div className="overflow-x-auto rounded-xl border border-border/60">
+              <div className="overflow-x-auto rounded-xl border border-border">
                 <table className="w-full min-w-[440px] border-collapse text-left">
                   <thead>
-                    <tr className="border-b border-border/60">
-                      <th className="px-4 py-2 text-[11px] font-normal uppercase tracking-wider text-muted-foreground">
+                    <tr className="border-b border-border">
+                      <th className="px-4 py-2 text-[12px] font-medium text-[var(--ds-text-secondary)]">
                         Label
                       </th>
-                      <th className="px-4 py-2 text-right text-[11px] font-normal uppercase tracking-wider text-muted-foreground">
+                      <th className="px-4 py-2 text-right text-[12px] font-medium text-[var(--ds-text-secondary)]">
                         Prompt tok
                       </th>
-                      <th className="px-4 py-2 text-right text-[11px] font-normal uppercase tracking-wider text-muted-foreground">
+                      <th className="px-4 py-2 text-right text-[12px] font-medium text-[var(--ds-text-secondary)]">
                         Prefill tok/s
                       </th>
-                      <th className="px-4 py-2 text-right text-[11px] font-normal uppercase tracking-wider text-muted-foreground">
+                      <th className="px-4 py-2 text-right text-[12px] font-medium text-[var(--ds-text-secondary)]">
                         Decode tok/s
                       </th>
-                      <th className="px-4 py-2 text-right text-[11px] font-normal uppercase tracking-wider text-muted-foreground">
+                      <th className="px-4 py-2 text-right text-[12px] font-medium text-[var(--ds-text-secondary)]">
                         Accept %
                       </th>
-                      <th className="px-4 py-2 text-right text-[11px] font-normal uppercase tracking-wider text-muted-foreground">
+                      <th className="px-4 py-2 text-right text-[12px] font-medium text-[var(--ds-text-secondary)]">
                         Cached
                       </th>
                     </tr>
                   </thead>
                   <tbody>
                     {rows.map((r) => (
-                      <tr key={r.id} className="border-b border-border/40 last:border-b-0">
-                        <td className="px-4 py-2 text-sm text-foreground">
+                      <tr key={r.id} className="border-b border-border last:border-b-0">
+                        <td className="px-4 py-2 text-[13px] text-foreground">
                           {r.label}
-                          <span className="ml-1.5 text-[11px] text-muted-foreground">{r.effort}</span>
+                          <span className="ml-1.5 text-[12px] text-muted-foreground">{r.effort}</span>
                         </td>
                         <td className="metric px-4 py-2 text-right text-xs text-foreground">
                           {r.promptTokens}

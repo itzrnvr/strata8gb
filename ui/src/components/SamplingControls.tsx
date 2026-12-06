@@ -14,7 +14,8 @@ import {
 import { EFFORTS } from "@/lib/types";
 import type { MtpMode, NamedPreset } from "@/lib/types";
 import { cn } from "cn";
-import { Chip, Fold } from "./engine/Fields";
+import { Slider } from "@/components/ui/slider";
+import { Chip, Fold, firstNumber } from "./engine/Fields";
 
 export const EFFORT_LABEL: Record<string, string> = {
   none: "Off",
@@ -62,7 +63,7 @@ function ValueSlider({
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center justify-between gap-2">
-        <label htmlFor={id} className="text-[12.5px] font-medium text-foreground">
+        <label htmlFor={id} className="text-[13px] font-medium text-foreground">
           {label}
         </label>
         <input
@@ -87,21 +88,19 @@ function ValueSlider({
             }
           }}
           onChange={(e) => commit(e.target.value)}
-          className="metric h-6 w-[4.5rem] rounded-md border border-input bg-background/60 px-1.5 text-right text-[11.5px] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
+          className="metric h-6 w-[4.5rem] rounded-md border border-input bg-background px-1.5 text-right text-[12px] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
         />
       </div>
-      <input
+      <Slider
         id={id}
-        type="range"
+        value={[Math.min(max, Math.max(min, value))]}
+        onValueChange={(next) => onChange(firstNumber(next))}
         min={min}
         max={max}
         step={step}
-        value={Math.min(max, Math.max(min, value))}
-        onChange={(e) => onChange(Number(e.target.value))}
         aria-label={label}
-        className="h-1.5 w-full cursor-pointer accent-[var(--primary)]"
       />
-      {hint ? <p className="text-[11px] leading-tight text-muted-foreground/80">{hint}</p> : null}
+      {hint ? <p className="text-[12px] leading-tight text-[var(--ds-text-muted)]">{hint}</p> : null}
     </div>
   );
 }
@@ -129,7 +128,7 @@ export function SamplingControls({
   return (
     <div className={cn("@container flex flex-col gap-4", className)}>
       <div className="flex flex-col gap-2">
-        <span className="text-[11px] font-normal tracking-wider text-muted-foreground uppercase">Preset</span>
+        <span className="text-[12px] font-medium text-[var(--ds-text-secondary)]">Preset</span>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="Sampling preset">
           {PRESET_ORDER.map((name) => (
             <Chip
@@ -154,7 +153,7 @@ export function SamplingControls({
             Custom
           </Chip>
         </div>
-        <p className="text-[11px] leading-tight text-muted-foreground/80">
+        <p className="text-[12px] leading-tight text-[var(--ds-text-muted)]">
           {named
             ? SAMPLING_PRESETS[named].hint
             : `Hand-tuned. Changing a value leaves the preset; these values came from ${
@@ -196,10 +195,10 @@ export function SamplingControls({
         />
         <div className="flex flex-col gap-1.5">
           <span className="flex items-baseline justify-between gap-2">
-            <label htmlFor="sampling-max" className="text-[12.5px] font-medium text-foreground">
+            <label htmlFor="sampling-max" className="text-[13px] font-medium text-foreground">
               Longest answer
             </label>
-            <span className="metric text-[11px] text-muted-foreground">tokens</span>
+            <span className="metric text-[12px] text-muted-foreground">tokens</span>
           </span>
           <input
             id="sampling-max"
@@ -213,7 +212,7 @@ export function SamplingControls({
               const n = Number(e.target.value);
               if (Number.isFinite(n)) setParams({ max_tokens: Math.max(64, Math.min(131072, Math.round(n))) });
             }}
-            className="metric h-8 w-full rounded-lg border border-input bg-background/60 px-2.5 text-[13px] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
+            className="metric h-7 w-full rounded-lg border border-transparent bg-field px-2.5 text-[13px] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
           />
           <div className="flex gap-1.5">
             {[512, 1024, 2048, 4096].map((n) => (
@@ -278,7 +277,7 @@ export function SamplingControls({
 
       <div className="flex flex-col gap-2">
         <div className="flex items-end justify-between gap-2">
-          <span className="text-[11px] font-normal tracking-wider text-muted-foreground uppercase">Seed</span>
+          <span className="text-[12px] font-medium text-[var(--ds-text-secondary)]">Seed</span>
           <Chip
             active={params.seed < 0}
             onClick={() => setParams({ seed: params.seed < 0 ? 42 : -1 })}
@@ -296,16 +295,16 @@ export function SamplingControls({
             const n = Number(e.target.value);
             if (Number.isFinite(n)) setParams({ seed: Math.max(-1, Math.min(2147483647, Math.round(n))) });
           }}
-          className="metric h-8 w-full rounded-lg border border-input bg-background/60 px-2.5 text-[13px] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
+          className="metric h-7 w-full rounded-lg border border-transparent bg-field px-2.5 text-[13px] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
         />
-        <p className="text-[11px] leading-tight text-muted-foreground/80">
+        <p className="text-[12px] leading-tight text-[var(--ds-text-muted)]">
           The same seed and settings give the same answer. −1 picks a new seed for every request.
         </p>
       </div>
 
       {showReasoning ? (
         <div className="flex flex-col gap-1.5">
-          <label htmlFor="sampling-effort" className="text-[12.5px] font-medium text-foreground">
+          <label htmlFor="sampling-effort" className="text-[13px] font-medium text-foreground">
             Reasoning effort
           </label>
           <select
@@ -316,7 +315,7 @@ export function SamplingControls({
               if (v === "none") setParams({ reasoning_effort: "none", enable_thinking: false });
               else setParams({ reasoning_effort: v, enable_thinking: true });
             }}
-            className="h-8 w-full cursor-pointer rounded-lg border border-border/60 bg-transparent px-2 text-[12.5px] text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+            className="h-7 w-full cursor-pointer rounded-lg border border-transparent bg-field px-2 text-[13px] text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
           >
             {EFFORTS.map((e) => (
               <option key={e} value={e} className="bg-popover text-foreground">
@@ -324,7 +323,7 @@ export function SamplingControls({
               </option>
             ))}
           </select>
-          <p className="text-[11px] leading-tight text-muted-foreground/80">
+          <p className="text-[12px] leading-tight text-[var(--ds-text-muted)]">
             How long the model may think before it answers. Off answers fastest.
           </p>
         </div>
@@ -332,8 +331,8 @@ export function SamplingControls({
 
       <div className="flex flex-col gap-1.5">
         <span className="flex items-baseline justify-between gap-2">
-          <span className="text-[12.5px] font-medium text-foreground">MTP for this request</span>
-          <span className="text-[11px] text-muted-foreground">draft tokens</span>
+          <span className="text-[13px] font-medium text-foreground">MTP for this request</span>
+          <span className="text-[12px] text-muted-foreground">draft tokens</span>
         </span>
         <div className="flex gap-1.5" role="group" aria-label="MTP for this request">
           {(
@@ -354,13 +353,13 @@ export function SamplingControls({
             </Chip>
           ))}
         </div>
-        <p className="text-[11px] leading-tight text-muted-foreground/80">
+        <p className="text-[12px] leading-tight text-[var(--ds-text-muted)]">
           Model default uses the engine's own setting. Override it here for one conversation.
         </p>
       </div>
 
-      <p className="border-t border-border/50 pt-2.5 text-[11px] leading-tight text-muted-foreground/80">
-        <Sparkles className="mr-1 inline size-3 text-primary" aria-hidden />
+      <p className="border-t border-border pt-2.5 text-[12px] leading-tight text-[var(--ds-text-muted)]">
+        <Sparkles className="mr-1 inline size-3 text-link-text" aria-hidden />
         {samplingSummary(params)}. Saved for this model in this browser.
       </p>
     </div>
@@ -376,7 +375,7 @@ export function ResetSamplingButton() {
     <Button
       size="xs"
       variant="ghost"
-      className="h-6 gap-1 px-1.5 text-[11px] text-muted-foreground"
+      className="h-6 gap-1 px-1.5 text-[12px] text-muted-foreground"
       onClick={() => setParams(applyPreset(params, base.name))}
       aria-label={`Reset sampling to ${presetLabel(base.name)}`}
       title={`Back to the ${presetLabel(base.name)} values`}
