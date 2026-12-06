@@ -223,8 +223,12 @@ def _gguf_scalar(b, p, t):
     raise ValueError(f"unknown GGUF value type {t}")
 
 
-def gguf_meta(data):
-    """The key/value header of a GGUF file (`data` = its first bytes). Raises GgufTruncated/ValueError."""
+def gguf_meta(data, want=None):
+    """The key/value header of a GGUF file (`data` = its first bytes). Raises GgufTruncated/ValueError.
+
+    `want` (a set of keys) stops the parse as soon as one is found: the tokenizer arrays behind
+    `general.architecture` are large and a model picker only needs the one key.
+    """
     if len(data) < 24 or data[:4] != b"GGUF":
         raise ValueError("not a GGUF file")
     version, _n_tensors, n_kv = struct.unpack_from("<IQQ", data, 4)
@@ -238,6 +242,8 @@ def gguf_meta(data):
         (t,) = struct.unpack_from("<I", data, p)
         v, p = _gguf_scalar(data, p + 4, t)
         meta[k] = v
+        if want is not None and k in want:
+            return meta
     return meta
 
 
@@ -247,7 +253,7 @@ def gguf_arch(path):
         try:
             with open(path, "rb") as f:
                 data = f.read(size)
-            return gguf_meta(data).get("general.architecture")
+            return gguf_meta(data, want=("general.architecture",)).get("general.architecture")
         except GgufTruncated:
             continue
         except Exception:

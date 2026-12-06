@@ -181,6 +181,15 @@ class GgufTests(unittest.TestCase):
         self.assertEqual(proxy.family_of_arch("llama"), "inkling")
         self.assertEqual(proxy.family_of_arch(None), "inkling")
 
+    def test_the_architecture_read_stops_the_parse(self):
+        data = bytearray(gguf_bytes([("general.architecture", (8, "qwen4exp"))]))
+        struct.pack_into("<Q", data, 16, 2)                       # claim a second kv pair ...
+        data += struct.pack("<Q", 3) + b"bad" + struct.pack("<I", 99)   # ... of an unknown type
+        with self.assertRaises(ValueError):
+            proxy.gguf_meta(bytes(data))
+        self.assertEqual(proxy.gguf_meta(bytes(data), want=("general.architecture",))["general.architecture"],
+                         "qwen4exp")
+
     def test_bad_magic(self):
         with self.assertRaises(ValueError):
             proxy.gguf_meta(b"NOPE" + b"\0" * 40)
