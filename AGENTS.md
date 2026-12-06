@@ -197,7 +197,8 @@ Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED 
 
 ### Hardware rules for the manager (each one cost a test round)
 - **Windows on the owner's server (owner, 6 Dec 2026).** "You can stop the engine and test anytime" means: one window at a
-  time, a few minutes at most, the engine back inside the same window, and the CPU cooled to 72 C before the next one. A
+  time, **3 minutes at most** (the owner: "3 mins max"; the stop and the start of the engine included), the engine back
+  inside the same window, and the CPU cooled to 72 C before the next one. A
   build heats the PC too. Never chain windows into one longer run, and ask before anything longer than a few minutes
   (on 6 Dec a chained sweep of about 8 minutes was stopped by the owner after one arm; issues 73 and 74 say the same:
   runs over 2 minutes are the owner's to allow). After a restart of the Studio proxy, `POST /api/engine/reload`: the proxy
