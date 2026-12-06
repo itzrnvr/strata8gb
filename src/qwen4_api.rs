@@ -1347,7 +1347,11 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
     let mut messages: Vec<Val> = Vec::new();
     match body.get("system") {
         None | Some(Val::Null) => {}
-        Some(Val::Str(text)) if !text.is_empty() => messages.push(obj(vec![("role", s("system")), ("content", s(text))])),
+        Some(Val::Str(text)) => {
+            if !text.is_empty() {
+                messages.push(obj(vec![("role", s("system")), ("content", s(text))]));
+            }
+        }
         Some(Val::Arr(blocks)) => {
             let mut parts = Vec::new();
             for (i, b) in blocks.iter().enumerate() {
@@ -2548,6 +2552,18 @@ mod tests {
         assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
         assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}Let me check.", THINK_OPEN, THINK_CLOSE)), "{}", prompt);
         assert_eq!(req.effort, "high");
+    }
+
+    #[test]
+    fn anthropic_system_may_be_empty_a_string_or_text_blocks() {
+        let body = parse(r#"{"max_tokens":4,"system":"","messages":[{"role":"user","content":"Hi"}]}"#);
+        assert_eq!(anthropic_request(&body, "off").unwrap().messages.len(), 1, "an empty system adds no turn");
+        let body = parse(r#"{"max_tokens":4,"system":[{"type":"text","text":"A"},{"type":"text","text":"B"}],"messages":[{"role":"user","content":"Hi"}]}"#);
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.messages.len(), 2);
+        assert!(render_request(&req).unwrap().contains("<|im_start|>system\nAB<|im_end|>\n"));
+        let body = parse(r#"{"max_tokens":4,"system":{"text":"A"},"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert!(anthropic_request(&body, "off").unwrap_err().message.contains("'system' must be a string"));
     }
 
     #[test]
