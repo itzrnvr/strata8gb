@@ -1613,6 +1613,81 @@ fn template_settings(body: &Val, default_effort: &str) -> Result<(String, bool),
     Ok((effort, preserve))
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// 2b. The reasoning a tool loop must pass back (issue #110, section A)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The chat API's 400 when a turn drops a marked call's reasoning (issue #110, rule A.2).
+const CHAT_REASONING_MISSING: &str = "reasoning_content is missing. This assistant turn was produced with thinking on, so its reasoning must be passed back: send the message as the response gave it, reasoning_content included.";
+
+/// The Messages API's 400 when a turn drops a marked `tool_use`'s thinking block (issue #110, rule A.2).
+const MESSAGES_THINKING_MISSING: &str = "the thinking block is missing. This assistant turn was produced with thinking on, so pass back the assistant's complete content, the thinking block included.";
+
+/// The reasoning a chat assistant turn carries back: `reasoning_content` (DeepSeek's field, and the one this server
+/// sends) or the `reasoning` alias the message carries next to it, so a client that keeps either is not refused.
+fn chat_reasoning_present(m: &Val) -> bool {
+    ["reasoning_content", "reasoning"]
+        .iter()
+        .any(|k| m.get(k).and_then(|v| v.as_str()).map(|t| !t.is_empty()).unwrap_or(false))
+}
+
+/// Rule A.2 of the chat API, on the unified message list: an assistant turn that holds a tool call the server marked
+/// (`call_r…`) must hold its reasoning. A ` thinking…</think>` block at the start of `content` is already reasoning by
+/// now (`normalize_messages`). The server is stateless, so the marker on the id is what tells it the turn reasoned.
+fn check_chat_reasoning(messages: &[Val]) -> Result<(), ApiError> {
+    for (i, m) in messages.iter().enumerate() {
+        if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        let marked = match m.get("tool_calls").and_then(|c| c.as_arr()) {
+            Some(calls) => calls
+                .iter()
+                .any(|c| c.get("id").and_then(|id| id.as_str()).map(id_requires_reasoning).unwrap_or(false)),
+            None => false,
+        };
+        if marked && !chat_reasoning_present(m) {
+            return Err(ApiError::bad("invalid_request_error", format!("messages.{}: {}", i, CHAT_REASONING_MISSING)));
+        }
+    }
+    Ok(())
+}
+
+/// Rule A.2 of the Messages API, on the request's own `messages` (its blocks, before the conversion to the shared
+/// list): an assistant turn whose content holds a `tool_use` block the server marked (`toolu_r…`) must hold a
+/// `thinking` block with text, or a `redacted_thinking` block. The index is the one in the request's list.
+fn check_messages_reasoning(messages: &[Val]) -> Result<(), ApiError> {
+    for (i, m) in messages.iter().enumerate() {
+        if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        // a string turn holds no tool_use block, so it cannot drop one
+        let blocks = match m.get("content").and_then(|c| c.as_arr()) {
+            Some(blocks) => blocks,
+            None => continue,
+        };
+        let marked = blocks.iter().any(|b| {
+            b.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+                && b.get("id").and_then(|id| id.as_str()).map(id_requires_reasoning).unwrap_or(false)
+        });
+        if !marked {
+            continue;
+        }
+        let kept = blocks.iter().any(|b| match b.get("type").and_then(|t| t.as_str()) {
+            Some("thinking") => b.get("thinking").and_then(|t| t.as_str()).map(|t| !t.is_empty()).unwrap_or(false),
+            // the client kept a block it could not decode; the content it was given is passed back
+            Some("redacted_thinking") => true,
+            _ => false,
+        });
+        if !kept {
+            return Err(ApiError::bad(
+                "invalid_request_error",
+                format!("messages.{}.content: {}", i, MESSAGES_THINKING_MISSING),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// An OpenAI chat completions request (`POST /v1/chat/completions`).
 pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
     let messages = match body.get("messages").and_then(|m| m.as_arr()) {
@@ -1627,6 +1702,10 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
     let choice = parse_tool_choice(body.get("tool_choice"), &tools)?;
     let (effort, preserve_thinking) = template_settings(body, default_effort)?;
     let thinking = effort != "off";
+    // issue #110, rule A.2: only a request that offers tools in thinking mode can drop a marked call's reasoning
+    if thinking && !tools.is_empty() {
+        check_chat_reasoning(&messages)?;
+    }
     // `max_completion_tokens` wins over `max_tokens`; a value that is not a positive integer is ignored, as before
     let max_tokens = body
         .get("max_completion_tokens")
@@ -1735,6 +1814,11 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
     let effort = anthropic_effort(body, default_effort)?;
     let preserve_thinking = resolve_preserve_thinking(body.get("preserve_thinking")).map_err(template_error)?;
     let thinking = effort != "off";
+    // issue #110, rule A.2: the same rule as the chat side, on the request's own blocks (the conversion below keeps
+    // only a thinking block's text, so a dropped one is invisible afterwards)
+    if thinking && !tools.is_empty() {
+        check_messages_reasoning(list)?;
+    }
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     Ok(ApiRequest {
         messages,
@@ -3247,6 +3331,90 @@ mod tests {
         assert_eq!(openai_request(&body, "xhigh").unwrap().effort, "xhigh");
     }
 
+    // ---------- 4b. issue #110: the reasoning a tool loop must pass back ----------
+
+    /// One chat assistant turn that holds a tool call (`id`) and, when given, its `reasoning_content`.
+    fn chat_assistant(reasoning: Option<&str>, id: &str) -> Val {
+        let mut fields = vec![("role", s("assistant")), ("content", Val::Null)];
+        if let Some(r) = reasoning {
+            fields.push(("reasoning_content", s(r)));
+        }
+        fields.push((
+            "tool_calls",
+            Val::Arr(vec![obj(vec![
+                ("id", s(id)),
+                ("type", s("function")),
+                ("function", obj(vec![("name", s("get_weather")), ("arguments", obj(vec![("city", s("Paris"))]))])),
+            ])]),
+        ));
+        obj(fields)
+    }
+
+    /// A chat request whose second message is `turn` and whose third carries its result; `tools` offers the tool.
+    fn chat_loop_body(turn: Val, id: &str, tools: bool) -> Val {
+        let mut fields = vec![(
+            "messages",
+            Val::Arr(vec![
+                obj(vec![("role", s("user")), ("content", s("Weather?"))]),
+                turn,
+                obj(vec![("role", s("tool")), ("tool_call_id", s(id)), ("content", s("21 C"))]),
+            ]),
+        )];
+        if tools {
+            fields.push(("tools", tools_fixture()));
+        }
+        obj(fields)
+    }
+
+    #[test]
+    fn the_chat_api_refuses_a_marked_call_without_its_reasoning() {
+        // issue #110, rule A.2, on the chat API's unified message list
+        let marked = marked_tool_call_id("call_", "req", 1);
+        let plain = tool_call_id("call_", "req", 1);
+        let missing = "messages.1: reasoning_content is missing. This assistant turn was produced with thinking on, so its reasoning must be passed back: send the message as the response gave it, reasoning_content included.";
+        // missing: the 400 of the rule, naming the request's own index
+        let body = chat_loop_body(chat_assistant(None, &marked), &marked, true);
+        let e = openai_request(&body, "high").unwrap_err();
+        assert_eq!(e.status, 400);
+        assert_eq!(e.kind, "invalid_request_error");
+        assert_eq!(e.message, missing);
+        // an empty reasoning string is the omission (`reasoning_content: ""`)
+        let body = chat_loop_body(chat_assistant(Some(""), &marked), &marked, true);
+        assert_eq!(openai_request(&body, "high").unwrap_err().message, missing);
+        // present: accepted, and it reaches the prompt as the turn's reasoning
+        let body = chat_loop_body(chat_assistant(Some("I need the weather"), &marked), &marked, true);
+        let req = openai_request(&body, "high").unwrap();
+        assert!(req.thinking);
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, "I need the weather")), "{}", prompt);
+        // an unmarked id was made with thinking off or with empty reasoning: never refused
+        let body = chat_loop_body(chat_assistant(None, &plain), &plain, true);
+        assert!(openai_request(&body, "high").is_ok());
+        // thinking off: never refused, whoever the id belongs to
+        let mut body = chat_loop_body(chat_assistant(None, &marked), &marked, true);
+        set_field(&mut body, "enable_thinking", Val::Bool(false));
+        assert!(!openai_request(&body, "high").unwrap().thinking);
+        // no tools: never refused
+        let body = chat_loop_body(chat_assistant(None, &marked), &marked, false);
+        assert!(openai_request(&body, "high").is_ok());
+        // the `reasoning` alias the response sends next to `reasoning_content` is enough
+        let mut turn = chat_assistant(None, &marked);
+        set_field(&mut turn, "reasoning", s("I need the weather"));
+        assert!(openai_request(&chat_loop_body(turn, &marked, true), "high").is_ok());
+        // a `</think>…` block left at the start of `content` is reasoning after normalisation
+        let mut turn = chat_assistant(None, &marked);
+        set_field(&mut turn, "content", s(&format!("{}I need the weather{}", THINK_OPEN, THINK_CLOSE)));
+        let req = openai_request(&chat_loop_body(turn, &marked, true), "high").unwrap();
+        assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
+        // ... and an empty block left there is not
+        let mut turn = chat_assistant(None, &marked);
+        set_field(&mut turn, "content", s(&format!("{}{}", THINK_OPEN, THINK_CLOSE)));
+        assert_eq!(openai_request(&chat_loop_body(turn, &marked, true), "high").unwrap_err().message, missing);
+        // a marked id on a turn with no tool call is not a tool loop
+        let turn = obj(vec![("role", s("assistant")), ("content", s("hi"))]);
+        assert!(openai_request(&chat_loop_body(turn, &marked, true), "high").is_ok());
+    }
+
     #[test]
     fn openai_message_carries_reasoning_and_tool_calls() {
         let call = ToolCall { id: "call_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
@@ -3320,6 +3488,98 @@ mod tests {
         assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
         assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}Let me check.", THINK_OPEN, THINK_CLOSE)), "{}", prompt);
         assert_eq!(req.effort, "high");
+    }
+
+    // ---------- 5b. issue #110: the reasoning a Messages tool loop must pass back ----------
+
+    fn messages_tool_use(id: &str) -> Val {
+        obj(vec![
+            ("type", s("tool_use")),
+            ("id", s(id)),
+            ("name", s("get_weather")),
+            ("input", obj(vec![("city", s("Paris"))])),
+        ])
+    }
+
+    fn messages_thinking(text: &str) -> Val {
+        obj(vec![("type", s("thinking")), ("thinking", s(text)), ("signature", s(THINKING_SIGNATURE))])
+    }
+
+    /// A Messages request whose assistant turn is `blocks`, with the tool_use's result after it; `tools` offers it.
+    fn messages_loop_body(blocks: Vec<Val>, id: &str, tools: bool) -> Val {
+        let result = obj(vec![
+            ("role", s("user")),
+            (
+                "content",
+                Val::Arr(vec![obj(vec![
+                    ("type", s("tool_result")),
+                    ("tool_use_id", s(id)),
+                    ("content", s("21 C")),
+                ])]),
+            ),
+        ]);
+        let mut fields = vec![(
+            "messages",
+            Val::Arr(vec![
+                obj(vec![("role", s("user")), ("content", s("Weather?"))]),
+                obj(vec![("role", s("assistant")), ("content", Val::Arr(blocks))]),
+                result,
+            ]),
+        )];
+        if tools {
+            fields.push((
+                "tools",
+                parse(r#"[{"name":"get_weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}]"#),
+            ));
+        }
+        obj(fields)
+    }
+
+    #[test]
+    fn the_messages_api_refuses_a_marked_tool_use_without_its_thinking() {
+        // issue #110, rule A.2, on the request's own content blocks
+        let marked = marked_tool_call_id("toolu_", "req", 1);
+        let plain = tool_call_id("toolu_", "req", 1);
+        let missing = "messages.1.content: the thinking block is missing. This assistant turn was produced with thinking on, so pass back the assistant's complete content, the thinking block included.";
+        // missing: the 400 of the rule, naming the index in the request's list
+        let body = messages_loop_body(vec![messages_tool_use(&marked)], &marked, true);
+        let e = anthropic_request(&body, "high").unwrap_err();
+        assert_eq!(e.status, 400);
+        assert_eq!(e.kind, "invalid_request_error");
+        assert_eq!(e.message, missing);
+        // `POST /v1/messages/count_tokens` parses the same body and refuses the same way
+        assert_eq!(anthropic_prompt(&body, "high").unwrap_err().message, missing);
+        // present: accepted, and it reaches the shared message list as the turn's reasoning
+        let body = messages_loop_body(
+            vec![messages_thinking("I need the weather"), messages_tool_use(&marked)],
+            &marked,
+            true,
+        );
+        let req = anthropic_request(&body, "high").unwrap();
+        assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
+        // an empty thinking block is the omission
+        let body = messages_loop_body(vec![messages_thinking(""), messages_tool_use(&marked)], &marked, true);
+        assert_eq!(anthropic_request(&body, "high").unwrap_err().message, missing);
+        // a redacted_thinking block is the client passing back what it could not decode
+        let body = messages_loop_body(
+            vec![obj(vec![("type", s("redacted_thinking")), ("data", s("opaque"))]), messages_tool_use(&marked)],
+            &marked,
+            true,
+        );
+        assert!(anthropic_request(&body, "high").is_ok());
+        // an unmarked id was made with thinking off or with empty reasoning: never refused
+        let body = messages_loop_body(vec![messages_tool_use(&plain)], &plain, true);
+        assert!(anthropic_request(&body, "high").is_ok());
+        // thinking off: never refused, whoever the id belongs to
+        let mut body = messages_loop_body(vec![messages_tool_use(&marked)], &marked, true);
+        set_field(&mut body, "thinking", obj(vec![("type", s("disabled"))]));
+        assert!(!anthropic_request(&body, "high").unwrap().thinking);
+        // no tools: never refused
+        let body = messages_loop_body(vec![messages_tool_use(&marked)], &marked, false);
+        assert!(anthropic_request(&body, "high").is_ok());
+        // a text-only assistant turn holds no tool_use block
+        let body = messages_loop_body(vec![obj(vec![("type", s("text")), ("text", s("hi"))])], &marked, true);
+        assert!(anthropic_request(&body, "high").is_ok());
     }
 
     #[test]
