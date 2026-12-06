@@ -29,28 +29,65 @@ stop it, and it comes back in the same window.
 
 Decode on 6 Dec: 61 tok/s on the first request after a start, 65 tok/s greedy and 50 tok/s sampled at a 3.6K-token
 prompt. The owner's own requests that day (11.1K-token prompts, sampled, answers of 41 to 52 tokens) ran at 32 to 36
-tok/s: 22 steps in 1.26 s, 57 ms a step against 27 ms at a 34-token prompt. Open: whether that is a fixed cost after a
-long prefill or a per-step cost that grows with the context (to measure with 256-token answers at several context
-lengths, with the engine's `QWEN4_PROF` breakdown). Not yet measured: 500K.
+tok/s: 22 steps in 1.26 s, 57 ms a step against 27 ms at a 34-token prompt. Answered the same afternoon: the step time is flat with the context and the cost is the start of each answer (see
+"Decode after a prefill" below). Not yet measured: 500K.
 
-### Prefill kernel (issue 81, not merged)
-The v8 expert GEMM (`perf/qwen4-throughput-6`, bit-exact, opt-in with `QWEN4_MMA8`) removes the memory waits (per-stage
-wait 1,160 -> 85 cycles) but is only 8 to 26 % faster than mma3: the compute phase takes about 1,550 cycles per stage and
-the copies are issued after it. Nsight Compute on the standalone bench: the 8- and 16-byte `cp.async` weight copies cost
-8 to 11 L1 sector events per lane (4,089 per block and stage for 4 KB), 4-byte copies 0.25. Next experiment: weights by
-ordinary loads into registers, unpacked from registers, one barrier per stage.
+### Prefill kernel (issue 81), 6 Dec afternoon: branch `perf/qwen4-mma9`
+A second schedule of the v8 expert GEMM (kernel text and generator under `tools/qwen4-kernel`, opt-in with
+`QWEN4_MMA8`): the weights are read by ordinary loads into registers two stages ahead and unpacked from registers into
+a double-buffered int8 tile; one barrier per stage; no `cp.async` for the weights. Bit-exact for IQ4_XS, Q4_K and Q5_K
+in both shapes (0 differing values in the standalone bench). Interleaved A/B against mma3 under sustained load
+(8 alternating rounds, medians of the last 4, 32 experts x 256 rows):
 
-### In flight: wave of 6 Dec, all from master `b600df6`
+| shape | mma3 | new | new faster by |
+| --- | --- | --- | --- |
+| IQ4_XS gate\|up | 1,647 us | 1,231 us | 25 % |
+| Q4_K gate\|up | 1,769 us | 1,427 us | 19 % |
+| Q4_K down | 922 us | 798 us | 13 % |
+| Q5_K down | 1,158 us | 793 us | 32 % |
+| Q5_K gate\|up | 2,710 us | 1,421 us | 48 % |
 
-| Issue | Branch | Worker | Allowed Regions | Handoff |
+Not yet measured inside the engine: the prefill with and without `QWEN4_MMA8` (a window round, with `QWEN4_PFT`).
+What limits the new schedule (Nsight Compute, IQ4_XS gate|up): instruction issue. Per stage an SM issues about 4,450
+floating-point instructions (the per-output scaling, pinned by bit-exactness) and about 2,000 integer instructions
+(mostly the unpack); the schedulers issue 58 % of the cycles, and the compute phase and the unpack phase take turns.
+Next experiment: interleave the unpack of stage st + 1 with the compute of stage st (up to about 1.7x), then the X
+copy issue.
+
+Two rules for kernel measurements on this card, from 6 Dec: its clock drops under the power cap (1,515 to about 1,100
+MHz under sustained load), so a kernel measured first on a cool card is up to 22 % faster than the same kernel measured
+later; compare kernels only interleaved (`KB_AB=1` in kbench). And kbench's filter is a plain substring of the entry
+name.
+
+### Decode after a prefill (issue 81), measured on the live 500K server, 6 Dec
+The steady state is about 22 ms per step (about 75 tok/s with MTP), and it is flat with the context: 31.4 and 32.2 ms
+per step over 256-token answers after a 4K and a 16K prompt. What costs speed on real answers is the start of each
+answer after a prompt of 4K or more:
+- the first three steps take 110 to 150 ms each (about 0.35 s per answer, the same at 4K and 16K);
+- the step time then falls from about 35 ms to 22 ms over the first 100+ steps.
+
+Cause, from the engine's code: every prefill clears the VRAM expert cache (the prefill uses that memory as work
+space), and the warm start refills it in the background with the experts of the last 1,024 prompt tokens, one whole
+layer at a time; an expert the answer needs and the warm list lacks is promoted only after 4 misses, and every miss is
+a computation on the CPU. Next: measure the knobs that are environment switches on the command-line engine
+(`QWEN4_PROMOTE_MIN`, `QWEN4_SYNC_WARM`, `QWEN4_NO_WARM`: hit rate, CPU evaluations, experts promoted), then a warm list
+chosen from the experts decode used in earlier answers, published across all layers in small batches.
+
+### In flight: wave of 6 Dec, all from master `2b1415d`
+
+| Issue | Branch | Worker | PR | State at 14:00 IST |
 | --- | --- | --- | --- | --- |
-| 96 | `wt/issue96-qwen4-sampling` | sampling-worker | `src/qwen4_serve.rs::handle_chat` request parsing; `src/qwen4.rs` `sample`, `spec_accept`, `serve_generate` signature and `sample(` call sites | `docs/handoffs/issue96-qwen4-sampling.md` |
-| 97 | `wt/issue97-studio-proxy` | proxy-worker | `ui/server/proxy.py`, `ui/server/test_proxy.py` | `docs/handoffs/issue97-studio-proxy.md` |
-| 98 | `wt/issue98-studio-controls` | studio-worker | `ui/src/**` | `docs/handoffs/issue98-studio-controls.md` |
+| 96 | `wt/issue96-qwen4-sampling` | sampling-worker | 99 (draft) | `cargo check` clean on the PC, binary built; Tier 0, Tier 1 and the acceptance requests owed on the card |
+| 97 | `wt/issue97-studio-proxy` | proxy-worker | 100 (draft) | 74 unit tests pass on the PC; the sensors read real values in-process; the live managed-mode round owed |
+| 98 | `wt/issue98-studio-controls` | studio-worker | 101 (draft) | build and lint clean; 36 of 36 browser checks against a fake server; the round on the real PC owed |
+
+The three wait for one window in which the owner's server is stopped for a few minutes (the engine and the tests
+share the GPU). The scripts are on the control desk: `q_win_a.ps1` (Tier 0 and Tier 1), `q_win_b.ps1` (the decode
+knobs), `deploy/` (the managed-mode launcher and config).
 
 Queued for the next wave: MTP draft length as a measured experiment (chain drafts; at 70 to 85 % acceptance and about
-8 ms per extra verify token it is not expected to pay, to be measured, not assumed); the Tier 0 / Tier 1 round on
-`b600df6`.
+8 ms per extra verify token it is not expected to pay, to be measured, not assumed); incremental penalty counts are
+done, a decode-history warm list is the next engine change after the knobs are measured.
 
 ## STATE at 4 Dec 2026, evening: work stopped by the owner (agent-minmax)
 
