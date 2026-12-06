@@ -1,17 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Activity,
   Boxes,
   CircleDot,
   FlaskConical,
   MessagesSquare,
   PanelLeft,
   PanelRight,
-  Plus,
   Settings2,
 } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -26,7 +23,7 @@ import { ThemeMenu } from "./ThemeMenu";
 import { useStudio } from "@/lib/store";
 import { useEngineInfo } from "@/lib/engineInfo";
 import { samplingKeyFor } from "@/lib/models";
-import { useIsPhone, useIsWide } from "@/hooks/useMediaQuery";
+import { useIsPhone } from "@/hooks/useMediaQuery";
 import { cn } from "cn";
 
 /** Header icon button: 28 px on desktop, 40 px on phones (touch target). */
@@ -105,7 +102,6 @@ export function StudioShell() {
   const stats = useStudio((s) => s.stats);
   const panels = useStudio((s) => s.panels);
   const togglePanel = useStudio((s) => s.togglePanel);
-  const newSession = useStudio((s) => s.newSession);
   const leftTab = useStudio((s) => s.leftTab);
   const setLeftTab = useStudio((s) => s.setLeftTab);
   const railDrawer = useStudio((s) => s.railDrawer);
@@ -118,11 +114,10 @@ export function StudioShell() {
   const sessionTitle = useStudio((s) => s.sessions.find((x) => x.id === s.activeId)?.title ?? "");
   const engine = useEngineInfo();
   const isPhone = useIsPhone();
-  const isWide = useIsWide();
   const [obsDrawer, setObsDrawer] = useState(false);
 
   const leftOpen = !isPhone && panels.sessions;
-  const rightOpen = isWide && panels.obs;
+  const rightOpen = !isPhone && panels.obs;
 
   /* Sampling belongs to the model being served: model id from /api/models, else the engine's name. */
   const samplingKey = useMemo(() => samplingKeyFor(models, stats, engine.modelId), [models, stats, engine.modelId]);
@@ -170,47 +165,28 @@ export function StudioShell() {
     if (isPhone) openLeft("sessions");
     else togglePanel("sessions");
   };
-  const onModels = () => openLeft("models");
   const onObs = () => {
-    if (!isWide) setObsDrawer(true);
+    if (isPhone) setObsDrawer(true);
     else togglePanel("obs");
   };
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-background">
+    <Tabs
+            value={centerTab}
+            onValueChange={(v) => setCenterTab(v as "chat" | "bench" | "config")}
+            className="flex h-dvh flex-col gap-0 overflow-hidden bg-background"
+          >
       <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border px-2 sm:gap-1.5 sm:px-3">
         <IconButton
-          label={leftOpen && leftTab === "sessions" ? "Hide side panel" : "Show sessions"}
-          active={leftOpen && leftTab === "sessions"}
+          label={leftOpen ? "Hide side panel" : "Show sessions"}
+          active={leftOpen}
           onClick={onSessions}
         >
           <PanelLeft />
         </IconButton>
-        <IconButton
-          label={leftOpen && leftTab === "models" ? "Hide models" : "Show models"}
-          active={leftOpen && leftTab === "models"}
-          onClick={onModels}
-        >
-          <Boxes />
-        </IconButton>
-
-        <div className="flex min-w-0 items-center gap-2 pl-1">
-          <div className="flex size-6 shrink-0 items-center justify-center rounded-md bg-brand text-on-brand">
-            <Activity className="size-3.5" />
-          </div>
-          <span className="hidden text-[13px] font-medium sm:inline">Strata Studio</span>
-        </div>
-
-        {engine.chip ? (
-          <Badge
-            variant="outline"
-            className="ml-1 hidden min-w-0 max-w-[16rem] justify-start overflow-hidden font-normal sm:inline-flex"
-            title={engine.chip}
-          >
-            <span className="truncate">{engine.chip}</span>
-          </Badge>
-        ) : null}
-
+        <span className="min-w-0 flex-1 truncate px-2 text-sm font-medium">
+          {centerTab === "chat" ? sessionTitle || "Strata Studio" : centerTab === "bench" ? "Bench" : "Config"}
+        </span>
         <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
           {phase !== "idle" ? (
             <span className="hidden items-center gap-1.5 text-xs text-[var(--ds-text-secondary)] sm:flex" aria-live="off">
@@ -255,36 +231,7 @@ export function StudioShell() {
             </TooltipContent>
           </Tooltip>
 
-          <ThemeMenu />
-          <IconButton
-            label={rightOpen ? "Hide metrics" : "Show metrics"}
-            active={rightOpen || obsDrawer}
-            onClick={onObs}
-          >
-            <PanelRight />
-          </IconButton>
-        </div>
-      </header>
-
-      <div className="flex min-h-0 flex-1">
-        {leftOpen ? (
-          <aside className="hidden w-72 shrink-0 flex-col border-r border-border bg-sidebar md:flex">
-            <RailTabs />
-            <div className="min-h-0 flex-1">
-              {leftTab === "sessions" ? <SessionsRail /> : <ModelsRail />}
-            </div>
-          </aside>
-        ) : null}
-
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <GuardBanner />
-          <Tabs
-            value={centerTab}
-            onValueChange={(v) => setCenterTab(v as "chat" | "bench" | "config")}
-            className="flex h-full flex-col gap-0"
-          >
-            <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-4 sm:px-5">
-              <TabsList variant="line" className="h-full gap-0">
+              <TabsList variant="line" className="gap-0">
                 <TabsTrigger
                   value="chat"
                   className="gap-1.5 px-2.5 after:bottom-0 sm:px-3"
@@ -307,22 +254,29 @@ export function StudioShell() {
                   <Settings2 className="size-3.5" /> <span className="hidden sm:inline">Config</span>
                 </TabsTrigger>
               </TabsList>
+          <ThemeMenu />
+          <IconButton
+            label={rightOpen ? "Hide metrics" : "Show metrics"}
+            active={rightOpen || obsDrawer}
+            onClick={onObs}
+          >
+            <PanelRight />
+          </IconButton>
+        </div>
+      </header>
 
-              <div className="ml-auto flex min-w-0 items-center gap-1">
-                <span
-                  title={sessionTitle}
-                  className="hidden max-w-[18rem] truncate text-xs text-[var(--ds-text-secondary)] md:block"
-                >
-                  {sessionTitle}
-                </span>
-                {centerTab === "chat" ? (
-                  <IconButton label="New session" onClick={() => newSession()}>
-                    <Plus />
-                  </IconButton>
-                ) : null}
-              </div>
+      <div className="flex min-h-0 flex-1">
+        {leftOpen ? (
+          <aside className="hidden w-[clamp(10rem,19vw,18rem)] shrink-0 flex-col border-r border-border bg-sidebar md:flex">
+            <RailTabs />
+            <div className="min-h-0 flex-1">
+              {leftTab === "sessions" ? <SessionsRail /> : <ModelsRail />}
             </div>
+          </aside>
+        ) : null}
 
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <GuardBanner />
             <TabsContent value="chat" className="min-h-0 flex-1">
               <ChatPanel />
             </TabsContent>
@@ -332,11 +286,10 @@ export function StudioShell() {
             <TabsContent value="config" className="min-h-0 flex-1 overflow-auto">
               <ConfigPanel />
             </TabsContent>
-          </Tabs>
         </main>
 
         {rightOpen ? (
-          <aside className="hidden w-80 shrink-0 border-l border-border bg-surface-deep xl:block">
+          <aside className="w-[clamp(13rem,22vw,20rem)] shrink-0 border-l border-border bg-surface-deep">
             <ObservabilityRail />
           </aside>
         ) : null}
@@ -361,12 +314,12 @@ export function StudioShell() {
           </div>
         </SheetContent>
       </Sheet>
-      <Sheet open={obsDrawer} onOpenChange={setObsDrawer}>
+      <Sheet open={isPhone && obsDrawer} onOpenChange={setObsDrawer}>
         <SheetContent side="right" className="w-[86vw] max-w-80 bg-surface-deep p-0">
           <SheetTitle className="sr-only">Engine metrics</SheetTitle>
           <ObservabilityRail />
         </SheetContent>
       </Sheet>
-    </div>
+    </Tabs>
   );
 }

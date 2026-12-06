@@ -11,11 +11,13 @@ import { cn } from "cn";
 
 type Wire = { role: string; content: string }[];
 
-const SUGGESTIONS = [
-  "Explain what a tensor core is in two short sentences.",
-  "Write a Python function that merges two sorted lists.",
-  "What is the difference between prefill and decode?",
-];
+function historyMessage(message: ChatMessage) {
+  return {
+    role: message.role,
+    content: message.content,
+    ...(message.role === "assistant" && message.reasoning ? { reasoning_content: message.reasoning } : {}),
+  };
+}
 
 /** The greeting is the one place the serif face is used. */
 function greeting(now = new Date()): string {
@@ -82,7 +84,7 @@ export function ChatPanel() {
     });
     ro.observe(thread);
     return () => ro.disconnect();
-  }, []);
+  }, [activeId, msgs.length === 0]);
 
   const onScroll = () => {
     const el = scrollerRef.current;
@@ -151,7 +153,7 @@ export function ChatPanel() {
         if (rafRef.current == null) rafRef.current = requestAnimationFrame(flush);
       };
 
-      let usage: { prompt_tokens?: number; completion_tokens?: number; cached_tokens?: number } = {};
+      let usage: { prompt_tokens?: number; completion_tokens?: number; cached_tokens?: number; decode_tokens_per_second?: number } = {};
       let timings: StreamTimings = {};
       streamChat(
         wire,
@@ -181,7 +183,8 @@ export function ChatPanel() {
             const now = performance.now();
             const prefillMs = m.first ? m.first - m.send : 0;
             const decodeMs = m.first ? now - m.first : 0;
-            const tps = decodeMs > 0 ? (m.count / decodeMs) * 1000 : 0;
+            const duration = timings.decode_ms ?? decodeMs;
+            const tps = usage.decode_tokens_per_second ?? (duration > 0 ? ((usage.completion_tokens ?? m.count) * 1000) / duration : 0);
             setLiveTps(tps);
             const stopped = abortedRef.current;
             patchMessage(sid, aid, {
@@ -233,7 +236,7 @@ export function ChatPanel() {
 
       const history: Wire = (useStudio.getState().sessions.find((s) => s.id === sid)?.messages ?? [])
         .filter((m) => m.id !== aid && !m.error)
-        .map((m) => ({ role: m.role, content: m.content }));
+        .map(historyMessage);
       const wire: Wire = systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }, ...history] : history;
       startStream(sid, aid, wire, false);
     },
@@ -247,7 +250,7 @@ export function ChatPanel() {
       const all = useStudio.getState().sessions.find((s) => s.id === sid)?.messages ?? [];
       const idx = all.findIndex((m) => m.id === messageId);
       if (idx < 0) return;
-      const history: Wire = all.slice(0, idx).map((m) => ({ role: m.role, content: m.content }));
+      const history: Wire = all.slice(0, idx).map(historyMessage);
       const wire: Wire = systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }, ...history] : history;
       startStream(sid, messageId, wire, true);
     },
@@ -303,6 +306,9 @@ export function ChatPanel() {
         </div>
       ) : null}
 
+      {msgs.length === 0 ? (
+        <h1 className="mt-auto px-4 pb-4 text-center font-serif text-4xl tracking-tight">{greeting()}</h1>
+      ) : (
       <div className="relative min-h-0 flex-1">
         <div
           ref={scrollerRef}
@@ -312,29 +318,6 @@ export function ChatPanel() {
           aria-label="Conversation"
         >
           <div className="mx-auto w-full max-w-3xl px-4 pb-8 sm:px-6">
-            {msgs.length === 0 ? (
-              <div className="flex min-h-[calc(100dvh-18rem)] flex-col items-center justify-end py-6 text-center">
-                <h1 className="font-serif text-[1.8rem] leading-tight font-[360] tracking-[-0.01em] text-foreground">
-                  {greeting()}
-                </h1>
-                <p className="mt-2 max-w-[39rem] text-sm text-[var(--ds-text-secondary)]">
-                  {engineUp ? `${modelName} is ready. Answers stream as tokens arrive.` : "The engine is offline. Load a model to start, or retry above."}
-                </p>
-                <div className="mt-8 flex w-full max-w-[39rem] flex-col gap-1.5">
-                  {SUGGESTIONS.map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      disabled={!engineUp}
-                      onClick={() => runTurn(activeId, s)}
-                      className="rounded-lg border border-border bg-transparent px-3 py-2.5 text-left text-[13px] text-[var(--ds-text-secondary)] transition-colors hover:bg-[var(--ds-fill-ghost-hover)] hover:text-foreground focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link disabled:pointer-events-none disabled:opacity-50"
-                    >
-                      {s}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
               <div ref={threadRef} className="flex flex-col gap-5 pt-2">
                 {msgs.map((m, i) => (
                   <MessageItem
@@ -350,7 +333,6 @@ export function ChatPanel() {
                   />
                 ))}
               </div>
-            )}
             <div ref={bottomRef} className="h-1" />
           </div>
         </div>
@@ -369,7 +351,9 @@ export function ChatPanel() {
         ) : null}
       </div>
 
+      )}
       <Composer onSend={(text) => runTurn(activeId, text)} onStop={onStop} busy={busy} disabled={!engineUp} />
+      {msgs.length === 0 && <div className="mb-auto" />}
     </div>
   );
 }

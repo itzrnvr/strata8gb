@@ -186,7 +186,7 @@ export const useStudio = create<StudioState>()(
         },
         showReasoning: true,
         systemPrompt: "",
-        panels: { sessions: true, obs: true },
+        panels: { sessions: true, obs: false },
         leftTab: "sessions",
         railDrawer: false,
         draft: "",

@@ -54,6 +54,7 @@ export function ObservabilityRail() {
   const acceptPct = engine ? (derived?.df2_accept_pct ?? null) : null;
   const drafts = engine?.dflash2_drafts ?? null;
   const accepted = engine?.dflash2_accepted ?? null;
+  const draftingEnabled = info.mtpReported ? info.mtp : engine?.dflash2_enabled;
   const moePct = derived?.moe_gpu_pct ?? null;
   const contextPct = derived?.context_pct ?? null;
   const kv = kvShort(engine?.kv_format ?? info.kvFormat);
@@ -62,7 +63,7 @@ export function ObservabilityRail() {
   return (
     <aside className="flex h-full min-h-0 w-full flex-col" aria-label="Engine metrics">
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
-        <span className="text-[12px] font-medium text-muted-foreground">Engine</span>
+        <span className="text-[12px] font-medium text-muted-foreground">Metrics</span>
         <Badge variant="secondary" className={cn("gap-1.5 text-[12px]", PHASE[phase].className)}>
           <span className="size-1.5 rounded-full bg-current" />
           {PHASE[phase].label}
@@ -119,10 +120,10 @@ export function ObservabilityRail() {
                   </p>
                 ) : null}
                 <div className="grid grid-cols-2 gap-x-3 gap-y-2">
-                  <Stat label="Requests" value={n(engine?.requests ?? stats?.counters.requests)} />
+                  <Stat label="Requests" value={n(engine?.requests ?? stats?.counters?.requests)} />
                   <Stat
                     label="Tokens out"
-                    value={compact(engine?.total_completion_tokens ?? stats?.counters.completion_tokens)}
+                    value={compact(engine?.total_completion_tokens ?? stats?.counters?.completion_tokens)}
                   />
                 </div>
               </Card>
@@ -180,9 +181,9 @@ export function ObservabilityRail() {
                     />
                     <Badge
                       variant="outline"
-                      className={cn("mb-0.5 border-border text-[11px]", engine?.dflash2_enabled ? "text-success" : "text-muted-foreground")}
+                      className={cn("mb-0.5 border-border text-[11px]", draftingEnabled ? "text-success" : "text-muted-foreground")}
                     >
-                      {engine?.dflash2_enabled ? "on" : "off"}
+                      {info.mtpReported ? "MTP" : "Drafting"} {draftingEnabled ? "on" : "off"}
                     </Badge>
                   </div>
                 ) : null}

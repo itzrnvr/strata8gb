@@ -106,6 +106,7 @@ export function Meter({
   label?: string;
   detail?: string | null;
 }) {
+  if (percent == null && (value == null || !max)) return null;
   const computed = percent ?? (max && max > 0 && value != null ? (value / max) * 100 : 0);
   const pct = Math.min(100, Math.max(0, computed));
   return (

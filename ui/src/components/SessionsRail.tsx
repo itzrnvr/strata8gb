@@ -1,18 +1,8 @@
 import { useState } from "react";
-import { Check, MessageSquare, Pencil, Plus, Trash2, X } from "lucide-react";
+import { Check, Pencil, Plus, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useStudio } from "@/lib/store";
 import { cn } from "cn";
-
-/** "just now" / "4m" / "2h" / "3d" — enough to tell two sessions apart at a glance. */
-function relTime(ts: number): string {
-  const mins = Math.floor((Date.now() - ts) / 60000);
-  if (mins < 1) return "now";
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
-}
 
 /** Small square icon button: 24 px on the rail, 40 px on phones. */
 function RowAction({
@@ -50,6 +40,7 @@ function RowAction({
 }
 
 export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
+  const setCenterTab = useStudio((s) => s.setCenterTab);
   const sessions = useStudio((s) => s.sessions);
   const activeId = useStudio((s) => s.activeId);
   const newSession = useStudio((s) => s.newSession);
@@ -73,15 +64,15 @@ export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
           variant="secondary"
           onClick={() => {
             newSession();
+            setCenterTab("chat");
             onNavigate?.();
           }}
           className="h-7 w-full justify-start gap-2 px-2 text-[13px] max-md:h-10"
         >
-          <Plus className="size-3.5" /> New session
+          <Plus className="size-3.5" /> New chat
         </Button>
         <div className="flex items-baseline justify-between px-1">
           <span className="text-[12px] font-medium text-[var(--ds-text-secondary)]">Recent</span>
-          <span className="metric text-[12px] text-[var(--ds-text-muted)]">{sessions.length}</span>
         </div>
       </div>
 
@@ -124,20 +115,13 @@ export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
                         type="button"
                         onClick={() => {
                           selectSession(s.id);
+                          setCenterTab("chat");
                           onNavigate?.();
                         }}
                         className="flex min-w-0 flex-1 flex-col items-start gap-0.5 rounded-lg py-1.5 pl-2 text-left focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link"
                       >
                         <span className={cn("w-full truncate text-[13px]", active && "font-medium text-foreground")}>
                           {s.title || "Untitled"}
-                        </span>
-                        <span className="flex items-center gap-1 text-[12px] text-[var(--ds-text-muted)]">
-                          <MessageSquare className="size-2.5" />
-                          {s.messages.length === 0
-                            ? "empty"
-                            : `${s.messages.filter((m) => m.role === "user").length} msg`}
-                          <span aria-hidden>·</span>
-                          {relTime(s.updatedAt)}
                         </span>
                       </button>
 

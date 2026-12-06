@@ -5,7 +5,6 @@ import { useStudio } from "@/lib/store";
 import { useEngineInfo } from "@/lib/engineInfo";
 import { useIsPhone } from "@/hooks/useMediaQuery";
 import { EFFORTS } from "@/lib/types";
-import { samplingSummary } from "@/lib/sampling";
 import { EFFORT_LABEL, ResetSamplingButton, SamplingControls } from "./SamplingControls";
 import { cn } from "cn";
 
@@ -18,7 +17,7 @@ function SettingsPanel({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     closeRef.current?.focus();
     const onDoc = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+      if (e.target instanceof Element && !e.target.closest("[aria-controls=sampling-dialog]") && !ref.current?.contains(e.target)) onClose();
     };
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -34,6 +33,7 @@ function SettingsPanel({ onClose }: { onClose: () => void }) {
   return (
     <div
       ref={ref}
+      id="sampling-dialog"
       role="dialog"
       aria-label="Sampling settings"
       className="absolute right-0 bottom-full z-50 mb-2 w-[min(22rem,calc(100vw-1.5rem))] overflow-hidden rounded-2xl bg-popover shadow-popover ring-1 ring-border"
@@ -88,7 +88,7 @@ export function Composer({
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const effort = params.enable_thinking ? params.reasoning_effort : "none";
-  const summary = samplingSummary(params);
+  const openRail = useStudio((s) => s.openRail);
 
   // Grow with the text up to eight lines, then scroll inside the box.
   useLayoutEffect(() => {
@@ -144,12 +144,24 @@ export function Composer({
             onKeyDown={onKey}
             rows={1}
             placeholder={busy ? "Answering… press Stop to interrupt" : "How can I help today?"}
-            aria-describedby="composer-hint"
+            aria-keyshortcuts="Enter"
             className="max-h-[13rem] w-full resize-none bg-transparent px-2 pt-1 pb-2 text-[15px] leading-[21px] text-foreground placeholder:text-[var(--ds-text-muted)] focus:outline-none"
           />
 
           <div className="flex items-center gap-1 px-0.5 pb-0.5">
-            <div className="flex min-w-0 items-center gap-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-controls="sampling-dialog"
+                aria-expanded={settingsOpen}
+                aria-haspopup="dialog"
+                onClick={() => setSettingsOpen((v) => !v)}
+                className="h-7 gap-1.5 px-2 text-[12px] text-[var(--ds-text-secondary)] hover:text-foreground max-sm:h-10 max-sm:px-2.5"
+              >
+                <Settings2 className="size-3.5" />
+                <span className="sr-only">Sampling settings</span>
+              </Button>
+            <div className="ml-auto flex min-w-0 items-center gap-1">
               <div className="relative">
                 <Brain
                   className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-[var(--ds-text-secondary)] max-sm:hidden"
@@ -182,32 +194,22 @@ export function Composer({
               </div>
 
               {engine.displayName ? (
-                <span
-                  className="hidden max-w-[12rem] truncate rounded-lg px-2 text-[12px] text-[var(--ds-text-secondary)] sm:inline"
+                <button type="button" onClick={() => openRail("models")} aria-label={`Choose model, current model ${engine.displayName}`}
+                  className="max-w-[min(28vw,12rem)] truncate rounded-lg px-2 text-[12px] text-[var(--ds-text-secondary)] hover:bg-muted"
                   title={engine.displayName}
                 >
                   {engine.displayName}
-                </span>
+                </button>
               ) : null}
 
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-expanded={settingsOpen}
-                aria-haspopup="dialog"
-                onClick={() => setSettingsOpen((v) => !v)}
-                className="h-7 gap-1.5 px-2 text-[12px] text-[var(--ds-text-secondary)] hover:text-foreground max-sm:h-10 max-sm:px-2.5"
-              >
-                <Settings2 className="size-3.5" />
-                <span className="max-sm:sr-only">Settings</span>
-              </Button>
+
             </div>
 
             {busy ? (
               <Button
                 variant="secondary"
                 onClick={onStop}
-                className="ml-auto h-7 gap-1.5 rounded-lg px-2.5 max-sm:h-10"
+                className="h-7 gap-1.5 rounded-lg px-2.5 max-sm:h-10"
               >
                 <Square className="size-3 fill-current" /> Stop
               </Button>
@@ -216,7 +218,7 @@ export function Composer({
                 onClick={submit}
                 disabled={!canSend}
                 aria-label="Send message"
-                className="ml-auto size-7 rounded-lg p-0 disabled:bg-transparent disabled:text-[var(--ds-text-muted)] max-sm:size-10"
+                className="size-7 rounded-lg p-0 disabled:bg-transparent disabled:text-[var(--ds-text-muted)] max-sm:size-10"
               >
                 <ArrowUp className="size-4" />
               </Button>
@@ -226,24 +228,7 @@ export function Composer({
           {settingsOpen ? <SettingsPanel onClose={() => setSettingsOpen(false)} /> : null}
         </div>
 
-        <div
-          id="composer-hint"
-          className="mt-2 flex min-h-4 items-center justify-between gap-2 px-1 text-[12px] text-[var(--ds-text-muted)]"
-        >
-          <span className="hidden min-w-0 flex-1 truncate sm:block" title={summary}>
-            {summary}
-          </span>
-          <span className="ml-auto flex shrink-0 items-center gap-2">
-            <span className="hidden md:inline">Enter to send · Shift+Enter for a new line</span>
-            {disabled ? (
-              <span className="text-warning" role="status">
-                Engine offline
-              </span>
-            ) : (
-              <span className="metric">{draft.length > 0 ? `${draft.length.toLocaleString()} chars` : ""}</span>
-            )}
-          </span>
-        </div>
+
       </div>
     </div>
   );

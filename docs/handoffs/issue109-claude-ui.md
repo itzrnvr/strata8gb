@@ -1,6 +1,12 @@
 # Issue 109 — Studio on the Claude desktop design system
 
-## Decisions
+## Review revision
+
+The revised shell has one header and a centered empty composer. A fresh profile starts with metrics closed. Open metrics stays docked at 768 CSS pixels and above. Chrome checks covered seven widths and a two-turn simulated stream with reasoning replay. Screenshots use a simulated online engine. Issue #111 tracks the remaining sampling preset and effort changes.
+
+## Original design pass
+
+### Decisions
 - Tokens are vendored verbatim as `ui/src/theme/tokens.css` from `itzrnvr/designs@6ea2207`; `src/index.css` maps them onto the shadcn names the app already uses, so no component API changed.
 - The kit's `src/base.css` holds the three font stacks and the 435 interface weight; those four values are repeated in `index.css` so the token file stays byte-identical (a test checks every `--ds-*` read is defined).
 - Theme is one store field (`themeMode`, default `dark`) plus `localStorage["strata-theme"]` and a pre-paint script in `index.html`; `applyTheme` writes `data-mode`, `.dark` and `color-scheme` together.
