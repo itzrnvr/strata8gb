@@ -821,14 +821,33 @@ impl ToolCall {
     }
 }
 
-/// `call_` or `toolu_` + 24 hex characters from the request id and a counter (decision 6).
+/// `call_` or `toolu_` + 24 hex characters from the request id and a counter (decision 6). A call made on a turn with
+/// non-empty reasoning gets `marked_tool_call_id` instead (issue #110, decision 1).
 pub fn tool_call_id(prefix: &str, request_id: &str, n: usize) -> String {
+    format!("{}{:016x}{:08x}", prefix, id_hash(request_id), n as u32)
+}
+
+/// The id of a tool call the server produced on a turn with non-empty reasoning (issue #110, decision 1): `call_r` or
+/// `toolu_r` + the same 24 hex characters. The `r` is not a hex digit, so `id_requires_reasoning` reads the marker
+/// back without a table, and an id made with thinking off or with empty reasoning keeps the shape it always had.
+pub fn marked_tool_call_id(prefix: &str, request_id: &str, n: usize) -> String {
+    format!("{}r{:016x}{:08x}", prefix, id_hash(request_id), n as u32)
+}
+
+/// True for an id the server marked as made with non-empty reasoning: `call_r…` or `toolu_r…` (issue #110, rule A.1).
+/// Tool call ids are opaque to clients and come back unchanged with the tool results.
+pub fn id_requires_reasoning(id: &str) -> bool {
+    id.starts_with("call_r") || id.starts_with("toolu_r")
+}
+
+/// The hash both id forms carry: FNV-1a over the request id.
+fn id_hash(request_id: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in request_id.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{}{:016x}{:08x}", prefix, h, n as u32)
+    h
 }
 
 /// How the generation ended (`Stop::None` while it is still running).
@@ -986,6 +1005,19 @@ impl Scanner {
         std::mem::take(&mut self.markup_calls)
     }
 
+    /// The id of the call this generation is about to emit: `marked_tool_call_id` when the turn's reasoning is not
+    /// empty at this moment, `tool_call_id` otherwise (issue #110, decision 1). The server marks the harm — a call
+    /// made while the model reasoned — and nothing else, so a turn that reasoned nothing keeps today's id and is
+    /// never refused.
+    fn next_call_id(&self) -> String {
+        let n = self.calls + 1;
+        if self.reasoning.is_empty() {
+            tool_call_id(&self.id_prefix, &self.request_id, n)
+        } else {
+            marked_tool_call_id(&self.id_prefix, &self.request_id, n)
+        }
+    }
+
     pub fn push(&mut self, piece: &str) -> Vec<Event> {
         let mut ev = Vec::new();
         if self.stage == Stage::Done {
@@ -1032,8 +1064,8 @@ impl Scanner {
                 let found = if self.parse_calls { parse_complete_calls(&self.reasoning, &self.schemas) } else { Vec::new() };
                 if !found.is_empty() {
                     for (name, arguments) in found {
+                        let id = self.next_call_id();
                         self.calls += 1;
-                        let id = tool_call_id(&self.id_prefix, &self.request_id, self.calls);
                         ev.push(Event::ToolCall(ToolCall { id, name, arguments }));
                     }
                     self.finish_stop(Stop::ToolCall, None, &mut ev);
@@ -1179,7 +1211,7 @@ impl Scanner {
                     self.take("</tool_call>".len());
                     match parse_tool_call(&inner, &self.schemas) {
                         Ok((name, arguments)) => {
-                            let id = tool_call_id(&self.id_prefix, &self.request_id, self.calls + 1);
+                            let id = self.next_call_id();
                             self.calls += 1;
                             if arguments_hold_markup(&arguments) {
                                 self.markup_calls.push(inner.clone());
@@ -2715,7 +2747,9 @@ mod tests {
         let calls = calls_of(&events);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "get_weather");
-        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        // the turn reasoned, so the call carries the marker (issue #110, decision 1)
+        assert_eq!(calls[0].id, marked_tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert!(id_requires_reasoning(&calls[0].id));
         assert_eq!(compact(&calls[0].arguments), r#"{"city":"10 Downing St & <London>","days":3,"metric":true,"opts":{"a":1}}"#);
         assert!(!sc.should_stop(), "whitespace is looked over, so no decision yet");
         let tail = sc.finish();
@@ -2975,6 +3009,72 @@ mod tests {
         assert_eq!(a.len(), "call_".len() + 24);
         assert!(a["call_".len()..].chars().all(|c| c.is_ascii_hexdigit()));
         assert!(tool_call_id("toolu_", "req-1", 1).starts_with("toolu_"));
+    }
+
+    #[test]
+    fn marked_tool_call_ids_carry_the_marker() {
+        // issue #110, rule A.1: the same 24 hex characters, with one `r` in front of them
+        let plain = tool_call_id("call_", "req-1", 1);
+        let marked = marked_tool_call_id("call_", "req-1", 1);
+        assert_eq!(marked, format!("call_r{}", &plain["call_".len()..]));
+        assert_eq!(marked.len(), "call_".len() + 25);
+        assert!(marked.starts_with("call_r"));
+        assert!(id_requires_reasoning(&marked));
+        assert!(!id_requires_reasoning(&plain));
+        assert!(id_requires_reasoning(&marked_tool_call_id("toolu_", "req-1", 1)));
+        assert!(!id_requires_reasoning(&tool_call_id("toolu_", "req-1", 1)));
+        // every other id stays unmarked, including a client's own and a truncated one
+        assert!(!id_requires_reasoning(""));
+        assert!(!id_requires_reasoning("call_"));
+        assert!(!id_requires_reasoning("toolu_000000000000000000000000"));
+        assert!(!id_requires_reasoning("tool_call_1"));
+        // the counter and the request id still separate the marked ids
+        assert_ne!(marked, marked_tool_call_id("call_", "req-1", 2));
+        assert_ne!(marked, marked_tool_call_id("call_", "req-2", 1));
+        assert_ne!(marked, marked_tool_call_id("toolu_", "req-1", 1));
+        assert_eq!(marked, marked_tool_call_id("call_", "req-1", 1));
+    }
+
+    #[test]
+    fn scanner_marks_only_a_call_made_with_reasoning() {
+        // issue #110, decision 1: the marker is the scanner's, chosen when its reasoning is not empty at the moment it
+        // emits the call - a turn that reasoned nothing keeps today's id and is never refused
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#,
+        )];
+        let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+        // thinking on and the model reasoned first: marked
+        let mut reasoned = scanner(true, &[], &tools);
+        let events = reasoned.push(&format!("I will call it.\n{}\n{}", THINK_CLOSE, call));
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, marked_tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert!(id_requires_reasoning(&calls[0].id));
+        // thinking on, an empty think block (the prompt ends inside it), then the call: today's id
+        let mut empty = scanner(true, &[], &tools);
+        let events = empty.push(&format!("{}\n{}", THINK_CLOSE, call));
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert!(!id_requires_reasoning(&calls[0].id));
+        // thinking off: today's id
+        let mut off = scanner(false, &[], &tools);
+        let calls = calls_of(&off.push(call));
+        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert!(!id_requires_reasoning(&calls[0].id));
+        // two calls on one reasoned turn are both marked, and distinct
+        let mut two = scanner(true, &[], &tools);
+        let events = two.push(&format!("Why not.\n{}\n{}{}", THINK_CLOSE, call, call));
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 2);
+        assert!(id_requires_reasoning(&calls[0].id) && id_requires_reasoning(&calls[1].id));
+        assert_eq!(calls[0].id, marked_tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert_eq!(calls[1].id, marked_tool_call_id("call_", "chatcmpl-qwen4-7", 2));
+        // the Messages API's prefix is marked the same way
+        let mut anthropic = Scanner::new(true, &[], &tools, "toolu_", "msg_qwen4_1", true);
+        let calls = calls_of(&anthropic.push(&format!("Checking.\n{}\n{}", THINK_CLOSE, call)));
+        assert_eq!(calls[0].id, marked_tool_call_id("toolu_", "msg_qwen4_1", 1));
+        assert!(id_requires_reasoning(&calls[0].id));
     }
 
     // ---------- 4. OpenAI requests and responses ----------
@@ -3715,7 +3815,7 @@ mod tests {
         let calls = calls_of(&events);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "ping");
-        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert_eq!(calls[0].id, marked_tool_call_id("call_", "chatcmpl-qwen4-7", 1), "the recovery reasoned");
         assert_eq!(compact(&calls[0].arguments), r#"{"n":2}"#);
         assert_eq!(sc.stop(), Stop::ToolCall);
         assert_eq!(sc.calls(), 1);
