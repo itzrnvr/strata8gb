@@ -242,25 +242,17 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     let id = if anthropic { format!("msg_qwen4_{}", n) } else { format!("chatcmpl-qwen4-{}", n) };
     let created = now_unix();
     let stop_tokens = [tok.eos_id, tok.eot_id, 248044];
-    let chunk_val = |delta: Val, finish: Val| {
-        if job == Job::Raw {
-            let text = delta.get("content").cloned().unwrap_or(Val::Str(String::new()));
-            return obj(vec![
-                ("id", Val::Str(id.clone())),
-                ("object", Val::Str("text_completion".into())),
-                ("created", Val::Num(created as f64)),
-                ("model", Val::Str(MODEL_ID.into())),
-                ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("text", text), ("finish_reason", finish)])])),
-            ]);
-        }
+    // a text_completion chunk of POST /v1/completions (the raw prompt)
+    let raw_chunk = |text: Val, finish: Val| {
         obj(vec![
             ("id", Val::Str(id.clone())),
-            ("object", Val::Str("chat.completion.chunk".into())),
+            ("object", Val::Str("text_completion".into())),
             ("created", Val::Num(created as f64)),
             ("model", Val::Str(MODEL_ID.into())),
-            ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("delta", delta), ("finish_reason", finish)])])),
+            ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("text", text), ("finish_reason", finish)])])),
         ])
     };
+    let chat_chunk = |delta: Val, finish: Option<&str>| api::openai_chunk(&id, created, MODEL_ID, delta, finish);
     if stream {
         let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
         if s.write_all(h.as_bytes()).is_err() {
@@ -269,7 +261,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         if job == Job::Messages {
             sse_event(s, &api::anthropic_message_start(&id, MODEL_ID, ids.len()));
         } else if job == Job::Chat {
-            sse(s, &chunk_val(api::openai_role_delta(), Val::Null));
+            sse(s, &chat_chunk(api::openai_role_delta(), None));
         }
     }
     let (scan_thinking, stops, schemas, id_prefix, parse_calls) = match &spec {
@@ -293,7 +285,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
                                 ok = sse_event(s, &v) && ok;
                             }
                         } else {
-                            ok = sse(s, &chunk_val(api::openai_reasoning_delta(&text), Val::Null)) && ok;
+                            ok = sse(s, &chat_chunk(api::openai_reasoning_delta(&text), None)) && ok;
                         }
                     }
                 }
@@ -304,8 +296,10 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
                             for v in astream.content(&text) {
                                 ok = sse_event(s, &v) && ok;
                             }
+                        } else if job == Job::Chat {
+                            ok = sse(s, &chat_chunk(api::openai_content_delta(&text), None)) && ok;
                         } else {
-                            ok = sse(s, &chunk_val(api::openai_content_delta(&text), Val::Null)) && ok;
+                            ok = sse(s, &raw_chunk(Val::Str(text.clone()), Val::Null)) && ok;
                         }
                     }
                 }
@@ -317,7 +311,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
                                 ok = sse_event(s, &v) && ok;
                             }
                         } else {
-                            ok = sse(s, &chunk_val(api::openai_tool_delta(&call, index), Val::Null)) && ok;
+                            ok = sse(s, &chat_chunk(api::openai_tool_delta(&call, index), None)) && ok;
                         }
                     }
                     calls.push(call);
@@ -406,8 +400,12 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
             for v in astream.finish(api::anthropic_stop_reason(finish), scan.stop_sequence(), ng) {
                 sse_event(s, &v);
             }
+        } else if job == Job::Raw {
+            sse(s, &raw_chunk(Val::Str(String::new()), Val::Str(api::openai_finish_reason(finish).into())));
+            let _ = s.write_all(b"data: [DONE]\n\n");
+            let _ = s.flush();
         } else {
-            let mut last = chunk_val(obj(vec![]), Val::Str(api::openai_finish_reason(finish).into()));
+            let mut last = chat_chunk(Val::Obj(vec![]), Some(api::openai_finish_reason(finish)));
             if let Val::Obj(f) = &mut last {
                 f.push(("usage".into(), usage));
                 f.push(("timings".into(), timings));

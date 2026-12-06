@@ -1604,7 +1604,8 @@ fn anthropic_tools(v: Option<&Val>) -> Result<Vec<Val>, ApiError> {
         Some(Val::Arr(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for t in items {
-                if t.get("type").and_then(|x| x.as_str()) == Some("function") && has_field(t, "function") {
+                // an OpenAI-shaped tool passes through; an Anthropic one is {name, description, input_schema}
+                if has_field(t, "function") {
                     out.push(t.clone());
                     continue;
                 }
@@ -1834,10 +1835,6 @@ pub fn anthropic_message_delta(stop_reason: &str, stop_sequence: Option<&str>, o
 
 pub fn anthropic_message_stop() -> Val {
     obj(vec![("type", s("message_stop"))])
-}
-
-pub fn anthropic_ping() -> Val {
-    obj(vec![("type", s("ping"))])
 }
 
 /// Anthropic's `{"input_tokens": N}` for `POST /v1/messages/count_tokens`.
