@@ -15,6 +15,7 @@ import {
   type SettingsDraft,
   familyLabel,
   inklingFrom,
+  kvTooLargeForLongContext,
   loadedModel,
   qwen4From,
   readModelDraft,
@@ -26,8 +27,8 @@ import type { ModelFamily, ProxyConfig, StudioModel } from "@/lib/types";
 import { cn } from "cn";
 import { Qwen4Form } from "./engine/Qwen4Form";
 import { InklingForm } from "./engine/InklingForm";
-import { FieldLabel, Fold, ReadOnlyRow, Section, formatUptime } from "./engine/Fields";
-import { SamplingControls } from "./SamplingControls";
+import { Fold, ReadOnlyRow, Section, formatUptime } from "./engine/Fields";
+import { ThemeChips } from "./ThemeMenu";
 
 function seedDraft(config: ProxyConfig | null, selected: StudioModel | null): SettingsDraft {
   const draft: SettingsDraft = { qwen4: qwen4From(config), inkling: inklingFrom(config) };
@@ -69,21 +70,15 @@ function StatusStrip({
     { label: "VRAM", value: vram != null ? `${(vram / 1024).toFixed(1)} GB` : "—" },
   ];
   return (
-    <div className="flex flex-col gap-2 rounded-xl border border-border/60 bg-card/30 px-3.5 py-2.5">
+    <div className="panel flex flex-col gap-2 px-3.5 py-3">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Engine status</span>
-        <Badge
-          variant="outline"
-          className={cn(
-            "h-5 gap-1.5 px-2 text-[10.5px] font-normal",
-            running ? "border-success/40 bg-success/10 text-success" : "border-border/60 text-muted-foreground",
-          )}
-        >
-          <span className={cn("size-1.5 rounded-full", running ? "bg-success" : "bg-muted-foreground/50")} aria-hidden />
+        <span className="text-[12px] font-medium text-muted-foreground">Engine status</span>
+        <Badge variant={running ? "success" : "secondary"} className="gap-1.5">
+          <span className={cn("size-1.5 rounded-full", running ? "bg-success" : "bg-[var(--ds-text-muted)]")} aria-hidden />
           {running ? "Running" : "Stopped"}
         </Badge>
       </div>
-      <ul className="flex flex-wrap gap-x-4 gap-y-1.5 text-[11.5px]">
+      <ul className="flex flex-wrap gap-x-4 gap-y-1.5 text-[12px]">
         {items.map((it) => (
           <li key={it.label} className="flex min-w-0 items-baseline gap-1.5">
             <span className="text-muted-foreground">{it.label}</span>
@@ -267,8 +262,8 @@ export function ConfigPanel() {
             <Section
               title="Engine"
               action={
-                <Badge variant="outline" className="gap-2 border-border/60 text-muted-foreground">
-                  <span className={cn("size-1.5 rounded-full", engine.online ? "bg-success" : "bg-muted-foreground/50")} />
+                <Badge variant="outline" className="gap-2 border-border text-muted-foreground">
+                  <span className={cn("size-1.5 rounded-full", engine.online ? "bg-success" : "bg-[var(--ds-text-muted)]")} />
                   {engine.online ? "Running" : "Stopped"}
                 </Badge>
               }
@@ -291,27 +286,21 @@ export function ConfigPanel() {
             <Section
               title="Engine"
               action={
-                <Badge
-                  variant="outline"
-                  className={cn(
-                    "gap-2",
-                    running ? "border-success/40 bg-success/10 text-success" : "border-border/60 text-muted-foreground",
-                  )}
-                >
-                  <span className={cn("size-1.5 rounded-full", running ? "bg-success" : "bg-muted-foreground/50")} />
+                <Badge variant={running ? "success" : "secondary"} className="gap-2">
+                  <span className={cn("size-1.5 rounded-full", running ? "bg-success" : "bg-[var(--ds-text-muted)]")} />
                   {running ? "Running" : "Stopped"}
                 </Badge>
               }
             >
               <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-                <span className="text-[11px] tracking-wider text-muted-foreground uppercase">
+                <span className="text-[12px] text-muted-foreground">
                   pid <span className="metric ml-1 text-xs text-foreground">{proc?.pid ?? "—"}</span>
                 </span>
-                <span className="text-[11px] tracking-wider text-muted-foreground uppercase">
+                <span className="text-[12px] text-muted-foreground">
                   uptime <span className="metric ml-1 text-xs text-foreground">{formatUptime(proc?.uptime_s ?? 0)}</span>
                 </span>
                 {proc?.managed ? (
-                  <span className="text-[11px] tracking-wider text-muted-foreground uppercase">managed by the proxy</span>
+                  <span className="text-[12px] text-muted-foreground">managed by the proxy</span>
                 ) : null}
               </div>
 
@@ -319,16 +308,16 @@ export function ConfigPanel() {
                 <Button
                   onClick={() => void runEngineOp("start", () => engineAction("start"), { label: "engine" })}
                   disabled={busy}
-                  className="h-8"
+                  className="h-7"
                 >
                   <Play className="size-3.5" />
                   {busy && engineOp?.kind === "start" ? `Loading… ${elapsed} s` : "Load"}
                 </Button>
                 <Button
-                  variant="destructive"
+                  variant="outline"
                   onClick={() => void runEngineOp("stop", () => engineAction("stop"), { label: "engine" })}
                   disabled={busy || !running}
-                  className="h-8"
+                  className="h-7 text-danger-text"
                 >
                   <Square className="size-3.5" />
                   {busy && engineOp?.kind === "stop" ? "Unloading…" : "Unload"}
@@ -337,7 +326,7 @@ export function ConfigPanel() {
                   variant="outline"
                   onClick={() => void runEngineOp("reload", () => engineAction("reload"), { label: "engine" })}
                   disabled={busy || !running}
-                  className="h-8"
+                  className="h-7"
                 >
                   <RotateCw className="size-3.5" />
                   {busy && engineOp?.kind === "reload" ? `Reloading… ${elapsed} s` : "Reload"}
@@ -353,27 +342,21 @@ export function ConfigPanel() {
             </Section>
           )}
 
-          <Separator className="bg-border/60" />
+          <Separator className="bg-border" />
 
           {/* ------------------------------------------ Model and its settings */}
           <section className="flex flex-col gap-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex min-w-0 flex-col gap-1">
                 <div className="flex min-w-0 items-center gap-2">
-                  <h3 className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
+                  <h3 className="text-[12px] font-medium text-muted-foreground">
                     Model settings
                   </h3>
-                  <Badge
-                    variant="outline"
-                    className={cn(
-                      "h-5 px-1.5 text-[10px] font-normal",
-                      family === "qwen4" ? "border-primary/35 text-primary/90" : "border-border/60 text-muted-foreground",
-                    )}
-                  >
+                  <Badge variant={family === "qwen4" ? "default" : "outline"}>
                     {familyLabel(family)}
                   </Badge>
                   {selected && loaded?.id === selected.id ? (
-                    <Badge variant="outline" className="h-5 gap-1 border-success/40 bg-success/10 px-1.5 text-[10px] font-normal text-success">
+                    <Badge variant="success" className="gap-1">
                       <span className="size-1 rounded-full bg-success" aria-hidden /> Loaded
                     </Badge>
                   ) : null}
@@ -383,12 +366,12 @@ export function ConfigPanel() {
                     ((family === "qwen4" ? baseName(draft.qwen4.model) : baseName(draft.inkling.model)) ||
                       "No model selected")}
                 </p>
-                <p className="min-w-0 max-w-full truncate text-[11px] text-muted-foreground" title={selected?.path ?? draft[family].model}>
+                <p className="min-w-0 max-w-full truncate text-[12px] text-muted-foreground" title={selected?.path ?? draft[family].model}>
                   {selected?.path ?? (draft[family].model || "Choose a model in the Models panel.")}
                 </p>
               </div>
               <div className="flex shrink-0 flex-wrap gap-2">
-                <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={() => openRail("models")}>
+                <Button variant="outline" size="sm" className="h-7 gap-1.5" onClick={() => openRail("models")}>
                   <Boxes className="size-3.5" /> Models
                 </Button>
                 {selected && !external ? (
@@ -396,7 +379,7 @@ export function ConfigPanel() {
                     <Button
                       variant="outline"
                       size="sm"
-                      className="h-8 gap-1.5"
+                      className="h-7 gap-1.5"
                       disabled={busy}
                       onClick={() => void runEngineOp("stop", () => engineAction("stop"), { label: selected.name })}
                     >
@@ -405,7 +388,7 @@ export function ConfigPanel() {
                   ) : (
                     <Button
                       size="sm"
-                      className="h-8 gap-1.5"
+                      className="h-7 gap-1.5"
                       disabled={busy}
                       onClick={loadSelected}
                       title="Start the engine with this model and the settings it has saved"
@@ -418,7 +401,7 @@ export function ConfigPanel() {
             </div>
 
             {external ? (
-              <p className="rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-[11.5px] leading-relaxed text-muted-foreground">
+              <p className="rounded-lg border border-border bg-muted px-3 py-2 text-[12px] leading-relaxed text-muted-foreground">
                 Read-only: the engine is started outside Studio. These are the values the proxy has saved.
               </p>
             ) : null}
@@ -427,12 +410,12 @@ export function ConfigPanel() {
               role="status"
               aria-live="polite"
               className={cn(
-                "sticky top-0 z-10 flex flex-col gap-1.5 rounded-lg border bg-background px-3 py-2 shadow-[0_6px_16px_-10px_rgba(0,0,0,0.85)]",
+                "sticky top-0 z-10 flex flex-col gap-1.5 rounded-lg bg-popover px-3 py-2 shadow-md ring-1 ring-border",
                 external
-                  ? "border-border/60"
+                  ? "border-border"
                   : dirty
-                    ? "border-warning/45"
-                    : "border-border/60",
+                    ? "border-[var(--ds-border-warning)]"
+                    : "border-border",
               )}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -440,7 +423,7 @@ export function ConfigPanel() {
                   <span
                     className={cn(
                       "size-2 shrink-0 rounded-full",
-                      external ? "bg-muted-foreground/60" : dirty ? "bg-warning" : "bg-success",
+                      external ? "bg-[var(--ds-text-muted)]" : dirty ? "bg-warning" : "bg-success",
                     )}
                     aria-hidden
                   />
@@ -460,7 +443,7 @@ export function ConfigPanel() {
                     <button
                       type="button"
                       onClick={discard}
-                      className="text-[11.5px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+                      className="text-[12px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
                     >
                       Discard
                     </button>
@@ -471,7 +454,7 @@ export function ConfigPanel() {
                     onClick={apply}
                     disabled={!dirty || busy || !serverConfig}
                     size="sm"
-                    className="h-8 gap-1.5"
+                    className="h-7 gap-1.5"
                     title={
                       !serverConfig
                         ? "Waiting for the proxy config"
@@ -486,24 +469,24 @@ export function ConfigPanel() {
               </div>
 
               {engineOp && engineOp.kind === "apply" && engineOp.error && busy ? (
-                <p className="text-[11.5px] leading-snug text-warning">
+                <p className="text-[12px] leading-snug text-warning">
                   The proxy said: {engineOp.error} Still waiting for the engine…
                 </p>
               ) : null}
               {engineOp && engineOp.kind === "apply" && engineOp.done && engineOp.error ? (
-                <p className="text-[11.5px] leading-snug text-destructive">Apply failed: {engineOp.error}</p>
+                <p className="text-[12px] leading-snug text-destructive">Apply failed: {engineOp.error}</p>
               ) : null}
               {engineOp && engineOp.kind === "apply" && engineOp.done && !engineOp.error && lastNote ? (
-                <p className="text-[11.5px] leading-snug text-success">{lastNote}</p>
+                <p className="text-[12px] leading-snug text-success">{lastNote}</p>
               ) : null}
               {family === "qwen4" && !draft.qwen4.model.trim() ? (
-                <p className="text-[11.5px] leading-snug text-warning">
+                <p className="text-[12px] leading-snug text-warning">
                   Choose the model file first: Load a row in the Models panel.
                 </p>
               ) : null}
-              {family === "qwen4" && draft.qwen4.kv !== "q8_0" && draft.qwen4.max_context >= 131072 ? (
-                <p className="text-[11.5px] leading-snug text-warning">
-                  128K and more needs the q8_0 cache type on this PC.
+              {family === "qwen4" && kvTooLargeForLongContext(draft.qwen4.kv, draft.qwen4.max_context) ? (
+                <p className="text-[12px] leading-snug text-warning">
+                  At 128K and more, f16 needs more memory than this PC has. Use q8_0 or k8v4.
                 </p>
               ) : null}
             </div>
@@ -513,30 +496,29 @@ export function ConfigPanel() {
             ) : (
               <InklingForm value={draft.inkling} onChange={updateInkling} disabled={external} />
             )}
-            <p className="text-[11px] leading-relaxed text-muted-foreground/80">
+            <p className="text-[12px] leading-relaxed text-muted-foreground/80">
               Apply &amp; restart stops the engine, starts it with these values and waits for it to answer. Loading
               takes about 60 to 80 seconds; any loaded conversation context is dropped.
             </p>
           </section>
 
-          <Separator className="bg-border/60" />
+          <Separator className="bg-border" />
 
-          {/* ------------------------------------------------ Sampling */}
-          <Section title="Sampling">
-            <p className="text-xs text-muted-foreground">
-              The same controls as the chat box's Settings, kept per model. They travel with every request, so they
-              apply at once without a restart.
+          {/* ------------------------------------------------ Appearance */}
+          <Section title="Appearance">
+            <p className="text-[13px] leading-relaxed text-muted-foreground">
+              Dark by default, light, or whatever the operating system is set to. The choice is kept in this browser.
             </p>
-            <SamplingControls />
+            <ThemeChips />
           </Section>
 
-          <Separator className="bg-border/60" />
+          <Separator className="bg-border" />
 
           {/* ------------------------------------------------ System prompt */}
           <Section title="System prompt">
-            <FieldLabel htmlFor="system-prompt">System prompt</FieldLabel>
             <Textarea
               id="system-prompt"
+              aria-label="System prompt"
               value={systemPrompt}
               onChange={(e) => setSystemPrompt(e.target.value)}
               placeholder="Optional system message prepended to new chats"
@@ -555,7 +537,7 @@ export function ConfigPanel() {
               proxy config (<span className="metric">model_dirs</span>). Each file's family comes from its metadata,
               not from its name.
             </p>
-            <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground/80">
+            <div className="flex items-center gap-1.5 text-[12px] text-muted-foreground/80">
               <HardDrive className="size-3.5" aria-hidden />
               Model folders are set in the proxy's config file on the PC.
             </div>

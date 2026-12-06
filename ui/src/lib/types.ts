@@ -65,6 +65,8 @@ export interface Stats {
   gpu: GpuStats | null;
   cpu: { util: number | null; perf_pct: number | null } | null;
   fan: { cpu_temp_c: number | null; fan1_rpm: number | null; fan2_rpm: number | null } | null;
+  memory?: { used_bytes: number; total_bytes: number } | null;
+  disk?: { read_bytes_s: number | null; write_bytes_s: number | null; busy_pct: number | null } | null;
   engine_up: boolean;
   ts: number;
   kv_hit_rate: number;
@@ -133,7 +135,7 @@ export interface ChatMessage {
   content: string;
   reasoning?: string;
   createdAt: number;
-  timings?: { prefill_ms: number; decode_ms: number; tps: number; drafted: number; accepted: number; cached: number };
+  timings?: { prefill_ms: number; decode_ms: number; tps: number; drafted: number; accepted: number; cached: number; promptTokens?: number; prefillTps?: number };
   streaming?: boolean;
   /** The reader pressed Stop; the answer is partial (or empty). */
   stopped?: boolean;

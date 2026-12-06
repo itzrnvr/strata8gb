@@ -89,14 +89,23 @@ export function kvLabel(value: string): string {
     case "fp8":
       return "fp8 — half precision";
     case "q8_0":
-      return "q8_0 — 8-bit (128K and more)";
+      return "q8_0 — 8-bit keys and values";
     case "q4_0":
       return "q4_0 — 4-bit, smallest";
     case "k8v4":
-      return "k8v4 — 8-bit keys, 4-bit values";
+      return "k8v4 — 8-bit keys, 4-bit values (smaller)";
     default:
       return value;
   }
+}
+
+/**
+ * Only the full-precision f16 cache is larger than q8_0. k8v4 (8-bit keys, 4-bit
+ * values) and q4_0 are smaller, so they are safe at 128K and more: the live server
+ * runs k8v4 at 500K.
+ */
+export function kvTooLargeForLongContext(kv: string, maxContext: number): boolean {
+  return (kv === "f16" || kv === "fp16") && maxContext >= 131072;
 }
 
 /* ------------------------------------------------------------------ *

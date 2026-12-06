@@ -223,6 +223,7 @@ Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED 
 
 ## Standing worker rules
 - One issue = one worktree = one branch = one PR. Branch naming: `wt/issue<N>-<slug>`.
+- **No sparkle glyph in any UI.** Never use lucide `Sparkles`, `Sparkle`, `WandSparkles`, the ✨ emoji, or any four-point "AI magic" star in this project's interface, mockups or images. Show the model name as plain text instead.
 - Commit message ends with `(issue #N)`. All anchors/claims must be verified against the actual tree
   (python `count()==1` for any patch you apply).
 - Hardware (engine binary execution, benchmarks, GPU lock) is manager-only, on the PC, via SSH.

@@ -638,10 +638,10 @@ class WindowsSensorTests(unittest.TestCase):
 
     def test_utilization_comes_from_the_same_query(self):
         with mock.patch.object(proxy, "pdh_sample",
-                               return_value={"cpu_c": 58.9, "util": 12.5, "perf_pct": 90.0}):
-            self.assertEqual(proxy._cpu(), {"util": 12.5, "perf_pct": 90.0})
+                               return_value={"cpu_c": 58.9, "util": 12.5, "perf_pct": 90.0, "disk": {"read_bytes_s": 120}}):
+            self.assertEqual(proxy._cpu_and_disk(), ({"util": 12.5, "perf_pct": 90.0}, {"read_bytes_s": 120}))
         with mock.patch.object(proxy, "pdh_sample", return_value=None):
-            self.assertIsNone(proxy._cpu())
+            self.assertEqual(proxy._cpu_and_disk(), (None, None))
 
 
 # --------------------------------------------------------------------------- guard rules

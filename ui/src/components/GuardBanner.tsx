@@ -54,15 +54,15 @@ export function GuardBanner() {
     <div
       role="alert"
       aria-live="polite"
-      className="mx-2 mt-2 flex shrink-0 items-start gap-2.5 rounded-xl border border-warning/35 bg-warning/10 px-3 py-2.5 text-[13px] text-warning sm:mx-3 sm:px-3.5"
+      className="mx-2 mt-2 flex shrink-0 items-start gap-2.5 rounded-[10px] bg-warning-tint px-3 py-2.5 text-[13px] text-warning sm:mx-3 sm:px-3.5"
     >
       <ShieldAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
       <div className="min-w-0 flex-1">
         <p className="leading-snug">
           <span className="font-medium">The engine was stopped to protect the PC:</span>{" "}
-          <span className="text-warning/85">{reasonText(reason.what, reason.detail)}.</span>
+          <span className="text-warning">{reasonText(reason.what, reason.detail)}.</span>
         </p>
-        <p className="mt-1 text-[12px] leading-snug text-warning/80">
+        <p className="mt-1 text-[12px] leading-snug text-warning">
           {starting
             ? `Starting now — ${elapsed} s. A model takes about 60 to 80 seconds to load.`
             : paused
@@ -70,7 +70,7 @@ export function GuardBanner() {
               : "It restarts by itself when the PC is safe: power on, CPU under 84 °C, GPU under 80 °C."}
         </p>
         {readings.length > 0 ? (
-          <p className="metric mt-1 text-[11px] text-warning/70">{readings.join(" · ")}</p>
+          <p className="metric mt-1 text-[12px] text-warning">{readings.join(" · ")}</p>
         ) : null}
         {engineOp?.kind !== "stop" && engineOp?.error && !busy ? (
           <p className="mt-1 text-[12px] leading-snug text-destructive" role="status">
@@ -84,7 +84,7 @@ export function GuardBanner() {
         disabled={busy}
         onClick={() => void runEngineOp("start", () => engineAction("start"), { label: "engine" })}
         className={cn(
-          "h-8 shrink-0 gap-1.5 border-warning/40 text-warning hover:bg-warning/10 hover:text-warning",
+          "h-7 shrink-0 gap-1.5 border-[var(--ds-border-warning)] max-sm:h-10 text-warning hover:bg-warning-tint hover:text-warning",
           busy && "opacity-70",
         )}
       >

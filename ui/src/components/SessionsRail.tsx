@@ -1,20 +1,10 @@
 import { useState } from "react";
-import { Check, MessageSquare, Pencil, Plus, Trash2, X } from "lucide-react";
+import { Check, Pencil, Plus, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useStudio } from "@/lib/store";
 import { cn } from "cn";
 
-/** "just now" / "4m" / "2h" / "3d" — enough to tell two sessions apart at a glance. */
-function relTime(ts: number): string {
-  const mins = Math.floor((Date.now() - ts) / 60000);
-  if (mins < 1) return "now";
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
-}
-
-/** Small square icon button: 28 px on the rail, 40 px on phones. */
+/** Small square icon button: 24 px on the rail, 40 px on phones. */
 function RowAction({
   label,
   onClick,
@@ -36,12 +26,12 @@ function RowAction({
         onClick();
       }}
       className={cn(
-        "flex size-7 items-center justify-center rounded-md transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-md:size-10",
+        "flex size-6 items-center justify-center rounded-sm transition-colors focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link max-md:size-10",
         tone === "danger"
-          ? "text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+          ? "text-[var(--ds-text-secondary)] hover:bg-danger-tint hover:text-danger-text"
           : tone === "success"
-            ? "text-muted-foreground hover:bg-success/15 hover:text-success"
-            : "text-muted-foreground hover:bg-muted hover:text-foreground",
+            ? "text-[var(--ds-text-secondary)] hover:bg-success-tint hover:text-success"
+            : "text-[var(--ds-text-secondary)] hover:bg-[var(--ds-fill-ghost-hover)] hover:text-foreground",
       )}
     >
       {children}
@@ -50,6 +40,7 @@ function RowAction({
 }
 
 export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
+  const setCenterTab = useStudio((s) => s.setCenterTab);
   const sessions = useStudio((s) => s.sessions);
   const activeId = useStudio((s) => s.activeId);
   const newSession = useStudio((s) => s.newSession);
@@ -70,23 +61,23 @@ export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
     <div className="flex h-full w-full flex-col">
       <div className="flex shrink-0 flex-col gap-2 px-2.5 pt-3 pb-2">
         <Button
-          variant="outline"
+          variant="secondary"
           onClick={() => {
             newSession();
+            setCenterTab("chat");
             onNavigate?.();
           }}
-          className="h-9 w-full justify-start gap-2 border-border/70 bg-transparent text-[13px] font-medium hover:bg-muted/60"
+          className="h-9 w-full justify-start gap-2 px-2 text-[13px] max-md:h-10"
         >
-          <Plus className="size-4" /> New session
+          <Plus className="size-3.5" /> New chat
         </Button>
-        <div className="flex items-baseline justify-between px-0.5">
-          <span className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Recent</span>
-          <span className="metric text-[10.5px] text-muted-foreground/70">{sessions.length}</span>
+        <div className="flex items-baseline justify-between px-1">
+          <span className="text-[12px] font-medium text-[var(--ds-text-secondary)]">Recent</span>
         </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3">
-        <ul className="flex flex-col gap-0.5 px-1.5">
+        <ul className="flex flex-col gap-px px-1.5">
           {sessions.map((s) => {
             const active = s.id === activeId;
             const confirmingDelete = confirming === s.id;
@@ -94,16 +85,14 @@ export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
               <li key={s.id}>
                 <div
                   className={cn(
-                    "group/row relative flex items-center gap-1 rounded-lg pr-1 transition-colors",
-                    active ? "bg-sidebar-accent text-foreground" : "text-muted-foreground hover:bg-sidebar-accent/50",
+                    "group/row relative flex min-h-9 items-center gap-1 rounded-lg pr-1 transition-colors",
+                    active
+                      ? "bg-[var(--ds-fill-ghost-selected)] text-foreground"
+                      : "text-[var(--ds-text-secondary)] hover:bg-[var(--ds-fill-ghost-hover)]",
                   )}
                 >
-                  {active ? (
-                    <span className="absolute top-1/2 left-0 h-5 w-[2px] -translate-y-1/2 rounded-full bg-primary" />
-                  ) : null}
-
                   {editing === s.id ? (
-                    <div className="flex w-full items-center gap-1 px-2 py-1.5">
+                    <div className="flex w-full items-center gap-1 px-2 py-1">
                       <input
                         autoFocus
                         value={draft}
@@ -114,7 +103,7 @@ export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
                           if (e.key === "Escape") setEditing(null);
                         }}
                         aria-label="Session name"
-                        className="h-7 min-w-0 flex-1 rounded-md border border-primary/40 bg-background/70 px-2 text-[13px] text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
+                        className="h-7 min-w-0 flex-1 rounded-md border border-line-accent bg-[var(--ds-surface-1)] px-2 text-[13px] text-foreground focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link"
                       />
                       <RowAction label="Save name" tone="success" onClick={() => commit(s.id)}>
                         <Check className="size-3.5" />
@@ -126,26 +115,19 @@ export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
                         type="button"
                         onClick={() => {
                           selectSession(s.id);
+                          setCenterTab("chat");
                           onNavigate?.();
                         }}
-                        className="flex min-w-0 flex-1 flex-col items-start gap-0.5 rounded-lg py-2 pl-2.5 text-left focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+                        className="flex min-w-0 flex-1 flex-col items-start gap-0.5 rounded-lg py-1.5 pl-2 text-left focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link"
                       >
-                        <span className={cn("w-full truncate text-[13px]", active && "font-medium")}>
+                        <span className={cn("w-full truncate text-[13px]", active && "font-medium text-foreground")}>
                           {s.title || "Untitled"}
-                        </span>
-                        <span className="flex items-center gap-1 text-[10.5px] text-muted-foreground/75">
-                          <MessageSquare className="size-2.5" />
-                          {s.messages.length === 0
-                            ? "empty"
-                            : `${s.messages.filter((m) => m.role === "user").length} msg`}
-                          <span aria-hidden>·</span>
-                          {relTime(s.updatedAt)}
                         </span>
                       </button>
 
                       {confirmingDelete ? (
                         <div className="flex items-center gap-0.5 pl-1">
-                          <span className="text-[10.5px] text-destructive">Delete?</span>
+                          <span className="text-[12px] text-danger-text">Delete?</span>
                           <RowAction
                             label="Confirm delete"
                             tone="danger"
@@ -185,7 +167,7 @@ export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
         </ul>
       </div>
 
-      <div className="shrink-0 border-t border-border/50 px-3 py-2 text-[10.5px] text-muted-foreground/70">
+      <div className="shrink-0 border-t border-border px-3 py-2 text-[12px] text-[var(--ds-text-muted)]">
         Stored in this browser only
       </div>
     </div>

@@ -22,8 +22,3 @@ export function useMediaQuery(query: string): boolean {
 export function useIsPhone() {
   return useMediaQuery("(max-width: 767px)");
 }
-
-/** True from Tailwind's `xl` breakpoint (1280 px): the metrics rail fits beside the chat. */
-export function useIsWide() {
-  return useMediaQuery("(min-width: 1280px)");
-}

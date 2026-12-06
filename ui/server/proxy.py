@@ -673,7 +673,10 @@ def _pdh_open():
             ok = False
             for key, path in (("tz", r"\Thermal Zone Information(*)\Temperature"),
                               ("util", r"\Processor(_Total)\% Processor Time"),
-                              ("perf", r"\Processor Information(_Total)\% Processor Performance")):
+                              ("perf", r"\Processor Information(_Total)\% Processor Performance"),
+                              ("disk_read", r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"),
+                              ("disk_write", r"\PhysicalDisk(_Total)\Disk Write Bytes/sec"),
+                              ("disk_busy", r"\PhysicalDisk(_Total)\% Idle Time")):
                 counter = wt.HANDLE()
                 if pdh.PdhAddEnglishCounterW(q, path, 0, ctypes.byref(counter)) == 0:
                     h[key] = counter
@@ -740,9 +743,34 @@ def pdh_sample():
     with _win_lock:
         if not _pdh_collect():
             return None
+        disk_idle = _pdh_double(_pdh.get("disk_busy"))
         return {"cpu_c": pdh_cpu_temp(_pdh_zones()),
                 "util": _pdh_double(_pdh.get("util")),
-                "perf_pct": _pdh_double(_pdh.get("perf"))}
+                "perf_pct": _pdh_double(_pdh.get("perf")),
+                "disk": {"read_bytes_s": _pdh_double(_pdh.get("disk_read")),
+                         "write_bytes_s": _pdh_double(_pdh.get("disk_write")),
+                         "busy_pct": max(0, min(100, 100 - disk_idle)) if disk_idle is not None else None}}
+
+
+class MemoryStatus(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+        ("physical_total", ctypes.c_uint64), ("physical_available", ctypes.c_uint64),
+        ("page_total", ctypes.c_uint64), ("page_available", ctypes.c_uint64),
+        ("virtual_total", ctypes.c_uint64), ("virtual_available", ctypes.c_uint64),
+        ("extended_available", ctypes.c_uint64),
+    ]
+
+
+def _memory():
+    if os.name != "nt":
+        return None
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return {"total_bytes": status.physical_total,
+            "used_bytes": status.physical_total - status.physical_available}
 
 
 def _nvml_open():
@@ -821,21 +849,61 @@ def nvml_gpu_card():
                                "temp_c": t.value, "power_mw": p.value})
 
 
-def _cpu():
+def _cpu_and_disk():
     """CPU utilization from the one PDH query (no PowerShell process). None when PDH is unavailable."""
     s = pdh_sample()
     if s is None:
-        return None
-    return {"util": s["util"], "perf_pct": s["perf_pct"]}
+        return None, None
+    return {"util": s["util"], "perf_pct": s["perf_pct"]}, s["disk"]
+
+
+# HP firmware command 0x11 reads the tachometers. The file remains preferred when
+# the fan controller publishes it, so the proxy only polls WMI as a fallback.
+_FAN_READ = r"""
+$ErrorActionPreference = 'Stop'
+$inst = Get-CimInstance -Namespace root/wmi -ClassName hpqBIntM | Select-Object -First 1
+$values = foreach ($index in 0, 1) {
+    $inputData = New-CimInstance -Namespace root/wmi -ClassName hpqBDataIn -ClientOnly -Property @{
+        Active = $true; Command = [uint32]0x20008; CommandType = [uint32]0x11; Size = [uint32]4
+        Sign = [byte[]](0x53,0x45,0x43,0x55); hpqBData = [byte[]]@($index,0,0,0); InstanceName = ''
+    }
+    $result = Invoke-CimMethod -InputObject $inst -MethodName hpqBIOSInt4 -Arguments @{ InData = $inputData }
+    $bytes = $result.OutData.Data
+    if ($bytes.Count -lt 4) { throw 'No fan RPM reading' }
+    [int]$bytes[2] * 256 + [int]$bytes[3]
+}
+$values -join ','
+"""
+_fan_last_poll = float("-inf")
+_fan_reading = None
 
 
 def _fan():
+    global _fan_last_poll, _fan_reading
     try:
-        with open(FAN_STATUS) as f:
-            d = json.load(f)
-        return {"cpu_temp_c": d.get("temp"), "fan1_rpm": d.get("rpm1"), "fan2_rpm": d.get("rpm2")}
-    except Exception:
+        if time.time() - os.path.getmtime(FAN_STATUS) <= 15:
+            with open(FAN_STATUS) as f:
+                data = json.load(f)
+            if data.get("rpm1") is not None and data.get("rpm2") is not None:
+                return {"cpu_temp_c": data.get("temp"), "fan1_rpm": data["rpm1"], "fan2_rpm": data["rpm2"]}
+    except (OSError, ValueError):
+        pass
+    if os.name != "nt":
         return None
+    now = time.monotonic()
+    if now - _fan_last_poll < 10:
+        return _fan_reading
+    _fan_last_poll = now
+    try:
+        output = subprocess.check_output(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _FAN_READ],
+            timeout=3, text=True, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        left, right = map(int, output.strip().split(","))
+        _fan_reading = {"cpu_temp_c": None, "fan1_rpm": left, "fan2_rpm": right}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        _fan_reading = None
+    return _fan_reading
 
 
 def _ac_online():
@@ -1072,9 +1140,10 @@ def _sampler():
                 models = None
                 _external_models_error = f"engine /v1/models: {e}"
         gpu, gpu_src = _gpu()
-        cpu, fan = _cpu(), _fan()
+        cpu, disk = _cpu_and_disk()
+        fan, memory = _fan(), _memory()
         with _lock:
-            _snap.update(engine=eng, models=models, gpu=gpu, gpu_card_source=gpu_src, cpu=cpu, fan=fan,
+            _snap.update(engine=eng, models=models, gpu=gpu, gpu_card_source=gpu_src, cpu=cpu, fan=fan, disk=disk, memory=memory,
                          engine_up=up, ts=time.time())
         time.sleep(1.5)
 

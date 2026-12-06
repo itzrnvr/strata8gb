@@ -37,13 +37,11 @@ function ModelRow({
       <div
         className={cn(
           "group/row relative flex items-start gap-1 rounded-lg pr-1 transition-colors",
-          selected ? "bg-sidebar-accent text-foreground" : "text-muted-foreground hover:bg-sidebar-accent/50",
+          selected
+            ? "bg-[var(--ds-fill-ghost-selected)] text-foreground"
+            : "text-[var(--ds-text-secondary)] hover:bg-[var(--ds-fill-ghost-hover)]",
         )}
       >
-        {selected ? (
-          <span className="absolute top-1/2 left-0 h-7 w-[2px] -translate-y-1/2 rounded-full bg-primary" aria-hidden />
-        ) : null}
-
         <button
           type="button"
           onClick={onSelect}
@@ -51,10 +49,10 @@ function ModelRow({
           aria-label={`${model.name}, ${familyLabel(model.family)}, ${formatBytes(model.size_bytes)}${
             loaded ? ", loaded" : ""
           }. Show its settings.`}
-          className="flex min-w-0 flex-1 flex-col items-start gap-1 rounded-lg py-2 pl-2.5 text-left focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+          className="flex min-w-0 flex-1 flex-col items-start gap-1 rounded-lg py-1.5 pl-2 text-left focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link"
         >
           <span className="flex w-full min-w-0 items-center gap-1.5">
-            <span className={cn("min-w-0 flex-1 truncate text-[13px]", selected && "font-medium")} title={model.name}>
+            <span className={cn("min-w-0 flex-1 truncate text-[13px]", selected && "font-medium text-foreground")} title={model.name}>
               {model.name}
             </span>
             {loaded ? (
@@ -66,13 +64,8 @@ function ModelRow({
               />
             ) : null}
           </span>
-          <span className="flex w-full min-w-0 items-center gap-1.5 text-[10.5px] text-muted-foreground/80">
-            <span
-              className={cn(
-                "shrink-0 rounded-sm border px-1 py-px text-[9.5px] tracking-wide uppercase",
-                model.family === "qwen4" ? "border-primary/35 text-primary/90" : "border-border/70",
-              )}
-            >
+          <span className="flex w-full min-w-0 items-center gap-1.5 text-[12px] text-[var(--ds-text-muted)]">
+            <span className={cn("shrink-0", model.family === "qwen4" ? "text-link-text" : "text-[var(--ds-text-secondary)]")}>
               {familyLabel(model.family)}
             </span>
             <span className="metric truncate">{formatBytes(model.size_bytes)}</span>
@@ -84,12 +77,12 @@ function ModelRow({
         <div className="flex shrink-0 items-center pt-1.5">
           {external ? null : busy ? (
             opText ? (
-              <span className="flex items-center gap-1.5 pr-1 text-[10.5px] text-primary" role="status">
-                <span className="size-1.5 animate-pulse rounded-full bg-primary" aria-hidden />
+              <span className="flex items-center gap-1.5 pr-1 text-[12px] text-link-text" role="status">
+                <span className="size-1.5 animate-pulse rounded-full bg-link" aria-hidden />
                 {opText}
               </span>
             ) : (
-              <Button variant="outline" size="sm" disabled className="h-7 px-2 text-[11px]" title="Another model is loading">
+              <Button variant="outline" size="sm" disabled className="h-6 px-2 text-[12px]" title="Another model is loading">
                 Load
               </Button>
             )
@@ -100,7 +93,7 @@ function ModelRow({
               onClick={onUnload}
               aria-label={`Unload ${model.name}`}
               title={`Unload ${model.name}`}
-              className="h-7 px-2 text-[11px] text-muted-foreground hover:text-destructive max-md:h-9"
+              className="h-6 px-2 text-[12px] text-[var(--ds-text-secondary)] hover:text-danger-text max-md:h-10"
             >
               Unload
             </Button>
@@ -111,7 +104,7 @@ function ModelRow({
               onClick={onLoad}
               aria-label={`Load ${model.name}`}
               title={`Load ${model.name}`}
-              className="h-7 gap-1 px-2 text-[11px] max-md:h-9"
+              className="h-6 gap-1 px-2 text-[12px] max-md:h-10"
             >
               <Download className="size-3" /> Load
             </Button>
@@ -191,7 +184,7 @@ export function ModelsRail({ onNavigate }: { onNavigate?: () => void }) {
     <div className="flex h-full min-h-0 w-full flex-col">
       <div className="flex shrink-0 flex-col gap-2 px-2.5 pt-3 pb-2">
         <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-[var(--ds-text-secondary)]" aria-hidden />
           <label htmlFor="models-search" className="sr-only">
             Search models
           </label>
@@ -202,30 +195,30 @@ export function ModelsRail({ onNavigate }: { onNavigate?: () => void }) {
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search models…"
             aria-label="Search models"
-            className="h-8 bg-background/50 pr-7 pl-7 text-[12.5px]"
+            className="h-7 pr-7 pl-7 text-[12px]"
           />
           {query ? (
             <button
               type="button"
               aria-label="Clear model search"
               onClick={() => setQuery("")}
-              className="absolute top-1/2 right-1 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+              className="absolute top-1/2 right-1 flex size-6 -translate-y-1/2 items-center justify-center rounded-sm text-[var(--ds-text-secondary)] hover:text-foreground focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link"
             >
               <X className="size-3.5" />
             </button>
           ) : null}
         </div>
-        <div className="flex items-center justify-between px-0.5">
-          <span className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">On disk</span>
+        <div className="flex items-center justify-between px-1">
+          <span className="text-[12px] font-medium text-[var(--ds-text-secondary)]">On disk</span>
           <span className="flex items-center gap-1">
-            <span className="metric text-[10.5px] text-muted-foreground/70">{rows.length}</span>
+            <span className="metric text-[12px] text-[var(--ds-text-muted)]">{rows.length}</span>
             <button
               type="button"
               aria-label="Refresh the model list"
               title="Read the model folders again"
               onClick={() => void loadModels()}
               disabled={modelsLoading || busy}
-              className="flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none disabled:opacity-50 max-md:size-9"
+              className="flex size-6 items-center justify-center rounded-sm text-[var(--ds-text-secondary)] hover:bg-[var(--ds-fill-ghost-hover)] hover:text-foreground focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link disabled:opacity-50 max-md:size-9"
             >
               <RefreshCw className={cn("size-3", modelsLoading && "animate-spin")} />
             </button>
@@ -235,14 +228,14 @@ export function ModelsRail({ onNavigate }: { onNavigate?: () => void }) {
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2">
         {modelsUnsupported ? (
-          <p className="px-3 py-2 text-[11.5px] leading-relaxed text-muted-foreground">
+          <p className="px-3 py-2 text-[12px] leading-relaxed text-[var(--ds-text-secondary)]">
             This proxy does not list models on disk (older version). The list is read-only; the model is set on
             the Config tab.
           </p>
         ) : null}
 
         {!modelsUnsupported && external ? (
-          <p className="px-3 py-2 text-[11.5px] leading-relaxed text-muted-foreground">
+          <p className="px-3 py-2 text-[12px] leading-relaxed text-[var(--ds-text-secondary)]">
             The engine runs outside Studio, so this list is read-only. Choosing a row shows its saved settings.
           </p>
         ) : null}
@@ -251,8 +244,8 @@ export function ModelsRail({ onNavigate }: { onNavigate?: () => void }) {
           <p
             role="status"
             className={cn(
-              "px-3 py-1.5 text-[11.5px] leading-relaxed",
-              engineOp?.error ? (busy ? "text-warning" : "text-destructive") : "text-success",
+              "px-3 py-1.5 text-[12px] leading-relaxed",
+              engineOp?.error ? (busy ? "text-warning" : "text-danger-text") : "text-success",
             )}
           >
             {feedback}
@@ -260,23 +253,23 @@ export function ModelsRail({ onNavigate }: { onNavigate?: () => void }) {
         ) : null}
 
         {modelsError ? (
-          <p className="px-3 py-2 text-[11.5px] leading-relaxed text-destructive" role="status" title={modelsError}>
+          <p className="px-3 py-2 text-[12px] leading-relaxed text-danger-text" role="status" title={modelsError}>
             The model folders could not be read: {modelsError}
           </p>
         ) : null}
 
         {rows.length === 0 && !modelsUnsupported && !modelsLoading ? (
-          <div className="px-3 py-3 text-[11.5px] leading-relaxed text-muted-foreground">
+          <div className="px-3 py-3 text-[12px] leading-relaxed text-[var(--ds-text-secondary)]">
             <p>{query ? `No model matches “${query}”.` : "No model files found."}</p>
             {!query && modelDirs.length === 0 ? (
-              <p className="mt-1 text-muted-foreground/80">
+              <p className="mt-1 text-[var(--ds-text-muted)]">
                 Add a folder to <span className="metric">model_dirs</span> in the proxy config.
               </p>
             ) : null}
           </div>
         ) : null}
 
-        <ul className="flex flex-col gap-0.5 px-1.5">
+        <ul className="flex flex-col gap-px px-1.5">
           {rows.map((m) => {
             const isLoaded = loaded?.id === m.id;
             return (
@@ -303,18 +296,16 @@ export function ModelsRail({ onNavigate }: { onNavigate?: () => void }) {
         </ul>
       </div>
 
-      <div className="shrink-0 border-t border-border/50 px-2.5 py-2">
+      <div className="shrink-0 border-t border-border px-2.5 py-2">
         <Button
-          variant="outline"
+          variant="secondary"
           onClick={openSettings}
-          className="h-8 w-full justify-start gap-2 border-border/70 bg-transparent text-[12px] font-medium hover:bg-muted/60"
+          className="h-7 w-full justify-start gap-2 px-2 text-[13px]"
         >
           <Settings2 className="size-3.5" />
-          <span className="truncate">
-            {selected ? `Settings: ${selected.name}` : "Model settings"}
-          </span>
+          <span className="truncate">{selected ? `Settings: ${selected.name}` : "Model settings"}</span>
         </Button>
-        <p className="mt-2 flex items-center gap-1.5 px-0.5 text-[10.5px] text-muted-foreground/70">
+        <p className="mt-2 flex items-center gap-1.5 px-1 text-[12px] text-[var(--ds-text-muted)]">
           <HardDrive className="size-3 shrink-0" aria-hidden />
           <span className="truncate" title={modelDirs.join("\n") || undefined}>
             {modelDirs.length > 0

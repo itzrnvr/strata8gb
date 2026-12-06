@@ -6,18 +6,18 @@ export type MetricTone = "default" | "accent" | "success" | "warning" | "danger"
 
 const TONE_TEXT: Record<MetricTone, string> = {
   default: "text-foreground",
-  accent: "text-primary",
+  accent: "text-link-text",
   success: "text-success",
   warning: "text-warning",
-  danger: "text-destructive",
+  danger: "text-danger-text",
 };
 
 const TONE_FILL: Record<MetricTone, string> = {
-  default: "bg-primary/55",
-  accent: "bg-primary",
-  success: "bg-success",
-  warning: "bg-warning",
-  danger: "bg-destructive",
+  default: "bg-[var(--ds-slider-fill)]",
+  accent: "bg-link",
+  success: "bg-[var(--ds-fill-success)]",
+  warning: "bg-[var(--ds-fill-warning)]",
+  danger: "bg-[var(--ds-fill-danger)]",
 };
 
 /** Thousands with thin grouping; never a bare "0" where the engine said nothing. */
@@ -36,6 +36,7 @@ export function compact(v: number | null | undefined): string | null {
   return String(Math.round(v));
 }
 
+/** A card sits one step above the canvas and earns its edge from a hairline, not a shadow. */
 export function Card({
   title,
   icon,
@@ -50,13 +51,13 @@ export function Card({
   className?: string;
 }) {
   return (
-    <section className={cn("rounded-xl border border-border/60 bg-card/40 p-3.5", className)}>
+    <section className={cn("panel p-3.5", className)}>
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           {icon ? (
-            <span className="inline-flex shrink-0 items-center text-muted-foreground/80 [&>svg]:size-3.5">{icon}</span>
+            <span className="inline-flex shrink-0 items-center text-[var(--ds-text-secondary)] [&>svg]:size-3.5">{icon}</span>
           ) : null}
-          <h2 className="truncate text-[11.5px] font-medium tracking-wider text-muted-foreground uppercase">{title}</h2>
+          <h2 className="truncate text-[12px] leading-5 font-medium text-[var(--ds-text-secondary)]">{title}</h2>
         </div>
         {right ? <div className="flex shrink-0 items-center gap-1.5">{right}</div> : null}
       </div>
@@ -83,9 +84,9 @@ export function Stat({
   if (value == null) return null;
   return (
     <div className="min-w-0">
-      <div className="truncate text-[11px] text-muted-foreground">{label}</div>
-      <div className={cn("metric mt-0.5 truncate text-[15px] leading-tight", TONE_TEXT[tone])}>{value}</div>
-      {sub ? <div className="mt-0.5 truncate text-[10.5px] leading-tight text-muted-foreground/80">{sub}</div> : null}
+      <div className="truncate text-[12px] leading-4 text-[var(--ds-text-secondary)]">{label}</div>
+      <div className={cn("metric mt-0.5 truncate text-[20px] leading-6", TONE_TEXT[tone])}>{value}</div>
+      {sub ? <div className="mt-0.5 truncate text-[12px] leading-4 text-[var(--ds-text-muted)]">{sub}</div> : null}
     </div>
   );
 }
@@ -105,13 +106,14 @@ export function Meter({
   label?: string;
   detail?: string | null;
 }) {
+  if (percent == null && (value == null || !max)) return null;
   const computed = percent ?? (max && max > 0 && value != null ? (value / max) * 100 : 0);
   const pct = Math.min(100, Math.max(0, computed));
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-baseline justify-between gap-3">
-        {label ? <span className="truncate text-[11px] text-muted-foreground">{label}</span> : <span />}
-        {detail ? <span className="metric shrink-0 text-[11px] text-muted-foreground/90">{detail}</span> : null}
+        {label ? <span className="truncate text-[12px] text-[var(--ds-text-secondary)]">{label}</span> : <span />}
+        {detail ? <span className="metric shrink-0 text-[12px] text-[var(--ds-text-secondary)]">{detail}</span> : null}
       </div>
       <div className="flex items-center gap-2">
         <div
@@ -120,14 +122,14 @@ export function Meter({
           aria-valuemin={0}
           aria-valuemax={100}
           aria-label={label ?? "progress"}
-          className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-white/10"
+          className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-[var(--ds-bg-neutral)]"
         >
           <div
             className={cn("h-full rounded-full transition-[width] duration-300 ease-out", TONE_FILL[tone])}
             style={{ width: `${pct}%` }}
           />
         </div>
-        <span className={cn("metric w-10 shrink-0 text-right text-[11px]", TONE_TEXT[tone])}>{pct.toFixed(1)}%</span>
+        <span className={cn("metric w-10 shrink-0 text-right text-[12px]", TONE_TEXT[tone])}>{pct.toFixed(1)}%</span>
       </div>
     </div>
   );
@@ -145,7 +147,7 @@ function ChartTip({
   const value = typeof raw === "number" ? raw : Number(raw);
   if (!Number.isFinite(value)) return null;
   return (
-    <div className="rounded-md border border-border/60 bg-popover px-2 py-1 text-[11px] text-muted-foreground shadow-lg">
+    <div className="rounded-sm bg-popover px-2 py-1 text-[12px] text-[var(--ds-text-secondary)] shadow-popover ring-1 ring-border">
       <span className="metric text-foreground">{value.toFixed(1)}</span> tok/s
     </div>
   );
@@ -184,27 +186,30 @@ export function MiniArea({ data, height = 64 }: { data: { t: number; tps: number
         <AreaChart width={width} height={height} data={points} margin={{ top: 4, right: 2, bottom: 0, left: 2 }}>
           <defs>
             <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--primary)" stopOpacity={0.22} />
-              <stop offset="100%" stopColor="var(--primary)" stopOpacity={0} />
+              <stop offset="0%" stopColor="var(--ds-fill-accent)" stopOpacity={0.2} />
+              <stop offset="100%" stopColor="var(--ds-fill-accent)" stopOpacity={0} />
             </linearGradient>
           </defs>
           <XAxis dataKey="t" hide />
           <YAxis hide domain={[0, "auto"]} />
-          <RechartsTooltip cursor={{ stroke: "var(--border)", strokeWidth: 1 }} content={<ChartTip />} />
+          <RechartsTooltip
+            cursor={{ stroke: "var(--ds-border-strong)", strokeWidth: 1 }}
+            content={<ChartTip />}
+          />
           <Area
             type="monotone"
             dataKey="tps"
-            stroke="var(--primary)"
+            stroke="var(--ds-fill-accent)"
             strokeWidth={1.5}
             fill={`url(#${gradientId})`}
             dot={false}
-            activeDot={{ r: 2, stroke: "var(--primary)", strokeWidth: 0, fill: "var(--primary)" }}
+            activeDot={{ r: 2, stroke: "var(--ds-fill-accent)", strokeWidth: 0, fill: "var(--ds-fill-accent)" }}
             isAnimationActive={false}
           />
         </AreaChart>
       ) : (
         <div
-          className="flex items-center justify-center rounded-lg border border-dashed border-border/50 text-[11px] text-muted-foreground/80"
+          className="flex items-center justify-center rounded-lg border border-dashed border-border text-[12px] text-[var(--ds-text-muted)]"
           style={{ height }}
         >
           {points.length === 0 ? "No samples yet" : "Collecting…"}

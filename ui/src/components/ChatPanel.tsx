@@ -1,32 +1,35 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, RefreshCw, ServerCrash, Sparkles } from "lucide-react";
+import { ArrowDown, RefreshCw, ServerCrash } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MessageItem } from "./MessageItem";
 import { Composer } from "./Composer";
 import { useStudio, uid } from "@/lib/store";
 import { useEngineInfo } from "@/lib/engineInfo";
-import { streamChat, type StreamTimings } from "@/lib/api";
+import { streamChat, type StreamUsage, type StreamTimings } from "@/lib/api";
 import type { ChatMessage } from "@/lib/types";
 import { cn } from "cn";
 
-/** The history as it goes to the engine. An assistant turn that reasoned carries its reasoning back: the Qwen template
- * keeps the thinking of earlier turns, and the server refuses a turn that drops it (issues #110, #115, #116). */
-type Wire = { role: string; content: string; reasoning_content?: string }[];
+type Wire = { role: string; content: string }[];
 
-function toWire(m: ChatMessage): Wire[number] {
-  if (m.role === "assistant" && m.reasoning?.trim()) {
-    return { role: m.role, content: m.content, reasoning_content: m.reasoning };
-  }
-  return { role: m.role, content: m.content };
+function historyMessage(message: ChatMessage) {
+  return {
+    role: message.role,
+    content: message.content,
+    ...(message.role === "assistant" && message.reasoning ? { reasoning_content: message.reasoning } : {}),
+  };
 }
 
-const SUGGESTIONS = [
-  "Explain what a tensor core is in two short sentences.",
-  "Write a Python function that merges two sorted lists.",
-  "What is the difference between prefill and decode?",
-];
+/** The greeting is the one place the serif face is used. */
+function greeting(now = new Date()): string {
+  const h = now.getHours();
+  if (h < 5) return "Working late";
+  if (h < 12) return "Good morning";
+  if (h < 17) return "Good afternoon";
+  if (h < 22) return "Good evening";
+  return "Working late";
+}
 
-export function ChatPanel() {
+export function ChatPanel({ onSettings }: { onSettings: () => void }) {
   const activeId = useStudio((s) => s.activeId);
   const messages = useStudio((s) => s.sessions.find((x) => x.id === s.activeId)?.messages);
   const systemPrompt = useStudio((s) => s.systemPrompt);
@@ -47,6 +50,7 @@ export function ChatPanel() {
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const metricRef = useRef({ send: 0, first: 0, count: 0, lastPush: 0 });
@@ -66,6 +70,21 @@ export function ChatPanel() {
   useEffect(() => {
     if (stickRef.current) bottomRef.current?.scrollIntoView({ block: "end" });
   }, [msgs.length, lastLen]);
+
+  /* content-visibility renders off-screen messages with an estimated height, so the first
+     scroll lands short of the real bottom. While the reader is following, re-pin to the bottom
+     whenever the thread's height settles (messages rendering, images loading, a new turn). */
+  useEffect(() => {
+    const thread = threadRef.current;
+    if (!thread || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (!stickRef.current) return;
+      const el = scrollerRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(thread);
+    return () => ro.disconnect();
+  }, [activeId, msgs.length === 0]);
 
   const onScroll = () => {
     const el = scrollerRef.current;
@@ -134,7 +153,7 @@ export function ChatPanel() {
         if (rafRef.current == null) rafRef.current = requestAnimationFrame(flush);
       };
 
-      let usage: { prompt_tokens?: number; completion_tokens?: number; cached_tokens?: number } = {};
+      let usage: StreamUsage = {};
       let timings: StreamTimings = {};
       streamChat(
         wire,
@@ -164,7 +183,8 @@ export function ChatPanel() {
             const now = performance.now();
             const prefillMs = m.first ? m.first - m.send : 0;
             const decodeMs = m.first ? now - m.first : 0;
-            const tps = decodeMs > 0 ? (m.count / decodeMs) * 1000 : 0;
+            const duration = timings.decode_ms ?? decodeMs;
+            const tps = usage.decode_tokens_per_second ?? (duration > 0 ? ((usage.completion_tokens ?? m.count) * 1000) / duration : 0);
             setLiveTps(tps);
             const stopped = abortedRef.current;
             patchMessage(sid, aid, {
@@ -179,7 +199,9 @@ export function ChatPanel() {
                       tps,
                       drafted: timings.dflash2_drafted ?? 0,
                       accepted: timings.dflash2_accepted ?? 0,
-                      cached: usage.cached_tokens ?? 0,
+                      cached: usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0,
+                      promptTokens: usage.prompt_tokens,
+                      prefillTps: usage.prefill_tokens_per_second ?? (timings.prefill_ms && usage.prompt_tokens != null ? usage.prompt_tokens * 1000 / timings.prefill_ms : undefined),
                     },
             });
             setPhase("idle");
@@ -216,7 +238,7 @@ export function ChatPanel() {
 
       const history: Wire = (useStudio.getState().sessions.find((s) => s.id === sid)?.messages ?? [])
         .filter((m) => m.id !== aid && !m.error)
-        .map(toWire);
+        .map(historyMessage);
       const wire: Wire = systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }, ...history] : history;
       startStream(sid, aid, wire, false);
     },
@@ -230,7 +252,7 @@ export function ChatPanel() {
       const all = useStudio.getState().sessions.find((s) => s.id === sid)?.messages ?? [];
       const idx = all.findIndex((m) => m.id === messageId);
       if (idx < 0) return;
-      const history: Wire = all.slice(0, idx).map(toWire);
+      const history: Wire = all.slice(0, idx).map(historyMessage);
       const wire: Wire = systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }, ...history] : history;
       startStream(sid, messageId, wire, true);
     },
@@ -262,15 +284,12 @@ export function ChatPanel() {
       </p>
 
       {!engineUp && !guardStopped ? (
-        <div
-          role="alert"
-          className="mx-auto flex w-full max-w-[42rem] shrink-0 items-start gap-2.5 px-4 pt-3 sm:px-6"
-        >
-          <div className="flex w-full flex-col gap-2 rounded-xl border border-warning/35 bg-warning/10 px-3.5 py-2.5 text-[13px] text-warning sm:flex-row sm:items-center">
+        <div role="alert" className="mx-auto w-full max-w-3xl shrink-0 px-4 pt-3 sm:px-6">
+          <div className="flex w-full flex-col gap-2 rounded-[10px] bg-warning-tint px-3 py-2.5 text-[13px] text-warning sm:flex-row sm:items-center">
             <ServerCrash className="mt-0.5 size-4 shrink-0 sm:mt-0" />
             <div className="min-w-0 flex-1">
               <span className="font-medium">Engine offline.</span>{" "}
-              <span className="text-warning/85">
+              <span className="opacity-90">
                 {engine.external
                   ? `${modelName} runs outside Studio${engine.engineBase ? ` (${engine.engineBase})` : ""}; it comes back on its own.`
                   : `${modelName} is not answering. Load a model from the Models panel, or retry.`}
@@ -279,7 +298,7 @@ export function ChatPanel() {
             <Button
               size="sm"
               variant="outline"
-              className="h-8 shrink-0 gap-1.5 border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
+              className="h-7 shrink-0 gap-1.5 border-[var(--ds-border-warning)] text-warning hover:bg-warning-tint hover:text-warning max-sm:h-10"
               onClick={() => void refreshStats()}
               disabled={refreshing}
             >
@@ -289,6 +308,9 @@ export function ChatPanel() {
         </div>
       ) : null}
 
+      {msgs.length === 0 ? (
+        <h1 className="mt-auto px-4 pb-4 text-center font-serif text-4xl tracking-tight">{greeting()}</h1>
+      ) : (
       <div className="relative min-h-0 flex-1">
         <div
           ref={scrollerRef}
@@ -297,34 +319,8 @@ export function ChatPanel() {
           role="log"
           aria-label="Conversation"
         >
-          <div className="mx-auto w-full max-w-[42rem] px-4 pb-6 sm:px-6">
-            {msgs.length === 0 ? (
-              <div className="flex min-h-[calc(100dvh-19rem)] flex-col items-center justify-center py-10 text-center">
-                <div className="flex size-12 items-center justify-center rounded-2xl border border-primary/25 bg-primary/10 text-primary">
-                  <Sparkles className="size-5" />
-                </div>
-                <h1 className="mt-4 text-[22px] font-semibold tracking-tight text-foreground">
-                  Ask {modelName} anything
-                </h1>
-                <p className="mt-1.5 max-w-sm text-[14px] leading-relaxed text-muted-foreground">
-                  Running on this machine — the answer appears as tokens arrive.
-                </p>
-                <div className="mt-6 flex w-full max-w-md flex-col gap-2">
-                  {SUGGESTIONS.map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      disabled={!engineUp}
-                      onClick={() => runTurn(activeId, s)}
-                      className="rounded-xl border border-border/60 bg-card/40 px-3.5 py-2.5 text-left text-[13.5px] text-muted-foreground transition-colors hover:border-border hover:bg-card hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
-                    >
-                      {s}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-col divide-y divide-border/40">
+          <div className="mx-auto w-full max-w-3xl px-4 pb-8 sm:px-6">
+              <div ref={threadRef} className="flex flex-col gap-5 pt-2">
                 {msgs.map((m, i) => (
                   <MessageItem
                     key={m.id}
@@ -339,7 +335,6 @@ export function ChatPanel() {
                   />
                 ))}
               </div>
-            )}
             <div ref={bottomRef} className="h-1" />
           </div>
         </div>
@@ -350,7 +345,7 @@ export function ChatPanel() {
               size="sm"
               variant="secondary"
               onClick={jumpToBottom}
-              className="pointer-events-auto h-8 gap-1.5 rounded-full border border-border/60 shadow-lg"
+              className="pointer-events-auto h-7 gap-1.5 rounded-full bg-popover px-3 text-[var(--ds-text-secondary)] shadow-popover ring-1 ring-border hover:bg-[var(--ds-fill-ghost-hover)]"
             >
               <ArrowDown className="size-3.5" /> Jump to latest
             </Button>
@@ -358,7 +353,9 @@ export function ChatPanel() {
         ) : null}
       </div>
 
-      <Composer onSend={(text) => runTurn(activeId, text)} onStop={onStop} busy={busy} disabled={!engineUp} />
+      )}
+      <Composer onSettings={onSettings} onSend={(text) => runTurn(activeId, text)} onStop={onStop} busy={busy} disabled={!engineUp} />
+      {msgs.length === 0 && <div className="mb-auto" />}
     </div>
   );
 }
