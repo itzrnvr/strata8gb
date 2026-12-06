@@ -196,6 +196,12 @@ Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED 
 - Hard rules: no repeated/parallel benchmark runs on the same binary (one cold run is the number); never launch a long run to "see what happens"; if a test exceeds its tier budget, kill it and shrink the test first.
 
 ### Hardware rules for the manager (each one cost a test round)
+- **Windows on the owner's server (owner, 6 Dec 2026).** "You can stop the engine and test anytime" means: one window at a
+  time, a few minutes at most, the engine back inside the same window, and the CPU cooled to 72 C before the next one. A
+  build heats the PC too. Never chain windows into one longer run, and ask before anything longer than a few minutes
+  (on 6 Dec a chained sweep of about 8 minutes was stopped by the owner after one arm; issues 73 and 74 say the same:
+  runs over 2 minutes are the owner's to allow). After a restart of the Studio proxy, `POST /api/engine/reload`: the proxy
+  does not own the running engine until then (`engine_proc.managed` must read true).
 - **One script per round**: `scripts/test_round.ps1 -Branch wt/issue<N>-<slug>` does Tier 0, Tier 1, the 512-token
   decode and the temperature checks, and it stops the live Studio engine first (it shares the GPU).
 - **Nothing is measured from an uncommitted file** (3 Dec: a fix was built but never committed; master did not compile

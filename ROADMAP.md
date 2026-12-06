@@ -234,6 +234,36 @@ Still waiting on the owner: issue 111 (Studio without presets; reasoning effort 
 The owner of issue 109 (the Studio redesign, PR 112) declined to include it; the choice is between doing it now on master
 or after PR 112 merges.
 
+### Merged on 6 Dec, night: Studio on the Claude desktop design system, and without presets (issues 109 and 111, PRs 112 and 123)
+
+- **PR 112 (issue 109)**, merged at the owner's word ("merge the studio pr"); master `a1a8af0`. One conflict was resolved
+  in `ui/src/components/ChatPanel.tsx`: the redesign's `historyMessage` sends `reasoning_content` from both places that build
+  a history, so it replaces the `toWire` helper of PR 117. Live since 21:24 IST with the new `proxy.py` (disk and memory
+  numbers for the Metrics panel). Verified in a browser against the live server: a two-question chat answers with the
+  reasoning sent back; light and dark modes; no overflow at 390 px; no sparkle icon.
+- **PR 123 (issue 111)**: no presets. For Qwen4 the sampling settings are the reasoning effort (Off, Low, High, X-High) and
+  the temperature (1.0 with thinking on, 0.7 with it off); everything else is the model card's value for the mode, fixed and
+  sent on every request; a fresh seed a request by default. Live since 21:45 IST (static files only). The recorded request
+  bodies carry the model card's values.
+- **A restart of the proxy leaves the engine running but not owned by it** (`engine_proc.managed` false). `POST
+  /api/engine/reload` makes it managed again: do it after every proxy restart, and read `managed` afterwards.
+- **Windows on the owner's server** (owner, 6 Dec 2026, 21:40 IST): "you can stop the engine and test anytime" does not make
+  a long test allowed. A chained run of about 8 minutes (five draft arms, then three prefill arms) was stopped by the owner
+  after one arm. The rule is in `AGENTS.md`: one window at a time, a few minutes at most, the CPU cooled to 72 C before the
+  next one, the owner's word for anything longer.
+
+### Delivered, not measured (issues 120 and 121): they wait for the owner's go for a short window
+
+- **Issue 120** (`wt/issue120-mtp-drafts` at `934dcfb`): D drafts a step, ported from PolyStrata's `spec_step`; one snapshot
+  a window row; `--mtp-drafts N` and `QWEN4_MTP_DRAFTS`. `cargo test` 108 passed; built. With D = 1 the binary loads exactly
+  like master and decodes 1,024 tokens after the 4K prompt in 17.56 s (58.3 tok/s; master 17.32 to 17.66 s). With D = 2 it
+  loads (two snapshot rows of 131.73 MB; the expert cache gives up 35 slots) and was stopped before it decoded. Open: a
+  decode with 2 to 4 drafts a step, and the choice of the default.
+- **Issue 121** (`wt/issue121-prefill-parts` at `6241dc4`): `QWEN4_PPT`, the per-part timing of a prefill. `cargo test` 102
+  passed; built. Not run on the card. Open: four runs of about 30 s each.
+- Two builds in a row: `q_build_nodown.ps1` now tells a process that started before a binary was built from one that runs
+  it (a process keeps the path it was started under, also after its file was renamed).
+
 ## STATE at 4 Dec 2026, evening: work stopped by the owner (agent-minmax)
 
 The owner stopped all work on this model in the evening and had the GPU freed. No engine is running, the GPU lock and
