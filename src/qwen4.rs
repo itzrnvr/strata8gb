@@ -2918,6 +2918,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let tp = Instant::now();
     let mut logits = None;
     let use_mtp = fast && use_mtp && model.mtp.is_some();
+    // the routing trace (QWEN4_TRACE) is this run, from the prompt's first chunk to the last decode step: a pass
+    // before the end of the prompt is a prompt chunk (`p`), a later one a decode step (`d`)
+    if let Some(tr) = crate::qwen4_trace::get() { tr.begin(ids.len()); }
     // prompt cache: restore a saved prefix of this prompt, prefill only the rest
     let mut pc_skip = 0usize;
     if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp) {
@@ -3015,7 +3018,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut cnt: Option<Counts> = None;
     if use_mtp && model.mtp_drafts() >= 2 {
         // issue #120: chained drafts. The loop is `mtp_chain_generate`, which the server calls too; the draft count and
-        // the early stop are settings of the process (--mtp-drafts, QWEN4_MTP_DRAFTS, QWEN4_MTP_PMIN).
+        // the early stop are settings of the process here (--mtp-drafts, QWEN4_MTP_DRAFTS, QWEN4_MTP_PMIN); the server
+        // also takes a lower count from a request's "spec": {"drafts": N}.
         let mut sink = |id: i32| -> bool {
             bytes.extend(tok.token_bytes(id));
             let valid = match std::str::from_utf8(&bytes[printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
@@ -3025,7 +3029,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             n_done += 1;
             true
         };
-        model.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, &stop, mtp_pmin(), &sp, &mut cnt, &mut rng, &mut sink)?;
+        model.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, &stop, mtp_pmin(), model.mtp_drafts(), &sp, &mut cnt, &mut rng, &mut sink)?;
     }
     if use_mtp && model.mtp_drafts() < 2 {
         let (mut drafted, mut accepted) = (0usize, 0usize);
@@ -3148,6 +3152,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         prof_add(6, th);
         logits = if fast { model.step_fast(&mut st, &[id], true)?.unwrap() } else { model.step(&mut st, id, true)?.unwrap() };
     }
+    if let Some(tr) = crate::qwen4_trace::get() { tr.flush(); }
     println!();
     ssd_awake.store(false, std::sync::atomic::Ordering::Relaxed);
     let dt = td.elapsed().as_secs_f32();
@@ -9420,8 +9425,14 @@ impl<'a> Model<'a> {
     }
 
     /// Drafts a speculative step: `--mtp-drafts N` with `QWEN4_MTP_DRAFTS` overriding it, 1 to 7, 1 by default (issue #120).
+    /// The ceiling of a request's `spec.drafts` on the server, which can only lower it.
     pub fn mtp_drafts(&self) -> usize {
         mtp_drafts_n()
+    }
+
+    /// Whether the MTP block is loaded: without it no step drafts, whatever `--mtp-drafts` says.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 
     /// MTP head: for i in 0..t, inputs (trunk residual h at hm row `h_row0 + i`, embedding of next[i]) at MTP cell pos0+i.
@@ -9464,7 +9475,7 @@ impl<'a> Model<'a> {
         self.r_attn(r, l, gl, pos0, t)?;
         self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
         self.r_hc_mix(r, &l.hc_ffn, t);
-        self.r_moe(r, hp.n_layer, l, gl, t);
+        self.r_moe(r, hp.n_layer, l, gl, t, pos0);
         self.r_moe_post_norm(r, 0, t);
         st.mtp_pos = pos0 + t;
         if !want {
@@ -9651,11 +9662,14 @@ impl<'a> Model<'a> {
 
     /// The generation loop of a chained draft (issue #120, `--mtp-drafts` 2 to 7), shared by the server and the command
     /// line: `on_tok` gets every committed token in order and returns false to stop (client gone), `n_gen` caps the
-    /// count. Returns the tokens `on_tok` saw and the counters, and prints the `MTP:` line of the run.
+    /// count, `dmax` the drafts a step may chain (the process's `--mtp-drafts`, or a request's lower `spec.drafts` on
+    /// the server). Returns the tokens `on_tok` saw and the counters, and prints the `MTP:` line of the run.
     fn mtp_chain_generate(&self, st: &mut State, logits: &[f32], last_len: usize, n_prompt: usize, n_gen: usize,
-                          stop: &[i32], p_min: f32, sp: &Sampling, cnt: &mut Option<Counts>, rng: &mut Rng,
+                          stop: &[i32], p_min: f32, dmax: usize, sp: &Sampling, cnt: &mut Option<Counts>, rng: &mut Rng,
                           on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, MtpStats), String> {
-        let dmax = self.mtp_drafts();
+        // a request can only lower the count: the snapshot rows of a step are allocated at load for the process value
+        // (`--mtp-drafts`), and a longer draft would write past them. The server refuses more; this holds for every caller.
+        let dmax = dmax.min(mtp_drafts_n());
         let mut stats = MtpStats::new(dmax);
         let mut x = sample(logits, sp, &st.tokens, cnt, rng);
         // the first draft as the one-draft path makes it: the block over x, seeded by the trunk residual below it
@@ -9701,11 +9715,15 @@ impl<'a> Model<'a> {
 
     /// One server request: fresh state, prefill `ids`, then up to `n_gen` tokens (MTP speculative decoding when
     /// `use_mtp`). `sp` carries the sampling controls of the request; the penalties read the context from `st.tokens`.
+    /// `drafts` is what a step of this request may chain: the process's `--mtp-drafts`, or the request's lower
+    /// `"spec": {"drafts": N}` (issue #120; from 2 on it is the chained loop, 1 the one-draft path).
     /// `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
     /// generated, prefill s, decode s, drafts accepted, drafts).
-    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, chunk: usize,
+    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, drafts: usize, chunk: usize,
                           stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
+        // the routing trace (QWEN4_TRACE) is this request, prompt chunks (`p`) and decode steps (`d`)
+        if let Some(tr) = crate::qwen4_trace::get() { tr.begin(ids.len()); }
         // a penalty reaches tokens the compact top-K row does not carry, and a top_k above TOPK needs more candidates
         // than it holds: this request gets the whole row (the guard clears the flag on every return path)
         let _full = FullRow::set(sp.penalises() || sp.top_k > TOPK);
@@ -9741,9 +9759,9 @@ impl<'a> Model<'a> {
         // the request's penalty counts; built on the first penalised token, so nothing is allocated at the defaults
         let mut cnt: Option<Counts> = None;
         let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
-        if use_mtp && self.mtp_drafts() >= 2 {
+        if use_mtp && drafts >= 2 {
             // issue #120: chained drafts, the same method the command line calls; one step is `mtp_step`
-            let (nn, stt) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, mtp_pmin(), sp, &mut cnt, &mut rng, on_tok)?;
+            let (nn, stt) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, mtp_pmin(), drafts, sp, &mut cnt, &mut rng, on_tok)?;
             n = nn;
             accepted = stt.accepted;
             drafted = stt.drafted;
@@ -9787,7 +9805,9 @@ impl<'a> Model<'a> {
                 logits = self.step_fast(&mut st, &[id], true)?.unwrap();
             }
         }
-        Ok((ids.len(), n, prefill_s, td.elapsed().as_secs_f32(), accepted, drafted))
+        let dt = td.elapsed().as_secs_f32();
+        if let Some(tr) = crate::qwen4_trace::get() { tr.flush(); } // the end of the request
+        Ok((ids.len(), n, prefill_s, dt, accepted, drafted))
     }
 
     /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back.
@@ -10373,13 +10393,16 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    fn r_moe(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize) {
+    /// The MoE of one layer for `t` rows: a decode step's window, or a chunk of the prompt. `pos` is the pass's
+    /// `State.pos`, the position of its first token: it tells a routing-trace line (`QWEN4_TRACE`, src/qwen4_trace.rs)
+    /// where the pass was, and whether it is a prompt chunk. `r_moe_tab` is this for the hybrid path of at most 2 rows.
+    fn r_moe(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, pos: usize) {
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
         if hybrid_ok(t, hp.n_used) && il < hp.n_layer && g.cpu.is_some() && envv("QWEN4_TAB").map(|v| v != "0").unwrap_or(true)
             && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty))
             && l.gate_exps.ty == l.up_exps.ty {
-            return self.r_moe_tab(r, il, l, gl, t);
+            return self.r_moe_tab(r, il, l, gl, t, pos);
         }
         let (ne, ff, k) = (hp.n_embd, hp.n_ff_exp, hp.n_used);
         let pairs = t * k;
@@ -10425,6 +10448,11 @@ impl<'a> Model<'a> {
         }
         g.cu.sync().unwrap();
         let ids: Vec<usize> = (0..pairs).map(|i| unsafe { *(hid as *const i32).add(i) } as usize).collect();
+        // routing trace (QWEN4_TRACE, issue #81): a pass of a trunk layer keeps whether each pair's expert was in the
+        // store when this pass looked it up. The MTP layer has its own store and no window rows: not traced. A prompt
+        // chunk is as wide as --chunk, so the flags are a buffer of the pass's size, allocated only for a traced pass.
+        let tr = crate::qwen4_trace::get().filter(|tr| il < hp.n_layer && tr.traces());
+        let mut hit: Vec<bool> = tr.as_ref().map(|_| vec![true; pairs]).unwrap_or_default();
         if let Some((pl, list)) = pred_now.as_ref() {
             if *pl == il {
                 let hit = ids.iter().filter(|e| list.contains(e)).count();
@@ -10457,6 +10485,7 @@ impl<'a> Model<'a> {
             let mut missed: Vec<usize> = Vec::new();
             for (s, &e) in ids.iter().enumerate() {
                 let mut p = c.peek(il, e);
+                if tr.is_some() { hit[s] = p.is_some(); } // the store's answer, taken before QWEN4_FAKE_HIT
                 if p.is_none() && envv("QWEN4_FAKE_HIT").is_some() {
                     p = Some(c.base); // timing only: pretend everything is in VRAM (wrong weights)
                 }
@@ -10508,6 +10537,11 @@ impl<'a> Model<'a> {
                 dm.dev = p + (gm.data.len() + um.data.len()) as u64;
             }
             drop(c);
+            if tr.is_some() {
+                // a pair whose expert took a slot now was not in the store. The pairs are looked up one by one here, so
+                // a later row of this pass that routes to the same expert finds it: a hit, as the store answered it.
+                for &(ms, _) in &miss { hit[ms] = false; }
+            }
             let sz = |s: usize| ex[s].0.data.len() + ex[s].1.data.len() + ex[s].2.data.len();
             if let Some(ht) = g.host_tier.as_ref() {
                 // host tier: fill tier slots that are missing from the file (parallel pieces), then one DMA per expert
@@ -10651,6 +10685,7 @@ impl<'a> Model<'a> {
             i0 = i1;
             }
         }
+        if let Some(tr) = tr { tr.rows(pos, il, k, &ids, &hit[..pairs]); }
         prof_add(4, tu);
         // routed experts: one grouped launch each for gate, up and down (engine moe_ids_mmvq over the pair ids)
         let nx = hp.n_expert;
@@ -10756,7 +10791,8 @@ impl<'a> Model<'a> {
     /// Hybrid decode MoE without a host round trip on the GPU path: the cached experts are found through the
     /// device slot table right after routing; the host learns the ids from an async copy, computes the
     /// uncached experts on the CPU while the GPU runs the cached ones, and uploads their rows before the combine.
-    fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize) {
+    /// `pos` is the pass's `State.pos`: where a routing-trace line says the pass was (`QWEN4_TRACE`).
+    fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, pos: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
@@ -10838,6 +10874,12 @@ impl<'a> Model<'a> {
         let tu = Instant::now();
         unsafe { api.ck((api.cu_event_sync)(cm.ev_ids as crate::cu::CuEvent), "ids wait").unwrap() };
         let ids: Vec<usize> = (0..pairs).map(|i| unsafe { *(hid as *const i32).add(i) } as usize).collect();
+        if let Some(tr) = crate::qwen4_trace::get().filter(|tr| tr.traces() && pairs <= crate::qwen4_trace::PAIRS_MAX) {
+            // the table this layer's kernels read is the store as they saw it: 1 = the pair ran from VRAM
+            let mut hit = [false; crate::qwen4_trace::PAIRS_MAX];
+            for s in 0..pairs { hit[s] = snap[ids[s]] != 0; }
+            tr.rows(pos, il, k, &ids, &hit[..pairs]);
+        }
         let mut cpu_pairs: Vec<usize> = Vec::new();
         let mut missed: Vec<usize> = Vec::new();
         {
@@ -12462,7 +12504,7 @@ impl<'a> Model<'a> {
             self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
             self.r_hc_mix(r, &l.hc_ffn, t);
             let t0 = Instant::now();
-            self.r_moe(r, il, l, gl, t);
+            self.r_moe(r, il, l, gl, t, st.pos);
             prof_add(3, t0);
             let next = if il + 1 < hp.n_layer && Some(il + 1) != hp.ple_layer { r.layers[il + 1].hc_attn_norm.ptr } else { 0 };
             self.r_moe_post_norm(r, next, t);

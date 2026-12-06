@@ -34,7 +34,17 @@ strata8gb --qwen4 <model.gguf> --serve [--host 127.0.0.1] [--port 8092] [--api-k
   own output for up to N drafts and verifies them in one window of N + 1 rows (issue #120). A draft beyond the first takes
   about 79 MB of recurrent snapshots out of the MTP share of the VRAM budget; with 2 or more the `MTP:` line also prints
   the drafts a step, the acceptance of each draft position and the rollback time. `QWEN4_MTP_MARGIN` applies to the
-  one-draft path only.
+  one-draft path only. On the server a chat or Messages request lowers the count for itself with `"spec": {"drafts": N}`
+  (1 to the process value; more is a 400), so one binary can be swept (`docs/qwen4-api-format.md`).
+- `QWEN4_TRACE=<file>` (the command line and the server) appends the routing trace of the expert store: one line a
+  row, a layer and a pass, `<kind> <pos> <layer> <row> <8 expert ids> <8 hit flags>` (a flag is 1 when the expert was
+  in VRAM when the layer looked the pair up). `kind` is `p` for the row of a prompt chunk (`pos`: its first token) and
+  `d` for the row of a decode step (`pos`: the window's; row 0 is the certain token). The 40 trunk layers only; the
+  MTP block leaves no line. The chunked prefill is traced. The layer-major one (a prompt of 2048 tokens or more, 256
+  on the server) never reaches the two hooks: `QWEN4_NO_LM=1` sends a long prompt through the chunks instead (40
+  lines a token). At the end of a generation (of every server request) the log says `routing trace: ...`; a server's
+  requests all append to the one file and their positions start over. `python scripts/route_trace.py <file>` prints
+  the prompt rows a chunk and the decode rows by row of the window (issue #81).
 
 - Endpoints:
   - `GET /health` and `GET /v1/kv/status`: status, busy flag, counters, last request timing;
