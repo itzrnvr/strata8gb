@@ -1255,6 +1255,10 @@ fn mtp_drafts_n() -> usize {
     MTP_DRAFTS.load(std::sync::atomic::Ordering::Relaxed).clamp(1, SNAP_ROWS_MAX)
 }
 
+/// `h_row0` of `mtp_forward` that takes the seed row of a chained draft from the block's own output buffer (one device
+/// row next to `r.hm`) instead of a trunk residual row (issue #120).
+const MTP_SEED_ROW: usize = usize::MAX;
+
 pub struct State {
     res: Vec<f32>, // [HC][n_embd]
     gdn: Vec<Option<GdnState>>,
@@ -2626,6 +2630,81 @@ fn spec_accept(logits: &[f32], d: i32, sp: &Sampling, ctx: &[i32], cnt: &mut Opt
     (false, last as i32)
 }
 
+/// The top-1 probability of a draft logits row as the call returns it (issue #120's early stop): the softmax over the
+/// candidates the row holds — the whole vocabulary for a full row, the GPU's compact row's K best entries otherwise —
+/// at the temperature the logits come with (none: the draft is greedy). The draft's token is the row's best entry.
+fn top1_prob(row: &[f32]) -> f32 {
+    let lv: &[f32] = if row.len() == 1 + 2 * TOPK && row[0].to_bits() == TOPK_TAG { &row[1 + TOPK..] } else { row };
+    let mx = lv.iter().fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a });
+    if !mx.is_finite() {
+        return 0.0;
+    }
+    let sum: f32 = lv.iter().map(|&l| (l - mx).exp()).sum();
+    if sum > 0.0 { 1.0 / sum } else { 0.0 }
+}
+
+/// The acceptance walk of a verify window (issue #120): `rows` holds `drafts.len() + 1` logits rows of `w` values each,
+/// row i checks `drafts[i]` against the target, and `ctx` is the token list with the whole window appended — row i reads
+/// the prefix that ends at the row's own token, `ctx[..len - (k - i)]`, so the penalties see the tokens before it only.
+/// The first rejection ends the walk: it returns the drafts accepted and the target's token at that position (`None`
+/// when every draft was accepted and the target's next token is a sample from the last row).
+fn window_accept(rows: &[f32], w: usize, drafts: &[i32], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>, rng: &mut Rng) -> (usize, Option<i32>) {
+    let k = drafts.len();
+    debug_assert!(rows.len() >= k * w && w > 0, "row k, the token after the window, is the caller's");
+    for i in 0..k {
+        let end = ctx.len().saturating_sub(k - i);
+        let (ok, y) = spec_accept(&rows[i * w..(i + 1) * w], drafts[i], sp, &ctx[..end], cnt, rng);
+        if !ok {
+            return (i, Some(y));
+        }
+    }
+    (k, None)
+}
+
+/// The acceptance of each draft position of a chained-draft run, as the `MTP:` line prints it:
+/// `80/102 (78%), 15/38 (39%)` — accepted over tested, position by position (issue #120).
+fn mtp_pos_line(by_pos: &[(usize, usize)]) -> String {
+    let mut s = String::new();
+    for (i, &(tested, acc)) in by_pos.iter().enumerate() {
+        if tested == 0 {
+            break;
+        }
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&format!("{}/{} ({:.0}%)", acc, tested, 100.0 * acc as f64 / tested as f64));
+    }
+    s
+}
+
+/// Counters of the chained-draft step (issue #120): every draft position a window tested, the totals the server
+/// returns, and the wall time of the three parts of a step.
+struct MtpStats {
+    drafted: usize,
+    accepted: usize,
+    by_pos: Vec<(usize, usize)>, // (tested, accepted) per draft position
+    t_verify: f64,
+    t_draft: f64,
+    t_rollback: f64,
+    steps: usize,
+}
+
+impl MtpStats {
+    fn new(drafts: usize) -> MtpStats {
+        MtpStats { drafted: 0, accepted: 0, by_pos: vec![(0, 0); drafts.max(1)], t_verify: 0.0, t_draft: 0.0, t_rollback: 0.0, steps: 0 }
+    }
+}
+
+/// What one chained step committed (issue #120): the tokens to emit in order — the certain token and the drafts the
+/// window accepted — the next certain token (not yet through the model) and the next step's first draft.
+struct MtpStep {
+    emit: Vec<i32>,
+    next_x: i32,
+    next_d: i32,
+    /// the context had no room for the window: `emit` holds the certain token only and the run stops
+    stop: bool,
+}
+
 /// strata8gb --qwen4 <model.gguf> [--prompt TEXT] [--raw] [-n N] [--temp T] [--threads N] [--top 5]
 pub fn cli(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
@@ -2906,7 +2985,21 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     // the command-line path keeps its sampler: top_k 20, top_p 0.95, the --temp given, no penalty
     let sp = Sampling::plain(temp, 20, 0.95);
     let mut cnt: Option<Counts> = None;
-    if use_mtp {
+    if use_mtp && model.mtp_drafts() >= 2 {
+        // issue #120: chained drafts. The loop is `mtp_chain_generate`, which the server calls too; the draft count and
+        // the early stop are settings of the process (--mtp-drafts, QWEN4_MTP_DRAFTS, QWEN4_MTP_PMIN).
+        let mut sink = |id: i32| -> bool {
+            bytes.extend(tok.token_bytes(id));
+            let valid = match std::str::from_utf8(&bytes[printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
+            print!("{}", String::from_utf8_lossy(&bytes[printed..printed + valid]));
+            let _ = std::io::stdout().flush();
+            printed += valid;
+            n_done += 1;
+            true
+        };
+        model.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, &stop, 0.0, &sp, &mut cnt, &mut rng, &mut sink)?;
+    }
+    if use_mtp && model.mtp_drafts() < 2 {
         let (mut drafted, mut accepted) = (0usize, 0usize);
         let (mut t_verify, mut t_draft) = (0f64, 0f64);
         let margin_gate = envv("QWEN4_MTP_MARGIN").and_then(|v| v.parse::<f32>().ok())
@@ -8785,6 +8878,8 @@ pub struct Resident {
     hm: GpuAlloc, me: GpuAlloc, mx: GpuAlloc, mxq: GpuAlloc,
     perm_d: GpuAlloc, perm_h: usize, xg: GpuAlloc, // expert-sorted pairs: [perm | inv | geid | gstart | gcnt] ints // MTP: trunk residuals, embeddings, eh input
     m_norms: Option<(GpuAlloc, GpuAlloc, GpuAlloc)>,           // MTP enorm, hnorm, head norm
+    /// chained MTP drafts: the block's own head-normed output row, the seed of the next draft (issue #120)
+    mtp_seed: GpuAlloc,
     tb: usize,
     grp: GpuAlloc,
     h_grp: usize,
@@ -8974,6 +9069,7 @@ impl<'a> Model<'a> {
             xg: z(t * hp.n_used * q8b(ne))?,
             hm: z(t * hcd * 4)?, me: z(t * ne * 4)?, mx: z(if use_mtp { t * HC * 2 * ne * 4 } else { 16 })?, mxq: z(if use_mtp { t * HC * q8b(2 * ne) } else { 16 })?,
             m_norms: match self.mtp.as_ref() { Some(m) => Some((up(&m.enorm)?, up(&m.hnorm)?, up(&m.head.norm)?)), None => None },
+            mtp_seed: z(if use_mtp && snap_n >= 2 { hcd * 4 } else { 16 })?,
             kv_host, kv_cells: std::sync::atomic::AtomicUsize::new(kv_first), kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
@@ -9296,6 +9392,12 @@ impl<'a> Model<'a> {
     /// MTP head: for i in 0..t, inputs (trunk residual h at hm row `h_row0 + i`, embedding of next[i]) at MTP cell pos0+i.
     /// Returns the logits of the last row when `want`.
     pub fn mtp_forward(&self, st: &mut State, next: &[i32], h_row0: usize, pos0: usize, want: bool) -> Result<Option<Vec<f32>>, String> {
+        self.mtp_forward_seed(st, next, h_row0, pos0, want, false)
+    }
+
+    /// `mtp_forward` with the chained draft of issue #120: `h_row0 == MTP_SEED_ROW` takes the seed row from the block's
+    /// own output buffer, and `chain` keeps this call's head-normed output row there as the next draft's seed.
+    fn mtp_forward_seed(&self, st: &mut State, next: &[i32], h_row0: usize, pos0: usize, want: bool, chain: bool) -> Result<Option<Vec<f32>>, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let mt = self.mtp.as_ref().ok_or("model has no MTP layer")?;
         let g = self.gpu.as_ref().unwrap();
@@ -9303,6 +9405,10 @@ impl<'a> Model<'a> {
         let (ne, hcd, t) = (hp.n_embd, HC * hp.n_embd, next.len());
         let (en, hn, headn) = r.m_norms.as_ref().unwrap();
         let gl = &r.layers[hp.n_layer];
+        let chained = h_row0 == MTP_SEED_ROW || chain;
+        if chained && r.mtp_seed.bytes < hcd * 4 {
+            return Err("a chained MTP draft needs --mtp-drafts of 2 or more".into());
+        }
         if !self.r_decode_embed_raw(r, next, 1, r.me.ptr) {
             let hres = r.h_res.get();
             let mut emb = vec![0.0; ne];
@@ -9312,8 +9418,9 @@ impl<'a> Model<'a> {
             }
             g.cu.htod_async(r.me.ptr, unsafe { std::slice::from_raw_parts(hres as *const u8, t * ne * 4) }, g.cu.st_main)?;
         }
+        let hrows = if h_row0 == MTP_SEED_ROW { r.mtp_seed.ptr } else { r.hm.ptr + (h_row0 * hcd * 4) as u64 };
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
-            (r.me.ptr, r.hm.ptr + (h_row0 * hcd * 4) as u64, en.ptr, hn.ptr, r.mx.ptr, r.mxq.ptr, ne as i32, HC as i32, hp.eps);
+            (r.me.ptr, hrows, en.ptr, hn.ptr, r.mx.ptr, r.mxq.ptr, ne as i32, HC as i32, hp.eps);
         self.rl(r.f.mtp_in, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
         self.rmv(&mt.eh, r.mx.ptr, r.mxq.ptr, r.res.ptr, t * HC); // per stream: eh_proj([e ; h_s]) -> the MTP residual
         let l = &mt.layer;
@@ -9330,6 +9437,11 @@ impl<'a> Model<'a> {
             return Ok(None);
         }
         self.r_norm(r, r.res.ptr + ((t - 1) * hcd * 4) as u64, headn.ptr, 1);
+        if chain {
+            // the seed of the next chained draft: this row after its head norm, which the next call's hnorm takes again
+            // (the reference's forward_mtp does the same with its seeds)
+            g.cu.dtod_async(r.mtp_seed.ptr, r.xn.ptr, hcd * 4, g.cu.st_main)?;
+        }
         self.r_hc_mix(r, &mt.head, 1);
         // drafts score the first 32768 ids (QWEN4_DRAFT_VOCAB, 0 = all): draft 3.2 -> 2.2 ms, same output
         let nv: usize = match envv("QWEN4_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(32768usize) { 0 => self.output.n_out, v => v };
@@ -9413,6 +9525,144 @@ impl<'a> Model<'a> {
         g.cu.sync()
     }
 
+    /// One speculative step with chained drafts (issue #120, the shape of the reference's `spec_step`): `x` is the
+    /// certain token at `st.pos`, `d1` the draft of the step before, and the block drafts d2..k one after another from
+    /// its own head-normed output row. The window [x, d1..dk] goes through the main model once, k + 1 rows; row i's
+    /// logits check draft i, the first rejection ends the acceptance, and the state returns to the row the window keeps
+    /// from its snapshots — no replay through the model. `budget` is how many tokens may still be generated.
+    fn mtp_step(&self, st: &mut State, x: i32, d1: i32, dmax: usize, budget: usize, p_min: f32, sp: &Sampling,
+                cnt: &mut Option<Counts>, rng: &mut Rng, stats: &mut MtpStats) -> Result<MtpStep, String> {
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let hp = &self.hp;
+        let hcd = HC * hp.n_embd;
+        let p0 = st.pos; // the main position of x: the window is x at p0, d1..dk at p0 + 1..=p0 + k
+        // k: the setting, the tokens still allowed (x is one of them) and the cells the context has room for
+        let k0 = dmax.min(budget.saturating_sub(1)).min(r.max_ctx.saturating_sub(p0 + 1)).min(SNAP_ROWS_MAX);
+        if k0 == 0 {
+            return Ok(MtpStep { emit: vec![x], next_x: x, next_d: d1, stop: true });
+        }
+        // drafts 2..: the block over the draft before, seeded by its own output at the row before, one cell further on
+        // (the first draft's call put x at cell p0 - 1, so draft 2 goes to p0 and the chain keeps counting)
+        let mut drafts = Vec::with_capacity(k0);
+        drafts.push(d1);
+        let td = Instant::now();
+        while drafts.len() < k0 {
+            let i = drafts.len();
+            let dl = self.mtp_forward_seed(st, &[drafts[i - 1]], MTP_SEED_ROW, p0 + i - 1, true, true)?.ok_or("a chained MTP draft gave no logits")?;
+            if p_min > 0.0 && top1_prob(&dl) < p_min {
+                break; // too uncertain a draft: the chain ends before it (llama.cpp's p_min)
+            }
+            drafts.push(cands(&dl, 1).0[0] as i32);
+        }
+        stats.t_draft += td.elapsed().as_secs_f64();
+        let k = drafts.len();
+        // the window through the main model once, every row's logits, the recurrent state kept a row
+        let tv = Instant::now();
+        let mut window = Vec::with_capacity(k + 1);
+        window.push(x);
+        window.extend_from_slice(&drafts);
+        st.snap_rows = k;
+        self.step_fast2(st, &window, false, false, true)?;
+        // the head projection reads r.mixed, whose buffer holds four rows: walk the window four rows at a time
+        let mut lg: Vec<f32> = Vec::new();
+        let mut w = 0usize;
+        let mut row0 = 0usize;
+        while row0 <= k {
+            let nl = (k + 1 - row0).min(4);
+            self.r_norm(r, r.res.ptr + (row0 * hcd * 4) as u64, r.head_norm.ptr, nl);
+            self.r_hc_mix(r, &self.head, nl);
+            let part = self.head_logits(r, nl)?.ok_or("the verify pass gave no logits")?;
+            if w == 0 {
+                w = part.len() / nl;
+            }
+            lg.extend_from_slice(&part);
+            row0 += nl;
+        }
+        stats.t_verify += tv.elapsed().as_secs_f64();
+        stats.steps += 1;
+        // acceptance position by position, the penalties' context ending at each row's own token
+        let (a, y) = window_accept(&lg, w, &drafts, sp, &st.tokens, cnt, rng);
+        stats.accepted += a;
+        stats.drafted += if a < k { a + 1 } else { k };
+        for i in 0..=a.min(k - 1) {
+            stats.by_pos[i].0 += 1;
+            if i < a {
+                stats.by_pos[i].1 += 1;
+            }
+        }
+        let next_x = match y {
+            Some(y) => y,
+            None => sample(&lg[k * w..(k + 1) * w], sp, &st.tokens, cnt, rng),
+        };
+        // a rejected draft is undone from the snapshot of the row the window keeps; every draft is sampled for nothing
+        let tr = Instant::now();
+        if a < k {
+            self.rollback_rows(st, k - a)?;
+        }
+        stats.t_rollback += tr.elapsed().as_secs_f64();
+        // the next step's first draft: the block over the accepted drafts and the next certain token, seeded by the
+        // window's own trunk residuals, which also gives the chain's next seed row
+        let td = Instant::now();
+        let mut tail = Vec::with_capacity(a + 1);
+        tail.extend_from_slice(&drafts[..a]);
+        tail.push(next_x);
+        let dl = self.mtp_forward_seed(st, &tail, 0, p0, true, true)?.ok_or("the next MTP draft gave no logits")?;
+        stats.t_draft += td.elapsed().as_secs_f64();
+        let mut emit = Vec::with_capacity(a + 1);
+        emit.push(x);
+        emit.extend_from_slice(&drafts[..a]);
+        Ok(MtpStep { emit, next_x, next_d: cands(&dl, 1).0[0] as i32, stop: false })
+    }
+
+    /// The generation loop of a chained draft (issue #120, `--mtp-drafts` 2 to 7), shared by the server and the command
+    /// line: `on_tok` gets every committed token in order and returns false to stop (client gone), `n_gen` caps the
+    /// count. Returns the tokens `on_tok` saw and the counters, and prints the `MTP:` line of the run.
+    fn mtp_chain_generate(&self, st: &mut State, logits: &[f32], last_len: usize, n_prompt: usize, n_gen: usize,
+                          stop: &[i32], p_min: f32, sp: &Sampling, cnt: &mut Option<Counts>, rng: &mut Rng,
+                          on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, MtpStats), String> {
+        let dmax = self.mtp_drafts();
+        let mut stats = MtpStats::new(dmax);
+        let mut x = sample(logits, sp, &st.tokens, cnt, rng);
+        // the first draft as the one-draft path makes it: the block over x, seeded by the trunk residual below it
+        let dl = self.mtp_forward_seed(st, &[x], last_len - 1, n_prompt - 1, true, true)?.ok_or("the first MTP draft gave no logits")?;
+        let mut d = cands(&dl, 1).0[0] as i32;
+        let mut n = 0usize;
+        while n < n_gen {
+            if stop.contains(&x) {
+                break;
+            }
+            if n + 1 >= n_gen {
+                // no room for a draft: this is the last token of the run
+                n += 1;
+                on_tok(x);
+                break;
+            }
+            let step = self.mtp_step(st, x, d, dmax, n_gen - n, p_min, sp, cnt, rng, &mut stats)?;
+            let mut done = false;
+            for &t in &step.emit {
+                if stop.contains(&t) {
+                    done = true;
+                    break;
+                }
+                n += 1;
+                if !on_tok(t) || n >= n_gen {
+                    done = true;
+                    break;
+                }
+            }
+            if done || step.stop {
+                break;
+            }
+            x = step.next_x;
+            d = step.next_d;
+        }
+        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step; drafts a step {}; by position: {}; rollback {:.1} ms/step",
+            stats.accepted, stats.drafted, 100.0 * stats.accepted as f64 / stats.drafted.max(1) as f64,
+            1e3 * stats.t_verify / stats.steps.max(1) as f64, 1e3 * stats.t_draft / stats.steps.max(1) as f64,
+            dmax, mtp_pos_line(&stats.by_pos), 1e3 * stats.t_rollback / stats.steps.max(1) as f64);
+        Ok((n, stats))
+    }
+
     /// One server request: fresh state, prefill `ids`, then up to `n_gen` tokens (MTP speculative decoding when
     /// `use_mtp`). `sp` carries the sampling controls of the request; the penalties read the context from `st.tokens`.
     /// `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
@@ -9455,7 +9705,13 @@ impl<'a> Model<'a> {
         // the request's penalty counts; built on the first penalised token, so nothing is allocated at the defaults
         let mut cnt: Option<Counts> = None;
         let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
-        if use_mtp {
+        if use_mtp && self.mtp_drafts() >= 2 {
+            // issue #120: chained drafts, the same method the command line calls; one step is `mtp_step`
+            let (nn, stt) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, 0.0, sp, &mut cnt, &mut rng, on_tok)?;
+            n = nn;
+            accepted = stt.accepted;
+            drafted = stt.drafted;
+        } else if use_mtp {
             let mut x = sample(&logits, sp, &st.tokens, &mut cnt, &mut rng);
             let dl = self.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
             let mut d = argmax(&dl);
@@ -12430,5 +12686,127 @@ fn spec_accept_old(logits: &[f32], d: i32, temp: f32, rng: &mut Rng) -> (bool, i
             }
             assert!((0..64).all(|i| c.at(i) == fresh[i]), "context of {} tokens", ctx.len());
         }
+    }
+}
+
+/// The chained-draft pieces of issue #120 that need no GPU and no model: the acceptance walk of a verify window, the
+/// context each position reads, the draft's top-1 probability and the per-position line.
+#[cfg(test)]
+mod mtp_draft_tests {
+    use super::*;
+
+    /// A full logits row of `w` entries, every one far below, with the given (token, logit) peaks.
+    fn row(w: usize, peaks: &[(usize, f32)]) -> Vec<f32> {
+        let mut v = vec![-50.0f32; w];
+        for &(t, l) in peaks {
+            v[t] = l;
+        }
+        v
+    }
+
+    /// A `Sampling` with the given temperature and one presence penalty (0 = none).
+    fn sp_presence(temp: f32, presence: f32) -> Sampling {
+        Sampling { temp, presence_penalty: presence, ..Sampling::default() }
+    }
+
+    #[test]
+    fn every_accepted_draft_moves_the_window_forward() {
+        // k = 3: window x = 10, d1 = 20, d2 = 30, d3 = 40, and every row's best token is the draft it checks
+        let drafts = [20i32, 30, 40];
+        let w = 50usize;
+        let mut lg = Vec::new();
+        for &d in &drafts {
+            lg.extend_from_slice(&row(w, &[(d as usize, 9.0), (7, 1.0)]));
+        }
+        lg.extend_from_slice(&row(w, &[(w - 1, 9.0), (7, 1.0)])); // row k: the token after the window
+        let ctx: Vec<i32> = vec![10, 20, 30, 40];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &Sampling::default(), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (3, None), "all three drafts are the target's greedy token");
+        assert!(cnt.is_none(), "a request without penalties allocates no counts");
+    }
+
+    #[test]
+    fn the_first_rejection_ends_the_window() {
+        let drafts = [20i32, 30, 40];
+        let w = 50usize;
+        let mut lg = Vec::new();
+        lg.extend_from_slice(&row(w, &[(20, 9.0)])); // row 0 accepts d1
+        lg.extend_from_slice(&row(w, &[(31, 9.0), (30, 1.0)])); // row 1: the target wants 31, d2 = 30
+        lg.extend_from_slice(&row(w, &[(40, 9.0)])); // rows 2 and 3 are never read
+        lg.extend_from_slice(&row(w, &[(41, 9.0)]));
+        let ctx: Vec<i32> = vec![10, 20, 30, 40];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &Sampling::default(), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (1, Some(31)), "d1 is accepted, d2 is not, and the target's own token is 31");
+    }
+
+    #[test]
+    fn each_position_reads_the_context_that_ends_at_its_own_token() {
+        // k = 1: row 0 reads ctx[..1] = [10], so token 20 (the draft) is not in its context and wins the argmax
+        let drafts = [20i32];
+        let w = 64usize;
+        let lg = row(w, &[(20, 5.0), (10, 4.0)]);
+        let ctx: Vec<i32> = vec![10, 20];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &sp_presence(0.0, 2.0), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (1, None), "the draft's own token is not in the context of the row that checks it");
+        assert!(cnt.is_some(), "a penalty builds the counts");
+        // k = 2: row 1 reads ctx[..2] = [10, 20], so there token 20 IS penalised and 30 wins the row
+        let drafts = [20i32, 30];
+        let mut lg = Vec::new();
+        lg.extend_from_slice(&row(w, &[(20, 9.0)])); // row 0: d1 = 20 accepted
+        lg.extend_from_slice(&row(w, &[(30, 4.5), (20, 5.0)])); // row 1: 20 wins unless its context penalises it
+        lg.extend_from_slice(&row(w, &[(63, 9.0)]));
+        let ctx: Vec<i32> = vec![10, 20, 30];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &sp_presence(0.0, 2.0), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (2, None), "row 1 sees d1 = 20 in its context and accepts d2 = 30");
+    }
+
+    #[test]
+    fn a_penalised_walk_leaves_the_counts_of_the_row_it_stopped_on() {
+        // the counts must end up where the walk stopped: the prefix that ends at the last row it read
+        let drafts = [3i32, 4];
+        let w = 16usize;
+        let mut lg = Vec::new();
+        lg.extend_from_slice(&row(w, &[(3, 9.0)])); // row 0 accepts d1 = 3
+        lg.extend_from_slice(&row(w, &[(7, 9.0), (4, 1.0)])); // row 1 rejects d2 = 4
+        lg.extend_from_slice(&row(w, &[(9, 9.0)]));
+        let mut s = Sampling::default();
+        s.frequency_penalty = 0.5;
+        let ctx: Vec<i32> = vec![1, 3, 4];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &s, &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (1, Some(7)));
+        let want = Counts::new(w, &[1, 3]);
+        assert_eq!(cnt.expect("a penalty built the counts").n, want.n);
+    }
+
+    #[test]
+    fn the_drafts_top_one_probability_is_its_softmax() {
+        let full = vec![2.0f32.ln(), 0.0];
+        let p = top1_prob(&full);
+        assert!((p - 2.0 / 3.0).abs() < 1e-6, "full row: {p}");
+        // the GPU's compact row: [tag, idx x TOPK, logit x TOPK], the same two candidates and 30 far below
+        let mut c = vec![f32::from_bits(TOPK_TAG)];
+        c.extend((0..TOPK).map(|i| f32::from_bits(i as u32)));
+        let mut lv = vec![2.0f32.ln(), 0.0];
+        lv.extend(std::iter::repeat(-1.0e9f32).take(TOPK - 2));
+        c.extend_from_slice(&lv);
+        let p2 = top1_prob(&c);
+        assert!((p2 - 2.0 / 3.0).abs() < 1e-6, "compact row: {p2}");
+        // a certain draft and a flat one
+        assert!(top1_prob(&[0.0, -100.0]) > 0.999);
+        assert!((top1_prob(&[0.0, 0.0]) - 0.5).abs() < 1e-6);
+        assert_eq!(top1_prob(&[]), 0.0);
+    }
+
+    #[test]
+    fn the_position_line_reads_as_the_issue_writes_it() {
+        assert_eq!(mtp_pos_line(&[(102, 80), (38, 15)]), "80/102 (78%), 15/38 (39%)");
+        assert_eq!(mtp_pos_line(&[(5, 0)]), "0/5 (0%)");
+        assert_eq!(mtp_pos_line(&[(5, 5), (0, 0), (9, 1)]), "5/5 (100%)", "a position that was never reached ends the line");
+        assert_eq!(mtp_pos_line(&[]), "");
     }
 }
