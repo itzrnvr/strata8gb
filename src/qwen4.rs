@@ -2999,7 +2999,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut cnt: Option<Counts> = None;
     if use_mtp && model.mtp_drafts() >= 2 {
         // issue #120: chained drafts. The loop is `mtp_chain_generate`, which the server calls too; the draft count and
-        // the early stop are settings of the process (--mtp-drafts, QWEN4_MTP_DRAFTS, QWEN4_MTP_PMIN).
+        // the early stop are settings of the process here (--mtp-drafts, QWEN4_MTP_DRAFTS, QWEN4_MTP_PMIN); the server
+        // also takes a lower count from a request's "spec": {"drafts": N}.
         let mut sink = |id: i32| -> bool {
             bytes.extend(tok.token_bytes(id));
             let valid = match std::str::from_utf8(&bytes[printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
@@ -3009,7 +3010,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             n_done += 1;
             true
         };
-        model.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, &stop, mtp_pmin(), &sp, &mut cnt, &mut rng, &mut sink)?;
+        model.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, &stop, mtp_pmin(), model.mtp_drafts(), &sp, &mut cnt, &mut rng, &mut sink)?;
     }
     if use_mtp && model.mtp_drafts() < 2 {
         let (mut drafted, mut accepted) = (0usize, 0usize);
@@ -9403,8 +9404,14 @@ impl<'a> Model<'a> {
     }
 
     /// Drafts a speculative step: `--mtp-drafts N` with `QWEN4_MTP_DRAFTS` overriding it, 1 to 7, 1 by default (issue #120).
+    /// The ceiling of a request's `spec.drafts` on the server, which can only lower it.
     pub fn mtp_drafts(&self) -> usize {
         mtp_drafts_n()
+    }
+
+    /// Whether the MTP block is loaded: without it no step drafts, whatever `--mtp-drafts` says.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 
     /// MTP head: for i in 0..t, inputs (trunk residual h at hm row `h_row0 + i`, embedding of next[i]) at MTP cell pos0+i.
@@ -9634,11 +9641,14 @@ impl<'a> Model<'a> {
 
     /// The generation loop of a chained draft (issue #120, `--mtp-drafts` 2 to 7), shared by the server and the command
     /// line: `on_tok` gets every committed token in order and returns false to stop (client gone), `n_gen` caps the
-    /// count. Returns the tokens `on_tok` saw and the counters, and prints the `MTP:` line of the run.
+    /// count, `dmax` the drafts a step may chain (the process's `--mtp-drafts`, or a request's lower `spec.drafts` on
+    /// the server). Returns the tokens `on_tok` saw and the counters, and prints the `MTP:` line of the run.
     fn mtp_chain_generate(&self, st: &mut State, logits: &[f32], last_len: usize, n_prompt: usize, n_gen: usize,
-                          stop: &[i32], p_min: f32, sp: &Sampling, cnt: &mut Option<Counts>, rng: &mut Rng,
+                          stop: &[i32], p_min: f32, dmax: usize, sp: &Sampling, cnt: &mut Option<Counts>, rng: &mut Rng,
                           on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, MtpStats), String> {
-        let dmax = self.mtp_drafts();
+        // a request can only lower the count: the snapshot rows of a step are allocated at load for the process value
+        // (`--mtp-drafts`), and a longer draft would write past them. The server refuses more; this holds for every caller.
+        let dmax = dmax.min(mtp_drafts_n());
         let mut stats = MtpStats::new(dmax);
         let mut x = sample(logits, sp, &st.tokens, cnt, rng);
         // the first draft as the one-draft path makes it: the block over x, seeded by the trunk residual below it
@@ -9684,9 +9694,11 @@ impl<'a> Model<'a> {
 
     /// One server request: fresh state, prefill `ids`, then up to `n_gen` tokens (MTP speculative decoding when
     /// `use_mtp`). `sp` carries the sampling controls of the request; the penalties read the context from `st.tokens`.
+    /// `drafts` is what a step of this request may chain: the process's `--mtp-drafts`, or the request's lower
+    /// `"spec": {"drafts": N}` (issue #120; from 2 on it is the chained loop, 1 the one-draft path).
     /// `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
     /// generated, prefill s, decode s, drafts accepted, drafts).
-    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, chunk: usize,
+    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, drafts: usize, chunk: usize,
                           stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         // the routing trace (QWEN4_TRACE) is this request, prompt chunks (`p`) and decode steps (`d`)
@@ -9726,9 +9738,9 @@ impl<'a> Model<'a> {
         // the request's penalty counts; built on the first penalised token, so nothing is allocated at the defaults
         let mut cnt: Option<Counts> = None;
         let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
-        if use_mtp && self.mtp_drafts() >= 2 {
+        if use_mtp && drafts >= 2 {
             // issue #120: chained drafts, the same method the command line calls; one step is `mtp_step`
-            let (nn, stt) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, mtp_pmin(), sp, &mut cnt, &mut rng, on_tok)?;
+            let (nn, stt) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, mtp_pmin(), drafts, sp, &mut cnt, &mut rng, on_tok)?;
             n = nn;
             accepted = stt.accepted;
             drafted = stt.drafted;

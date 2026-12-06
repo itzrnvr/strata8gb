@@ -251,6 +251,18 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     };
     // the server's --mtp is the default; a request's "mtp" overrides it for this request only
     let use_mtp = req.get("mtp").and_then(|v| v.as_bool()).unwrap_or(use_mtp);
+    // issue #120: a chat or Messages request lowers the drafts a step with `"spec": {"drafts": N}`. The ceiling is what
+    // the process can run: `--mtp-drafts` at load (its snapshot rows are VRAM allocated then, so a request cannot
+    // raise it), and 0 when MTP cannot run for this request. `POST /v1/completions` keeps the process value.
+    let drafts_max = if use_mtp && model.has_mtp() { model.mtp_drafts() } else { 0 };
+    let drafts = if job == Job::Raw {
+        drafts_max
+    } else {
+        match api::spec_drafts(&req, drafts_max) {
+            Ok(n) => n,
+            Err(e) => return respond_api_error(s, "400 Bad Request", e.status, &e.kind, &e.message, anthropic),
+        }
+    };
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let ids = match tok.encode(&text, true) {
         Ok(v) => v,
@@ -380,7 +392,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         ok && !scan.should_stop()
     };
     sh.busy.store(true, Ordering::Relaxed);
-    let res = model.serve_generate(&ids, max_new, &sp, seed, use_mtp, chunk, &stop_tokens, &mut on_tok);
+    let res = model.serve_generate(&ids, max_new, &sp, seed, use_mtp, drafts, chunk, &stop_tokens, &mut on_tok);
     sh.busy.store(false, Ordering::Relaxed);
     let (np, ng, pf, dt, acc, dr) = match res {
         Ok(v) => v,
@@ -424,7 +436,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     let hit_length = ng >= max_new && !scan.should_stop();
     let finish = api::finish_of(scan.stop(), hit_length, scan.calls());
     let line = format!(
-        "request {}: prompt {} tok, prefill {:.2}s ({:.0} tok/s); {} tok in {:.2}s ({:.1} tok/s){}",
+        "request {}: prompt {} tok, prefill {:.2}s ({:.0} tok/s); {} tok in {:.2}s ({:.1} tok/s){}{}",
         n,
         np,
         pf,
@@ -432,7 +444,9 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         ng,
         dt,
         ng as f32 / dt.max(1e-6),
-        if dr > 0 { format!("; MTP {}/{} drafts accepted", acc, dr) } else { String::new() }
+        if dr > 0 { format!("; MTP {}/{} drafts accepted", acc, dr) } else { String::new() },
+        // a request that lowered the drafts with "spec" says so: the proof of its arm, next to the MTP count
+        if drafts != drafts_max { format!("; spec.drafts {} a step", drafts) } else { String::new() }
     );
     eprintln!("[qwen4-serve] {}", line);
     if scan.calls() > 0 {
