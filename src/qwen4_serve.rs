@@ -407,6 +407,15 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     for raw in scan.take_markup_calls() {
         eprintln!("[qwen4-serve] request {}: a tool call argument starts with markup, raw call: {:?}", n, raw);
     }
+    // issue #115, decision 4: a text answer made with thinking on and a non-empty reasoning is remembered by the key of
+    // its turn (the digest of the conversation it answered and its own text), so the next request that drops that
+    // reasoning is refused. A turn that reasoned nothing is never stored, and a turn with a tool call shows that it
+    // reasoned by the marker on its id, so neither stores anything here.
+    if let Some(r) = &spec {
+        if r.thinking && calls.is_empty() && !reasoning.is_empty() {
+            sh.remembered.lock().unwrap().insert(api::turn_key(api::digest_of(&r.messages), &content));
+        }
+    }
     sh.prompt_tokens.fetch_add(np as u64, Ordering::Relaxed);
     sh.completion_tokens.fetch_add(ng as u64, Ordering::Relaxed);
     sh.last_pos.store((np + ng) as u64, Ordering::Relaxed);
