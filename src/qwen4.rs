@@ -1242,6 +1242,19 @@ struct GdnState {
 /// Snapshot rows a verify window may keep: `--mtp-drafts` takes 1 to 7 and a step keeps one state a draft (issue #120).
 const SNAP_ROWS_MAX: usize = 7;
 
+/// Drafts a speculative step: `--mtp-drafts N` (1 to 7), `QWEN4_MTP_DRAFTS` overriding it so one binary can be swept.
+/// One process-wide setting: it sizes the snapshot buffers at load and both generation loops read it (issue #120).
+static MTP_DRAFTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+fn mtp_drafts_set(n: usize) {
+    MTP_DRAFTS.store(n.clamp(1, SNAP_ROWS_MAX), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The draft count of a step, 1 when nothing set it (the one-draft path this engine had).
+fn mtp_drafts_n() -> usize {
+    MTP_DRAFTS.load(std::sync::atomic::Ordering::Relaxed).clamp(1, SNAP_ROWS_MAX)
+}
+
 pub struct State {
     res: Vec<f32>, // [HC][n_embd]
     gdn: Vec<Option<GdnState>>,
@@ -2665,6 +2678,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--kv-vram" => kv_vram = true,
             "--no-mtp" => use_mtp = false,
             "--mtp" => use_mtp = true,
+            "--mtp-drafts" => {
+                let n: usize = val()?.parse().map_err(|_| "bad --mtp-drafts")?;
+                if n < 1 || n > SNAP_ROWS_MAX { return Err(format!("--mtp-drafts {}: use 1 to {}", n, SNAP_ROWS_MAX)); }
+                mtp_drafts_set(n);
+            }
             "--serve" => serve = true,
             "--host" => host = val()?,
             "--port" => port = val()?.parse().map_err(|_| "bad --port")?,
@@ -2693,6 +2711,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("unknown qwen4 argument {}", a)),
         }
         i += 1;
+    }
+    // QWEN4_MTP_DRAFTS overrides --mtp-drafts, so one binary can be swept (issue #120); 1 to 7 as the flag
+    if let Some(v) = envv("QWEN4_MTP_DRAFTS") {
+        let n: usize = v.trim().parse().map_err(|_| format!("QWEN4_MTP_DRAFTS {}: use 1 to {}", v, SNAP_ROWS_MAX))?;
+        if n < 1 || n > SNAP_ROWS_MAX { return Err(format!("QWEN4_MTP_DRAFTS {}: use 1 to {}", v, SNAP_ROWS_MAX)); }
+        mtp_drafts_set(n);
     }
     let path = model_path.ok_or("usage: strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]")?;
     let t0 = Instant::now();
@@ -2737,7 +2761,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             let layers = hp.n_layer - n_attn + usize::from(use_mtp);
             (layers * 3 * ch * 4) as f64 / 1e9
         } else { 0.0 };
-        let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + extra_conv + if use_mtp { 0.5 } else { 0.0 };
+        // the MTP share: the block's K/V, its 96-slot expert cache and the verify window's snapshots. A step that drafts
+        // D tokens keeps one recurrent state a draft, and the one-draft path already held one of those rows (0.5 GB).
+        let mtp_take = if use_mtp { 0.5 + (mtp_drafts_n().saturating_sub(1) * (model.snap_row_bytes().0 + model.snap_row_bytes().1)) as f64 / 1e9 } else { 0.0 };
+        let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + extra_conv + mtp_take;
         cache_gb = (4.17 - extra).max(1.0); // ~30 MB margin: an over-full card fails launches (error 2) or pages
         if extra > 0.0 {
             eprintln!("[qwen4] expert cache {:.2} GB (context {} / MTP take {:.2} GB of the 4.2 GB default)", cache_gb, max_ctx, extra);
@@ -8864,8 +8891,9 @@ impl<'a> Model<'a> {
         let mut host_kv: Vec<(usize, usize)> = Vec::new();
         let mut kv_first = 0usize;                // cells the page-locked K/V stores hold at first (0: K/V in VRAM)
         let use_mtp = self.mtp.is_some();
-        // snapshot slots: one a row of a verify window (issue #120; the setting sizes this in the next commit)
-        let snap_n = 1usize;
+        // snapshot slots: one a row of a verify window (issue #120). 1 without MTP and on the one-draft path, which is
+        // the allocation this engine always had; a longer draft takes one row a draft.
+        let snap_n = if use_mtp { mtp_drafts_n() } else { 1 };
         let all: Vec<&Layer> = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).collect();
         for (il, l) in all.iter().enumerate() {
             let mix = match &l.mixer {
@@ -9258,6 +9286,11 @@ impl<'a> Model<'a> {
         self.rl(r.f.embed_iq4nl, (((ne * t + 255) / 256) as u32, 1, 1), 256,
             &mut [cp(&mut src), cp(&mut dst), cp(&mut ne_i), cp(&mut hc_i), cp(&mut t_i)]);
         true
+    }
+
+    /// Drafts a speculative step: `--mtp-drafts N` with `QWEN4_MTP_DRAFTS` overriding it, 1 to 7, 1 by default (issue #120).
+    pub fn mtp_drafts(&self) -> usize {
+        mtp_drafts_n()
     }
 
     /// MTP head: for i in 0..t, inputs (trunk residual h at hm row `h_row0 + i`, embedding of next[i]) at MTP cell pos0+i.
