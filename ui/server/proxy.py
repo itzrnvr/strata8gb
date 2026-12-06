@@ -412,8 +412,12 @@ def engine_running():
     return _proc is not None and _proc.poll() is None
 
 
-def engine_start(manual=True, wait=True):
-    """Start the configured engine. `manual=False` is a guard restart and does not block on health."""
+def engine_start(manual=True, wait=True, record=True):
+    """Start the configured engine.
+
+    `manual=False` is a guard restart (it does not block on health). `record=False` keeps a start
+    out of the guard's 3-in-30-minutes history: only guard restarts and requested starts count.
+    """
     global _proc, _proc_started, _want_running
     if EXTERNAL:
         return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
@@ -429,7 +433,8 @@ def engine_start(manual=True, wait=True):
                                     creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         except Exception as e:
             # A failed launch still counts as a start attempt: three of them pause the auto restart.
-            guard_record_start(_guard, manual, now)
+            if record:
+                guard_record_start(_guard, manual, now)
             _guard["absent_since"] = now
             return {"ok": False, "error": str(e)}
         _proc = proc
@@ -437,7 +442,8 @@ def engine_start(manual=True, wait=True):
         pid = proc.pid
         st = _guard
         st.update(stop_reason=None, stop_pending=False, absent_since=None, cool_since=None, run_since=None)
-        guard_record_start(st, manual, now)
+        if record:
+            guard_record_start(st, manual, now)
     if not wait:
         return {"ok": True, "pid": pid, "family": family, "ready": False}
     # The Qwen4 engine page-locks ~19 GB of expert weights on load (60 to 80 s); Inkling is up in seconds.
@@ -798,7 +804,7 @@ def _watchdog():
             alive = engine_running()
         if want and not alive:
             try:
-                engine_start(manual=False)    # a crash retry is not a requested start: it cannot unpause the cap
+                engine_start(manual=False, record=False)   # a crash retry is not a guard restart: keep it out of the cap
             except Exception:
                 pass
 

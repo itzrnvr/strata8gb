@@ -151,6 +151,25 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(proxy.family_of({"engine": "qwen4"}), "qwen4")
 
 
+class EngineStartRecordTests(unittest.TestCase):
+    def test_a_crash_retry_is_not_counted_in_the_start_cap(self):
+        old = (proxy.LOG_PATH, proxy._cfg, list(proxy._guard["starts"]), proxy._want_running)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                proxy.LOG_PATH = os.path.join(d, "engine.log")
+                cfg = proxy.default_config()
+                cfg["engine"] = "qwen4"
+                cfg["qwen4"] = dict(cfg["qwen4"], model=os.path.join(d, "x.gguf"))
+                proxy._cfg = cfg
+                proxy._guard["starts"] = []
+                self.assertIs(proxy.engine_start(manual=False, wait=False, record=False)["ok"], False)
+                self.assertEqual(proxy._guard["starts"], [])          # a crash retry never consumes the cap
+                self.assertIs(proxy.engine_start(manual=False, wait=False)["ok"], False)
+                self.assertEqual(len(proxy._guard["starts"]), 1)      # a guard restart does
+        finally:
+            proxy.LOG_PATH, proxy._cfg, proxy._guard["starts"], proxy._want_running = old
+
+
 # --------------------------------------------------------------------------- GGUF header
 
 class GgufTests(unittest.TestCase):

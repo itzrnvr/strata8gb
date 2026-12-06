@@ -7,12 +7,13 @@
 - `/api/models` scans `model_dirs` recursively and caches the result for 10 s (`?fresh=1` bypasses it); `id` is the sha1 of the path.
 - The guard is the pure function `guard_step(state, sample, now, running)`; the thread only samples and applies the verdict, which is what the unit tests exercise.
 - A guard stop keeps `stop_reason` and drops `_want_running`, so the old 5 s crash watchdog cannot restart the engine past the 15/10/15 cooling gate; that gate runs only while a guard stop is pending.
+- A watchdog crash retry passes `record=False`: it neither consumes nor unpauses the 3-start cap, so crash recovery behaves exactly as before.
 - Guard restarts call `engine_start(manual=False, wait=False)` so temperature monitoring keeps running during the 60–80 s Qwen4 load; manual starts keep the blocking wait (180 s for qwen4, 30 s for Inkling).
 - CPU temperature rides on the sampler's existing PowerShell call (one process, `\Thermal Zone Information(*)\Temperature`, instance `*thrm*`, K − 273.15); a sample counts for 10 s, then it is unknown and the fail-safe 3 s rule applies.
 - A requested start clears the stop reason and unpauses auto restart; every start attempt (a failed `Popen` too) counts toward 3 in 30 minutes.
 
 ## Measured vs inferred
-- Measured here (macOS, Python 3.13.3): 45 unittest cases pass, `py_compile` clean, and an HTTP smoke test of `/api/models`, `/api/config` (GET/POST), `/api/stats`, `/api/health` returned the contract shapes.
+- Measured here (macOS, Python 3.13.3): 46 unittest cases pass, `py_compile` clean, and an HTTP smoke test of `/api/models`, `/api/config` (GET/POST), `/api/stats`, `/api/health` returned the contract shapes.
 - Verified against the source: `--qwen4` must be argv[1] (src/main.rs:29221), the qwen4 flags (src/qwen4.rs:2462-2504), the GGUF layout (src/main.rs:3838-3883), the sidecar name (src/qwen4_ple.rs:391).
 - Inferred, not measured: everything on the PC — no engine, `nvidia-smi`, thermal counter, `taskkill` or charger event was run by this worker.
 
