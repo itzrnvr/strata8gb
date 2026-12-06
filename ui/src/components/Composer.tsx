@@ -1,44 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowUp, Brain, RotateCcw, Settings2, Square } from "lucide-react";
+import { ArrowUp, Brain, Settings2, Square, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useStudio } from "@/lib/store";
 import { useIsPhone } from "@/hooks/useMediaQuery";
-import { DEFAULT_PARAMS, EFFORTS } from "@/lib/types";
+import { EFFORTS } from "@/lib/types";
+import { samplingSummary } from "@/lib/sampling";
+import { EFFORT_LABEL, ResetSamplingButton, SamplingControls } from "./SamplingControls";
 import { cn } from "cn";
-
-/** API values stay as the engine expects them; only the labels get plain language. */
-const EFFORT_LABEL: Record<string, string> = {
-  none: "Off",
-  minimal: "Minimal",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "X-High",
-};
 
 const MAX_TEXTAREA_PX = 208; // ~8 lines at 15.5 px / 1.6
 
-function Row({ label, hint, value, children }: { label: string; hint?: string; value: string; children: React.ReactNode }) {
-  return (
-    <label className="flex flex-col gap-1.5">
-      <span className="flex items-baseline justify-between gap-2">
-        <span className="text-[12.5px] font-medium text-foreground">{label}</span>
-        <span className="metric text-[11.5px] text-muted-foreground">{value}</span>
-      </span>
-      {children}
-      {hint ? <span className="text-[11px] leading-tight text-muted-foreground/80">{hint}</span> : null}
-    </label>
-  );
-}
-
 function SettingsPanel({ onClose }: { onClose: () => void }) {
-  const params = useStudio((s) => s.params);
-  const setParams = useStudio((s) => s.setParams);
   const ref = useRef<HTMLDivElement>(null);
-  const firstRef = useRef<HTMLInputElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    firstRef.current?.focus();
+    closeRef.current?.focus();
     const onDoc = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
     };
@@ -58,82 +35,30 @@ function SettingsPanel({ onClose }: { onClose: () => void }) {
       ref={ref}
       role="dialog"
       aria-label="Sampling settings"
-      className="absolute right-0 bottom-full z-50 mb-2 w-[min(20rem,calc(100vw-1.5rem))] rounded-xl border border-border/70 bg-popover p-3.5 shadow-2xl"
+      className="absolute right-0 bottom-full z-50 mb-2 w-[min(22rem,calc(100vw-1.5rem))] overflow-hidden rounded-xl border border-border/70 bg-popover shadow-2xl"
     >
-      <div className="mb-3 flex items-center justify-between">
-        <h2 className="text-[13px] font-semibold">Sampling</h2>
-        <Button
-          size="xs"
-          variant="ghost"
-          className="h-6 gap-1 text-[11px] text-muted-foreground"
-          onClick={() => setParams({ ...DEFAULT_PARAMS })}
-        >
-          <RotateCcw className="size-3" /> Reset
-        </Button>
-      </div>
-
-      <div className="flex flex-col gap-4">
-        <Row label="Temperature" value={params.temperature.toFixed(2)} hint="0 repeats the same answer; higher is more varied.">
-          <input
-            ref={firstRef}
-            type="range"
-            min={0}
-            max={1.5}
-            step={0.05}
-            value={Math.min(params.temperature, 1.5)}
-            onChange={(e) => setParams({ temperature: Number(e.target.value) })}
-            aria-label="Temperature"
-            className="h-1.5 w-full cursor-pointer accent-[var(--primary)]"
-          />
-        </Row>
-
-        <Row label="Top-k" value={String(params.top_k)} hint="How many candidate tokens the engine compares at each step.">
-          <input
-            type="range"
-            min={1}
-            max={100}
-            step={1}
-            value={Math.min(params.top_k, 100)}
-            onChange={(e) => setParams({ top_k: Number(e.target.value) })}
-            aria-label="Top-k"
-            className="h-1.5 w-full cursor-pointer accent-[var(--primary)]"
-          />
-        </Row>
-
-        <div className="flex flex-col gap-1.5">
-          <Row label="Longest answer" value={`${params.max_tokens.toLocaleString()} tok`} hint="Includes thinking tokens. Longer answers take longer.">
-            <input
-              type="number"
-              min={64}
-              max={32768}
-              step={64}
-              value={params.max_tokens}
-              onChange={(e) => {
-                const n = Number(e.target.value);
-                if (Number.isFinite(n)) setParams({ max_tokens: Math.max(64, Math.min(32768, Math.round(n))) });
-              }}
-              aria-label="Longest answer, in tokens"
-              className="h-8 w-full rounded-lg border border-input bg-background/60 px-2.5 text-[13px] tabular-nums focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
-            />
-          </Row>
-          <div className="flex gap-1.5">
-            {[512, 1024, 2048, 4096].map((n) => (
-              <button
-                key={n}
-                type="button"
-                onClick={() => setParams({ max_tokens: n })}
-                aria-pressed={params.max_tokens === n}
-                className={cn(
-                  "h-7 flex-1 rounded-md border text-[11.5px] transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
-                  params.max_tokens === n
-                    ? "border-primary/40 bg-primary/15 text-primary"
-                    : "border-border/60 text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {n >= 1024 ? `${n / 1024}K` : n}
-              </button>
-            ))}
+      <div className="flex max-h-[min(72dvh,34rem)] flex-col">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3.5 py-2.5">
+          <div className="flex min-w-0 flex-col">
+            <h2 className="text-[13px] font-semibold">Sampling</h2>
+            <p className="text-[11px] text-muted-foreground">Applies to the next message</p>
           </div>
+          <div className="flex shrink-0 items-center gap-0.5">
+            <ResetSamplingButton />
+            <Button
+              ref={closeRef}
+              size="icon-xs"
+              variant="ghost"
+              onClick={onClose}
+              aria-label="Close sampling settings"
+              className="text-muted-foreground"
+            >
+              <X className="size-3.5" />
+            </Button>
+          </div>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3.5">
+          <SamplingControls showReasoning={false} />
         </div>
       </div>
     </div>
@@ -161,6 +86,7 @@ export function Composer({
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const effort = params.enable_thinking ? params.reasoning_effort : "none";
+  const summary = samplingSummary(params);
 
   // Grow with the text up to eight lines, then scroll inside the box.
   useLayoutEffect(() => {
@@ -257,16 +183,13 @@ export function Composer({
               variant="ghost"
               size="sm"
               aria-expanded={settingsOpen}
+              aria-haspopup="dialog"
               onClick={() => setSettingsOpen((v) => !v)}
               className="h-8 gap-1.5 px-2 text-[12.5px] text-muted-foreground hover:text-foreground max-sm:h-9 max-sm:px-2.5"
             >
               <Settings2 className="size-3.5" />
               <span className="max-sm:sr-only">Settings</span>
             </Button>
-
-            <span className="metric ml-auto hidden text-[11px] text-muted-foreground/70 md:inline">
-              temp {params.temperature.toFixed(2)} · max {params.max_tokens.toLocaleString()} tok
-            </span>
 
             {busy ? (
               <Button
@@ -295,14 +218,19 @@ export function Composer({
           id="composer-hint"
           className="mt-1.5 flex min-h-4 items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground/70"
         >
-          <span className="hidden sm:inline">Enter to send · Shift+Enter for a new line</span>
-          {disabled ? (
-            <span className="text-warning/90" role="status">
-              Engine offline — you can keep typing, Send is disabled
-            </span>
-          ) : (
-            <span className="metric">{draft.length > 0 ? `${draft.length.toLocaleString()} chars` : ""}</span>
-          )}
+          <span className="min-w-0 flex-1 truncate" title={summary}>
+            {summary}
+          </span>
+          <span className="flex shrink-0 items-center gap-2">
+            <span className="hidden md:inline">Enter to send · Shift+Enter for a new line</span>
+            {disabled ? (
+              <span className="text-warning/90" role="status">
+                Engine offline
+              </span>
+            ) : (
+              <span className="metric">{draft.length > 0 ? `${draft.length.toLocaleString()} chars` : ""}</span>
+            )}
+          </span>
         </div>
       </div>
     </div>
