@@ -6,6 +6,41 @@ State lives in three places, this file is the durable truth:
 - Rule: the manager flips labels AND checkboxes in the SAME action.
 - Dependency: `Blocked by: #N` in issue bodies; workers only get `status/ready`.
 
+## STATE at 6 Dec 2026: Qwen4-35B-A3B (issue 81), manager-qwen4
+
+The owner uses the Qwen4 engine through Studio (port 8080 -> engine 127.0.0.1:8092: 500K context, `--mtp --kv q8_0`,
+`QWEN4_NO_KVSTAGE=1`). Engine source: `src/qwen4.rs`, `src/qwen4_serve.rs`; the binary takes `--qwen4 <model>` as its
+first argument.
+
+### Merged on 6 Dec, each measured on the card before its merge
+
+| Master | PR | What | Numbers |
+| --- | --- | --- | --- |
+| `3517172` | 93 | Issue 81: Studio reads the live engine (name, external-engine card, offline state), chat-first layout | Build clean; browser check at 1440 / 1024 / 390 px |
+| `b600df6` | 94 | Issue 81: host K/V page-locked only as the context grows; routed-expert pages locked in RAM | 500K server, fresh start: first request 19.4 -> 61.0 tok/s; 3.6K-token prompt 20.2 -> 50.4 tok/s; SSD reads in that decode 1,000 to 2,700 -> 2 to 35 MB/s; the answer of the 4.8K-token recall prompt is unchanged |
+
+Decode on 6 Dec: 61 tok/s on the first request after a start, 65 tok/s greedy and 50 tok/s sampled at a 3.6K-token
+prompt. Not yet measured: 500K.
+
+### Prefill kernel (issue 81, not merged)
+The v8 expert GEMM (`perf/qwen4-throughput-6`, bit-exact, opt-in with `QWEN4_MMA8`) removes the memory waits (per-stage
+wait 1,160 -> 85 cycles) but is only 8 to 26 % faster than mma3: the compute phase takes about 1,550 cycles per stage and
+the copies are issued after it. Nsight Compute on the standalone bench: the 8- and 16-byte `cp.async` weight copies cost
+8 to 11 L1 sector events per lane (4,089 per block and stage for 4 KB), 4-byte copies 0.25. Next experiment: weights by
+ordinary loads into registers, unpacked from registers, one barrier per stage.
+
+### In flight: wave of 6 Dec, all from master `b600df6`
+
+| Issue | Branch | Worker | Allowed Regions | Handoff |
+| --- | --- | --- | --- | --- |
+| 95 | `wt/issue95-qwen4-sampling` | sampling-worker | `src/qwen4_serve.rs::handle_chat` request parsing; `src/qwen4.rs` `sample`, `spec_accept`, `serve_generate` signature and `sample(` call sites | `docs/handoffs/issue95-qwen4-sampling.md` |
+| 96 | `wt/issue96-studio-proxy` | proxy-worker | `ui/server/proxy.py`, `ui/server/test_proxy.py` | `docs/handoffs/issue96-studio-proxy.md` |
+| 97 | `wt/issue97-studio-controls` | studio-worker | `ui/src/**` | `docs/handoffs/issue97-studio-controls.md` |
+
+Queued for the next wave: MTP draft length as a measured experiment (chain drafts; at 70 to 85 % acceptance and about
+8 ms per extra verify token it is not expected to pay, to be measured, not assumed); the Tier 0 / Tier 1 round on
+`b600df6`.
+
 ## STATE at 4 Dec 2026, evening: work stopped by the owner (agent-minmax)
 
 The owner stopped all work on this model in the evening and had the GPU freed. No engine is running, the GPU lock and
