@@ -47,7 +47,10 @@ in both shapes (0 differing values in the standalone bench). Interleaved A/B aga
 | Q5_K down | 1,158 us | 793 us | 32 % |
 | Q5_K gate\|up | 2,710 us | 1,421 us | 48 % |
 
-Not yet measured inside the engine: the prefill with and without `QWEN4_MMA8` (a window round, with `QWEN4_PFT`).
+Inside the engine (the owner's window, one run each, 16K prompt): prefill 2,026 tok/s with mma3 and 2,096 tok/s with
+`QWEN4_MMA8`, the same output. The expert kernel is a small part of the whole prefill: 3.4 %. The first start of a
+binary with a changed kernel text pays NVRTC's compile of the whole module once (113 s); the disk PTX cache makes
+the next starts fast. Next: the engine's `QWEN4_PFT` breakdown of a prefill, to see where the other 97 % go.
 What limits the new schedule (Nsight Compute, IQ4_XS gate|up): instruction issue. Per stage an SM issues about 4,450
 floating-point instructions (the per-output scaling, pinned by bit-exactness) and about 2,000 integer instructions
 (mostly the unpack); the schedulers issue 58 % of the cycles, and the compute phase and the unpack phase take turns.
@@ -69,25 +72,44 @@ answer after a prompt of 4K or more:
 Cause, from the engine's code: every prefill clears the VRAM expert cache (the prefill uses that memory as work
 space), and the warm start refills it in the background with the experts of the last 1,024 prompt tokens, one whole
 layer at a time; an expert the answer needs and the warm list lacks is promoted only after 4 misses, and every miss is
-a computation on the CPU. Next: measure the knobs that are environment switches on the command-line engine
-(`QWEN4_PROMOTE_MIN`, `QWEN4_SYNC_WARM`, `QWEN4_NO_WARM`: hit rate, CPU evaluations, experts promoted), then a warm list
-chosen from the experts decode used in earlier answers, published across all layers in small batches.
+a computation on the CPU.
 
-### In flight: wave of 6 Dec, all from master `2b1415d`
+Measured in the owner's window (command-line engine, 4K prompt, 128 tokens):
 
-| Issue | Branch | Worker | PR | State at 14:00 IST |
+| run | hit rate | CPU expert evaluations | experts promoted | decode |
 | --- | --- | --- | --- | --- |
-| 96 | `wt/issue96-qwen4-sampling` | sampling-worker | 99 (draft) | `cargo check` clean on the PC, binary built; Tier 0, Tier 1 and the acceptance requests owed on the card |
-| 97 | `wt/issue97-studio-proxy` | proxy-worker | 100 (draft) | 74 unit tests pass on the PC; the sensors read real values in-process; the live managed-mode round owed |
-| 98 | `wt/issue98-studio-controls` | studio-worker | 101 (draft) | build and lint clean; 36 of 36 browser checks against a fake server; the round on the real PC owed |
+| as it is (`QWEN4_PROMOTE_MIN` 4) | 63.4 % | 16,849 (1.12 s of the 2.59 s) | 1,652 | 49.5 tok/s |
+| `QWEN4_PROMOTE_MIN` 2 | 71.3 % | 13,925 | 5,112 | 43.3 tok/s |
 
-The three wait for one window in which the owner's server is stopped for a few minutes (the engine and the tests
-share the GPU). The scripts are on the control desk: `q_win_a.ps1` (Tier 0 and Tier 1), `q_win_b.ps1` (the decode
-knobs), `deploy/` (the managed-mode launcher and config).
+Promoting earlier raises the hit rate and still loses: every promotion stages 1.9 MB. So the lever is what sits in the
+store, not how fast it is refilled: a warm list chosen from the experts decode used in earlier answers, and a cheaper
+promotion. A second lead: with the K/V in VRAM (command-line runs, 16K cells) a step costs about 12.6 ms besides the
+CPU-expert time; the owner's server (500K cells, K/V in host RAM) never goes below 22 ms a step, on a 34-token prompt
+included. Not yet measured side by side; if it holds, the first 64K cells of a long-context server in VRAM would make
+every conversation under 64K about 1.7 times faster to decode.
 
-Queued for the next wave: MTP draft length as a measured experiment (chain drafts; at 70 to 85 % acceptance and about
-8 ms per extra verify token it is not expected to pay, to be measured, not assumed); incremental penalty counts are
-done, a decode-history warm list is the next engine change after the knobs are measured.
+### Merged on 6 Dec, afternoon: the second wave (manager's round on the card before each merge)
+
+| Master | PR | Issues | What | Numbers |
+| --- | --- | --- | --- | --- |
+| `198ff69` | 104 | 96, 103 | Qwen4 server: sampling controls per request; the API for agentic clients: tools in the prompt as the model's chat template says, tool calls back as `tool_calls` and `tool_use`, tool calls and results replayed, reasoning replay, `POST /v1/messages` plain and streamed, `count_tokens` | `cargo test` on the PC 66 passed; 82 golden prompts byte-identical to the template; 16 live checks pass on the owner's server |
+| `4a58c68` | 100 | 97 | Studio proxy manages the Qwen4 engine: model list, per-family config, a guard with one gate for every automatic start, in-process sensors | 74 unit tests on the PC; the guard stopped the engine for a 9 s charger drop at 14:16:56 and started it again at 14:17:20; a proxy restart adopts the running engine; a settings change shows on the engine's command line |
+| `7ebae6e` | 101 | 98 | Studio: Models tab with Load / Unload, model settings, sampling controls with presets, guard banner | 36 of 36 checks at three widths; live: 42 models listed, the loaded one marked |
+
+The owner's server runs the merged engine (binary built from the integration branch of PR 104) in managed mode since
+14:14 IST: the Studio proxy starts, guards and restarts it; a restart takes 9 to 11 s; the old watchdog and keeper are
+retired. The model's chat template is `docs/qwen4-chat-template.jinja`; the sampler and the API have unit tests that run
+on the PC (`cargo test --bin strata8gb`, 31 s).
+
+Two facts learned the hard way on 6 Dec. The engine is not bit-reproducible: experts missing from the VRAM store are
+computed on the CPU with other rounding, so two runs of the same greedy request differ after about 190 characters; tests
+of sampler changes compare against the old sampler in unit tests, not live. And this card's clock drops under its power
+cap, so kernels are compared interleaved only.
+
+Not built yet, in the order the owner asked: a draft length above one (the model ships one MTP layer; a lookup drafter or
+a trained draft head would be a second source); the decode work above; the prefill profile; the expert kernel's unpack
+interleaved with its compute (up to about 1.7x on that kernel); a default reasoning effort in the Studio settings
+(today `QWEN4_EFFORT_DEFAULT` in the engine's environment, else off).
 
 ## STATE at 4 Dec 2026, evening: work stopped by the owner (agent-minmax)
 
