@@ -359,6 +359,7 @@ struct Bell {
     dev: u64,
     seq: GpuAlloc,
     mask: GpuAlloc,
+    combine: std::sync::atomic::AtomicBool, // the MoE just queued rang, fused: r_moe_post_norm launches the combine that waits
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>, // Drop: the thread ends after the ring it is on
     thread: Option<std::thread::JoinHandle<()>>,
     shared: std::sync::Arc<BellShared>,
@@ -641,7 +642,7 @@ impl CpuMoe {
             });
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread = bell_thread(h as usize, std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop));
-            Some(Bell { host: h as usize, dev: d, seq: GpuAlloc::zero(&g.cu, 16)?, mask: GpuAlloc::zero(&g.cu, 8)?, stop, thread: Some(thread), shared })
+            Some(Bell { host: h as usize, dev: d, seq: GpuAlloc::zero(&g.cu, 16)?, mask: GpuAlloc::zero(&g.cu, 8)?, combine: AtomicBool::new(false), stop, thread: Some(thread), shared })
         } else { None };
         let mut ents = Vec::new();
         for _ in 0..RING {
@@ -853,8 +854,18 @@ fn cpu_expert<'m>(gate: &Mat<'m>, up: &Mat<'m>, down: &Mat<'m>, e: usize, s: usi
     crate::qwen4_cpu::CpuExpert { gate: gm.data, up: um.data, down: dm.data, tg: gm.ty, tu: um.ty, td: dm.ty, x: s / k, out: (hout + s * ne * 4) as *mut f32 }
 }
 
-/// The card's wait in Rust (`q4_moe_post_norm_hb`, `q4_import_rows_bell`): `s` is the ring it waits for, 0 for none.
-fn bell_wait_over(ack: u32, s: u32) -> bool { s == 0 || ack >= s }
+/// The card's wait in Rust (`q4_moe_post_norm_hb`, `q4_import_rows_bell`): `s` is the ring it waits for, 0 for none, and the
+/// wait is over when `ack` is that ring (one ring is outstanding at a time: the next is rung behind the combine of the last).
+fn bell_wait_over(ack: u32, s: u32) -> bool { s == 0 || ack == s }
+
+/// The ring counter of `q4_tab_bell`: one up, and never 0, which the combine reads as "no ring".
+fn next_ring(counter: &mut u32) -> u32 {
+    *counter = counter.wrapping_add(1);
+    if *counter == 0 {
+        *counter = 1;
+    }
+    *counter
+}
 
 fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = p.downcast_ref::<&str>() { (*s).into() } else if let Some(s) = p.downcast_ref::<String>() { s.clone() } else { "a panic without a message".into() }
@@ -4187,7 +4198,7 @@ struct Q4Bell {
 };
 
 // q4_moe_post_norm_h under the bell: the CPU rows are not written when the block starts. Thread 0 spins until the host answered
-// the layer's ring (ack reached seq[1]; 0: no miss, nothing to wait for); the barrier and the system fence show the rows to the
+// the layer's ring (ack is seq[1]; 0: no miss, nothing to wait for); the barrier and the system fence show the rows to the
 // block (the Inkling bell_sum_fixed_kernel, src/main.rs:9076); the mask is the device word q4_tab_bell wrote. The rows are read
 // volatile: they come from the host while this kernel runs.
 extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_hb(float* __restrict__ res, const float* __restrict__ ed,
@@ -4197,7 +4208,7 @@ extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_hb(float* __
     uint32_t s = seq ? seq[1] : 0u;
     if (threadIdx.x == 0 && s != 0u && bell) {
         unsigned long long t0 = q4_globaltimer();
-        while (bell->ack < s && !bell->abort_flag) {
+        while (bell->ack != s && !bell->abort_flag) {
             __nanosleep(500);
             __threadfence_system();
             if (q4_globaltimer() - t0 > Q4_BELL_WAIT_NS) { bell->late = 1; __threadfence_system(); break; }
@@ -9036,7 +9047,7 @@ extern "C" __global__ void q4_import_rows_bell(const volatile float* hout, float
     uint32_t s = seq ? seq[1] : 0u;
     if (threadIdx.x == 0 && s != 0u && bell) {
         unsigned long long t0 = q4_globaltimer();
-        while (bell->ack < s && !bell->abort_flag) {
+        while (bell->ack != s && !bell->abort_flag) {
             __nanosleep(500);
             __threadfence_system();
             if (q4_globaltimer() - t0 > Q4_BELL_WAIT_NS) { bell->late = 1; __threadfence_system(); break; }
@@ -9098,6 +9109,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_tab_bell(const int32_t* __r
         bell->rows = rows;
         __threadfence_system();
         uint32_t s = ++seq[0];
+        if (s == 0u) s = ++seq[0];   // 0 is "no ring" to the combine: the counter skips it when it wraps (2^32 rings)
         bell->ring = s;
         __threadfence_system();
         seq[1] = s;
@@ -10325,6 +10337,20 @@ impl<'a> Model<'a> {
         if hybrid_fused(t, self.hp.n_used) {
             // CPU-computed pairs are read from host-mapped memory here: no import kernel, no separate combine
             let g = self.gpu.as_ref().unwrap();
+            let bell = g.cpu.as_ref().and_then(|cm| cm.bell.as_ref()).filter(|b| b.combine.swap(false, std::sync::atomic::Ordering::Relaxed));
+            if let Some(b) = bell {
+                // QWEN4_BELL=1: the card rang for this layer. This combine waits in the kernel for the bell thread's ack and
+                // takes the mask from the device word. The expert kernels and this one were queued after the bell's flush: a
+                // second one hands them to the card now, not with the next layer's ring.
+                let cm = g.cpu.as_ref().unwrap();
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
+                    (r.res.ptr, r.ed.ptr, cm.dout, b.mask.ptr, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.inj.ptr, norm, r.xn.ptr);
+                let (mut b0, mut b1, mut b2, mut b3, mut b4) = (self.hp.n_embd as i32, HC as i32, self.hp.eps, b.dev, b.seq.ptr);
+                self.rl(r.f.moe_post_norm_hb, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10),
+                    cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4)]);
+                g.cu.kick();
+                return;
+            }
             let (hout, mask) = match g.cpu.as_ref() { Some(cm) => (cm.dout, cm.mask.swap(0, std::sync::atomic::Ordering::Relaxed)), None => (0u64, 0u64) };
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
                 (r.res.ptr, r.ed.ptr, if hout == 0 { r.ed.ptr } else { hout }, mask, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.inj.ptr, norm, r.xn.ptr);
@@ -11192,6 +11218,24 @@ impl<'a> Model<'a> {
             self.rl(r.f.export, (4, 1, 1), 256, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4), cp(&mut e5)]);
         }
         }
+        // QWEN4_BELL=1: the card decides the misses from the device table, as this layer's expert kernels read it, and rings.
+        // A host thread computes them while this thread queues the rest of the layer: no wait below, no CPU job here.
+        let bell = cm.bell.as_ref();
+        if let Some(b) = bell {
+            if let Some(m) = cm.bell_failure() {
+                panic!("the bell thread did not answer a ring: {m}");
+            }
+            if hybrid_fused(t, k) {
+                b.combine.store(true, Relaxed);
+            }
+            let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5) = (r.ids.ptr, r.wts.ptr, pairs as i32, t as i32, k as i32, il as i32);
+            let (mut b6, mut b7, mut b8, mut b9) = (cm.dtab.ptr + (il * 256 * 8) as u64, r.mixed.ptr, cm.dx, ne as i32);
+            let (mut b10, mut b11, mut b12) = (b.dev, b.seq.ptr, b.mask.ptr);
+            self.rl(r.f.tab_bell, (1, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
+                cp(&mut b7), cp(&mut b8), cp(&mut b9), cp(&mut b10), cp(&mut b11), cp(&mut b12)]);
+            // the ring is the host thread's start signal: this query is what hands WDDM the launches (src/main.rs:22388)
+            g.cu.kick();
+        }
         unsafe { api.ck((api.cu_event_record)(cm.ev_ids as crate::cu::CuEvent, g.cu.st_main), "ids rec").unwrap() };
         // GPU: shared expert and every cached routed expert, no host decision needed
         let sh_gu = r.ge.ptr + (pairs * 2 * ff * 4) as u64;
@@ -11227,11 +11271,29 @@ impl<'a> Model<'a> {
         {
             let mut c = g.experts.as_ref().unwrap().lock().unwrap();
             cm.poll(g, &mut c);
+            if let Some(b) = bell {
+                // the layers and ids the bell thread has seen since the last layer, in ring order: the LRU stamps and the hit
+                // count of the decision this thread made itself before, made here because the cache is this thread's
+                for (pl, ids) in b.shared.touched.lock().unwrap().drain(..) {
+                    for e in ids {
+                        let _ = c.peek(pl, e);
+                    }
+                }
+            }
             let pend: Vec<(usize, usize)> = std::mem::take(&mut *cm.pending.lock().unwrap());
             for (pl, e) in pend {
                 let lp = &self.layers[pl];
                 cm.request(g, &mut c, (pl as u16, e as u16), [lp.gate_exps.expert(e, ff).data, lp.up_exps.expert(e, ff).data, lp.down_exps.expert(e, ne).data]);
             }
+        }
+        if let Some(b) = bell {
+            // QWEN4_BELL=1 ends the layer here for this thread: the bell thread answers the ring (the CPU rows, the promotions)
+            // and the combine waits for its ack. The unfused combine imports the CPU rows first: that kernel waits itself.
+            if !hybrid_fused(t, k) {
+                let (mut i0, mut i1, mut i2, mut i3, mut i4, mut i5) = (cm.dout, r.ed.ptr, b.mask.ptr, ne as i32, b.dev, b.seq.ptr);
+                self.rl(r.f.import_rows_bell, (2, pairs as u32, 1), 256, &mut [cp(&mut i0), cp(&mut i1), cp(&mut i2), cp(&mut i3), cp(&mut i4), cp(&mut i5)]);
+            }
+            return;
         }
         // host: which pairs the table did not have (the GPU skipped them)
         let tu = Instant::now();
@@ -11255,12 +11317,7 @@ impl<'a> Model<'a> {
         if !cpu_pairs.is_empty() {
             let tc = Instant::now();
             let x = unsafe { std::slice::from_raw_parts(cm.hx as *const f32, t * ne) };
-            let list: Vec<crate::qwen4_cpu::CpuExpert> = cpu_pairs.iter().map(|&s| {
-                let e = ids[s];
-                let (gm, um, dm) = (l.gate_exps.expert(e, ff), l.up_exps.expert(e, ff), l.down_exps.expert(e, ne));
-                crate::qwen4_cpu::CpuExpert { gate: gm.data, up: um.data, down: dm.data, tg: gm.ty, tu: um.ty, td: dm.ty,
-                    x: s / k, out: (cm.hout + s * ne * 4) as *mut f32 }
-            }).collect();
+            let list: Vec<crate::qwen4_cpu::CpuExpert> = cpu_pairs.iter().map(|&s| cpu_expert(&l.gate_exps, &l.up_exps, &l.down_exps, ids[s], s, k, ff, ne, cm.hout)).collect();
             {
                 let mut sc = cm.scratch.lock().unwrap();
                 let t0 = Instant::now();
@@ -13335,5 +13392,149 @@ mod hybrid_moe_tests {
     #[should_panic(expected = "past the 64-bit mask")]
     fn a_pair_past_the_mask_is_refused() {
         let _ = pair_mask(&[HYB_PAIRS]);
+    }
+}
+
+/// The bell without a GPU and without its thread: what a ring lists, the job both threads build from it, the card's wait.
+#[cfg(test)]
+mod bell_tests {
+    use super::*;
+
+    /// `q4_tab_bell` in Rust, for these tests: the jobs and the mask the card makes for `ids` against a layer's `slots`
+    /// (a zero slot is a miss), in pair order. Returns the mask the combine takes.
+    fn ring(bell: &mut Q4Bell, ids: &[usize], slots: &[u64], rows: usize, _k: usize, layer: usize) -> u64 {
+        let (mut mask, mut j) = (0u64, 0usize);
+        for (s, &e) in ids.iter().enumerate() {
+            if slots[e] == 0 {
+                mask |= 1 << s;
+                bell.e[j] = e as i32;
+                bell.row[j] = s as i32;
+                j += 1;
+            }
+        }
+        (bell.layer, bell.rows, bell.n) = (layer as i32, rows as i32, j as i32);
+        mask
+    }
+
+    #[test]
+    fn the_bell_is_laid_out_as_its_cuda_mirror() {
+        // struct Q4Bell of the kernel source: three lines of a flag, four ints, then e, w, row
+        assert_eq!(std::mem::size_of::<Q4Bell>(), 64 * 3 + 16 + 4 * 3 * HYB_PAIRS);
+        assert_eq!(std::mem::offset_of!(Q4Bell, ring), 0);
+        assert_eq!(std::mem::offset_of!(Q4Bell, ack), 64, "the card writes ring while the host writes ack: other lines");
+        assert_eq!(std::mem::offset_of!(Q4Bell, abort_flag), 128);
+        assert_eq!(std::mem::offset_of!(Q4Bell, layer), 192);
+        assert_eq!(std::mem::offset_of!(Q4Bell, n), 196);
+        assert_eq!(std::mem::offset_of!(Q4Bell, rows), 200);
+        assert_eq!(std::mem::offset_of!(Q4Bell, late), 204);
+        assert_eq!(std::mem::offset_of!(Q4Bell, e), 208);
+        assert_eq!(std::mem::offset_of!(Q4Bell, w), 208 + 4 * HYB_PAIRS);
+        assert_eq!(std::mem::offset_of!(Q4Bell, row), 208 + 8 * HYB_PAIRS);
+    }
+
+    #[test]
+    fn the_card_lists_the_pairs_of_the_host_s_own_decision_in_its_order() {
+        // the engine thread before the bell: pairs s with snap[ids[s]] == 0, lowest first. The card: the same, as jobs j < n.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut silent = 0;
+        for _ in 0..2000 {
+            let (rows, k) = (1 + rnd(8), if rnd(3) == 0 { 4 } else { 8 });
+            let pairs = rows * k;
+            let ids: Vec<usize> = (0..pairs).map(|_| rnd(256)).collect();
+            let slots: Vec<u64> = (0..256).map(|i| if rnd(4) == 0 { 0 } else { 0x1000 + i as u64 }).collect();
+            let mut bell = Q4Bell::zeroed();
+            bell.ring = 9;
+            let mask = ring(&mut bell, &ids, &slots, rows, k, 3);
+            let host: Vec<usize> = (0..pairs).filter(|&s| slots[ids[s]] == 0).collect();
+            if host.is_empty() {
+                silent += 1; // no ring at all: the card writes seq[1] = 0 and the combine waits for nothing
+                continue;
+            }
+            let jobs = bell_jobs(&bell, k, 40).unwrap();
+            assert_eq!((jobs.0, jobs.1), (3, rows));
+            assert_eq!(jobs.2, host.iter().map(|&s| (ids[s], s)).collect::<Vec<_>>(), "the card's list is the host's, pair by pair");
+            assert_eq!(jobs.2.len(), mask.count_ones() as usize);
+            assert_eq!(pair_mask(&host), mask, "the word the combine takes is the host's");
+        }
+        assert!(silent > 0, "some layers have no miss");
+    }
+
+    #[test]
+    fn a_ring_the_host_cannot_read_is_refused_before_anything_is_read_through_it() {
+        let mut bell = Q4Bell::zeroed();
+        let ids = [5usize, 5, 9, 200];
+        let slots: Vec<u64> = (0..256).map(|i| if i == 5 || i == 9 { 0 } else { 1 }).collect();
+        ring(&mut bell, &ids, &slots, 1, 4, 7);
+        assert_eq!(bell_jobs(&bell, 4, 40).unwrap(), (7, 1, vec![(5, 0), (5, 1), (9, 2)]), "an expert twice is two jobs");
+        let refused = |b: &Q4Bell| bell_jobs(b, 4, 40).unwrap_err();
+        bell.n = 0;
+        assert!(refused(&bell).contains("buffers"));
+        bell.n = 3;
+        bell.rows = 0;
+        assert!(refused(&bell).contains("buffers"));
+        bell.rows = (HYB_ROWS + 1) as i32;
+        assert!(refused(&bell).contains("buffers"));
+        bell.rows = 1;
+        bell.layer = 40;
+        assert!(refused(&bell).contains("layer"));
+        bell.layer = -1;
+        assert!(refused(&bell).contains("layer"));
+        bell.layer = 7;
+        bell.row[2] = 4;
+        assert!(refused(&bell).contains("pair 4 of 4"));
+        bell.row[2] = 3;
+        bell.e[2] = 256;
+        assert!(refused(&bell).contains("expert 256"));
+        bell.e[2] = 9;
+        assert!(bell_jobs(&bell, 4, 40).is_ok());
+        // eight rows of sixteen experts: 128 pairs, more than the mask has bits
+        bell.rows = 8;
+        bell.n = 1;
+        assert!(bell_jobs(&bell, 16, 40).unwrap_err().contains("buffers"));
+    }
+
+    #[test]
+    fn both_threads_build_the_same_job_from_a_pair() {
+        // one job is (expert slices, the token's row of x, the pair's row of hout): the same on either thread gives
+        // qwen4_cpu::moe the same list, so the same groups and the same results
+        let bytes = vec![0u8; 3 * 98304]; // 256 experts: gate and up 3 rows of 64 bytes each, down 5 (81,920 bytes), one tensor per 96 KB
+        let (ff, ne, k) = (3usize, 5usize, 4usize);
+        let tensor = |off: usize, ty: GgmlType| Mat { dev: 0, dev_ty: ty, ty, data: &bytes[off * 98304..(off + 1) * 98304], n_in: 4, n_out: 256, rb: 64 };
+        let (gate, up, down) = (tensor(0, GgmlType::Q4_K), tensor(1, GgmlType::Q4_K), tensor(2, GgmlType::Q6_K));
+        let hout = 0x7f00_0000usize;
+        for s in 0..8 * k {
+            let e = (s * 37) % 256;
+            let job = cpu_expert(&gate, &up, &down, e, s, k, ff, ne, hout);
+            // the engine thread's own list, as r_moe_tab wrote it before the bell
+            let (gm, um, dm) = (gate.expert(e, ff), up.expert(e, ff), down.expert(e, ne));
+            assert_eq!(job.gate.as_ptr(), gm.data.as_ptr());
+            assert_eq!(job.gate.len(), gm.data.len());
+            assert_eq!(job.up.as_ptr(), um.data.as_ptr());
+            assert_eq!(job.down.as_ptr(), dm.data.as_ptr());
+            assert_eq!(job.down.len(), dm.data.len());
+            assert_eq!((job.tg, job.tu, job.td), (gm.ty, um.ty, dm.ty));
+            assert_eq!(job.x, s / k, "the token's row of x");
+            assert_eq!(job.out, (hout + s * ne * 4) as *mut f32, "the pair's row of hout, unweighted");
+        }
+    }
+
+    #[test]
+    fn the_card_waits_until_the_ack_is_the_ring() {
+        assert!(bell_wait_over(0, 0), "no ring: nothing to wait for");
+        assert!(!bell_wait_over(0, 1) && !bell_wait_over(4, 5), "a ring not answered yet");
+        assert!(bell_wait_over(5, 5), "answered");
+        // the counter never rings 0, which the combine would read as "no ring": after its largest ring comes 1 again
+        let mut c = 0u32;
+        assert_eq!((next_ring(&mut c), next_ring(&mut c), next_ring(&mut c)), (1, 2, 3));
+        c = u32::MAX - 1;
+        assert_eq!((next_ring(&mut c), next_ring(&mut c), next_ring(&mut c)), (u32::MAX, 1, 2));
+        // across that wrap the card's compare (is the ack this ring?) holds, where "ack below the ring" would not
+        assert!(!bell_wait_over(u32::MAX, 1) && bell_wait_over(1, 1));
     }
 }
