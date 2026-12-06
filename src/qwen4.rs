@@ -877,9 +877,11 @@ impl BellShared {
     fn answer(&self, bell: *const Q4Bell, r: u32) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let t0 = Instant::now();
-        let (b, mut ids, mut jobs) = (unsafe { &*bell }, Vec::new(), Vec::new());
+        // il is read before the ack and kept: after the ack the card may be ringing the next layer into the same words
+        let (b, mut ids, mut jobs, mut il) = (unsafe { &*bell }, Vec::new(), Vec::new(), 0usize);
         let failed = match bell_jobs(b, self.k, self.layers.len()) {
-            Ok((il, rows, js)) => {
+            Ok((layer, rows, js)) => {
+                il = layer;
                 let l = &self.layers[il];
                 // every pair's id, before the ack: the next layer's router overwrites them once the card is past the combine
                 ids = (0..rows * self.k).map(|i| unsafe { std::ptr::read_volatile((self.hids as *const i32).add(i)) } as usize).collect();
@@ -910,10 +912,10 @@ impl BellShared {
             // the card rings only for a layer with a miss: no job under a ring is a ring misread
             (None, true) => {
                 let mut f = self.fail.lock().unwrap();
-                if f.is_none() { *f = Some(format!("ring {r}: layer {} lists no job", b.layer)); }
+                if f.is_none() { *f = Some(format!("ring {r}: layer {il} lists no job")); }
                 return;
             }
-            (None, false) => b.layer as usize,
+            (None, false) => il,
         };
         self.touched.lock().unwrap().push((il, ids));
         if envv("QWEN4_NO_PROMOTE").is_none() {
