@@ -1,11 +1,15 @@
 //! Qwen4 server mode (issue 81): `strata8gb --qwen4 <model.gguf> --serve [--host H] [--port P] [--api-key K]`.
 //! OpenAI-compatible endpoints: GET /health (also /v1/kv/status), GET /v1/models, POST /v1/chat/completions (SSE when
-//! "stream": true) and POST /v1/completions (raw prompt).
+//! "stream": true) and POST /v1/completions (raw prompt). Since issue #103 also the Anthropic Messages API:
+//! POST /v1/messages (SSE when "stream": true), POST /v1/messages/count_tokens, an Anthropic-shaped GET /v1/models when
+//! the request carries `anthropic-version`, and `x-api-key` next to the bearer token.
 //! One model, one request at a time: a listener thread answers health/model queries at once and hands chat requests
 //! to the thread that owns the model. Each request starts from a fresh state (no prefix reuse across requests).
+//! The logic of both APIs (the template, the scanner, the request/response shapes) lives in `src/qwen4_api.rs`.
 
 use crate::json::{self, Val};
 use crate::qwen4::Model;
+use crate::qwen4_api as api;
 use crate::tok::Tokenizer;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -15,6 +19,21 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MODEL_ID: &str = "qwen4-35b-a3b";
+
+/// Which endpoint a request body came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Job {
+    Raw,
+    Chat,
+    Messages,
+    CountTokens,
+}
+
+impl Job {
+    fn anthropic(self) -> bool {
+        matches!(self, Job::Messages | Job::CountTokens)
+    }
+}
 
 struct Req {
     method: String,
@@ -96,7 +115,7 @@ fn read_req(s: &mut TcpStream) -> Result<Option<Req>, String> {
 
 fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
     let h = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
         status, ctype, body.len()
     );
     let _ = s.write_all(h.as_bytes());
@@ -110,14 +129,22 @@ fn respond_json(s: &mut TcpStream, status: &str, v: &Val) {
     respond(s, status, "application/json; charset=utf-8", out.as_bytes());
 }
 
+/// An error in the shape of the API the request belongs to.
+fn respond_api_error(s: &mut TcpStream, status: &str, status_code: u16, kind: &str, msg: &str, anthropic: bool) {
+    let e = api::ApiError::new(status_code, kind, msg.to_string());
+    let body = if anthropic { api::anthropic_error_body(&e) } else { api::openai_error_body(&e) };
+    respond_json(s, status, &body);
+}
+
 fn respond_err(s: &mut TcpStream, status: &str, msg: &str) {
-    respond_json(s, status, &obj(vec![("error", obj(vec![("message", Val::Str(msg.into())), ("type", Val::Str("invalid_request_error".into()))]))]));
+    respond_api_error(s, status, 400, "invalid_request_error", msg, false);
 }
 
 fn obj(f: Vec<(&str, Val)>) -> Val {
     Val::Obj(f.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
+/// One OpenAI-shaped SSE frame: `data: <json>`.
 fn sse(s: &mut TcpStream, v: &Val) -> bool {
     let mut out = String::from("data: ");
     json::write_compact(v, false, &mut out);
@@ -125,233 +152,237 @@ fn sse(s: &mut TcpStream, v: &Val) -> bool {
     s.write_all(out.as_bytes()).is_ok() && s.flush().is_ok()
 }
 
-fn content_text(v: Option<&Val>) -> String {
-    match v {
-        Some(Val::Str(t)) => t.clone(),
-        Some(Val::Arr(parts)) => parts
-            .iter()
-            .filter_map(|p| match p {
-                Val::Str(t) => Some(t.clone()),
-                _ if p.get("type").and_then(|t| t.as_str()) == Some("text") => p.get("text").and_then(|t| t.as_str()).map(|t| t.to_string()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
-    }
+/// One Anthropic-shaped SSE frame: `event: <type>` then `data: <json>`.
+fn sse_event(s: &mut TcpStream, v: &Val) -> bool {
+    let mut out = String::from("event: ");
+    out.push_str(api::anthropic_event_name(v));
+    out.push_str("\ndata: ");
+    json::write_compact(v, false, &mut out);
+    out.push_str("\n\n");
+    s.write_all(out.as_bytes()).is_ok() && s.flush().is_ok()
 }
 
-/// The model's chat template (GGUF tokenizer.chat_template), text-only: the reasoning-effort system line, then the
-/// turns; assistant turns carry `<think>` (closed at once when the effort is off). Ends with the generation prompt.
-fn render(msgs: &[Val], effort: &str) -> String {
-    let mut out = format!("<|im_start|>system\nReasoning effort is set to {}.<|im_end|>\n", effort);
-    for m in msgs {
-        let role = match m.get("role").and_then(|r| r.as_str()).unwrap_or("user") {
-            "developer" => "system",
-            r => r,
-        };
-        let content = content_text(m.get("content"));
-        match role {
-            "system" | "user" => out.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", role, content)),
-            "assistant" => {
-                let reasoning = content_text(m.get("reasoning_content").or_else(|| m.get("reasoning")));
-                let reasoning = reasoning.trim();
-                out.push_str("<|im_start|>assistant\n<think>");
-                if !(effort == "off" && reasoning.is_empty()) {
-                    out.push_str(reasoning);
-                }
-                out.push_str("</think>");
-                out.push_str(content.trim());
-                out.push_str("<|im_end|>\n");
-            }
-            "tool" => out.push_str(&format!("<|im_start|>tool\n{}<|im_end|>\n", content)),
-            _ => {}
-        }
-    }
-    out.push_str("<|im_start|>assistant\n<think>");
-    if effort == "off" {
-        out.push_str("</think>");
-    }
-    out
+fn is_anthropic_path(path: &str) -> bool {
+    path == "/v1/messages" || path == "/v1/messages/count_tokens"
 }
 
-fn chat_effort(req: &Val) -> Result<String, String> {
-    let kw = req.get("chat_template_kwargs");
-    let enable = req.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking"))).and_then(|v| v.as_bool());
-    let effort = req.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort"))).and_then(|v| v.as_str()).map(|s| s.to_string());
-    if let Some(e) = effort.as_deref() {
-        if !matches!(e, "xhigh" | "high" | "low" | "off") {
-            return Err(format!("reasoning_effort {}: use xhigh, high, low or off", e));
-        }
-    }
-    // default: thinking off (fast answers); "enable_thinking": true or a reasoning_effort turns it on
-    Ok(match (enable, effort) {
-        (Some(false), _) => "off".to_string(),
-        (Some(true), Some(e)) if e != "off" => e,
-        (Some(true), _) => "high".to_string(),
-        (None, Some(e)) => e,
-        (None, None) => "off".to_string(),
-    })
-}
-
-/// Split the generated text into reasoning (before `</think>`) and answer, as it streams.
-struct Splitter {
-    thinking: bool,
-    pending: String,
-}
-
-impl Splitter {
-    /// returns (reasoning delta, content delta)
-    fn push(&mut self, s: &str) -> (String, String) {
-        if !self.thinking {
-            return (String::new(), s.to_string());
-        }
-        self.pending.push_str(s);
-        if let Some(i) = self.pending.find("</think>") {
-            let r = self.pending[..i].to_string();
-            let c = self.pending[i + 8..].trim_start_matches('\n').to_string();
-            self.pending.clear();
-            self.thinking = false;
-            return (r, c);
-        }
-        // hold back a possible partial tag
-        let n = self.pending.len();
-        let keep = (1..8).rev().find(|&k| n >= k && self.pending.is_char_boundary(n - k) && "</think>".starts_with(&self.pending[n - k..])).unwrap_or(0);
-        let cut = n - keep;
-        if !self.pending.is_char_boundary(cut) {
-            return (String::new(), String::new());
-        }
-        let r = self.pending[..cut].to_string();
-        self.pending.drain(..cut);
-        (r, String::new())
-    }
-}
-
-/// `raw`: POST /v1/completions (the prompt as given, a text_completion reply); otherwise chat.
-fn handle_chat(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8], max_ctx: usize, use_mtp: bool, chunk: usize, sh: &Shared, raw: bool) {
+/// `raw`: POST /v1/completions (the prompt as given, a text_completion reply); otherwise chat completions or the
+/// Anthropic Messages API, which share one prompt and one stream of events.
+fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8], max_ctx: usize, use_mtp: bool, chunk: usize, sh: &Shared, job: Job, effort_default: &str) {
+    let anthropic = job.anthropic();
     let req = match std::str::from_utf8(body).map_err(|_| "body is not UTF-8".to_string()).and_then(json::parse) {
         Ok(v) => v,
-        Err(e) => return respond_err(s, "400 Bad Request", &e),
+        Err(e) => return respond_api_error(s, "400 Bad Request", 400, "invalid_request_error", &e, anthropic),
     };
-    let (text, effort) = if raw {
+    if job == Job::CountTokens {
+        let prompt = match api::anthropic_prompt(&req, effort_default) {
+            Ok(p) => p,
+            Err(e) => return respond_api_error(s, "400 Bad Request", e.status, &e.kind, &e.message, true),
+        };
+        let ids = match tok.encode(&prompt, true) {
+            Ok(v) => v,
+            Err(e) => return respond_api_error(s, "400 Bad Request", 400, "invalid_request_error", &format!("tokenizer: {}", e), true),
+        };
+        return respond_json(s, "200 OK", &api::token_count(ids.len()));
+    }
+    let (text, spec) = if job == Job::Raw {
         match req.get("prompt").and_then(|p| p.as_str()) {
-            Some(p) if !p.is_empty() => (p.to_string(), "off".to_string()),
+            Some(p) if !p.is_empty() => (p.to_string(), None),
             _ => return respond_err(s, "400 Bad Request", "missing 'prompt'"),
         }
     } else {
-        let msgs = match req.get("messages").and_then(|m| m.as_arr()) {
-            Some(m) if !m.is_empty() => m.to_vec(),
-            _ => return respond_err(s, "400 Bad Request", "missing 'messages'"),
+        let built = if job == Job::Chat { api::openai_request(&req, effort_default) } else { api::anthropic_request(&req, effort_default) };
+        let spec = match built {
+            Ok(r) => r,
+            Err(e) => return respond_api_error(s, "400 Bad Request", e.status, &e.kind, &e.message, anthropic),
         };
-        let effort = match chat_effort(&req) {
-            Ok(e) => e,
-            Err(e) => return respond_err(s, "400 Bad Request", &e),
-        };
-        (render(&msgs, &effort), effort)
+        match api::render_request(&spec) {
+            Ok(t) => (t, Some(spec)),
+            Err(e) => return respond_api_error(s, "400 Bad Request", 400, "invalid_request_error", &e, anthropic),
+        }
     };
-    let max_new = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|v| v.as_i64()).unwrap_or(1024).max(1) as usize;
+    let mut max_new = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|v| v.as_i64()).unwrap_or(1024).max(1) as usize;
     let temp = req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
     let top_p = req.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
     let seed = req.get("seed").and_then(|v| v.as_i64()).unwrap_or(42) as u64;
+    // issue #96: the sampling controls of this request. Every default is the pre-change sampler, so a request that
+    // sets none of them gets the same tokens for the same seed.
+    let top_k = req.get("top_k").and_then(|v| v.as_i64()).unwrap_or(20).max(1) as usize;
+    let min_p = req.get("min_p").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+    let repeat_penalty = req.get("repeat_penalty").or_else(|| req.get("repetition_penalty")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+    let repeat_penalty = if repeat_penalty > 0.0 && repeat_penalty.is_finite() { repeat_penalty as f32 } else { 1.0 };
+    let presence_penalty = req.get("presence_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let frequency_penalty = req.get("frequency_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let sp = crate::qwen4::Sampling { temp, top_k, top_p, min_p, repeat_penalty, presence_penalty, frequency_penalty };
+    // the server's --mtp is the default; a request's "mtp" overrides it for this request only
+    let use_mtp = req.get("mtp").and_then(|v| v.as_bool()).unwrap_or(use_mtp);
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    // the Anthropic API requires max_tokens and it is the output limit of the request
+    if let Some(r) = &spec {
+        if anthropic {
+            max_new = r.max_tokens.unwrap_or(max_new).max(1);
+        }
+    }
     let ids = match tok.encode(&text, true) {
         Ok(v) => v,
-        Err(e) => return respond_err(s, "400 Bad Request", &format!("tokenizer: {}", e)),
+        Err(e) => return respond_api_error(s, "400 Bad Request", 400, "invalid_request_error", &format!("tokenizer: {}", e), anthropic),
     };
     if ids.len() + 2 >= max_ctx {
-        return respond_err(s, "400 Bad Request", &format!("prompt of {} tokens does not fit the {}-token context", ids.len(), max_ctx));
+        return respond_api_error(
+            s,
+            "400 Bad Request",
+            400,
+            "invalid_request_error",
+            &format!("prompt of {} tokens does not fit the {}-token context", ids.len(), max_ctx),
+            anthropic,
+        );
     }
     let max_new = max_new.min(max_ctx - ids.len() - 2);
     let n = sh.requests.fetch_add(1, Ordering::Relaxed) + 1;
-    let id = format!("chatcmpl-qwen4-{}", n);
+    let id = if anthropic { format!("msg_qwen4_{}", n) } else { format!("chatcmpl-qwen4-{}", n) };
     let created = now_unix();
-    let stop = [tok.eos_id, tok.eot_id, 248044];
-    let chunk_val = |delta: Val, finish: Val| {
-        if raw {
-            let text = delta.get("content").cloned().unwrap_or(Val::Str(String::new()));
-            return obj(vec![
-                ("id", Val::Str(id.clone())),
-                ("object", Val::Str("text_completion".into())),
-                ("created", Val::Num(created as f64)),
-                ("model", Val::Str(MODEL_ID.into())),
-                ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("text", text), ("finish_reason", finish)])])),
-            ]);
-        }
+    let stop_tokens = [tok.eos_id, tok.eot_id, 248044];
+    // a text_completion chunk of POST /v1/completions (the raw prompt)
+    let raw_chunk = |text: Val, finish: Val| {
         obj(vec![
             ("id", Val::Str(id.clone())),
-            ("object", Val::Str("chat.completion.chunk".into())),
+            ("object", Val::Str("text_completion".into())),
             ("created", Val::Num(created as f64)),
             ("model", Val::Str(MODEL_ID.into())),
-            ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("delta", delta), ("finish_reason", finish)])])),
+            ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("text", text), ("finish_reason", finish)])])),
         ])
     };
+    let chat_chunk = |delta: Val, finish: Option<&str>| api::openai_chunk(&id, created, MODEL_ID, delta, finish);
     if stream {
         let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
         if s.write_all(h.as_bytes()).is_err() {
             return;
         }
-        sse(s, &chunk_val(obj(vec![("role", Val::Str("assistant".into()))]), Val::Null));
+        if job == Job::Messages {
+            sse_event(s, &api::anthropic_message_start(&id, MODEL_ID, ids.len()));
+        } else if job == Job::Chat {
+            sse(s, &chat_chunk(api::openai_role_delta(), None));
+        }
     }
-    let mut split = Splitter { thinking: effort != "off", pending: String::new() };
+    let (scan_thinking, stops, schemas, id_prefix, parse_calls) = match &spec {
+        Some(r) => (r.thinking, r.stops.clone(), r.tools.clone(), if anthropic { "toolu_" } else { "call_" }, true),
+        None => (false, Vec::new(), Vec::new(), "call_", false),
+    };
+    let mut scan = api::Scanner::new(scan_thinking, &stops, &schemas, id_prefix, &id, parse_calls);
+    let mut astream = api::AnthropicStream::new();
     let (mut bytes, mut done_bytes) = (Vec::<u8>::new(), 0usize);
     let (mut reasoning, mut content) = (String::new(), String::new());
-    let mut alive = true;
+    let mut calls: Vec<api::ToolCall> = Vec::new();
+    let mut emit = |evs: Vec<api::Event>, reasoning: &mut String, content: &mut String, calls: &mut Vec<api::ToolCall>| -> bool {
+        let mut ok = true;
+        for e in evs {
+            match e {
+                api::Event::Reasoning(text) => {
+                    reasoning.push_str(&text);
+                    if stream {
+                        if anthropic {
+                            for v in astream.reasoning(&text) {
+                                ok = sse_event(s, &v) && ok;
+                            }
+                        } else {
+                            ok = sse(s, &chat_chunk(api::openai_reasoning_delta(&text), None)) && ok;
+                        }
+                    }
+                }
+                api::Event::Content(text) => {
+                    content.push_str(&text);
+                    if stream {
+                        if anthropic {
+                            for v in astream.content(&text) {
+                                ok = sse_event(s, &v) && ok;
+                            }
+                        } else if job == Job::Chat {
+                            ok = sse(s, &chat_chunk(api::openai_content_delta(&text), None)) && ok;
+                        } else {
+                            ok = sse(s, &raw_chunk(Val::Str(text.clone()), Val::Null)) && ok;
+                        }
+                    }
+                }
+                api::Event::ToolCall(call) => {
+                    let index = calls.len();
+                    if stream {
+                        if anthropic {
+                            for v in astream.tool_call(&call) {
+                                ok = sse_event(s, &v) && ok;
+                            }
+                        } else {
+                            ok = sse(s, &chat_chunk(api::openai_tool_delta(&call, index), None)) && ok;
+                        }
+                    }
+                    calls.push(call);
+                }
+                api::Event::Stop => {}
+            }
+        }
+        ok
+    };
     let mut on_tok = |t: i32| -> bool {
         bytes.extend(tok.token_bytes(t));
-        let valid = match std::str::from_utf8(&bytes[done_bytes..]) { Ok(x) => x.len(), Err(e) => e.valid_up_to() };
+        let valid = match std::str::from_utf8(&bytes[done_bytes..]) {
+            Ok(x) => x.len(),
+            Err(e) => e.valid_up_to(),
+        };
         if valid == 0 {
             return true;
         }
         let piece = String::from_utf8_lossy(&bytes[done_bytes..done_bytes + valid]).to_string();
         done_bytes += valid;
-        let (r, c) = split.push(&piece);
-        reasoning.push_str(&r);
-        content.push_str(&c);
-        if stream {
-            let mut d = Vec::new();
-            if !r.is_empty() { d.push(("reasoning_content", Val::Str(r))); }
-            if !c.is_empty() { d.push(("content", Val::Str(c))); }
-            if !d.is_empty() && !sse(s, &chunk_val(obj(d), Val::Null)) {
-                alive = false;
-            }
-        }
-        alive
+        let evs = scan.push(&piece);
+        let ok = emit(evs, &mut reasoning, &mut content, &mut calls);
+        ok && !scan.should_stop()
     };
     sh.busy.store(true, Ordering::Relaxed);
-    let res = model.serve_generate(&ids, max_new, temp, top_p, seed, use_mtp, chunk, &stop, &mut on_tok);
+    let res = model.serve_generate(&ids, max_new, &sp, seed, use_mtp, chunk, &stop_tokens, &mut on_tok);
     sh.busy.store(false, Ordering::Relaxed);
     let (np, ng, pf, dt, acc, dr) = match res {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[qwen4-serve] request {} failed: {}", n, e);
             if stream {
-                let _ = sse(s, &obj(vec![("error", obj(vec![("message", Val::Str(e))]))]));
-                let _ = s.write_all(b"data: [DONE]\n\n");
+                if anthropic {
+                    let err = api::ApiError::new(500, "api_error", e);
+                    sse_event(s, &api::anthropic_error_body(&err));
+                } else {
+                    let _ = sse(s, &obj(vec![("error", obj(vec![("message", Val::Str(e))]))]));
+                    let _ = s.write_all(b"data: [DONE]\n\n");
+                }
             } else {
-                respond_err(s, "500 Internal Server Error", &e);
+                respond_api_error(s, "500 Internal Server Error", 500, "api_error", &e, anthropic);
             }
             return;
         }
     };
-    // a reasoning run that never closed its tag
-    if split.thinking && !split.pending.is_empty() {
-        reasoning.push_str(&split.pending);
-        if stream {
-            sse(s, &chunk_val(obj(vec![("reasoning_content", Val::Str(split.pending.clone()))]), Val::Null));
-        }
-    }
+    // flush what the scanner still holds (an unterminated think block, plain text, or a finished tool call)
+    let tail = scan.finish();
+    emit(tail, &mut reasoning, &mut content, &mut calls);
     sh.prompt_tokens.fetch_add(np as u64, Ordering::Relaxed);
     sh.completion_tokens.fetch_add(ng as u64, Ordering::Relaxed);
     sh.last_pos.store((np + ng) as u64, Ordering::Relaxed);
     sh.drafts.fetch_add(dr as u64, Ordering::Relaxed);
     sh.accepted.fetch_add(acc as u64, Ordering::Relaxed);
-    let finish = if ng >= max_new { "length" } else { "stop" };
+    let hit_length = ng >= max_new && !scan.should_stop();
+    let finish = api::finish_of(scan.stop(), hit_length, scan.calls());
     let line = format!(
         "request {}: prompt {} tok, prefill {:.2}s ({:.0} tok/s); {} tok in {:.2}s ({:.1} tok/s){}",
-        n, np, pf, np as f32 / pf.max(1e-6), ng, dt, ng as f32 / dt.max(1e-6),
+        n,
+        np,
+        pf,
+        np as f32 / pf.max(1e-6),
+        ng,
+        dt,
+        ng as f32 / dt.max(1e-6),
         if dr > 0 { format!("; MTP {}/{} drafts accepted", acc, dr) } else { String::new() }
     );
     eprintln!("[qwen4-serve] {}", line);
+    if scan.calls() > 0 {
+        // a live round sees at a glance whether the model's answer became tool calls or stayed text
+        eprintln!("[qwen4-serve] request {}: {} tool call(s), finishing {:?}", n, scan.calls(), finish);
+    }
     *sh.last.lock().unwrap() = line;
     let usage = obj(vec![
         ("prompt_tokens", Val::Num(np as f64)),
@@ -369,40 +400,57 @@ fn handle_chat(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8
         ("dflash2_accepted", Val::Num(acc as f64)),
     ]);
     if stream {
-        let mut last = chunk_val(obj(vec![]), Val::Str(finish.into()));
-        if let Val::Obj(f) = &mut last {
-            f.push(("usage".into(), usage));
-            f.push(("timings".into(), timings));
+        if anthropic {
+            for v in astream.finish(api::anthropic_stop_reason(finish), scan.stop_sequence(), ng) {
+                sse_event(s, &v);
+            }
+        } else if job == Job::Raw {
+            sse(s, &raw_chunk(Val::Str(String::new()), Val::Str(api::openai_finish_reason(finish).into())));
+            let _ = s.write_all(b"data: [DONE]\n\n");
+            let _ = s.flush();
+        } else {
+            let mut last = chat_chunk(Val::Obj(vec![]), Some(api::openai_finish_reason(finish)));
+            if let Val::Obj(f) = &mut last {
+                f.push(("usage".into(), usage));
+                f.push(("timings".into(), timings));
+            }
+            sse(s, &last);
+            let _ = s.write_all(b"data: [DONE]\n\n");
+            let _ = s.flush();
         }
-        sse(s, &last);
-        let _ = s.write_all(b"data: [DONE]\n\n");
-        let _ = s.flush();
-    } else {
-        if raw {
-            let v = obj(vec![
-                ("id", Val::Str(id.clone())),
-                ("object", Val::Str("text_completion".into())),
-                ("created", Val::Num(created as f64)),
-                ("model", Val::Str(MODEL_ID.into())),
-                ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("text", Val::Str(content)), ("finish_reason", Val::Str(finish.into()))])])),
-                ("usage", usage),
-                ("timings", timings),
-            ]);
-            return respond_json(s, "200 OK", &v);
-        }
-        let mut message = vec![("role", Val::Str("assistant".into())), ("content", Val::Str(content))];
-        if !reasoning.is_empty() {
-            message.push(("reasoning_content", Val::Str(reasoning)));
-        }
+    } else if job == Job::Raw {
         let v = obj(vec![
             ("id", Val::Str(id.clone())),
-            ("object", Val::Str("chat.completion".into())),
+            ("object", Val::Str("text_completion".into())),
             ("created", Val::Num(created as f64)),
             ("model", Val::Str(MODEL_ID.into())),
-            ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("message", obj(message)), ("finish_reason", Val::Str(finish.into()))])])),
+            (
+                "choices",
+                Val::Arr(vec![obj(vec![
+                    ("index", Val::Num(0.0)),
+                    ("text", Val::Str(content)),
+                    ("finish_reason", Val::Str(api::openai_finish_reason(finish).into())),
+                ])]),
+            ),
             ("usage", usage),
             ("timings", timings),
         ]);
+        respond_json(s, "200 OK", &v);
+    } else if anthropic {
+        let blocks = api::anthropic_content(scan_thinking, &reasoning, &content, &calls);
+        let msg = api::anthropic_message(
+            &id,
+            MODEL_ID,
+            blocks,
+            api::anthropic_stop_reason(finish),
+            scan.stop_sequence(),
+            np,
+            ng,
+        );
+        respond_json(s, "200 OK", &msg);
+    } else {
+        let message = api::openai_message(&reasoning, &content, &calls);
+        let v = api::openai_completion(&id, created, MODEL_ID, message, api::openai_finish_reason(finish), usage, timings);
         respond_json(s, "200 OK", &v);
     }
 }
@@ -412,6 +460,8 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
     if !loopback && api_key.is_empty() {
         return Err("refusing to bind a non-loopback host without --api-key".into());
     }
+    let effort_env = std::env::var("QWEN4_EFFORT_DEFAULT").ok();
+    let effort_default = api::effort_default_from(effort_env.as_deref()).to_string();
     let addr = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {}: {}", addr, e))?;
     let sh = Arc::new(Shared {
@@ -424,7 +474,7 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
         last_pos: AtomicU64::new(0),
         last: std::sync::Mutex::new(String::new()),
     });
-    let (tx, rx) = mpsc::channel::<(TcpStream, Vec<u8>, bool)>();
+    let (tx, rx) = mpsc::channel::<(TcpStream, Vec<u8>, Job)>();
     let key = api_key.to_string();
     let sh2 = Arc::clone(&sh);
     let started = now_unix();
@@ -441,8 +491,16 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                 respond(&mut s, "204 No Content", "text/plain", b"");
                 continue;
             }
-            if !key.is_empty() && req.headers.get("authorization").map(|v| v.as_str()) != Some(&format!("Bearer {}", key)) {
-                respond_err(&mut s, "401 Unauthorized", "invalid or missing bearer token");
+            let want_anthropic = is_anthropic_path(&req.path) || req.headers.contains_key("anthropic-version");
+            let auth_ok = key.is_empty()
+                || req.headers.get("authorization").map(|v| v.as_str()) == Some(&format!("Bearer {}", key))
+                || req.headers.get("x-api-key").map(|v| v.as_str()) == Some(key.as_str());
+            if !auth_ok {
+                if want_anthropic {
+                    respond_api_error(&mut s, "401 Unauthorized", 401, "authentication_error", "invalid x-api-key", true);
+                } else {
+                    respond_err(&mut s, "401 Unauthorized", "invalid or missing bearer token");
+                }
                 continue;
             }
             match (req.method.as_str(), req.path.as_str()) {
@@ -487,33 +545,77 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                     respond_json(&mut s, "200 OK", &v);
                 }
                 ("GET", "/v1/models") => {
-                    let m = obj(vec![
-                        ("id", Val::Str(MODEL_ID.into())),
-                        ("object", Val::Str("model".into())),
-                        ("created", Val::Num(started as f64)),
-                        ("owned_by", Val::Str("strata8gb".into())),
-                        ("max_model_len", Val::Num(max_ctx as f64)),
-                    ]);
-                    respond_json(&mut s, "200 OK", &obj(vec![("object", Val::Str("list".into())), ("data", Val::Arr(vec![m]))]));
+                    if want_anthropic {
+                        let created = api::iso8601(started);
+                        respond_json(&mut s, "200 OK", &api::anthropic_model_list(MODEL_ID, &created));
+                    } else {
+                        let m = obj(vec![
+                            ("id", Val::Str(MODEL_ID.into())),
+                            ("object", Val::Str("model".into())),
+                            ("created", Val::Num(started as f64)),
+                            ("owned_by", Val::Str("strata8gb".into())),
+                            ("max_model_len", Val::Num(max_ctx as f64)),
+                        ]);
+                        respond_json(&mut s, "200 OK", &obj(vec![("object", Val::Str("list".into())), ("data", Val::Arr(vec![m]))]));
+                    }
+                }
+                ("GET", p) if p.starts_with("/v1/models/") => {
+                    let asked = &p["/v1/models/".len()..];
+                    if want_anthropic {
+                        let created = api::iso8601(started);
+                        respond_json(&mut s, "200 OK", &api::anthropic_model(MODEL_ID, &created));
+                    } else if asked == MODEL_ID {
+                        let m = obj(vec![
+                            ("id", Val::Str(MODEL_ID.into())),
+                            ("object", Val::Str("model".into())),
+                            ("created", Val::Num(started as f64)),
+                            ("owned_by", Val::Str("strata8gb".into())),
+                            ("max_model_len", Val::Num(max_ctx as f64)),
+                        ]);
+                        respond_json(&mut s, "200 OK", &m);
+                    } else {
+                        respond_err(&mut s, "404 Not Found", &format!("no model {}", asked));
+                    }
                 }
                 ("POST", "/v1/chat/completions") => {
-                    if tx.send((s, req.body, false)).is_err() {
+                    if tx.send((s, req.body, Job::Chat)).is_err() {
+                        break;
+                    }
+                }
+                ("POST", "/v1/messages") => {
+                    if tx.send((s, req.body, Job::Messages)).is_err() {
+                        break;
+                    }
+                }
+                ("POST", "/v1/messages/count_tokens") => {
+                    if tx.send((s, req.body, Job::CountTokens)).is_err() {
                         break;
                     }
                 }
                 ("POST", "/v1/completions") => {
-                    if tx.send((s, req.body, true)).is_err() {
+                    if tx.send((s, req.body, Job::Raw)).is_err() {
                         break;
                     }
                 }
-                _ => respond_err(&mut s, "404 Not Found", &format!("no route for {} {}", req.method, req.path)),
+                _ => {
+                    let msg = format!("no route for {} {}", req.method, req.path);
+                    respond_api_error(&mut s, "404 Not Found", 404, "not_found_error", &msg, want_anthropic);
+                }
             }
         }
     }).map_err(|e| e.to_string())?;
-    eprintln!("[qwen4-serve] listening on http://{} ({} tokens of context, MTP {}, auth {})", addr, max_ctx, if use_mtp { "on" } else { "off" }, if api_key.is_empty() { "off" } else { "bearer" });
-    for (mut s, body, raw) in rx {
+    eprintln!(
+        "[qwen4-serve] listening on http://{} ({} tokens of context, MTP {}, auth {}, default reasoning effort {} from QWEN4_EFFORT_DEFAULT={})",
+        addr,
+        max_ctx,
+        if use_mtp { "on" } else { "off" },
+        if api_key.is_empty() { "off" } else { "bearer or x-api-key" },
+        effort_default,
+        effort_env.as_deref().unwrap_or("<unset>")
+    );
+    for (mut s, body, job) in rx {
         let _ = s.set_read_timeout(None);
-        handle_chat(model, tok, &mut s, &body, max_ctx, use_mtp, chunk, &sh, raw);
+        handle_job(model, tok, &mut s, &body, max_ctx, use_mtp, chunk, &sh, job, &effort_default);
     }
     Ok(())
 }

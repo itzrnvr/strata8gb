@@ -2355,20 +2355,200 @@ fn top_k_idx(logits: &[f32], top_k: usize) -> Vec<usize> {
     idx
 }
 
-fn sample(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut Rng) -> i32 {
-    if temp <= 0.0 {
+/// Set for the length of one request that needs the whole logits row: a penalty has to reach the tokens outside the
+/// GPU's compact top-K row, and a `top_k` above `TOPK` needs more candidates than the row holds. `head_logits_n` reads
+/// it next to QWEN4_FULL_LOGITS; `FullRow` clears it again on every exit path. One request is served at a time, so a
+/// process-wide flag is enough.
+static FULL_ROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn full_row() -> bool {
+    FULL_ROW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Puts `FULL_ROW` back to the value it had before the request (it is set in `serve_generate`, which returns from
+/// several places, so the restore rides on `Drop`).
+struct FullRow(bool);
+
+impl FullRow {
+    fn set(on: bool) -> FullRow {
+        FullRow(FULL_ROW.swap(on, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for FullRow {
+    fn drop(&mut self) {
+        FULL_ROW.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Per-request sampling controls (issue #96). The `Default` is the sampler as it was before: top_k 20, top_p 0.95,
+/// greedy temperature, no penalty. The order is penalties on the logits, top-k, temperature, min-p, top-p, draw.
+/// With every penalty at its default `penalised` returns `None`, so the logits are read as they are (no copy, no
+/// arithmetic) and the tokens stay bit-identical to the pre-change sampler for the same seed.
+#[derive(Clone, Copy)]
+pub struct Sampling {
+    pub temp: f32,              // 0 = greedy
+    pub top_k: usize,           // candidates kept before min-p/top-p
+    pub top_p: f32,
+    pub min_p: f32,             // 0 = keep every candidate
+    pub repeat_penalty: f32,    // 1 = off
+    pub presence_penalty: f32,  // 0 = off
+    pub frequency_penalty: f32, // 0 = off
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Sampling { temp: 0.0, top_k: 20, top_p: 0.95, min_p: 0.0, repeat_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0 }
+    }
+}
+
+impl Sampling {
+    /// Temperature, top-k and top-p given, every penalty at its default (the command-line path).
+    fn plain(temp: f32, top_k: usize, top_p: f32) -> Sampling {
+        Sampling { temp, top_k, top_p, ..Sampling::default() }
+    }
+
+    /// Any penalty set: the logits then need the counts of `Counts` and the whole row (see `FULL_ROW`).
+    fn penalises(&self) -> bool {
+        self.repeat_penalty != 1.0 || self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
+    }
+
+    /// How many of the front entries of a normalised, logit-descending candidate list survive min_p: those whose
+    /// probability is at least `min_p` times the best one. Every entry at `min_p == 0` (no arithmetic at the default).
+    fn min_p_keep(&self, p: &[f32]) -> usize {
+        if self.min_p <= 0.0 {
+            return p.len();
+        }
+        let cut = self.min_p * p[0];
+        p.iter().position(|&v| v < cut).unwrap_or(p.len()).max(1)
+    }
+}
+
+/// The context counts of one request for the penalties: one `u32` per token id (0 = not in the context) plus the
+/// context tokens counted so far, in order. `sync` moves the counts to a context slice in O(difference) — the decode
+/// loops only ever extend the context, and the MTP verify row asks for the prefix without the draft it just appended,
+/// so a token costs one increment and at most one decrement instead of a walk over the whole context. `None` (no
+/// allocation at all) until a request sets a penalty.
+struct Counts {
+    n: Vec<u32>,
+    seen: Vec<i32>,
+}
+
+impl Counts {
+    /// `vocab` counts with `ctx` (the prompt) already in them.
+    fn new(vocab: usize, ctx: &[i32]) -> Counts {
+        let mut c = Counts { n: vec![0u32; vocab], seen: Vec::with_capacity(ctx.len()) };
+        c.sync(ctx);
+        c
+    }
+
+    /// Make the counted tokens equal `ctx`: drop the tail while the counted list is longer, append while it is shorter.
+    fn sync(&mut self, ctx: &[i32]) {
+        while self.seen.len() > ctx.len() {
+            if let Some(t) = self.seen.pop() {
+                self.bump(t, false);
+            }
+        }
+        while self.seen.len() < ctx.len() {
+            let t = ctx[self.seen.len()];
+            self.seen.push(t);
+            self.bump(t, true);
+        }
+    }
+
+    fn bump(&mut self, t: i32, up: bool) {
+        if t < 0 {
+            return;
+        }
+        let i = t as usize;
+        if i >= self.n.len() {
+            self.n.resize(i + 1, 0);
+        }
+        let cur = self.n[i];
+        self.n[i] = if up { cur.saturating_add(1) } else { cur.saturating_sub(1) };
+    }
+
+    /// Occurrences of token `i` in the counted context.
+    fn at(&self, i: usize) -> u32 {
+        self.n.get(i).copied().unwrap_or(0)
+    }
+}
+
+/// `logits` with the penalties of `sp` applied to the tokens of the context `ctx` (the prompt plus the tokens generated
+/// so far): repeat_penalty divides a positive logit and multiplies a negative one, presence_penalty is subtracted once
+/// for a token that occurs, frequency_penalty once per occurrence. `None` when no penalty is set: the caller then reads
+/// `logits` as it is. `cnt` is the request's count array, built here on the first penalised token and only ever moved
+/// to `ctx` by the difference; a compact top-K row is handled too, but with a penalty set the row is the whole
+/// vocabulary (see `FULL_ROW`), so every context token can be reached.
+fn penalised(logits: &[f32], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>) -> Option<Vec<f32>> {
+    if !sp.penalises() {
+        return None;
+    }
+    if cnt.is_none() {
+        *cnt = Some(Counts::new(logits.len(), ctx));
+    }
+    let c = cnt.as_mut().unwrap();
+    c.sync(ctx);
+    let mut row = logits.to_vec();
+    let pen = |l: f32, n: u32| {
+        let mut v = l;
+        if sp.repeat_penalty != 1.0 {
+            v = if v > 0.0 { v / sp.repeat_penalty } else { v * sp.repeat_penalty };
+        }
+        if sp.presence_penalty != 0.0 {
+            v -= sp.presence_penalty;
+        }
+        if sp.frequency_penalty != 0.0 {
+            v -= sp.frequency_penalty * n as f32;
+        }
+        v
+    };
+    if row.len() == 1 + 2 * TOPK && row[0].to_bits() == TOPK_TAG {
+        // compact row: [tag, idx x K (bits), logit x K]. The penalties move the candidates against each other, and
+        // the sampler reads the row as sorted by its logit: sort the K candidates again (ties by token id)
+        let mut pairs: Vec<(usize, f32)> = (0..TOPK)
+            .map(|j| {
+                let t = row[1 + j].to_bits() as usize;
+                let v = row[1 + TOPK + j];
+                let n = c.at(t);
+                (t, if n != 0 { pen(v, n) } else { v })
+            })
+            .collect();
+        pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        for (j, &(t, v)) in pairs.iter().enumerate() {
+            row[1 + j] = f32::from_bits(t as u32);
+            row[1 + TOPK + j] = v;
+        }
+    } else {
+        // full row: one pass over it, the count array read alongside (0 = the token is not in the context)
+        for i in 0..row.len() {
+            let n = c.at(i);
+            if n != 0 {
+                let v = pen(row[i], n);
+                row[i] = v;
+            }
+        }
+    }
+    Some(row)
+}
+
+fn sample(logits: &[f32], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>, rng: &mut Rng) -> i32 {
+    let pen = penalised(logits, sp, ctx, cnt);
+    let logits: &[f32] = pen.as_deref().unwrap_or(logits);
+    if sp.temp <= 0.0 {
         return cands(logits, 1).0[0] as i32;
     }
-    let (idx, lv) = cands(logits, top_k);
+    let (idx, lv) = cands(logits, sp.top_k.max(1));
     let mx = lv[0];
-    let mut p: Vec<f32> = lv.iter().map(|&l| ((l - mx) / temp).exp()).collect();
+    let mut p: Vec<f32> = lv.iter().map(|&l| ((l - mx) / sp.temp).exp()).collect();
     let s: f32 = p.iter().sum();
     p.iter_mut().for_each(|v| *v /= s);
+    let nmax = sp.min_p_keep(&p);
     let mut cum = 0.0;
-    let mut n = p.len();
-    for (i, v) in p.iter().enumerate() {
+    let mut n = nmax;
+    for (i, v) in p.iter().enumerate().take(nmax) {
         cum += v;
-        if cum >= top_p {
+        if cum >= sp.top_p {
             n = i + 1;
             break;
         }
@@ -2385,24 +2565,27 @@ fn sample(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut Rng) ->
 }
 
 /// Speculative check of a greedy draft d against the target logits. Greedy: accept iff argmax == d.
-/// Sampling: accept with the target probability of d (same top-k/top-p/temperature as `sample`);
-/// on rejection draw from the target with d removed. Either way the output follows the target distribution.
-fn spec_accept(logits: &[f32], d: i32, temp: f32, rng: &mut Rng) -> (bool, i32) {
-    if temp <= 0.0 {
+/// Sampling: accept with the target probability of d — the same penalties, top-k, min-p, top-p and temperature as
+/// `sample`, so the check and the draw use one distribution — and on rejection draw from the target with d removed.
+/// Either way the output follows the target distribution.
+fn spec_accept(logits: &[f32], d: i32, sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>, rng: &mut Rng) -> (bool, i32) {
+    let pen = penalised(logits, sp, ctx, cnt);
+    let logits: &[f32] = pen.as_deref().unwrap_or(logits);
+    if sp.temp <= 0.0 {
         let y = cands(logits, 1).0[0] as i32;
         return (y == d, y);
     }
-    let top_k = 20usize;
-    let (mut idx, lv) = cands(logits, top_k);
+    let (mut idx, lv) = cands(logits, sp.top_k.max(1));
     let mx = lv[0];
-    let mut pr: Vec<f32> = lv.iter().map(|&l| ((l - mx) / temp).exp()).collect();
+    let mut pr: Vec<f32> = lv.iter().map(|&l| ((l - mx) / sp.temp).exp()).collect();
     let sm: f32 = pr.iter().sum();
     pr.iter_mut().for_each(|v| *v /= sm);
+    let nmax = sp.min_p_keep(&pr);
     let mut cum = 0.0;
-    let mut n = pr.len();
-    for (i, v) in pr.iter().enumerate() {
+    let mut n = nmax;
+    for (i, v) in pr.iter().enumerate().take(nmax) {
         cum += v;
-        if cum >= 0.95 { n = i + 1; break; }
+        if cum >= sp.top_p { n = i + 1; break; }
     }
     idx.truncate(n);
     pr.truncate(n);
@@ -2686,6 +2869,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut n_done = 0;
     use std::io::Write;
     let argmax = |v: &[f32]| cands(v, 1).0[0] as i32;
+    // the command-line path keeps its sampler: top_k 20, top_p 0.95, the --temp given, no penalty
+    let sp = Sampling::plain(temp, 20, 0.95);
+    let mut cnt: Option<Counts> = None;
     if use_mtp {
         let (mut drafted, mut accepted) = (0usize, 0usize);
         let (mut t_verify, mut t_draft) = (0f64, 0f64);
@@ -2702,7 +2888,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             let (ids, logits) = cands(v, 2);
             (ids[0] as i32, logits[0] - logits[1])
         };
-        let mut x = sample(&logits, temp, 20, 0.95, &mut rng);
+        let mut x = sample(&logits, &sp, &st.tokens, &mut cnt, &mut rng);
         let dl = model.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
         let (mut d, mut margin) = pick_draft(&dl);
         let mut emit = |id: i32, bytes: &mut Vec<u8>, printed: &mut usize, n_done: &mut usize| {
@@ -2743,7 +2929,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             t_verify += tv.elapsed().as_secs_f64();
             let nv = lg.len() / 2;
             let (l0, l1) = lg.split_at(nv);
-            let (ok, y) = spec_accept(l0, d, temp, &mut rng);
+            let (ok, y) = spec_accept(l0, d, &sp, &st.tokens[..st.tokens.len() - 1], &mut cnt, &mut rng);
             drafted += 1;
             if margin_stats {
                 let bin = margins.partition_point(|cutoff| margin >= *cutoff);
@@ -2756,7 +2942,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                     break;
                 }
                 emit(d, &mut bytes, &mut printed, &mut n_done);
-                let x2 = sample(l1, temp, 20, 0.95, &mut rng);
+                let x2 = sample(l1, &sp, &st.tokens, &mut cnt, &mut rng);
                 let p2 = st.pos - 2;
                 let tm = Instant::now();
                 let dl = model.mtp_forward(&mut st, &[d, x2], 0, p2, true)?.unwrap();
@@ -2786,7 +2972,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     }
     for _ in 0..if use_mtp { 0 } else { n_gen } {
         let th = Instant::now();
-        let id = sample(&logits, temp, 20, 0.95, &mut rng);
+        let id = sample(&logits, &sp, &st.tokens, &mut cnt, &mut rng);
         if stop.contains(&id) {
             break;
         }
@@ -8998,7 +9184,9 @@ impl<'a> Model<'a> {
         let w = Mat { dev: o.dev, dev_ty: o.dev_ty, ty: o.ty, data: o.data, n_in: o.n_in, n_out: nv, rb: o.rb };
         self.rmv(&w, r.mixed.ptr, r.mq8.ptr, r.out_logits.ptr, nl);
         let hl = r.h_logits.get();
-        if envv("QWEN4_FULL_LOGITS").is_none() {
+        // the compact row is enough unless the whole vocabulary was asked for and this request needs it (`FULL_ROW`, set
+        // by serve_generate for a penalty or a top_k above TOPK); MTP draft rows (nv < n_out) keep it, they are argmaxed
+        if envv("QWEN4_FULL_LOGITS").is_none() && !(full_row() && n == o.n_out) {
             // top-K on the GPU; the host gets [tag, (idx, logit) x K] per row (see `cands`)
             const G: usize = 120;
             let pv = r.out_logits.ptr + ((4 * n * 4 + 255) / 256 * 256) as u64;
@@ -9169,11 +9357,15 @@ impl<'a> Model<'a> {
     }
 
     /// One server request: fresh state, prefill `ids`, then up to `n_gen` tokens (MTP speculative decoding when
-    /// `use_mtp`). `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
+    /// `use_mtp`). `sp` carries the sampling controls of the request; the penalties read the context from `st.tokens`.
+    /// `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
     /// generated, prefill s, decode s, drafts accepted, drafts).
-    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, temp: f32, top_p: f32, seed: u64, use_mtp: bool, chunk: usize,
+    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, chunk: usize,
                           stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
+        // a penalty reaches tokens the compact top-K row does not carry, and a top_k above TOPK needs more candidates
+        // than it holds: this request gets the whole row (the guard clears the flag on every return path)
+        let _full = FullRow::set(sp.penalises() || sp.top_k > TOPK);
         self.reset_state()?;
         let mut st = State::new(self);
         let use_mtp = use_mtp && self.mtp.is_some();
@@ -9203,9 +9395,11 @@ impl<'a> Model<'a> {
         let td = Instant::now();
         let mut rng = Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1);
         let argmax = |v: &[f32]| cands(v, 1).0[0] as i32;
+        // the request's penalty counts; built on the first penalised token, so nothing is allocated at the defaults
+        let mut cnt: Option<Counts> = None;
         let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
         if use_mtp {
-            let mut x = sample(&logits, temp, 20, top_p, &mut rng);
+            let mut x = sample(&logits, sp, &st.tokens, &mut cnt, &mut rng);
             let dl = self.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
             let mut d = argmax(&dl);
             while n < n_gen && !stop.contains(&x) {
@@ -9214,14 +9408,15 @@ impl<'a> Model<'a> {
                 let lg = self.step_fast2(&mut st, &[x, d], true, true, true)?.unwrap();
                 let nv = lg.len() / 2;
                 let (l0, l1) = lg.split_at(nv);
-                let (ok, y) = spec_accept(l0, d, temp, &mut rng);
+                // the prefix that produced l0 ends at x: the draft d is in st.tokens but not in that prefix
+                let (ok, y) = spec_accept(l0, d, sp, &st.tokens[..st.tokens.len() - 1], &mut cnt, &mut rng);
                 drafted += 1;
                 if ok {
                     accepted += 1;
                     if stop.contains(&d) { break; }
                     n += 1;
                     if !on_tok(d) || n >= n_gen { break; }
-                    let x2 = sample(l1, temp, 20, top_p, &mut rng);
+                    let x2 = sample(l1, sp, &st.tokens, &mut cnt, &mut rng);
                     let p2 = st.pos - 2;
                     let dl = self.mtp_forward(&mut st, &[d, x2], 0, p2, true)?.unwrap();
                     x = x2;
@@ -9236,7 +9431,7 @@ impl<'a> Model<'a> {
             }
         } else {
             while n < n_gen {
-                let id = sample(&logits, temp, 20, top_p, &mut rng);
+                let id = sample(&logits, sp, &st.tokens, &mut cnt, &mut rng);
                 if stop.contains(&id) { break; }
                 n += 1;
                 if !on_tok(id) || n >= n_gen { break; }
@@ -11911,5 +12106,245 @@ impl<'a> Model<'a> {
         self.r_norm(r, r.res.ptr + (first * hcd * 4) as u64, r.head_norm.ptr, nl);
         self.r_hc_mix(r, &self.head, nl);
         self.head_logits(r, nl)
+    }
+}
+
+/// The sampler of issue #96 against the sampler as it was before (copied verbatim from master), on the same inputs.
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    // ---- the sampler before issue #96, verbatim from master: given temperature, top-k (20) and top-p ----------------------------
+fn sample_old(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut Rng) -> i32 {
+    if temp <= 0.0 {
+        return cands(logits, 1).0[0] as i32;
+    }
+    let (idx, lv) = cands(logits, top_k);
+    let mx = lv[0];
+    let mut p: Vec<f32> = lv.iter().map(|&l| ((l - mx) / temp).exp()).collect();
+    let s: f32 = p.iter().sum();
+    p.iter_mut().for_each(|v| *v /= s);
+    let mut cum = 0.0;
+    let mut n = p.len();
+    for (i, v) in p.iter().enumerate() {
+        cum += v;
+        if cum >= top_p {
+            n = i + 1;
+            break;
+        }
+    }
+    let tot: f32 = p[..n].iter().sum();
+    let mut r = rng.next() * tot;
+    for i in 0..n {
+        r -= p[i];
+        if r <= 0.0 {
+            return idx[i] as i32;
+        }
+    }
+    idx[n - 1] as i32
+}
+
+fn spec_accept_old(logits: &[f32], d: i32, temp: f32, rng: &mut Rng) -> (bool, i32) {
+    if temp <= 0.0 {
+        let y = cands(logits, 1).0[0] as i32;
+        return (y == d, y);
+    }
+    let top_k = 20usize;
+    let (mut idx, lv) = cands(logits, top_k);
+    let mx = lv[0];
+    let mut pr: Vec<f32> = lv.iter().map(|&l| ((l - mx) / temp).exp()).collect();
+    let sm: f32 = pr.iter().sum();
+    pr.iter_mut().for_each(|v| *v /= sm);
+    let mut cum = 0.0;
+    let mut n = pr.len();
+    for (i, v) in pr.iter().enumerate() {
+        cum += v;
+        if cum >= 0.95 { n = i + 1; break; }
+    }
+    idx.truncate(n);
+    pr.truncate(n);
+    let tot: f32 = pr.iter().sum();
+    pr.iter_mut().for_each(|v| *v /= tot);
+    let pd = idx.iter().position(|&i| i as i32 == d).map(|k| pr[k]).unwrap_or(0.0);
+    if rng.next() < pd {
+        return (true, d);
+    }
+    let rest: f32 = 1.0 - pd;
+    let mut r = rng.next() * rest;
+    for (k, &i) in idx.iter().enumerate() {
+        if i as i32 == d { continue; }
+        r -= pr[k];
+        if r <= 0.0 { return (false, i as i32); }
+    }
+    let last = idx.iter().rev().find(|&&i| i as i32 != d).copied().unwrap_or(idx[0]);
+    (false, last as i32)
+}
+
+    // -------------------------------------------------------------------------------------------------------------------------------------------
+
+    /// A sampling with the defaults of the issue and the given temperature, top-k and top-p.
+    fn sp(temp: f32, top_k: usize, top_p: f32) -> Sampling {
+        Sampling { temp, top_k, top_p, ..Sampling::default() }
+    }
+
+    /// The server's generator for a request seed (serve_generate): the seed is mixed before the xorshift starts.
+    fn gen(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1)
+    }
+
+    /// Wide pseudo-random logits.
+    fn row(rng: &mut Rng, n: usize) -> Vec<f32> {
+        (0..n).map(|_| (rng.next() * 20.0 - 10.0) * 100.0).collect()
+    }
+
+    /// The GPU's compact row of a full row: [tag, idx x TOPK (as bits), logit x TOPK], the best first.
+    fn compact(full: &[f32]) -> Vec<f32> {
+        let (idx, lv) = cands(full, TOPK);
+        let mut v = vec![f32::from_bits(TOPK_TAG)];
+        for &i in &idx {
+            v.push(f32::from_bits(i as u32));
+        }
+        v.extend_from_slice(&lv);
+        v
+    }
+
+    #[test]
+    fn the_defaults_draw_the_old_sampler_s_token() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let rows: Vec<Vec<f32>> = (0..10).map(|_| row(&mut rng, 1500)).collect();
+        let mut checked = 0usize;
+        for r in &rows {
+            let c = compact(r);
+            for &(temp, top_p) in &[(0.0f32, 0.95f32), (0.3, 0.95), (0.7, 0.95), (1.0, 0.95), (1.3, 0.9), (0.7, 1.0)] {
+                for seed in 1..160u64 {
+                    let mut cnt = None;
+                    let a = sample(r, &sp(temp, 20, top_p), &[], &mut cnt, &mut Rng(seed));
+                    let b = sample_old(r, temp, 20, top_p, &mut Rng(seed));
+                    assert_eq!(a, b, "full row: temp {temp} top_p {top_p} seed {seed}");
+                    assert!(cnt.is_none(), "nothing is allocated at the defaults");
+                    let mut cnt = None;
+                    let a2 = sample(&c, &sp(temp, 20, top_p), &[], &mut cnt, &mut Rng(seed));
+                    let b2 = sample_old(&c, temp, 20, top_p, &mut Rng(seed));
+                    assert_eq!(a2, b2, "compact row: temp {temp} top_p {top_p} seed {seed}");
+                    checked += 2;
+                }
+            }
+        }
+        assert!(checked > 15_000);
+    }
+
+    #[test]
+    fn the_draft_check_is_the_old_one_at_the_defaults() {
+        let mut rng = Rng(12345);
+        let rows: Vec<Vec<f32>> = (0..6).map(|_| row(&mut rng, 900)).collect();
+        for r in &rows {
+            let c = compact(r);
+            for temp in [0.0f32, 0.5, 1.0] {
+                for seed in 1..120u64 {
+                    // a draft among the row's better tokens, so that accepts happen too
+                    let d = cands(r, 30).0[(seed % 30) as usize] as i32;
+                    let mut cnt = None;
+                    let a = spec_accept(r, d, &sp(temp, 20, 0.95), &[], &mut cnt, &mut Rng(seed));
+                    let b = spec_accept_old(r, d, temp, &mut Rng(seed));
+                    assert_eq!(a, b, "full row: temp {temp} seed {seed}");
+                    let a2 = spec_accept(&c, d, &sp(temp, 20, 0.95), &[], &mut cnt, &mut Rng(seed));
+                    let b2 = spec_accept_old(&c, d, temp, &mut Rng(seed));
+                    assert_eq!(a2, b2, "compact row: temp {temp} seed {seed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_k_one_is_the_greedy_token_at_any_temperature() {
+        let mut rng = Rng(77);
+        for _ in 0..40 {
+            let r = row(&mut rng, 700);
+            let g = sample(&r, &Sampling::default(), &[], &mut None, &mut Rng(1));
+            for seed in 1..30u64 {
+                assert_eq!(sample(&r, &sp(1.0, 1, 1.0), &[], &mut None, &mut Rng(seed)), g);
+            }
+        }
+    }
+
+    #[test]
+    fn penalties_follow_the_issue() {
+        let logits = [2.0f32, -2.0, 0.5, 1.0, -0.5];
+        let ctx = [0i32, 0, 1, 2, 2];
+        let mut cnt = None;
+        assert!(penalised(&logits, &Sampling::default(), &ctx, &mut cnt).is_none() && cnt.is_none());
+        let mut s = Sampling::default();
+        s.repeat_penalty = 2.0;
+        assert_eq!(penalised(&logits, &s, &ctx, &mut cnt).unwrap(), vec![1.0, -4.0, 0.25, 1.0, -0.5]);
+        let mut cnt = None;
+        s = Sampling::default();
+        s.presence_penalty = 0.5;
+        assert_eq!(penalised(&logits, &s, &ctx, &mut cnt).unwrap(), vec![1.5, -2.5, 0.0, 1.0, -0.5]);
+        let mut cnt = None;
+        s = Sampling::default();
+        s.frequency_penalty = 0.25;
+        assert_eq!(penalised(&logits, &s, &ctx, &mut cnt).unwrap(), vec![1.5, -2.25, 0.0, 1.0, -0.5]);
+        // the choice moves: token 0 without penalties, token 3 once token 0 is divided by 10
+        let mut cnt = None;
+        assert_eq!(sample(&logits, &Sampling::default(), &ctx, &mut cnt, &mut Rng(1)), 0);
+        s = Sampling::default();
+        s.repeat_penalty = 10.0;
+        assert_eq!(sample(&logits, &s, &ctx, &mut cnt, &mut Rng(1)), 3);
+        // a compact row is penalised on its candidates only
+        let mut cnt = None;
+        s = Sampling::default();
+        s.repeat_penalty = 4.0;
+        let wide: Vec<f32> = (0..40).map(|i| match i { 0 => 2.0, 1 => -2.0, 2 => 0.5, 3 => 1.0, 4 => -0.5, _ => -9.0 - i as f32 }).collect();
+        let c = compact(&wide);
+        assert_eq!(c.len(), 1 + 2 * TOPK);
+        let p = penalised(&c, &s, &ctx, &mut cnt).unwrap();
+        let (idx, lv) = cands(&p, 5);
+        assert_eq!(idx, vec![3, 0, 2, 4, 1], "the penalised compact row is sorted again");
+        let get = |t: usize| lv[idx.iter().position(|&i| i == t).unwrap()];
+        assert_eq!((get(0), get(1), get(2), get(3)), (0.5, -8.0, 0.125, 1.0));
+    }
+
+    #[test]
+    fn min_p_drops_what_is_far_below_the_best() {
+        let logits = [10.0f32, 9.0, 0.0, -5.0];
+        for min_p in [0.1f32, 0.3] {
+            let mut s = sp(1.0, 4, 1.0);
+            s.min_p = min_p;
+            let mut seen = [false; 4];
+            for seed in 1..3000u64 {
+                let t = sample(&logits, &s, &[], &mut None, &mut gen(seed)) as usize;
+                seen[t] = true;
+            }
+            assert!(seen[0] && seen[1] && !seen[2] && !seen[3], "min_p {min_p}");
+        }
+        let mut s = sp(1.0, 4, 1.0);
+        s.min_p = 0.6;
+        for seed in 1..3000u64 {
+            assert_eq!(sample(&logits, &s, &[], &mut None, &mut gen(seed)), 0);
+        }
+    }
+
+    #[test]
+    fn counts_follow_the_context_through_rollbacks() {
+        let mut c = Counts::new(64, &[1, 2, 2, 3]);
+        assert_eq!((c.at(2), c.at(1), c.at(3), c.at(4)), (2, 1, 1, 0));
+        c.sync(&[1, 2]);
+        assert_eq!((c.at(1), c.at(2), c.at(3)), (1, 1, 0));
+        let mut rng = Rng(7);
+        let mut ctx: Vec<i32> = (0..40).map(|i| i % 17).collect();
+        let mut c = Counts::new(64, &ctx);
+        for _ in 0..4000 {
+            if rng.next() < 0.45 && ctx.len() > 1 {
+                ctx.pop();
+            } else {
+                ctx.push((rng.next() * 64.0) as i32);
+            }
+            c.sync(&ctx);
+            let mut fresh = vec![0u32; 64];
+            for &t in &ctx {
+                fresh[t as usize] += 1;
+            }
+            assert!((0..64).all(|i| c.at(i) == fresh[i]), "context of {} tokens", ctx.len());
+        }
     }
 }

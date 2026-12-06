@@ -1,0 +1,2732 @@
+//! The Qwen4 server's API logic (issue #103), pure: no I/O and no model, only `crate::json` and std. `src/qwen4_serve.rs`
+//! is the wiring (HTTP, the engine, the tokenizer).
+//!
+//! The reference for every prompt rule is the model's own chat template, `docs/qwen4-chat-template.jinja` (the GGUF's
+//! `tokenizer.chat_template`), and the goldens in `tests/fixtures/qwen4_api/golden.json` were rendered with it by
+//! `tools/qwen4-api/gen_golden.py`. `render_template` must reproduce every golden prompt byte for byte.
+//!
+//! Layout:
+//! 1. values: Python's `str()` for the template's error messages, and Jinja's `tojson`.
+//! 2. the template: `resolve_effort`, `resolve_preserve_thinking`, `render_template` (+ normalisation of what clients
+//!    send), byte for byte against the template.
+//! 3. the output side: `Scanner` turns the decoded pieces of a generation into reasoning, content, finished tool calls
+//!    and a stop; `parse_tool_call` reads the template's XML form with a JSON fallback.
+//! 4. the OpenAI chat format: request -> one message list, and the message/stream builders.
+//! 5. the Anthropic Messages API: request -> the same message list, and the response/stream event builders.
+
+use crate::json::{self, Val};
+
+// =====================================================================================================================
+// 1. Values: Python's `str()` for error messages, Jinja's `tojson`
+// =====================================================================================================================
+
+/// The efforts the template accepts (docs/qwen4-chat-template.jinja:99).
+pub const EFFORTS: [&str; 4] = ["xhigh", "high", "low", "off"];
+
+/// The template's reasoning tags: `<think>` and `</think>`. Written with escapes so the source cannot be mistaken for
+/// markup.
+const THINK_OPEN: &str = "\u{3c}think\u{3e}";
+const THINK_CLOSE: &str = "\u{3c}/think\u{3e}";
+
+/// The fallback the `signature` field of a thinking block carries (decision 7): this server cannot sign.
+pub const THINKING_SIGNATURE: &str = "strata8gb";
+
+/// The effort of a request that names none: `QWEN4_EFFORT_DEFAULT` when it is one of `EFFORTS`, else `off`.
+pub fn effort_default_from(env: Option<&str>) -> &'static str {
+    match env {
+        Some("xhigh") => "xhigh",
+        Some("high") => "high",
+        Some("low") => "low",
+        Some("off") => "off",
+        _ => "off",
+    }
+}
+
+/// Python's `str()` of a value, for the template's own messages (`~ value` in Jinja: "Unexpected message role robot.").
+fn py_str(v: &Val) -> String {
+    match v {
+        Val::Null => "None".to_string(),
+        Val::Bool(true) => "True".to_string(),
+        Val::Bool(false) => "False".to_string(),
+        Val::Num(n) => py_float(*n),
+        Val::Str(s) => s.clone(),
+        Val::Arr(items) => {
+            let mut out = String::from("[");
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&py_repr(it));
+            }
+            out.push(']');
+            out
+        }
+        Val::Obj(fields) => {
+            let mut out = String::from("{");
+            for (i, (k, val)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&py_repr(&Val::Str(k.clone())));
+                out.push_str(": ");
+                out.push_str(&py_repr(val));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
+fn py_repr(v: &Val) -> String {
+    match v {
+        Val::Str(s) => {
+            let mut out = String::from("'");
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("\\'"),
+                    '\n' => out.push_str("\\n"),
+                    c => out.push(c),
+                }
+            }
+            out.push('\'');
+            out
+        }
+        _ => py_str(v),
+    }
+}
+
+/// A number the way Python prints it: integral values without a fraction (a JSON `3` stays `3`, not `3.0`), the rest
+/// as the shortest round-trip form, with Python's exponent spelling for the very large and the very small.
+fn py_float(n: f64) -> String {
+    if !n.is_finite() {
+        return "null".to_string();
+    }
+    if n == n.trunc() && n.abs() < 1e16 {
+        return format!("{}", n as i64);
+    }
+    let a = n.abs();
+    if a != 0.0 && (a >= 1e16 || a < 1e-4) {
+        return py_exp(&format!("{:e}", n));
+    }
+    format!("{}", n)
+}
+
+/// Rust's `{:e}` writes `1e20` / `1e-5`; Python's repr writes `1e+20` / `1e-05`.
+fn py_exp(s: &str) -> String {
+    let (mant, exp) = match s.split_once('e') {
+        Some(p) => p,
+        None => return s.to_string(),
+    };
+    let (sign, digits) = match exp.strip_prefix('-') {
+        Some(d) => ('-', d),
+        None => ('+', exp.strip_prefix('+').unwrap_or(exp)),
+    };
+    format!("{}e{}{:0>2}", mant, sign, digits)
+}
+
+/// The `tojson` writer the template uses (decision 3): Jinja's `tojson`, i.e. `json.dumps(ensure_ascii=True,
+/// sort_keys=True, separators=(", ", ": "))` followed by `<`, `>`, `&`, `'` as `\u003c`, `\u003e`, `\u0026`, `\u0027`.
+pub fn tojson(v: &Val) -> String {
+    let mut out = String::new();
+    write_tojson(v, &mut out);
+    out.replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026").replace('\'', "\\u0027")
+}
+
+fn write_tojson(v: &Val, out: &mut String) {
+    match v {
+        Val::Null => out.push_str("null"),
+        Val::Bool(true) => out.push_str("true"),
+        Val::Bool(false) => out.push_str("false"),
+        Val::Num(n) => out.push_str(&py_float(*n)),
+        Val::Str(s) => write_json_str(s, out),
+        Val::Arr(items) => {
+            out.push('[');
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_tojson(it, out);
+            }
+            out.push(']');
+        }
+        Val::Obj(fields) => {
+            let mut refs: Vec<&(String, Val)> = fields.iter().collect();
+            refs.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push('{');
+            for (i, (k, val)) in refs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_json_str(k, out);
+                out.push_str(": ");
+                write_tojson(val, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// A JSON string with Python's `ensure_ascii=True`: everything outside `space..~` becomes `\uXXXX` (lowercase hex,
+/// surrogate pairs above the BMP), the two mandatory escapes and the five short control escapes as Python writes them.
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (0x20..=0x7e).contains(&(c as u32)) => out.push(c),
+            c => {
+                let cp = c as u32;
+                if cp <= 0xFFFF {
+                    out.push_str(&format!("\\u{:04x}", cp));
+                } else {
+                    let v = cp - 0x10000;
+                    out.push_str(&format!("\\u{:04x}\\u{:04x}", 0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF)));
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+// =====================================================================================================================
+// 2. The model's chat template
+// =====================================================================================================================
+
+/// The effort, by the template's rules and with its messages (docs/qwen4-chat-template.jinja:94-114).
+/// `enable_thinking` and `reasoning_effort` are the request's raw values (absent or null = not given); `default` is the
+/// server's own default (the template's is `high`).
+pub fn resolve_effort(enable_thinking: Option<&Val>, reasoning_effort: Option<&Val>, default: &str) -> Result<String, String> {
+    let enable = match enable_thinking {
+        None | Some(Val::Null) => None,
+        Some(Val::Bool(b)) => Some(*b),
+        Some(other) => return Err(format!("Unexpected enable_thinking {}. Expected true, false or none.", py_str(other))),
+    };
+    let effort: Option<String> = match reasoning_effort {
+        None | Some(Val::Null) => None,
+        Some(Val::Str(s)) if EFFORTS.contains(&s.as_str()) => Some(s.clone()),
+        Some(other) => {
+            return Err(format!(
+                "Unexpected reasoning effort {}. Supported efforts are xhigh, high, low and off.",
+                py_str(other)
+            ))
+        }
+    };
+    let fallback = if EFFORTS.contains(&default) { default.to_string() } else { "off".to_string() };
+    match (enable, effort) {
+        (None, e) => Ok(e.unwrap_or(fallback)),
+        (Some(true), Some(e)) if e == "off" => {
+            Err("Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.".to_string())
+        }
+        (Some(true), e) => Ok(e.unwrap_or_else(|| "high".to_string())),
+        (Some(false), Some(e)) if e != "off" => {
+            Err(format!("Conflicting thinking settings: enable_thinking=false with reasoning_effort={}.", e))
+        }
+        (Some(false), _) => Ok("off".to_string()),
+    }
+}
+
+/// `preserve_thinking` (docs/qwen4-chat-template.jinja:115-119): absent or null is the template's `true`.
+pub fn resolve_preserve_thinking(v: Option<&Val>) -> Result<bool, String> {
+    match v {
+        None | Some(Val::Null) => Ok(true),
+        Some(Val::Bool(b)) => Ok(*b),
+        Some(other) => Err(format!("Unexpected preserve_thinking {}. Expected true, false or none.", py_str(other))),
+    }
+}
+
+/// How the request wants the model to call tools. The template has no `tool_choice`; `Required` and `Function` add one
+/// line after the tools block (`render_template_choice`), which is this server's own addition.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Function(String),
+}
+
+/// The template's prompt for a conversation, with the generation prompt (`add_generation_prompt=true`).
+pub fn render_template(messages: &[Val], tools: Option<&[Val]>, effort: &str, preserve_thinking: bool) -> Result<String, String> {
+    render_template_choice(messages, tools, effort, preserve_thinking, &ToolChoice::Auto)
+}
+
+/// `render_template` with the server's tool_choice line (decision 5).
+pub fn render_template_choice(
+    messages: &[Val],
+    tools: Option<&[Val]>,
+    effort: &str,
+    preserve_thinking: bool,
+    choice: &ToolChoice,
+) -> Result<String, String> {
+    if !EFFORTS.contains(&effort) {
+        return Err(format!("Unexpected reasoning effort {}. Supported efforts are xhigh, high, low and off.", effort));
+    }
+    let messages = normalize_messages(messages)?;
+    let mut out = String::from("<|im_start|>system\nReasoning effort is set to ");
+    out.push_str(effort);
+    out.push('.');
+    let tools = match tools {
+        Some(t) if !t.is_empty() => Some(t),
+        _ => None,
+    };
+    if let Some(tools) = tools {
+        out.push_str("\n\n");
+        out.push_str(&render_tools(tools)?);
+        // The server's own line (the template has no tool_choice): issue #103 decision 5.
+        match choice {
+            ToolChoice::Required => out.push_str("\nYou must call a function now."),
+            ToolChoice::Function(name) => {
+                out.push_str("\nYou must call the function ");
+                out.push_str(name);
+                out.push_str(" now.");
+            }
+            _ => {}
+        }
+    }
+    out.push_str("<|im_end|>\n");
+    let messages = order_tool_results(&messages);
+    // (`order.messages` in the template; the `none` sentinel already flushed the last run of tool results.)
+    let last_user: Option<usize> = if preserve_thinking {
+        None
+    } else {
+        messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+            .map(|(i, _)| i)
+    };
+    for (i, m) in messages.iter().enumerate() {
+        let raw_role = m.get("role");
+        let role = if raw_role.and_then(|r| r.as_str()) == Some("developer") { Some("system") } else { raw_role.and_then(|r| r.as_str()) };
+        match role {
+            Some(r @ ("system" | "user")) => {
+                out.push_str("<|im_start|>");
+                out.push_str(r);
+                out.push('\n');
+                out.push_str(&render_content(m.get("content"))?);
+                out.push_str("<|im_end|>\n");
+            }
+            Some("assistant") => {
+                let reasoning = if last_user.map(|u| i < u).unwrap_or(false) {
+                    String::new()
+                } else if has_field(m, "reasoning_content") {
+                    render_reasoning(m.get("reasoning_content"))?.trim().to_string()
+                } else if has_field(m, "reasoning") {
+                    render_reasoning(m.get("reasoning"))?.trim().to_string()
+                } else {
+                    String::new()
+                };
+                let content = render_content(m.get("content"))?.trim().to_string();
+                out.push_str("<|im_start|>assistant\n");
+                out.push_str(THINK_OPEN);
+                let think_completion = if effort == "off" && reasoning.is_empty() {
+                    out.push_str("</think>");
+                    String::new()
+                } else {
+                    format!("{}</think>", reasoning)
+                };
+                out.push_str(&think_completion);
+                out.push_str(&content);
+                if let Some(Val::Arr(calls)) = m.get("tool_calls") {
+                    if !calls.is_empty() {
+                        out.push_str(&render_tool_calls(calls)?);
+                    }
+                }
+                out.push_str("<|im_end|>");
+                out.push('\n');
+            }
+            Some("tool") => {
+                out.push_str("<|im_start|>tool\n");
+                out.push_str(&render_content(m.get("content"))?);
+                out.push_str("\n<|im_end|>\n");
+            }
+            _ => {
+                let shown = match raw_role {
+                    Some(v) => py_str(v),
+                    None => "None".to_string(),
+                };
+                return Err(format!(
+                    "Unexpected message role {}. Supported roles are system, developer, user, assistant and tool.",
+                    shown
+                ));
+            }
+        }
+    }
+    out.push_str("<|im_start|>assistant\n");
+    out.push_str(THINK_OPEN);
+    if effort == "off" {
+        out.push_str("</think>");
+    }
+    Ok(out)
+}
+
+fn render_content(v: Option<&Val>) -> Result<String, String> {
+    match v {
+        None | Some(Val::Null) => Ok(String::new()),
+        Some(Val::Str(s)) => Ok(s.clone()),
+        Some(Val::Arr(items)) => {
+            let mut out = String::new();
+            for item in items {
+                match item {
+                    Val::Str(s) => out.push_str(s),
+                    Val::Obj(_) => {
+                        let ty = item.get("type").and_then(|t| t.as_str());
+                        match ty {
+                            Some("text") => out.push_str(&text_field(item)),
+                            Some("image") | Some("image_url") => {
+                                out.push_str("<|vision_start|><|image_pad|><|vision_end|>")
+                            }
+                            Some("video") | Some("video_url") => {
+                                out.push_str("<|vision_start|><|video_pad|><|vision_end|>")
+                            }
+                            Some("audio") | Some("audio_url") => {
+                                out.push_str("<|audio_start|><|audio_pad|><|audio_end|>")
+                            }
+                            other => {
+                                let shown = other.map(|t| t.to_string()).unwrap_or_else(|| "None".to_string());
+                                return Err(format!(
+                                    "Unexpected content part type {}. Supported types are text, image, image_url, video, video_url, audio and audio_url.",
+                                    shown
+                                ));
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "Unexpected content part type {}. Supported types are text, image, image_url, video, video_url, audio and audio_url.",
+                            py_str(other)
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(other) => Ok(tojson(other)),
+    }
+}
+
+fn render_reasoning(v: Option<&Val>) -> Result<String, String> {
+    match v {
+        None | Some(Val::Null) => Ok(String::new()),
+        Some(Val::Str(s)) => Ok(s.clone()),
+        Some(Val::Arr(items)) => {
+            let mut out = String::new();
+            for item in items {
+                match item {
+                    Val::Str(s) => out.push_str(s),
+                    Val::Obj(_) => {
+                        let ty = item.get("type").and_then(|t| t.as_str());
+                        match ty {
+                            None | Some("text") => out.push_str(&text_field(item)),
+                            _ => out.push_str(&tojson(item)),
+                        }
+                    }
+                    other => out.push_str(&tojson(other)),
+                }
+            }
+            Ok(out)
+        }
+        Some(other) => Ok(tojson(other)),
+    }
+}
+
+/// `item.get('text', '') | default('', true)`: a missing or falsy value is the empty string.
+fn text_field(item: &Val) -> String {
+    match item.get("text") {
+        Some(Val::Str(s)) => s.clone(),
+        None | Some(Val::Null) | Some(Val::Bool(false)) => String::new(),
+        Some(Val::Num(n)) if *n == 0.0 => String::new(),
+        Some(Val::Arr(a)) if a.is_empty() => String::new(),
+        Some(v) => py_str(v),
+    }
+}
+
+fn render_tools(tools: &[Val]) -> Result<String, String> {
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for tool in tools {
+        if !matches!(tool, Val::Obj(_)) {
+            return Err(format!("Unexpected tool spec {}. Expected a function schema dict.", py_str(tool)));
+        }
+        let is_function = tool.get("type").and_then(|t| t.as_str()) == Some("function");
+        let has_function = has_field(tool, "function");
+        let doc = if is_function && has_function {
+            tool.clone()
+        } else if has_function {
+            obj(vec![("type", s("function")), ("function", tool.get("function").cloned().unwrap_or(Val::Null))])
+        } else {
+            obj(vec![("type", s("function")), ("function", tool.clone())])
+        };
+        out.push_str(&tojson(&doc));
+        out.push('\n');
+    }
+    out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    Ok(out)
+}
+
+fn render_tool_calls(calls: &[Val]) -> Result<String, String> {
+    let mut out = String::new();
+    for call in calls {
+        let (name, arguments) = if matches!(call.get("function"), Some(Val::Obj(_))) {
+            let f = call.get("function").unwrap();
+            (f.get("name").map(py_str).unwrap_or_default(), f.get("arguments").cloned())
+        } else if matches!(call, Val::Obj(_)) {
+            (call.get("name").map(py_str).unwrap_or_default(), call.get("arguments").cloned())
+        } else {
+            return Err("Unexpected argument types. Expected dict.".to_string());
+        };
+        out.push_str("<tool_call>\n<function=");
+        out.push_str(&name);
+        out.push_str(">\n");
+        match arguments {
+            Some(Val::Obj(fields)) => {
+                for (arg_name, arg_value) in fields {
+                    out.push_str("<parameter=");
+                    out.push_str(&arg_name);
+                    out.push_str(">\n");
+                    match arg_value {
+                        Val::Str(v) => out.push_str(&v),
+                        other => out.push_str(&tojson(&other)),
+                    }
+                    out.push_str("\n</parameter>\n");
+                }
+            }
+            Some(Val::Str(text)) => {
+                // an empty string is "no arguments", as in the template; anything else is not a dict
+                if !text.trim().is_empty() {
+                    return Err("Unexpected argument types. Expected dict.".to_string());
+                }
+            }
+            None | Some(Val::Null) => {}
+            Some(_) => return Err("Unexpected argument types. Expected dict.".to_string()),
+        }
+        out.push_str("</function>\n</tool_call>");
+    }
+    Ok(out)
+}
+
+/// The template's tool-result ordering (docs/qwen4-chat-template.jinja:126-174): a run of `tool` messages is sorted by
+/// the position of its `tool_call_id` in the tool calls of the assistant message before it, when every id resolves;
+/// otherwise the run keeps its order.
+fn order_tool_results(messages: &[Val]) -> Vec<Val> {
+    let mut out: Vec<Val> = Vec::with_capacity(messages.len());
+    let mut call_ids: Vec<String> = Vec::new();
+    let mut pending: Vec<(Option<usize>, Val)> = Vec::new();
+    let mut unresolved = false;
+    for m in messages.iter().chain(std::iter::once(&Val::Null)) {
+        let is_tool = m.get("role").and_then(|r| r.as_str()) == Some("tool");
+        if m != &Val::Null && is_tool {
+            match m.get("content") {
+                Some(Val::Arr(parts)) => {
+                    for part in parts {
+                        let ok = match part {
+                            Val::Str(_) => true,
+                            Val::Obj(_) => part.get("type").and_then(|t| t.as_str()) == Some("text"),
+                            _ => false,
+                        };
+                        if !ok {
+                            unresolved = true;
+                        }
+                    }
+                }
+                Some(Val::Null) | None | Some(Val::Str(_)) => {}
+                Some(_) => unresolved = true,
+            }
+            let cid = m.get("tool_call_id").filter(|v| !matches!(v, Val::Null));
+            let mut position = None;
+            if let Some(cid) = cid {
+                let want = py_str(cid);
+                for (i, id) in call_ids.iter().enumerate() {
+                    if *id == want {
+                        position = Some(i);
+                        break;
+                    }
+                }
+            }
+            if position.is_none() {
+                unresolved = true;
+            }
+            pending.push((position, m.clone()));
+            continue;
+        }
+        if !unresolved {
+            pending.sort_by_key(|(p, _)| p.unwrap_or(usize::MAX));
+        }
+        for (_, msg) in pending.drain(..) {
+            out.push(msg);
+        }
+        unresolved = false;
+        if m == &Val::Null {
+            continue;
+        }
+        if m.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+            call_ids.clear();
+            if let Some(Val::Arr(calls)) = m.get("tool_calls") {
+                for call in calls {
+                    if let Some(id) = call.get("id") {
+                        if !matches!(id, Val::Null) {
+                            call_ids.push(py_str(id));
+                        }
+                    }
+                }
+            }
+        }
+        out.push(m.clone());
+    }
+    out
+}
+
+fn has_field(v: &Val, key: &str) -> bool {
+    matches!(v, Val::Obj(fields) if fields.iter().any(|(k, _)| k == key))
+}
+
+fn field_mut<'a>(v: &'a mut Val, key: &str) -> Option<&'a mut Val> {
+    match v {
+        Val::Obj(fields) => fields.iter_mut().find(|(k, _)| k == key).map(|(_, val)| val),
+        _ => None,
+    }
+}
+
+fn set_field(v: &mut Val, key: &str, value: Val) {
+    if let Val::Obj(fields) = v {
+        if let Some(e) = fields.iter_mut().find(|(k, _)| k == key) {
+            e.1 = value;
+        } else {
+            fields.push((key.to_string(), value));
+        }
+    }
+}
+
+/// What clients send, normalised before the template (decision 2):
+/// - an assistant `content` that starts with a `<think>...</think>` block and has no reasoning field gets that block
+///   as its reasoning (the old server left it in the text, so agents replay it there);
+/// - the legacy `function` role is rendered like `tool`;
+/// - `tool_calls[].function.arguments` given as a JSON string becomes the object the template needs.
+pub fn normalize_messages(messages: &[Val]) -> Result<Vec<Val>, String> {
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        let mut m = m.clone();
+        if m.get("role").and_then(|r| r.as_str()) == Some("function") {
+            set_field(&mut m, "role", s("tool"));
+        }
+        if m.get("role").and_then(|r| r.as_str()) == Some("assistant") && !has_field(&m, "reasoning_content") && !has_field(&m, "reasoning") {
+            if let Some(Val::Str(content)) = m.get("content") {
+                let content = content.clone();
+                let lead = content.len() - content.trim_start().len();
+                let rest = &content[lead..];
+                let open = THINK_OPEN;
+                let close = THINK_CLOSE;
+                if rest.starts_with(open) {
+                    if let Some(j) = rest.find(close) {
+                        let reasoning = rest[open.len()..j].to_string();
+                        let tail = rest[j + close.len()..].to_string();
+                        set_field(&mut m, "reasoning_content", Val::Str(reasoning));
+                        set_field(&mut m, "content", Val::Str(tail));
+                    }
+                }
+            }
+        }
+        if matches!(m.get("function"), Some(Val::Obj(_))) {
+            if let Some(f) = field_mut(&mut m, "function") {
+                normalize_arguments(f)?;
+            }
+        } else {
+            normalize_arguments(&mut m)?;
+        }
+        if let Some(Val::Arr(calls)) = field_mut(&mut m, "tool_calls") {
+            for call in calls.iter_mut() {
+                if matches!(call.get("function"), Some(Val::Obj(_))) {
+                    if let Some(f) = field_mut(call, "function") {
+                        normalize_arguments(f)?;
+                    }
+                } else {
+                    normalize_arguments(call)?;
+                }
+            }
+        }
+        out.push(m);
+    }
+    Ok(out)
+}
+
+fn normalize_arguments(call: &mut Val) -> Result<(), String> {
+    let current = match call.get("arguments") {
+        Some(Val::Str(text)) => text.clone(),
+        _ => return Ok(()),
+    };
+    let parsed = if current.trim().is_empty() {
+        Val::Null
+    } else {
+        match json::parse(&current) {
+            Ok(v) => v,
+            Err(_) => return Err("Unexpected argument types. Expected dict.".to_string()),
+        }
+    };
+    set_field(call, "arguments", parsed);
+    Ok(())
+}
+
+// =====================================================================================================================
+// 3. The output side: the scanner of a generation
+// =====================================================================================================================
+
+/// One finished tool call of the model's answer. `arguments` is a JSON object.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Val,
+}
+
+impl ToolCall {
+    pub fn arguments_json(&self) -> String {
+        let mut out = String::new();
+        json::write_compact(&self.arguments, false, &mut out);
+        out
+    }
+}
+
+/// `call_` or `toolu_` + 24 hex characters from the request id and a counter (decision 6).
+pub fn tool_call_id(prefix: &str, request_id: &str, n: usize) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in request_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}{:016x}{:08x}", prefix, h, n as u32)
+}
+
+/// How the generation ended (`Stop::None` while it is still running).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stop {
+    None,
+    ToolCall,
+    StopSequence,
+}
+
+/// The finish reasons of both APIs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Finish {
+    Stop,
+    Length,
+    ToolCalls,
+    StopSequence,
+}
+
+/// `hit_length`: the generation ran out of `max_new`. Tool calls that were cut that way are dropped (decision 6).
+pub fn finish_of(stop: Stop, hit_length: bool, calls: usize) -> Finish {
+    if hit_length {
+        Finish::Length
+    } else if stop == Stop::StopSequence {
+        Finish::StopSequence
+    } else if calls > 0 {
+        Finish::ToolCalls
+    } else {
+        Finish::Stop
+    }
+}
+
+pub fn openai_finish_reason(f: Finish) -> &'static str {
+    match f {
+        Finish::Stop | Finish::StopSequence => "stop",
+        Finish::Length => "length",
+        Finish::ToolCalls => "tool_calls",
+    }
+}
+
+pub fn anthropic_stop_reason(f: Finish) -> &'static str {
+    match f {
+        Finish::Stop => "end_turn",
+        Finish::Length => "max_tokens",
+        Finish::ToolCalls => "tool_use",
+        Finish::StopSequence => "stop_sequence",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Reasoning(String),
+    Content(String),
+    ToolCall(ToolCall),
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    Think,
+    Text,
+    Call,
+    AfterCall,
+    Done,
+}
+
+/// Turns the decoded pieces of one generation into events, in order: reasoning deltas, content deltas, finished tool
+/// calls, then `Event::Stop` (decision 6).
+///
+/// The template's tool call is `<tool_call>\n<function=NAME>\n<parameter=ARG>\nVALUE\n</parameter>\n</function>\n</tool_call>`;
+/// a JSON object inside `<tool_call>` is the fallback. A parameter's text is a JSON string when the tool's schema says
+/// `string`, else it is parsed as JSON, else it stays a string. The scanner stops when a tool call is complete and the
+/// text after it does not begin another `<tool_call>` (whitespace is looked over), and when one of the request's stop
+/// sequences appears (the sequence itself is not sent out).
+pub struct Scanner {
+    stage: Stage,
+    buf: String,
+    thinking: bool,
+    trim_nl: bool,
+    stops: Vec<String>,
+    schemas: Vec<Val>,
+    parse_calls: bool,
+    id_prefix: String,
+    request_id: String,
+    calls: usize,
+    stop: Stop,
+    stop_seq: Option<String>,
+}
+
+impl Scanner {
+    /// `thinking`: the answer starts inside `<think>` (the effort is not off). `parse_calls`: read tool calls out of
+    /// the text; a raw `/v1/completions` generation leaves them as text. `schemas`: the request's tools, for the
+    /// parameter types.
+    pub fn new(thinking: bool, stops: &[String], schemas: &[Val], id_prefix: &str, request_id: &str, parse_calls: bool) -> Scanner {
+        Scanner {
+            stage: if thinking { Stage::Think } else { Stage::Text },
+            buf: String::new(),
+            thinking,
+            trim_nl: false,
+            stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
+            schemas: schemas.to_vec(),
+            parse_calls,
+            id_prefix: id_prefix.to_string(),
+            request_id: request_id.to_string(),
+            calls: 0,
+            stop: Stop::None,
+            stop_seq: None,
+        }
+    }
+
+    pub fn stop(&self) -> Stop {
+        self.stop
+    }
+
+    pub fn should_stop(&self) -> bool {
+        self.stop != Stop::None
+    }
+
+    pub fn stop_sequence(&self) -> Option<&str> {
+        self.stop_seq.as_deref()
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls
+    }
+
+    pub fn push(&mut self, piece: &str) -> Vec<Event> {
+        let mut ev = Vec::new();
+        if self.stage == Stage::Done {
+            return ev;
+        }
+        self.buf.push_str(piece);
+        self.run(&mut ev);
+        ev
+    }
+
+    /// The generation is over (EOS or `max_new`): flush what is left. A tool call that never closed is dropped.
+    pub fn finish(&mut self) -> Vec<Event> {
+        let mut ev = Vec::new();
+        if self.stage == Stage::Done {
+            return ev;
+        }
+        match self.stage {
+            Stage::Think => {
+                if !self.buf.is_empty() {
+                    ev.push(Event::Reasoning(self.take_all()));
+                }
+            }
+            Stage::Text => {
+                self.strip_newlines();
+                if !self.buf.is_empty() {
+                    ev.push(Event::Content(self.take_all()));
+                }
+            }
+            Stage::AfterCall => {
+                // A finished call with nothing but whitespace after it: the generation ends in a tool call.
+                self.buf.clear();
+                self.finish_stop(Stop::ToolCall, None, &mut ev);
+            }
+            Stage::Call => {
+                self.buf.clear();
+            }
+            Stage::Done => {}
+        }
+        self.stage = Stage::Done;
+        ev
+    }
+
+    fn take(&mut self, n: usize) -> String {
+        let head = self.buf[..n].to_string();
+        self.buf.drain(..n);
+        head
+    }
+
+    fn take_all(&mut self) -> String {
+        std::mem::take(&mut self.buf)
+    }
+
+    /// Right after `</think>` the model writes newlines before the answer; they are not part of it.
+    fn strip_newlines(&mut self) {
+        if !self.trim_nl {
+            return;
+        }
+        let rest = self.buf.trim_start_matches('\n');
+        let n = self.buf.len() - rest.len();
+        if n > 0 {
+            self.buf.drain(..n);
+        }
+        if !self.buf.is_empty() {
+            self.trim_nl = false;
+        }
+    }
+
+    fn earliest_stop(&self) -> Option<(usize, String)> {
+        let mut best: Option<(usize, String)> = None;
+        for stop in &self.stops {
+            if let Some(i) = self.buf.find(stop.as_str()) {
+                if best.as_ref().map(|(b, _)| i < *b).unwrap_or(true) {
+                    best = Some((i, stop.clone()));
+                }
+            }
+        }
+        best
+    }
+
+    fn run(&mut self, ev: &mut Vec<Event>) {
+        loop {
+            match self.stage {
+                Stage::Think => {
+                    let tag = self.buf.find("</think>");
+                    let stop = self.earliest_stop();
+                    if let Some((si, seq)) = stop {
+                        if tag.map(|ti| si <= ti).unwrap_or(true) {
+                            if si > 0 {
+                                let text = self.take(si);
+                                ev.push(Event::Reasoning(text));
+                            }
+                            self.buf.clear();
+                            self.finish_stop(Stop::StopSequence, Some(seq), ev);
+                            return;
+                        }
+                    }
+                    if let Some(ti) = tag {
+                        if ti > 0 {
+                            let text = self.take(ti);
+                            ev.push(Event::Reasoning(text));
+                        }
+                        self.take("</think>".len());
+                        self.stage = Stage::Text;
+                        self.trim_nl = true;
+                        continue;
+                    }
+                    let mut needles: Vec<&str> = vec!["</think>"];
+                    needles.extend(self.stops.iter().map(|s| s.as_str()));
+                    let keep = holdback(&self.buf, &needles);
+                    let n = self.buf.len() - keep;
+                    if n > 0 {
+                        let text = self.take(n);
+                        ev.push(Event::Reasoning(text));
+                    }
+                    return;
+                }
+                Stage::Text => {
+                    self.strip_newlines();
+                    if self.buf.is_empty() {
+                        return;
+                    }
+                    let mut needles: Vec<&str> = Vec::new();
+                    if self.parse_calls {
+                        needles.push("<tool_call>");
+                    }
+                    needles.extend(self.stops.iter().map(|s| s.as_str()));
+                    let stop = self.earliest_stop();
+                    let tag = if self.parse_calls { self.buf.find("<tool_call>") } else { None };
+                    if let Some((si, seq)) = stop {
+                        if tag.map(|ti| si <= ti).unwrap_or(true) {
+                            if si > 0 {
+                                let text = self.take(si);
+                                ev.push(Event::Content(text));
+                            }
+                            self.buf.clear();
+                            self.finish_stop(Stop::StopSequence, Some(seq), ev);
+                            return;
+                        }
+                    }
+                    if let Some(ti) = tag {
+                        if ti > 0 {
+                            let text = self.take(ti);
+                            ev.push(Event::Content(text));
+                        }
+                        self.take("<tool_call>".len());
+                        self.stage = Stage::Call;
+                        continue;
+                    }
+                    let keep = holdback(&self.buf, &needles);
+                    let n = self.buf.len() - keep;
+                    if n > 0 {
+                        let text = self.take(n);
+                        ev.push(Event::Content(text));
+                    }
+                    return;
+                }
+                Stage::Call => {
+                    let Some(ci) = self.buf.find("</tool_call>") else { return };
+                    let inner = self.take(ci);
+                    self.take("</tool_call>".len());
+                    match parse_tool_call(&inner, &self.schemas) {
+                        Ok((name, arguments)) => {
+                            let id = tool_call_id(&self.id_prefix, &self.request_id, self.calls + 1);
+                            self.calls += 1;
+                            ev.push(Event::ToolCall(ToolCall { id, name, arguments }));
+                            self.stage = Stage::AfterCall;
+                        }
+                        Err(_) => {
+                            // Not the template's shape: keep it visible as text rather than losing it.
+                            let mut text = String::from("<tool_call>");
+                            text.push_str(&inner);
+                            text.push_str("</tool_call>");
+                            ev.push(Event::Content(text));
+                            self.stage = Stage::Text;
+                        }
+                    }
+                    continue;
+                }
+                Stage::AfterCall => {
+                    let rest = self.buf.trim_start();
+                    let n = self.buf.len() - rest.len();
+                    if n > 0 {
+                        self.take(n);
+                    }
+                    if self.buf.is_empty() {
+                        return;
+                    }
+                    if self.buf.starts_with("<tool_call>") {
+                        self.take("<tool_call>".len());
+                        self.stage = Stage::Call;
+                        continue;
+                    }
+                    if "<tool_call>".starts_with(self.buf.as_str()) {
+                        return;
+                    }
+                    self.buf.clear();
+                    self.finish_stop(Stop::ToolCall, None, ev);
+                    return;
+                }
+                Stage::Done => return,
+            }
+        }
+    }
+
+    fn finish_stop(&mut self, stop: Stop, seq: Option<String>, ev: &mut Vec<Event>) {
+        self.stop = stop;
+        self.stop_seq = seq;
+        self.stage = Stage::Done;
+        ev.push(Event::Stop);
+    }
+}
+
+/// The longest proper prefix of any needle that is a suffix of `buf`: that much must wait for the next piece.
+fn holdback(buf: &str, needles: &[&str]) -> usize {
+    let mut keep = 0;
+    for needle in needles {
+        let max = needle.len().saturating_sub(1).min(buf.len());
+        let mut k = max;
+        while k > keep {
+            let start = buf.len() - k;
+            if buf.is_char_boundary(start) && &buf[start..] == &needle[..k] {
+                keep = k;
+                break;
+            }
+            k -= 1;
+        }
+    }
+    keep
+}
+
+/// One `<tool_call>` body: the template's XML form, or a JSON object. Tolerant of the slips models make: a missing
+/// `</function>` or `</parameter>` (the value then runs to the next tag) and CRLF line ends.
+fn parse_tool_call(inner: &str, schemas: &[Val]) -> Result<(String, Val), String> {
+    let text = inner.trim();
+    if text.starts_with('{') || text.starts_with('[') {
+        let v = json::parse(text).map_err(|e| format!("tool call is not JSON: {}", e))?;
+        return parse_json_call(&v, schemas);
+    }
+    let rest = text.strip_prefix("<function=").ok_or_else(|| "tool call has no <function=NAME>".to_string())?;
+    let gt = rest.find('>').ok_or_else(|| "tool call has no end of <function=".to_string())?;
+    let name = rest[..gt].trim().to_string();
+    let mut cursor = &rest[gt + 1..];
+    let mut arguments: Vec<(String, Val)> = Vec::new();
+    loop {
+        let s = cursor.trim_start_matches(|c: char| c == '\n' || c == '\r' || c == ' ' || c == '\t');
+        if s.starts_with("</function>") {
+            break;
+        }
+        let s = match s.strip_prefix("<parameter=") {
+            Some(rest) => rest,
+            None => break,
+        };
+        let gt = s.find('>').ok_or_else(|| "tool call has no end of <parameter=".to_string())?;
+        let param = s[..gt].trim().to_string();
+        let s = &s[gt + 1..];
+        let (raw, next) = match s.find("</parameter>") {
+            Some(i) => (&s[..i], &s[i + "</parameter>".len()..]),
+            None => {
+                let end = s.find("</function>").unwrap_or(s.len());
+                (&s[..end], &s[end..])
+            }
+        };
+        let mut value = raw.trim_end_matches('\n');
+        if let Some(stripped) = value.strip_prefix("\r\n") {
+            value = stripped;
+        } else if let Some(stripped) = value.strip_prefix('\n') {
+            value = stripped;
+        }
+        let value = value.trim_end_matches('\r');
+        arguments.push((param.clone(), param_value(&name, &param, value, schemas)));
+        cursor = next;
+    }
+    Ok((name, Val::Obj(arguments)))
+}
+
+fn parse_json_call(v: &Val, _schemas: &[Val]) -> Result<(String, Val), String> {
+    let holder = match v.get("function") {
+        Some(f @ Val::Obj(_)) => f,
+        _ => v,
+    };
+    let name = holder.get("name").and_then(|n| n.as_str()).ok_or_else(|| "tool call has no name".to_string())?.to_string();
+    let arguments = match holder.get("arguments") {
+        Some(Val::Obj(_)) => holder.get("arguments").cloned().unwrap_or(Val::Null),
+        Some(Val::Str(text)) => match json::parse(text) {
+            Ok(obj @ Val::Obj(_)) => obj,
+            _ => return Err("tool call arguments are not an object".to_string()),
+        },
+        None | Some(Val::Null) => Val::Obj(vec![]),
+        Some(_) => return Err("tool call arguments are not an object".to_string()),
+    };
+    Ok((name, arguments))
+}
+
+/// A parameter's text as the tool's schema asks for it: a JSON string when the schema says `string`, else JSON, else
+/// the text as a string.
+fn param_value(tool: &str, param: &str, text: &str, schemas: &[Val]) -> Val {
+    if schema_is_string(schemas, tool, param) {
+        return Val::Str(text.to_string());
+    }
+    match json::parse(text) {
+        Ok(v) => v,
+        Err(_) => Val::Str(text.to_string()),
+    }
+}
+
+fn schema_is_string(schemas: &[Val], tool: &str, param: &str) -> bool {
+    for schema in schemas {
+        let f = match schema.get("function") {
+            Some(f @ Val::Obj(_)) => f,
+            _ => schema,
+        };
+        if f.get("name").and_then(|n| n.as_str()) != Some(tool) {
+            continue;
+        }
+        let ty = f.get("parameters").and_then(|p| p.get("properties")).and_then(|p| p.get(param)).and_then(|p| p.get("type"));
+        match ty {
+            Some(Val::Str(t)) => return t == "string",
+            Some(Val::Arr(items)) => return items.iter().any(|t| t.as_str() == Some("string")),
+            _ => return false,
+        }
+    }
+    false
+}
+
+// =====================================================================================================================
+// 4. Requests: one message list for both APIs, with the OpenAI chat format's fields
+// =====================================================================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApiError {
+    pub status: u16,
+    pub kind: String,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: u16, kind: &str, message: String) -> ApiError {
+        ApiError { status, kind: kind.to_string(), message }
+    }
+    pub fn bad(kind: &str, message: String) -> ApiError {
+        ApiError::new(400, kind, message)
+    }
+}
+
+fn template_error(e: String) -> ApiError {
+    ApiError::bad("invalid_request_error", e)
+}
+
+/// An OpenAI error body (`{"error": {"message": ..., "type": ...}}`, the shape this server always used).
+pub fn openai_error_body(e: &ApiError) -> Val {
+    obj(vec![
+        ("error", obj(vec![("message", s(&e.message)), ("type", s(&e.kind))])),
+    ])
+}
+
+/// An Anthropic error body (`{"type": "error", "error": {"type": ..., "message": ...}}`).
+pub fn anthropic_error_body(e: &ApiError) -> Val {
+    obj(vec![
+        ("type", s("error")),
+        ("error", obj(vec![("type", s(&e.kind)), ("message", s(&e.message))])),
+    ])
+}
+
+/// One request, reduced to what both APIs share. `tools` is every tool the request offered (the scanner types the
+/// parameters with it); `pass_tools` is what the template sees (after `tool_choice`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApiRequest {
+    pub messages: Vec<Val>,
+    pub tools: Vec<Val>,
+    pub pass_tools: Vec<Val>,
+    pub choice: ToolChoice,
+    pub effort: String,
+    pub preserve_thinking: bool,
+    pub stops: Vec<String>,
+    pub stream: bool,
+    pub thinking: bool,
+    pub max_tokens: Option<usize>,
+}
+
+/// The prompt of a request, with the template's generation prompt.
+pub fn render_request(req: &ApiRequest) -> Result<String, String> {
+    let tools = if req.pass_tools.is_empty() { None } else { Some(req.pass_tools.as_slice()) };
+    render_template_choice(&req.messages, tools, &req.effort, req.preserve_thinking, &req.choice)
+}
+
+fn parse_stops(v: Option<&Val>) -> Vec<String> {
+    match v {
+        Some(Val::Str(s)) if !s.is_empty() => vec![s.clone()],
+        Some(Val::Arr(items)) => items.iter().filter_map(|i| i.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn tools_for_choice(tools: &[Val], choice: &ToolChoice) -> Vec<Val> {
+    match choice {
+        ToolChoice::None => Vec::new(),
+        _ => tools.to_vec(),
+    }
+}
+
+/// `tool_choice`, in the OpenAI and in the Anthropic spelling.
+pub fn parse_tool_choice(choice: Option<&Val>, tools: &[Val]) -> Result<ToolChoice, ApiError> {
+    let parsed = match choice {
+        None | Some(Val::Null) => ToolChoice::Auto,
+        Some(Val::Str(s)) => match s.as_str() {
+            "auto" => ToolChoice::Auto,
+            "none" => ToolChoice::None,
+            "required" | "any" => ToolChoice::Required,
+            other => {
+                return Err(ApiError::bad(
+                    "invalid_request_error",
+                    format!("invalid tool_choice {:?}: use auto, none, required, or a function", other),
+                ))
+            }
+        },
+        Some(Val::Obj(_)) => {
+            let kind = choice.and_then(|c| c.get("type")).and_then(|t| t.as_str());
+            let named = choice
+                .and_then(|c| c.get("name"))
+                .and_then(|n| n.as_str())
+                .or_else(|| choice.and_then(|c| c.get("function")).and_then(|f| f.get("name")).and_then(|n| n.as_str()));
+            match kind {
+                Some("auto") => ToolChoice::Auto,
+                Some("none") => ToolChoice::None,
+                Some("required") | Some("any") => ToolChoice::Required,
+                Some("tool") | Some("function") => match named {
+                    Some(name) => ToolChoice::Function(name.to_string()),
+                    None => {
+                        return Err(ApiError::bad(
+                            "invalid_request_error",
+                            "tool_choice names no function".to_string(),
+                        ))
+                    }
+                },
+                _ => match named {
+                    Some(name) => ToolChoice::Function(name.to_string()),
+                    None => ToolChoice::Auto,
+                },
+            }
+        }
+        Some(_) => return Err(ApiError::bad("invalid_request_error", "'tool_choice' must be a string or an object".to_string())),
+    };
+    if tools.is_empty() && matches!(parsed, ToolChoice::Required | ToolChoice::Function(_)) {
+        return Err(ApiError::bad("invalid_request_error", "'tool_choice' asks for a tool but 'tools' is empty".to_string()));
+    }
+    Ok(parsed)
+}
+
+fn template_settings(body: &Val, default_effort: &str) -> Result<(String, bool), ApiError> {
+    let kw = body.get("chat_template_kwargs");
+    let enable = body.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking")));
+    let effort = body.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort")));
+    let preserve = body.get("preserve_thinking").or_else(|| kw.and_then(|k| k.get("preserve_thinking")));
+    let effort = resolve_effort(enable, effort, default_effort).map_err(template_error)?;
+    let preserve = resolve_preserve_thinking(preserve).map_err(template_error)?;
+    Ok((effort, preserve))
+}
+
+/// An OpenAI chat completions request (`POST /v1/chat/completions`).
+pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
+    let messages = match body.get("messages").and_then(|m| m.as_arr()) {
+        Some(m) if !m.is_empty() => normalize_messages(m).map_err(template_error)?,
+        _ => return Err(ApiError::bad("invalid_request_error", "missing 'messages'".to_string())),
+    };
+    let tools: Vec<Val> = match body.get("tools") {
+        None | Some(Val::Null) => Vec::new(),
+        Some(Val::Arr(items)) => items.clone(),
+        Some(_) => return Err(ApiError::bad("invalid_request_error", "'tools' must be an array".to_string())),
+    };
+    let choice = parse_tool_choice(body.get("tool_choice"), &tools)?;
+    let (effort, preserve_thinking) = template_settings(body, default_effort)?;
+    let max_tokens = body
+        .get("max_completion_tokens")
+        .or_else(|| body.get("max_tokens"))
+        .and_then(|v| v.as_i64())
+        .filter(|n| *n > 0)
+        .map(|n| n as usize);
+    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(ApiRequest {
+        pass_tools: tools_for_choice(&tools, &choice),
+        messages,
+        tools,
+        choice,
+        thinking: effort != "off",
+        effort,
+        preserve_thinking,
+        stops: parse_stops(body.get("stop")),
+        stream,
+        max_tokens,
+    })
+}
+
+/// An Anthropic Messages request (`POST /v1/messages`), converted into the same message list (decision 1).
+pub fn anthropic_request(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
+    let mut req = anthropic_parts(body, default_effort)?;
+    let max_tokens = match body.get("max_tokens").and_then(|v| v.as_i64()) {
+        Some(n) if n > 0 => n as usize,
+        Some(_) => {
+            return Err(ApiError::bad(
+                "invalid_request_error",
+                "max_tokens: must be a positive integer".to_string(),
+            ))
+        }
+        None => return Err(ApiError::bad("invalid_request_error", "max_tokens: Field required".to_string())),
+    };
+    req.max_tokens = Some(max_tokens);
+    Ok(req)
+}
+
+/// The prompt of a `POST /v1/messages/count_tokens` body (no `max_tokens` there).
+pub fn anthropic_prompt(body: &Val, default_effort: &str) -> Result<String, ApiError> {
+    let req = anthropic_parts(body, default_effort)?;
+    render_request(&req).map_err(template_error)
+}
+
+fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
+    let mut messages: Vec<Val> = Vec::new();
+    match body.get("system") {
+        None | Some(Val::Null) => {}
+        Some(Val::Str(text)) => {
+            if !text.is_empty() {
+                messages.push(obj(vec![("role", s("system")), ("content", s(text))]));
+            }
+        }
+        Some(Val::Arr(blocks)) => {
+            let mut parts = Vec::new();
+            for (i, b) in blocks.iter().enumerate() {
+                match b.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => parts.push(obj(vec![("type", s("text")), ("text", s(&text_field(b)))])),
+                    other => {
+                        return Err(ApiError::bad(
+                            "invalid_request_error",
+                            format!("system.{}: unsupported content block type {}", i, other.unwrap_or("null")),
+                        ))
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                messages.push(obj(vec![("role", s("system")), ("content", Val::Arr(parts))]));
+            }
+        }
+        Some(_) => {
+            return Err(ApiError::bad(
+                "invalid_request_error",
+                "'system' must be a string or an array of text blocks".to_string(),
+            ))
+        }
+    }
+    let list = match body.get("messages").and_then(|m| m.as_arr()) {
+        Some(m) if !m.is_empty() => m,
+        _ => return Err(ApiError::bad("invalid_request_error", "messages: Field required".to_string())),
+    };
+    for (i, m) in list.iter().enumerate() {
+        let role = m.get("role").and_then(|r| r.as_str()).ok_or_else(|| {
+            ApiError::bad("invalid_request_error", format!("messages.{}: missing 'role'", i))
+        })?;
+        match role {
+            "user" => anthropic_user_turn(m, i, &mut messages)?,
+            "assistant" => anthropic_assistant_turn(m, i, &mut messages)?,
+            other => {
+                return Err(ApiError::bad(
+                    "invalid_request_error",
+                    format!(
+                        "messages.{}: unexpected role {}; only user and assistant are allowed in messages (use the top-level system)",
+                        i, other
+                    ),
+                ))
+            }
+        }
+    }
+    let tools: Vec<Val> = anthropic_tools(body.get("tools"))?;
+    let choice = parse_tool_choice(body.get("tool_choice"), &tools)?;
+    let (effort, preserve_thinking) = anthropic_settings(body, default_effort)?;
+    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    Ok(ApiRequest {
+        messages,
+        pass_tools: tools_for_choice(&tools, &choice),
+        tools,
+        choice,
+        thinking: effort != "off",
+        effort,
+        preserve_thinking,
+        stops: parse_stops(body.get("stop_sequences")),
+        stream,
+        max_tokens: None,
+    })
+}
+
+fn anthropic_settings(body: &Val, default_effort: &str) -> Result<(String, bool), ApiError> {
+    let kw = body.get("chat_template_kwargs");
+    let enable = body.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking"))).cloned();
+    let effort = body.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort"))).cloned();
+    let (enable, effort) = if enable.is_none() && effort.is_none() {
+        match body.get("thinking").and_then(|t| t.get("type")).and_then(|t| t.as_str()) {
+            Some("enabled") => (Some(Val::Bool(true)), None),
+            Some("disabled") => (Some(Val::Bool(false)), None),
+            _ => (None, None),
+        }
+    } else {
+        (enable, effort)
+    };
+    let effort = resolve_effort(enable.as_ref(), effort.as_ref(), default_effort).map_err(template_error)?;
+    let preserve = resolve_preserve_thinking(body.get("preserve_thinking")).map_err(template_error)?;
+    Ok((effort, preserve))
+}
+
+fn anthropic_user_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiError> {
+    match m.get("content") {
+        Some(Val::Str(text)) => {
+            out.push(obj(vec![("role", s("user")), ("content", s(text))]));
+            Ok(())
+        }
+        Some(Val::Arr(blocks)) => {
+            let mut results: Vec<Val> = Vec::new();
+            let mut parts: Vec<Val> = Vec::new();
+            for (j, b) in blocks.iter().enumerate() {
+                match b.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => parts.push(obj(vec![("type", s("text")), ("text", s(&text_field(b)))])),
+                    Some("image") => parts.push(obj(vec![("type", s("image"))])),
+                    Some("tool_result") => {
+                        let id = b.get("tool_use_id").and_then(|v| v.as_str()).ok_or_else(|| {
+                            ApiError::bad(
+                                "invalid_request_error",
+                                format!("messages.{}.content.{}: tool_result has no tool_use_id", i, j),
+                            )
+                        })?;
+                        let content = match b.get("content") {
+                            Some(Val::Str(text)) => s(text),
+                            Some(Val::Arr(items)) => Val::Arr(anthropic_tool_result_parts(items, i, j)?),
+                            None | Some(Val::Null) => s(""),
+                            Some(_) => {
+                                return Err(ApiError::bad(
+                                    "invalid_request_error",
+                                    format!("messages.{}.content.{}: unsupported tool_result content", i, j),
+                                ))
+                            }
+                        };
+                        results.push(obj(vec![("role", s("tool")), ("tool_call_id", s(id)), ("content", content)]));
+                    }
+                    other => {
+                        return Err(ApiError::bad(
+                            "invalid_request_error",
+                            format!(
+                                "messages.{}.content.{}: unsupported content block type {}",
+                                i,
+                                j,
+                                other.unwrap_or("null")
+                            ),
+                        ))
+                    }
+                }
+            }
+            let has_results = !results.is_empty();
+            for r in results {
+                out.push(r);
+            }
+            if !parts.is_empty() {
+                out.push(obj(vec![("role", s("user")), ("content", Val::Arr(parts))]));
+            } else if !has_results {
+                return Err(ApiError::bad(
+                    "invalid_request_error",
+                    format!("messages.{}: user turn has no content", i),
+                ));
+            }
+            Ok(())
+        }
+        None | Some(Val::Null) => Err(ApiError::bad(
+            "invalid_request_error",
+            format!("messages.{}: missing 'content'", i),
+        )),
+        Some(_) => Err(ApiError::bad(
+            "invalid_request_error",
+            format!("messages.{}: 'content' must be a string or an array of blocks", i),
+        )),
+    }
+}
+
+fn anthropic_tool_result_parts(items: &[Val], i: usize, j: usize) -> Result<Vec<Val>, ApiError> {
+    let mut parts = Vec::new();
+    for b in items {
+        match b.get("type").and_then(|t| t.as_str()) {
+            Some("text") => parts.push(obj(vec![("type", s("text")), ("text", s(&text_field(b)))])),
+            Some("image") => parts.push(obj(vec![("type", s("image"))])),
+            other => {
+                return Err(ApiError::bad(
+                    "invalid_request_error",
+                    format!(
+                        "messages.{}.content.{}.content: unsupported content block type {}",
+                        i,
+                        j,
+                        other.unwrap_or("null")
+                    ),
+                ))
+            }
+        }
+    }
+    Ok(parts)
+}
+
+fn anthropic_assistant_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiError> {
+    match m.get("content") {
+        Some(Val::Str(text)) => {
+            out.push(obj(vec![("role", s("assistant")), ("content", s(text))]));
+            Ok(())
+        }
+        Some(Val::Arr(blocks)) => {
+            let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut calls: Vec<Val> = Vec::new();
+            for (j, b) in blocks.iter().enumerate() {
+                match b.get("type").and_then(|t| t.as_str()) {
+                    Some("text") => text.push_str(&text_field(b)),
+                    Some("thinking") => reasoning.push_str(b.get("thinking").and_then(|t| t.as_str()).unwrap_or("")),
+                    // A redacted thinking block is encrypted text the model cannot read; it is not replayable.
+                    Some("redacted_thinking") => {}
+                    Some("tool_use") => {
+                        let name = b.get("name").and_then(|n| n.as_str()).ok_or_else(|| {
+                            ApiError::bad(
+                                "invalid_request_error",
+                                format!("messages.{}.content.{}: tool_use has no name", i, j),
+                            )
+                        })?;
+                        let id = b.get("id").and_then(|n| n.as_str()).unwrap_or("");
+                        let input = match b.get("input") {
+                            Some(Val::Obj(_)) => b.get("input").cloned().unwrap_or(Val::Null),
+                            None | Some(Val::Null) => Val::Obj(vec![]),
+                            Some(_) => {
+                                return Err(ApiError::bad(
+                                    "invalid_request_error",
+                                    format!("messages.{}.content.{}: tool_use input must be an object", i, j),
+                                ))
+                            }
+                        };
+                        calls.push(obj(vec![
+                            ("id", s(id)),
+                            ("type", s("function")),
+                            ("function", obj(vec![("name", s(name)), ("arguments", input)])),
+                        ]));
+                    }
+                    other => {
+                        return Err(ApiError::bad(
+                            "invalid_request_error",
+                            format!(
+                                "messages.{}.content.{}: unsupported content block type {}",
+                                i,
+                                j,
+                                other.unwrap_or("null")
+                            ),
+                        ))
+                    }
+                }
+            }
+            let mut fields = vec![("role", s("assistant")), ("content", s(&text))];
+            if !reasoning.is_empty() {
+                fields.push(("reasoning_content", s(&reasoning)));
+            }
+            if !calls.is_empty() {
+                fields.push(("tool_calls", Val::Arr(calls)));
+            }
+            out.push(obj(fields));
+            Ok(())
+        }
+        None | Some(Val::Null) => Err(ApiError::bad(
+            "invalid_request_error",
+            format!("messages.{}: missing 'content'", i),
+        )),
+        Some(_) => Err(ApiError::bad(
+            "invalid_request_error",
+            format!("messages.{}: 'content' must be a string or an array of blocks", i),
+        )),
+    }
+}
+
+/// Anthropic tools (`{name, description, input_schema}`) as the OpenAI shape the template reads.
+fn anthropic_tools(v: Option<&Val>) -> Result<Vec<Val>, ApiError> {
+    match v {
+        None | Some(Val::Null) => Ok(Vec::new()),
+        Some(Val::Arr(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for t in items {
+                // an OpenAI-shaped tool passes through; an Anthropic one is {name, description, input_schema}
+                if has_field(t, "function") {
+                    out.push(t.clone());
+                    continue;
+                }
+                let name = t.get("name").and_then(|n| n.as_str()).ok_or_else(|| {
+                    ApiError::bad("invalid_request_error", "tools: every tool needs a 'name'".to_string())
+                })?;
+                let mut fields = vec![("name", s(name))];
+                if let Some(d) = t.get("description") {
+                    fields.push(("description", d.clone()));
+                }
+                let schema = match t.get("input_schema") {
+                    Some(v) => v.clone(),
+                    None => obj(vec![("type", s("object")), ("properties", Val::Obj(vec![]))]),
+                };
+                fields.push(("parameters", schema));
+                out.push(obj(vec![("type", s("function")), ("function", obj(fields))]));
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ApiError::bad("invalid_request_error", "'tools' must be an array".to_string())),
+    }
+}
+
+// =====================================================================================================================
+// 5. Responses: the OpenAI chat format and the Anthropic Messages API
+// =====================================================================================================================
+
+fn obj(f: Vec<(&str, Val)>) -> Val {
+    Val::Obj(f.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+fn s(text: &str) -> Val {
+    Val::Str(text.to_string())
+}
+
+fn n(v: usize) -> Val {
+    Val::Num(v as f64)
+}
+
+/// A streaming delta that carries reasoning: both field names (decision 9).
+pub fn openai_reasoning_delta(text: &str) -> Val {
+    obj(vec![("reasoning_content", s(text)), ("reasoning", s(text))])
+}
+
+pub fn openai_content_delta(text: &str) -> Val {
+    obj(vec![("content", s(text))])
+}
+
+pub fn openai_role_delta() -> Val {
+    obj(vec![("role", s("assistant"))])
+}
+
+/// One finished tool call as a streaming delta: the whole arguments string in one piece (legal for OpenAI clients).
+pub fn openai_tool_delta(call: &ToolCall, index: usize) -> Val {
+    obj(vec![(
+        "tool_calls",
+        Val::Arr(vec![obj(vec![
+            ("index", n(index)),
+            ("id", s(&call.id)),
+            ("type", s("function")),
+            ("function", obj(vec![("name", s(&call.name)), ("arguments", s(&call.arguments_json()))])),
+        ])]),
+    )])
+}
+
+pub fn openai_tool_calls(calls: &[ToolCall]) -> Val {
+    Val::Arr(
+        calls
+            .iter()
+            .map(|c| {
+                obj(vec![
+                    ("id", s(&c.id)),
+                    ("type", s("function")),
+                    ("function", obj(vec![("name", s(&c.name)), ("arguments", s(&c.arguments_json()))])),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// The `message` of a chat completion: `content` is null when the answer is only tool calls.
+pub fn openai_message(reasoning: &str, content: &str, calls: &[ToolCall]) -> Val {
+    let mut fields = vec![("role", s("assistant"))];
+    if calls.is_empty() || !content.is_empty() {
+        fields.push(("content", s(content)));
+    } else {
+        fields.push(("content", Val::Null));
+    }
+    if !reasoning.is_empty() {
+        fields.push(("reasoning_content", s(reasoning)));
+        fields.push(("reasoning", s(reasoning)));
+    }
+    if !calls.is_empty() {
+        fields.push(("tool_calls", openai_tool_calls(calls)));
+    }
+    obj(fields)
+}
+
+/// One `chat.completion.chunk` choice; `finish` is None while the stream runs.
+pub fn openai_chunk(id: &str, created: u64, model: &str, delta: Val, finish: Option<&str>) -> Val {
+    obj(vec![
+        ("id", s(id)),
+        ("object", s("chat.completion.chunk")),
+        ("created", Val::Num(created as f64)),
+        ("model", s(model)),
+        (
+            "choices",
+            Val::Arr(vec![obj(vec![
+                ("index", n(0)),
+                ("delta", delta),
+                ("finish_reason", finish.map(s).unwrap_or(Val::Null)),
+            ])]),
+        ),
+    ])
+}
+
+/// A whole chat completion.
+pub fn openai_completion(id: &str, created: u64, model: &str, message: Val, finish: &str, usage: Val, timings: Val) -> Val {
+    obj(vec![
+        ("id", s(id)),
+        ("object", s("chat.completion")),
+        ("created", Val::Num(created as f64)),
+        ("model", s(model)),
+        (
+            "choices",
+            Val::Arr(vec![obj(vec![
+                ("index", n(0)),
+                ("message", message),
+                ("finish_reason", s(finish)),
+            ])]),
+        ),
+        ("usage", usage),
+        ("timings", timings),
+    ])
+}
+
+/// Anthropic's `content` array (decision 7): a `thinking` block when thinking was on and reasoning came, then a `text`
+/// block when there is text, then one `tool_use` block per call.
+pub fn anthropic_content(thinking: bool, reasoning: &str, content: &str, calls: &[ToolCall]) -> Val {
+    let mut blocks = Vec::new();
+    if thinking && !reasoning.is_empty() {
+        blocks.push(obj(vec![
+            ("type", s("thinking")),
+            ("thinking", s(reasoning)),
+            ("signature", s(THINKING_SIGNATURE)),
+        ]));
+    }
+    if !content.is_empty() {
+        blocks.push(obj(vec![("type", s("text")), ("text", s(content))]));
+    }
+    for c in calls {
+        blocks.push(obj(vec![
+            ("type", s("tool_use")),
+            ("id", s(&c.id)),
+            ("name", s(&c.name)),
+            ("input", c.arguments.clone()),
+        ]));
+    }
+    Val::Arr(blocks)
+}
+
+pub fn anthropic_message(
+    id: &str,
+    model: &str,
+    content: Val,
+    stop_reason: &str,
+    stop_sequence: Option<&str>,
+    input_tokens: usize,
+    output_tokens: usize,
+) -> Val {
+    obj(vec![
+        ("id", s(id)),
+        ("type", s("message")),
+        ("role", s("assistant")),
+        ("model", s(model)),
+        ("content", content),
+        ("stop_reason", s(stop_reason)),
+        ("stop_sequence", stop_sequence.map(s).unwrap_or(Val::Null)),
+        ("usage", obj(vec![("input_tokens", n(input_tokens)), ("output_tokens", n(output_tokens))])),
+    ])
+}
+
+pub fn anthropic_message_start(id: &str, model: &str, input_tokens: usize) -> Val {
+    obj(vec![
+        ("type", s("message_start")),
+        (
+            "message",
+            obj(vec![
+                ("id", s(id)),
+                ("type", s("message")),
+                ("role", s("assistant")),
+                ("model", s(model)),
+                ("content", Val::Arr(vec![])),
+                ("stop_reason", Val::Null),
+                ("stop_sequence", Val::Null),
+                ("usage", obj(vec![("input_tokens", n(input_tokens)), ("output_tokens", n(0))])),
+            ]),
+        ),
+    ])
+}
+
+pub fn anthropic_block_start(index: usize, block: Val) -> Val {
+    obj(vec![("type", s("content_block_start")), ("index", n(index)), ("content_block", block)])
+}
+
+pub fn anthropic_block_delta(index: usize, delta: Val) -> Val {
+    obj(vec![("type", s("content_block_delta")), ("index", n(index)), ("delta", delta)])
+}
+
+pub fn anthropic_block_stop(index: usize) -> Val {
+    obj(vec![("type", s("content_block_stop")), ("index", n(index))])
+}
+
+pub fn anthropic_message_delta(stop_reason: &str, stop_sequence: Option<&str>, output_tokens: usize) -> Val {
+    obj(vec![
+        ("type", s("message_delta")),
+        (
+            "delta",
+            obj(vec![
+                ("stop_reason", s(stop_reason)),
+                ("stop_sequence", stop_sequence.map(s).unwrap_or(Val::Null)),
+            ]),
+        ),
+        ("usage", obj(vec![("output_tokens", n(output_tokens))])),
+    ])
+}
+
+pub fn anthropic_message_stop() -> Val {
+    obj(vec![("type", s("message_stop"))])
+}
+
+/// Anthropic's `{"input_tokens": N}` for `POST /v1/messages/count_tokens`.
+pub fn token_count(input_tokens: usize) -> Val {
+    obj(vec![("input_tokens", n(input_tokens))])
+}
+
+/// Anthropic's `/v1/models` list.
+pub fn anthropic_model_list(id: &str, created_at: &str) -> Val {
+    let m = anthropic_model(id, created_at);
+    obj(vec![
+        ("data", Val::Arr(vec![m])),
+        ("has_more", Val::Bool(false)),
+        ("first_id", s(id)),
+        ("last_id", s(id)),
+    ])
+}
+
+pub fn anthropic_model(id: &str, created_at: &str) -> Val {
+    obj(vec![("type", s("model")), ("id", s(id)), ("display_name", s(id)), ("created_at", s(created_at))])
+}
+
+/// The stream events of one Anthropic message, in Anthropic's order (decision 7): `message_start`, then per block
+/// `content_block_start`, its deltas, `content_block_stop`, then `message_delta` and `message_stop`.
+pub struct AnthropicStream {
+    next: usize,
+    open: Option<usize>,
+    kind: Option<&'static str>,
+}
+
+impl AnthropicStream {
+    pub fn new() -> AnthropicStream {
+        AnthropicStream { next: 0, open: None, kind: None }
+    }
+
+    fn close(&mut self, out: &mut Vec<Val>) {
+        if let Some(i) = self.open.take() {
+            if self.kind == Some("thinking") {
+                out.push(anthropic_block_delta(
+                    i,
+                    obj(vec![("type", s("signature_delta")), ("signature", s(THINKING_SIGNATURE))]),
+                ));
+            }
+            self.kind = None;
+            out.push(anthropic_block_stop(i));
+        }
+    }
+
+    fn open(&mut self, kind: &'static str, block: Val, out: &mut Vec<Val>) -> usize {
+        if self.kind == Some(kind) {
+            if let Some(i) = self.open {
+                return i;
+            }
+        }
+        self.close(out);
+        let i = self.next;
+        self.next += 1;
+        self.open = Some(i);
+        self.kind = Some(kind);
+        out.push(anthropic_block_start(i, block));
+        i
+    }
+
+    pub fn reasoning(&mut self, text: &str) -> Vec<Val> {
+        let mut out = Vec::new();
+        if text.is_empty() {
+            return out;
+        }
+        let i = self.open(
+            "thinking",
+            obj(vec![("type", s("thinking")), ("thinking", s("")), ("signature", s(""))]),
+            &mut out,
+        );
+        out.push(anthropic_block_delta(i, obj(vec![("type", s("thinking_delta")), ("thinking", s(text))])));
+        out
+    }
+
+    pub fn content(&mut self, text: &str) -> Vec<Val> {
+        let mut out = Vec::new();
+        if text.is_empty() {
+            return out;
+        }
+        let i = self.open("text", obj(vec![("type", s("text")), ("text", s(""))]), &mut out);
+        out.push(anthropic_block_delta(i, obj(vec![("type", s("text_delta")), ("text", s(text))])));
+        out
+    }
+
+    pub fn tool_call(&mut self, call: &ToolCall) -> Vec<Val> {
+        let mut out = Vec::new();
+        self.close(&mut out);
+        let i = self.next;
+        self.next += 1;
+        out.push(anthropic_block_start(
+            i,
+            obj(vec![
+                ("type", s("tool_use")),
+                ("id", s(&call.id)),
+                ("name", s(&call.name)),
+                ("input", Val::Obj(vec![])),
+            ]),
+        ));
+        out.push(anthropic_block_delta(
+            i,
+            obj(vec![("type", s("input_json_delta")), ("partial_json", s(&call.arguments_json()))]),
+        ));
+        out.push(anthropic_block_stop(i));
+        out
+    }
+
+    pub fn finish(&mut self, stop_reason: &str, stop_sequence: Option<&str>, output_tokens: usize) -> Vec<Val> {
+        let mut out = Vec::new();
+        self.close(&mut out);
+        out.push(anthropic_message_delta(stop_reason, stop_sequence, output_tokens));
+        out.push(anthropic_message_stop());
+        out
+    }
+}
+
+/// The event name of an Anthropic stream event (`"content_block_delta"`), for the `event:` line.
+pub fn anthropic_event_name(v: &Val) -> &str {
+    v.get("type").and_then(|t| t.as_str()).unwrap_or("message")
+}
+
+/// An ISO-8601 UTC timestamp (`2026-12-06T14:30:00Z`) from a Unix time, for Anthropic's model objects.
+pub fn iso8601(unix: u64) -> String {
+    let days = (unix / 86_400) as i64;
+    let secs = unix % 86_400;
+    // Howard Hinnant's civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        y,
+        m,
+        d,
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+// =====================================================================================================================
+// Unit tests
+// =====================================================================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOLDEN: &str = include_str!("../tests/fixtures/qwen4_api/golden.json");
+
+    fn compact(v: &Val) -> String {
+        let mut out = String::new();
+        json::write_compact(v, false, &mut out);
+        out
+    }
+
+    fn parse(text: &str) -> Val {
+        json::parse(text).unwrap_or_else(|e| panic!("bad test JSON {:?}: {}", text, e))
+    }
+
+    fn goldens() -> Vec<Val> {
+        json::parse(GOLDEN).expect("golden.json parses").as_arr().expect("golden.json is an array").to_vec()
+    }
+
+    // ---------- 1. the template and tojson ----------
+
+    #[test]
+    fn goldens_render_byte_identical() {
+        let mut seen = 0;
+        let mut errors = 0;
+        for g in goldens() {
+            let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let messages = g.get("messages").and_then(|v| v.as_arr()).expect("messages");
+            let tools = match g.get("tools") {
+                Some(Val::Arr(a)) => Some(a.as_slice()),
+                _ => None,
+            };
+            let settings = g.get("settings").expect("settings");
+            let effort = resolve_effort(settings.get("enable_thinking"), settings.get("reasoning_effort"), "high");
+            let preserve = resolve_preserve_thinking(settings.get("preserve_thinking"));
+            let rendered = effort.and_then(|e| preserve.and_then(|p| render_template(messages, tools, &e, p)));
+            match (g.get("error").and_then(|v| v.as_str()), rendered) {
+                (Some(want), Err(got)) => {
+                    assert_eq!(got, want, "golden {} error", name);
+                    errors += 1;
+                }
+                (Some(want), Ok(prompt)) => panic!("golden {}: expected error {:?}, rendered {:?}", name, want, prompt),
+                (None, Err(e)) => panic!("golden {}: unexpected error {}", name, e),
+                (None, Ok(prompt)) => {
+                    let want = g.get("prompt").and_then(|v| v.as_str()).expect("prompt");
+                    if prompt != want {
+                        let a = prompt.as_bytes();
+                        let b = want.as_bytes();
+                        let at = a.iter().zip(b.iter()).position(|(x, y)| x != y);
+                        panic!(
+                            "golden {} prompt: len {} vs {}, first difference at {:?}, left {:?} right {:?}",
+                            name,
+                            a.len(),
+                            b.len(),
+                            at,
+                            at.map(|i| String::from_utf8_lossy(&a[i.saturating_sub(20)..(i + 20).min(a.len())]).to_string()),
+                            at.map(|i| String::from_utf8_lossy(&b[i.saturating_sub(20)..(i + 20).min(b.len())]).to_string())
+                        );
+                    }
+                }
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 82, "22 hand-written cases and 60 random ones");
+        assert_eq!(errors, 8);
+    }
+
+    #[test]
+    fn tojson_is_jinja_tojson() {
+        let v = parse(r#"{"b": 1, "a": "<&>'", "c": [1, 2.5, true, null], "d": "Zürich"}"#);
+        assert_eq!(tojson(&v), r#"{"a": "\u003c\u0026\u003e\u0027", "b": 1, "c": [1, 2.5, true, null], "d": "Z\u00fcrich"}"#);
+        assert_eq!(tojson(&parse(r#""😀""#)), r#""\ud83d\ude00""#);
+        assert_eq!(tojson(&parse("{}")), "{}");
+        assert_eq!(tojson(&parse("[]")), "[]");
+        assert_eq!(tojson(&parse("3.0")), "3");
+        assert_eq!(tojson(&parse("0.1")), "0.1");
+        assert_eq!(tojson(&parse("-7")), "-7");
+        assert_eq!(tojson(&parse("1.5e-9")), "1.5e-09");
+    }
+
+    #[test]
+    fn tojson_escapes_controls_like_python() {
+        let v = Val::Str("a\tb\nc\x01d\x7fe/f".to_string());
+        assert_eq!(tojson(&v), r#""a\tb\nc\u0001d\u007fe/f""#);
+    }
+
+    #[test]
+    fn effort_rules_are_the_templates() {
+        assert_eq!(resolve_effort(None, None, "odd").unwrap(), "off");
+        assert_eq!(resolve_effort(None, None, "high").unwrap(), "high");
+        assert_eq!(resolve_effort(None, Some(&s("low")), "off").unwrap(), "low");
+        assert_eq!(resolve_effort(Some(&Val::Bool(true)), None, "off").unwrap(), "high");
+        assert_eq!(resolve_effort(Some(&Val::Bool(false)), None, "high").unwrap(), "off");
+        assert_eq!(
+            resolve_effort(Some(&Val::Bool(true)), Some(&s("off")), "off").unwrap_err(),
+            "Conflicting thinking settings: enable_thinking=true with reasoning_effort=off."
+        );
+        assert_eq!(
+            resolve_effort(Some(&Val::Bool(false)), Some(&s("high")), "off").unwrap_err(),
+            "Conflicting thinking settings: enable_thinking=false with reasoning_effort=high."
+        );
+        assert_eq!(
+            resolve_effort(None, Some(&s("medium")), "off").unwrap_err(),
+            "Unexpected reasoning effort medium. Supported efforts are xhigh, high, low and off."
+        );
+        assert_eq!(
+            resolve_effort(Some(&s("yes")), None, "off").unwrap_err(),
+            "Unexpected enable_thinking yes. Expected true, false or none."
+        );
+        assert_eq!(
+            resolve_preserve_thinking(Some(&Val::Str("no".into()))).unwrap_err(),
+            "Unexpected preserve_thinking no. Expected true, false or none."
+        );
+        assert_eq!(resolve_preserve_thinking(None).unwrap(), true);
+    }
+
+    #[test]
+    fn effort_default_comes_from_the_environment_value() {
+        assert_eq!(effort_default_from(None), "off");
+        assert_eq!(effort_default_from(Some("high")), "high");
+        assert_eq!(effort_default_from(Some("xhigh")), "xhigh");
+        assert_eq!(effort_default_from(Some("bogus")), "off");
+    }
+
+    #[test]
+    fn no_tools_and_effort_off_is_the_old_prompt() {
+        // Acceptance 5: a request without tools and with the effort off renders what the pre-#103 server produced.
+        let messages = vec![
+            obj(vec![("role", s("system")), ("content", s("You are terse."))]),
+            obj(vec![("role", s("user")), ("content", s("Hi"))]),
+        ];
+        let prompt = render_template(&messages, None, "off", true).unwrap();
+        assert_eq!(
+            prompt,
+            format!("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{}{}", THINK_OPEN, THINK_CLOSE)
+        );
+    }
+
+    #[test]
+    fn tool_choice_adds_its_line_after_the_tools_block() {
+        let messages = vec![obj(vec![("role", s("user")), ("content", s("Hi"))])];
+        let tools = vec![parse(r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#)];
+        let required = render_template_choice(&messages, Some(&tools), "off", true, &ToolChoice::Required).unwrap();
+        assert!(required.contains("</tool_call>\nYou must call a function now.<|im_end|>"), "{}", required);
+        let named = render_template_choice(&messages, Some(&tools), "off", true, &ToolChoice::Function("ping".into())).unwrap();
+        assert!(named.contains("</tool_call>\nYou must call the function ping now.<|im_end|>"), "{}", named);
+        let auto = render_template_choice(&messages, Some(&tools), "off", true, &ToolChoice::Auto).unwrap();
+        assert!(auto.contains("</tool_call><|im_end|>"), "{}", auto);
+        let none = render_template_choice(&messages, None, "off", true, &ToolChoice::None).unwrap();
+        assert!(!none.contains("# Tools"), "{}", none);
+    }
+
+    // ---------- 2. normalisation ----------
+
+    #[test]
+    fn think_block_in_content_becomes_reasoning() {
+        let msgs = vec![
+            obj(vec![("role", s("user")), ("content", s("Q1"))]),
+            obj(vec![("role", s("assistant")), ("content", s(&format!("{}my thoughts{}the answer", THINK_OPEN, THINK_CLOSE)))]),
+        ];
+        let norm = normalize_messages(&msgs).unwrap();
+        assert_eq!(norm[1].get("reasoning_content").and_then(|v| v.as_str()), Some("my thoughts"));
+        assert_eq!(norm[1].get("content").and_then(|v| v.as_str()), Some("the answer"));
+        let prompt = render_template(&norm, None, "high", true).unwrap();
+        assert!(prompt.contains(&format!("{}my thoughts{}the answer<|im_end|>", THINK_OPEN, THINK_CLOSE)), "{}", prompt);
+    }
+
+    #[test]
+    fn an_open_think_block_is_left_alone() {
+        let msgs = vec![obj(vec![("role", s("assistant")), ("content", s(&format!("{}no close", THINK_OPEN)))])];
+        let norm = normalize_messages(&msgs).unwrap();
+        assert!(norm[0].get("reasoning_content").is_none());
+        assert_eq!(norm[0].get("content").and_then(|v| v.as_str()), Some(format!("{}no close", THINK_OPEN).as_str()));
+    }
+
+    #[test]
+    fn function_role_is_a_tool_turn() {
+        let msgs = vec![
+            obj(vec![("role", s("user")), ("content", s("Go"))]),
+            obj(vec![("role", s("function")), ("name", s("ping")), ("content", s("pong"))]),
+        ];
+        let prompt = render_template(&msgs, None, "off", true).unwrap();
+        assert!(prompt.contains("<|im_start|>tool\npong\n<|im_end|>\n"), "{}", prompt);
+    }
+
+    #[test]
+    fn arguments_as_json_string_are_parsed() {
+        let msgs = vec![
+            obj(vec![("role", s("user")), ("content", s("Go"))]),
+            obj(vec![
+                ("role", s("assistant")),
+                ("content", s("")),
+                (
+                    "tool_calls",
+                    Val::Arr(vec![parse(
+                        r#"{"id":"c1","type":"function","function":{"name":"ping","arguments":"{\"n\": 3}"}}"#,
+                    )]),
+                ),
+            ]),
+            obj(vec![("role", s("tool")), ("tool_call_id", s("c1")), ("content", s("ok"))]),
+        ];
+        let prompt = render_template(&msgs, None, "off", true).unwrap();
+        assert!(prompt.contains("<parameter=n>\n3\n</parameter>"), "{}", prompt);
+        let bad = vec![obj(vec![
+            ("role", s("assistant")),
+            ("content", s("")),
+            (
+                "tool_calls",
+                Val::Arr(vec![parse(r#"{"id":"c","type":"function","function":{"name":"ping","arguments":"not-a-dict"}}"#)]),
+            ),
+        ])];
+        assert_eq!(normalize_messages(&bad).unwrap_err(), "Unexpected argument types. Expected dict.");
+    }
+
+    // ---------- 3. the scanner ----------
+
+    fn scanner(thinking: bool, stops: &[&str], tools: &[Val]) -> Scanner {
+        let stops: Vec<String> = stops.iter().map(|s| s.to_string()).collect();
+        Scanner::new(thinking, &stops, tools, "call_", "chatcmpl-qwen4-7", true)
+    }
+
+    fn text_of(events: &[Event], want: bool) -> String {
+        events
+            .iter()
+            .filter_map(|e| match (e, want) {
+                (Event::Reasoning(t), true) => Some(t.as_str()),
+                (Event::Content(t), false) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    fn calls_of(events: &[Event]) -> Vec<ToolCall> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolCall(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scanner_splits_reasoning_from_content() {
+        let mut sc = scanner(true, &[], &[]);
+        let mut events = Vec::new();
+        for piece in ["I think", " hard", "</think>", "\n\nHello", " there"] {
+            events.extend(sc.push(piece));
+        }
+        assert_eq!(text_of(&events, true), "I think hard");
+        assert_eq!(text_of(&events, false), "Hello there");
+        assert!(!sc.should_stop());
+        assert!(sc.finish().is_empty());
+    }
+
+    #[test]
+    fn scanner_parses_the_templates_tool_call() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"metric":{"type":"boolean"},"opts":{"type":"object"}}}}}"#,
+        )];
+        let mut sc = scanner(true, &[], &tools);
+        let mut events = Vec::new();
+        for piece in [
+            "Need the weather.",
+            "</think>",
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\n10 Downing St ",
+            "& <London>\n</parameter>\n<parameter=days>\n3\n</parameter>\n",
+            "<parameter=metric>\ntrue\n</parameter>\n<parameter=opts>\n{\"a\": 1}\n</parameter>\n</function>\n</tool_call>",
+            "\n\n",
+        ] {
+            events.extend(sc.push(piece));
+        }
+        assert_eq!(text_of(&events, true), "Need the weather.");
+        assert_eq!(text_of(&events, false), "");
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert_eq!(compact(&calls[0].arguments), r#"{"city":"10 Downing St & <London>","days":3,"metric":true,"opts":{"a":1}}"#);
+        assert!(!sc.should_stop(), "whitespace is looked over, so no decision yet");
+        let tail = sc.finish();
+        assert!(tail.iter().any(|e| matches!(e, Event::Stop)), "the end of the generation ends a finished call");
+        assert_eq!(sc.stop(), Stop::ToolCall);
+    }
+
+    #[test]
+    fn scanner_reads_a_second_call_only_when_it_follows() {
+        let tools = vec![parse(r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#)];
+        let mut sc = scanner(false, &[], &tools);
+        let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+        let mut events = sc.push(&format!("{}\n ", call));
+        assert_eq!(calls_of(&events).len(), 1, "the first call is finished");
+        assert!(!sc.should_stop(), "whitespace is looked over");
+        events = sc.push(" ");
+        assert!(calls_of(&events).is_empty());
+        assert!(!sc.should_stop(), "still whitespace, no decision yet");
+        events = sc.push("and then some prose");
+        assert!(events.iter().any(|e| matches!(e, Event::Stop)));
+        assert_eq!(sc.stop(), Stop::ToolCall);
+        // a second call that does follow is parsed, and the first does not end the generation
+        let mut sc2 = scanner(false, &[], &tools);
+        let events = sc2.push(&format!("{}{}", call, call));
+        assert_eq!(calls_of(&events).len(), 2);
+        assert!(!sc2.should_stop(), "a second call follows");
+        let tail = sc2.finish();
+        assert!(tail.iter().any(|e| matches!(e, Event::Stop)));
+    }
+
+    #[test]
+    fn scanner_falls_back_to_json_inside_the_tag() {
+        let mut sc = scanner(false, &[], &[]);
+        let events = sc.push(r#"<tool_call>{"name": "ping", "arguments": {"n": 2}}</tool_call>"#);
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "ping");
+        assert_eq!(compact(&calls[0].arguments), r#"{"n":2}"#);
+        // the OpenAI shape with a function wrapper, and arguments as a string
+        let mut sc = scanner(false, &[], &[]);
+        let events = sc.push(r#"<tool_call>{"id":"x","type":"function","function":{"name":"ping","arguments":"{\"n\": 2}"}}</tool_call>"#);
+        assert_eq!(compact(&calls_of(&events)[0].arguments), r#"{"n":2}"#);
+    }
+
+    #[test]
+    fn scanner_types_parameters_by_the_schema() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string"},"n":{"type":"integer"},"b":{"type":"boolean"},"o":{"type":"object"},"any":{"type":["null","string"]}}}}}"#,
+        )];
+        let mut sc = scanner(false, &[], &tools);
+        let events = sc.push(
+            "<tool_call>\n<function=f>\n<parameter=s>\n3\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=b>\ntrue\n</parameter>\n<parameter=o>\n{\"a\": [1]}\n</parameter>\n<parameter=any>\n7\n</parameter>\n<parameter=unknown>\n7\n</parameter>\n<parameter=word>\nParis\n</parameter>\n</function>\n</tool_call>",
+        );
+        let args = &calls_of(&events)[0].arguments;
+        assert_eq!(args.get("s"), Some(&Val::Str("3".into())), "a string parameter stays text");
+        assert_eq!(args.get("n"), Some(&Val::Num(3.0)));
+        assert_eq!(args.get("b"), Some(&Val::Bool(true)));
+        assert_eq!(compact(args.get("o").unwrap()), r#"{"a":[1]}"#);
+        assert_eq!(args.get("any"), Some(&Val::Str("7".into())), "a union with string stays text");
+        assert_eq!(args.get("unknown"), Some(&Val::Num(7.0)), "no schema: JSON when it parses");
+        assert_eq!(args.get("word"), Some(&Val::Str("Paris".into())));
+    }
+
+    #[test]
+    fn scanner_tolerates_the_slips_models_make() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}}}}}"#,
+        )];
+        // CRLF, a missing </function> and a missing </parameter> on the last parameter
+        let mut sc = scanner(false, &[], &tools);
+        let events = sc.push("<tool_call>\r\n<function=f>\r\n<parameter=a>\r\n1\r\n</parameter>\r\n<parameter=b>\r\nhello\r\n</tool_call>");
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "f");
+        assert_eq!(compact(&calls[0].arguments), r#"{"a":1,"b":"hello"}"#);
+    }
+
+    #[test]
+    fn scanner_stops_on_a_stop_sequence_without_sending_it() {
+        let mut sc = scanner(false, &["</end>", "STOP"], &[]);
+        let mut events = Vec::new();
+        for piece in ["one ", "two", " ST", "OP three"] {
+            events.extend(sc.push(piece));
+        }
+        assert_eq!(text_of(&events, false), "one two ", "the space before the stop sequence is text");
+        assert!(events.iter().any(|e| matches!(e, Event::Stop)));
+        assert_eq!(sc.stop(), Stop::StopSequence);
+        assert_eq!(sc.stop_sequence(), Some("STOP"));
+        assert!(sc.finish().is_empty());
+        // nothing after the stop is sent out
+        assert!(sc.push("four").is_empty());
+    }
+
+    #[test]
+    fn scanner_drops_a_call_cut_by_max_new() {
+        let mut sc = scanner(false, &[], &[]);
+        let events = sc.push("<tool_call>\n<function=ping>\n<parameter=a>\n1");
+        assert!(calls_of(&events).is_empty());
+        let events = sc.finish();
+        assert!(events.is_empty(), "the cut call is dropped, not replayed as text");
+        assert_eq!(sc.calls(), 0);
+        assert_eq!(finish_of(Stop::None, true, 0), Finish::Length);
+    }
+
+    #[test]
+    fn scanner_keeps_an_unparsable_call_as_text() {
+        let mut sc = scanner(false, &[], &[]);
+        let events = sc.push("<tool_call>nonsense</tool_call> then prose");
+        assert_eq!(text_of(&events, false), "<tool_call>nonsense</tool_call> then prose");
+        assert!(!sc.should_stop());
+    }
+
+    #[test]
+    fn scanner_reasoning_that_never_closes_comes_out_at_the_end() {
+        let mut sc = scanner(true, &[], &[]);
+        let events = sc.push("still thinking");
+        assert_eq!(text_of(&events, true), "still thinking");
+        assert!(events.iter().all(|e| !matches!(e, Event::Stop)));
+        assert!(!sc.should_stop());
+    }
+
+    #[test]
+    fn finish_reasons_map_to_both_apis() {
+        assert_eq!(finish_of(Stop::None, false, 0), Finish::Stop);
+        assert_eq!(finish_of(Stop::None, false, 2), Finish::ToolCalls);
+        assert_eq!(finish_of(Stop::None, true, 0), Finish::Length);
+        assert_eq!(finish_of(Stop::StopSequence, false, 0), Finish::StopSequence);
+        assert_eq!(finish_of(Stop::ToolCall, false, 1), Finish::ToolCalls);
+        assert_eq!(openai_finish_reason(Finish::ToolCalls), "tool_calls");
+        assert_eq!(openai_finish_reason(Finish::StopSequence), "stop");
+        assert_eq!(anthropic_stop_reason(Finish::ToolCalls), "tool_use");
+        assert_eq!(anthropic_stop_reason(Finish::Stop), "end_turn");
+        assert_eq!(anthropic_stop_reason(Finish::Length), "max_tokens");
+        assert_eq!(anthropic_stop_reason(Finish::StopSequence), "stop_sequence");
+    }
+
+    #[test]
+    fn tool_call_ids_are_stable_and_distinct() {
+        let a = tool_call_id("call_", "req-1", 1);
+        assert_eq!(a, tool_call_id("call_", "req-1", 1));
+        assert_ne!(a, tool_call_id("call_", "req-1", 2));
+        assert_ne!(a, tool_call_id("call_", "req-2", 1));
+        assert!(a.starts_with("call_"));
+        assert_eq!(a.len(), "call_".len() + 24);
+        assert!(a["call_".len()..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(tool_call_id("toolu_", "req-1", 1).starts_with("toolu_"));
+    }
+
+    // ---------- 4. OpenAI requests and responses ----------
+
+    fn tools_fixture() -> Val {
+        parse(
+            r#"[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]"#,
+        )
+    }
+
+    #[test]
+    fn openai_request_carries_tools_and_history() {
+        let body = parse(
+            r#"{"messages":[{"role":"user","content":"Weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"stop":["\nEND"],"max_tokens":64}"#,
+        );
+        let req = openai_request(&body, "off").unwrap();
+        assert_eq!(req.effort, "off");
+        assert_eq!(req.stops, vec!["\nEND".to_string()]);
+        assert_eq!(req.max_tokens, Some(64));
+        assert_eq!(req.tools.len(), 1);
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains("# Tools"), "{}", prompt);
+        assert!(prompt.contains(r#""name": "get_weather""#), "{}", prompt);
+        assert!(prompt.ends_with(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, THINK_CLOSE)), "{}", prompt);
+    }
+
+    #[test]
+    fn openai_tool_choice_none_and_required() {
+        let tools = tools_fixture();
+        let mk = |choice: &str| {
+            let body = parse(&format!(
+                r#"{{"messages":[{{"role":"user","content":"Go"}}],"tools":{},"tool_choice":{}}}"#,
+                compact(&tools),
+                choice
+            ));
+            openai_request(&body, "off")
+        };
+        let none = mk(r#""none""#).unwrap();
+        assert!(none.pass_tools.is_empty());
+        assert!(!render_request(&none).unwrap().contains("# Tools"));
+        let auto = mk(r#""auto""#).unwrap();
+        assert_eq!(auto.pass_tools.len(), 1);
+        let required = mk(r#""required""#).unwrap();
+        assert!(render_request(&required).unwrap().contains("You must call a function now."));
+        let named = mk(r#"{"type":"function","function":{"name":"get_weather"}}"#).unwrap();
+        assert_eq!(named.choice, ToolChoice::Function("get_weather".into()));
+        assert!(render_request(&named).unwrap().contains("You must call the function get_weather now."));
+        let no_tools = parse(r#"{"messages":[{"role":"user","content":"Go"}],"tool_choice":"required"}"#);
+        assert_eq!(openai_request(&no_tools, "off").unwrap_err().message, "'tool_choice' asks for a tool but 'tools' is empty");
+    }
+
+    #[test]
+    fn openai_request_reads_effort_from_the_body_and_chat_template_kwargs() {
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"low"}}"#);
+        assert_eq!(openai_request(&body, "off").unwrap().effort, "low");
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"enable_thinking":true}"#);
+        assert_eq!(openai_request(&body, "off").unwrap().effort, "high");
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"enable_thinking":false,"reasoning_effort":"high"}"#);
+        assert_eq!(
+            openai_request(&body, "off").unwrap_err().message,
+            "Conflicting thinking settings: enable_thinking=false with reasoning_effort=high."
+        );
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert_eq!(openai_request(&body, "xhigh").unwrap().effort, "xhigh");
+    }
+
+    #[test]
+    fn openai_message_carries_reasoning_and_tool_calls() {
+        let call = ToolCall { id: "call_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
+        let msg = openai_message("why", "", std::slice::from_ref(&call));
+        assert_eq!(compact(msg.get("content").unwrap()), "null");
+        assert_eq!(compact(msg.get("reasoning").unwrap()), r#""why""#);
+        assert_eq!(compact(msg.get("reasoning_content").unwrap()), r#""why""#);
+        let sent = compact(msg.get("tool_calls").unwrap());
+        assert_eq!(sent, r#"[{"id":"call_1","type":"function","function":{"name":"ping","arguments":"{\"n\":1}"}}]"#);
+        let plain = openai_message("", "hello", &[]);
+        assert_eq!(compact(plain.get("content").unwrap()), r#""hello""#);
+        assert!(plain.get("tool_calls").is_none());
+        assert!(plain.get("reasoning").is_none());
+        let chunk = openai_chunk("id", 7, "m", openai_tool_delta(&call, 0), None);
+        assert_eq!(
+            compact(&chunk),
+            r#"{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"ping","arguments":"{\"n\":1}"}}]},"finish_reason":null}]}"#
+        );
+    }
+
+    // ---------- 5. the Anthropic Messages API ----------
+
+    #[test]
+    fn anthropic_request_converts_tools_and_turns() {
+        let body = parse(
+            r#"{"model":"x","max_tokens":128,"system":[{"type":"text","text":"Be terse."}],
+                "tools":[{"name":"get_weather","description":"Weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}],
+                "tool_choice":{"type":"auto"},
+                "stop_sequences":["END"],
+                "messages":[{"role":"user","content":[{"type":"text","text":"Weather in Paris?"}]}]}"#,
+        );
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.effort, "off");
+        assert_eq!(req.max_tokens, Some(128));
+        assert_eq!(req.stops, vec!["END".to_string()]);
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].get("role").and_then(|v| v.as_str()), Some("system"));
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains("<|im_start|>system\nBe terse.<|im_end|>\n"), "{}", prompt);
+        assert!(prompt.contains(r#""name": "get_weather""#), "the tool schema is in the prompt: {}", prompt);
+    }
+
+    #[test]
+    fn anthropic_replays_tool_use_and_tool_result() {
+        let body = parse(
+            r#"{"max_tokens":64,
+                "tools":[{"name":"get_weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}],
+                "messages":[
+                  {"role":"user","content":"Weather in Paris?"},
+                  {"role":"assistant","content":[{"type":"text","text":"Let me check."},{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Paris"}}]},
+                  {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"21 C"}]}]},
+                  {"role":"user","content":"Thanks"}
+                ]}"#,
+        );
+        let req = anthropic_request(&body, "high").unwrap();
+        assert_eq!(req.messages.len(), 4);
+        assert_eq!(req.messages[1].get("reasoning_content"), None);
+        assert_eq!(
+            compact(req.messages[1].get("tool_calls").unwrap()),
+            r#"[{"id":"toolu_1","type":"function","function":{"name":"get_weather","arguments":{"city":"Paris"}}}]"#
+        );
+        assert_eq!(req.messages[2].get("role").and_then(|v| v.as_str()), Some("tool"));
+        assert_eq!(req.messages[2].get("tool_call_id").and_then(|v| v.as_str()), Some("toolu_1"));
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains("<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"), "{}", prompt);
+        assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
+        assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}Let me check.", THINK_OPEN, THINK_CLOSE)), "{}", prompt);
+        assert_eq!(req.effort, "high");
+    }
+
+    #[test]
+    fn anthropic_system_may_be_empty_a_string_or_text_blocks() {
+        let body = parse(r#"{"max_tokens":4,"system":"","messages":[{"role":"user","content":"Hi"}]}"#);
+        assert_eq!(anthropic_request(&body, "off").unwrap().messages.len(), 1, "an empty system adds no turn");
+        let body = parse(r#"{"max_tokens":4,"system":[{"type":"text","text":"A"},{"type":"text","text":"B"}],"messages":[{"role":"user","content":"Hi"}]}"#);
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.messages.len(), 2);
+        assert!(render_request(&req).unwrap().contains("<|im_start|>system\nAB<|im_end|>\n"));
+        let body = parse(r#"{"max_tokens":4,"system":{"text":"A"},"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert!(anthropic_request(&body, "off").unwrap_err().message.contains("'system' must be a string"));
+    }
+
+    #[test]
+    fn anthropic_turns_must_be_user_or_assistant() {
+        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"system","content":"Hi"}]}"#);
+        let e = anthropic_request(&body, "off").unwrap_err();
+        assert!(e.message.contains("unexpected role system"), "{}", e.message);
+        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert_eq!(anthropic_request(&body, "off").unwrap().effort, "off");
+    }
+
+    #[test]
+    fn anthropic_max_tokens_is_required() {
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
+        let e = anthropic_request(&body, "off").unwrap_err();
+        assert_eq!(e.status, 400);
+        assert_eq!(e.kind, "invalid_request_error");
+        assert_eq!(e.message, "max_tokens: Field required");
+        let body = parse(r#"{"max_tokens":0,"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert_eq!(anthropic_request(&body, "off").unwrap_err().message, "max_tokens: must be a positive integer");
+    }
+
+    #[test]
+    fn anthropic_thinking_turns_the_effort_on() {
+        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled","budget_tokens":1024}}"#);
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.effort, "high");
+        assert!(req.thinking);
+        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"disabled"}}"#);
+        assert_eq!(anthropic_request(&body, "off").unwrap().effort, "off");
+        // an explicit effort wins over the thinking object
+        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"reasoning_effort":"low"}"#);
+        assert_eq!(anthropic_request(&body, "off").unwrap().effort, "low");
+    }
+
+    #[test]
+    fn anthropic_count_tokens_prompt_needs_no_max_tokens() {
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert_eq!(
+            anthropic_prompt(&body, "off").unwrap(),
+            format!("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{}{}", THINK_OPEN, THINK_CLOSE)
+        );
+        assert_eq!(compact(&token_count(42)), r#"{"input_tokens":42}"#);
+    }
+
+    #[test]
+    fn anthropic_response_blocks_are_ordered() {
+        let call = ToolCall { id: "toolu_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
+        let blocks = anthropic_content(true, "thinking", "", std::slice::from_ref(&call));
+        assert_eq!(
+            compact(&blocks),
+            r#"[{"type":"thinking","thinking":"thinking","signature":"strata8gb"},{"type":"tool_use","id":"toolu_1","name":"ping","input":{"n":1}}]"#
+        );
+        let msg = anthropic_message("msg_1", "qwen4", blocks, "tool_use", None, 12, 3);
+        assert_eq!(compact(msg.get("stop_reason").unwrap()), r#""tool_use""#);
+        assert_eq!(compact(msg.get("usage").unwrap()), r#"{"input_tokens":12,"output_tokens":3}"#);
+        let text = anthropic_content(false, "ignored", "hello", &[]);
+        assert_eq!(compact(&text), r#"[{"type":"text","text":"hello"}]"#);
+        let stop = anthropic_message("msg_2", "qwen4", anthropic_content(false, "", "hi", &[]), "stop_sequence", Some("\n\n"), 1, 1);
+        assert_eq!(compact(stop.get("stop_sequence").unwrap()), r#""\n\n""#);
+    }
+
+    #[test]
+    fn anthropic_stream_events_are_in_order() {
+        let call = ToolCall { id: "toolu_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
+        let mut st = AnthropicStream::new();
+        let mut events = Vec::new();
+        events.extend(st.reasoning("think"));
+        events.extend(st.reasoning(" more"));
+        events.extend(st.content("hello"));
+        events.extend(st.tool_call(&call));
+        events.extend(st.finish("tool_use", None, 9));
+        let names: Vec<&str> = events.iter().map(anthropic_event_name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        let thinking = &events[3];
+        assert_eq!(compact(thinking.get("delta").unwrap()), r#"{"type":"signature_delta","signature":"strata8gb"}"#);
+        let text_start = &events[5];
+        assert_eq!(compact(text_start.get("content_block").unwrap()), r#"{"type":"text","text":""}"#);
+        let tool_start = &events[8];
+        assert_eq!(
+            compact(tool_start.get("content_block").unwrap()),
+            r#"{"type":"tool_use","id":"toolu_1","name":"ping","input":{}}"#
+        );
+        assert_eq!(compact(events[9].get("delta").unwrap()), r#"{"type":"input_json_delta","partial_json":"{\"n\":1}"}"#);
+        assert_eq!(compact(&events[11]), r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":9}}"#);
+        assert_eq!(compact(&events[12]), r#"{"type":"message_stop"}"#);
+        assert_eq!(compact(&anthropic_message_start("msg_1", "m", 5)).contains("message_start"), true);
+    }
+
+    #[test]
+    fn a_tool_round_trip_through_the_openai_api() {
+        let body = parse(r#"{"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}"#);
+        let req = openai_request(&body, "off").unwrap();
+        assert!(render_request(&req).unwrap().contains("# Tools"));
+        let mut sc = Scanner::new(false, &req.stops, &req.tools, "call_", "chatcmpl-qwen4-1", true);
+        let mut events = sc.push("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>");
+        events.extend(sc.finish());
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(openai_finish_reason(finish_of(sc.stop(), false, sc.calls())), "tool_calls");
+        let msg = openai_message("", "", &calls);
+        let follow_up = parse(&format!(
+            r#"{{"messages":[{{"role":"user","content":"Weather?"}},{{"role":"assistant","content":null,"tool_calls":{}}},{{"role":"tool","tool_call_id":"{}","content":"21 C"}}]}}"#,
+            compact(msg.get("tool_calls").unwrap()),
+            calls[0].id
+        ));
+        let prompt = render_request(&openai_request(&follow_up, "off").unwrap()).unwrap();
+        assert!(prompt.contains("<function=get_weather>\n<parameter=city>\nParis\n</parameter>"), "{}", prompt);
+        assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
+    }
+
+    #[test]
+    fn a_tool_round_trip_through_the_anthropic_api() {
+        let body = parse(r#"{"max_tokens":64,"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":[{"name":"get_weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}]}"#);
+        let req = anthropic_request(&body, "off").unwrap();
+        assert!(render_request(&req).unwrap().contains("# Tools"));
+        let mut sc = Scanner::new(false, &req.stops, &req.tools, "toolu_", "msg_qwen4_1", true);
+        let mut events = sc.push("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>");
+        events.extend(sc.finish());
+        let calls = calls_of(&events);
+        let blocks = anthropic_content(false, "", "", &calls);
+        let resp = anthropic_message("msg_qwen4_1", "qwen4-35b-a3b", blocks, "tool_use", None, 10, 5);
+        let follow_up = parse(&format!(
+            r#"{{"max_tokens":64,"messages":[{{"role":"user","content":"Weather?"}},{{"role":"assistant","content":{}}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{}","content":"21 C"}}]}}]}}"#,
+            compact(resp.get("content").unwrap()),
+            calls[0].id
+        ));
+        let prompt = render_request(&anthropic_request(&follow_up, "off").unwrap()).unwrap();
+        assert!(prompt.contains("<function=get_weather>\n<parameter=city>\nParis\n</parameter>"), "{}", prompt);
+        assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
+    }
+
+    #[test]
+    fn anthropic_errors_have_anthropics_shape() {
+        let e = ApiError::new(529, "overloaded_error", "busy".to_string());
+        assert_eq!(compact(&anthropic_error_body(&e)), r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#);
+        let e = ApiError::bad("invalid_request_error", "bad".to_string());
+        assert_eq!(compact(&openai_error_body(&e)), r#"{"error":{"message":"bad","type":"invalid_request_error"}}"#);
+    }
+
+    #[test]
+    fn anthropic_model_objects_carry_a_timestamp() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601(1_767_225_600), "2026-01-01T00:00:00Z");
+        let list = anthropic_model_list("qwen4-35b-a3b", "2026-01-01T00:00:00Z");
+        assert_eq!(compact(list.get("first_id").unwrap()), r#""qwen4-35b-a3b""#);
+        assert_eq!(compact(&list).contains(r#""type":"model""#), true);
+    }
+}
