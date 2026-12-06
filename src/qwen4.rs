@@ -2355,6 +2355,32 @@ fn top_k_idx(logits: &[f32], top_k: usize) -> Vec<usize> {
     idx
 }
 
+/// Set for the length of one request that needs the whole logits row: a penalty has to reach the tokens outside the
+/// GPU's compact top-K row, and a `top_k` above `TOPK` needs more candidates than the row holds. `head_logits_n` reads
+/// it next to QWEN4_FULL_LOGITS; `FullRow` clears it again on every exit path. One request is served at a time, so a
+/// process-wide flag is enough.
+static FULL_ROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn full_row() -> bool {
+    FULL_ROW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Puts `FULL_ROW` back to the value it had before the request (it is set in `serve_generate`, which returns from
+/// several places, so the restore rides on `Drop`).
+struct FullRow(bool);
+
+impl FullRow {
+    fn set(on: bool) -> FullRow {
+        FullRow(FULL_ROW.swap(on, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for FullRow {
+    fn drop(&mut self) {
+        FULL_ROW.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Per-request sampling controls (issue #96). The `Default` is the sampler as it was before: top_k 20, top_p 0.95,
 /// greedy temperature, no penalty. The order is penalties on the logits, top-k, temperature, min-p, top-p, draw.
 /// With every penalty at its default `penalised` returns `None`, so the logits are read as they are (no copy, no
@@ -2382,6 +2408,11 @@ impl Sampling {
         Sampling { temp, top_k, top_p, ..Sampling::default() }
     }
 
+    /// Any penalty set: the logits then need the counts of `Counts` and the whole row (see `FULL_ROW`).
+    fn penalises(&self) -> bool {
+        self.repeat_penalty != 1.0 || self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
+    }
+
     /// How many of the front entries of a normalised, logit-descending candidate list survive min_p: those whose
     /// probability is at least `min_p` times the best one. Every entry at `min_p == 0` (no arithmetic at the default).
     fn min_p_keep(&self, p: &[f32]) -> usize {
@@ -2396,10 +2427,10 @@ impl Sampling {
 /// `logits` with the penalties of `sp` applied to the tokens of the context `ctx` (the prompt plus the tokens generated
 /// so far): repeat_penalty divides a positive logit and multiplies a negative one, presence_penalty is subtracted once
 /// for a token that occurs, frequency_penalty once per occurrence. `None` when no penalty is set: the caller then reads
-/// `logits` as it is. Both row shapes `cands` takes are handled; on the GPU's compact top-K row only its K candidates
-/// exist, so a penalised one can drop below a token the GPU did not send (a full row, QWEN4_FULL_LOGITS, sees all).
+/// `logits` as it is. Both row shapes `cands` takes are handled; with a penalty set the row is the whole vocabulary
+/// (see `FULL_ROW`), so every token of the context can be reached.
 fn penalised(logits: &[f32], sp: &Sampling, ctx: &[i32]) -> Option<Vec<f32>> {
-    if sp.repeat_penalty == 1.0 && sp.presence_penalty == 0.0 && sp.frequency_penalty == 0.0 {
+    if !sp.penalises() {
         return None;
     }
     let mut row = logits.to_vec();
@@ -9092,7 +9123,9 @@ impl<'a> Model<'a> {
         let w = Mat { dev: o.dev, dev_ty: o.dev_ty, ty: o.ty, data: o.data, n_in: o.n_in, n_out: nv, rb: o.rb };
         self.rmv(&w, r.mixed.ptr, r.mq8.ptr, r.out_logits.ptr, nl);
         let hl = r.h_logits.get();
-        if envv("QWEN4_FULL_LOGITS").is_none() {
+        // the compact row is enough unless the whole vocabulary was asked for and this request needs it (`FULL_ROW`, set
+        // by serve_generate for a penalty or a top_k above TOPK); MTP draft rows (nv < n_out) keep it, they are argmaxed
+        if envv("QWEN4_FULL_LOGITS").is_none() && !(full_row() && n == o.n_out) {
             // top-K on the GPU; the host gets [tag, (idx, logit) x K] per row (see `cands`)
             const G: usize = 120;
             let pv = r.out_logits.ptr + ((4 * n * 4 + 255) / 256 * 256) as u64;
@@ -9269,6 +9302,9 @@ impl<'a> Model<'a> {
     pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, chunk: usize,
                           stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
+        // a penalty reaches tokens the compact top-K row does not carry, and a top_k above TOPK needs more candidates
+        // than it holds: this request gets the whole row (the guard clears the flag on every return path)
+        let _full = FullRow::set(sp.penalises() || sp.top_k > TOPK);
         self.reset_state()?;
         let mut st = State::new(self);
         let use_mtp = use_mtp && self.mtp.is_some();
