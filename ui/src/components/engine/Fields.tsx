@@ -253,7 +253,7 @@ export function Fold({
   );
 }
 
-/** A small pressed/unpressed button used for presets, context lengths and MTP. */
+/** A small pressed/unpressed button used for the sampling chips, context lengths and MTP. */
 export function Chip({
   active,
   onClick,

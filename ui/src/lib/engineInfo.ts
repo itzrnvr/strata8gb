@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { useStudio } from "./store";
-import type { ModelCard, Stats } from "./types";
+import type { ModelCard, ModelFamily, Stats } from "./types";
 
 /**
  * One place that answers "what is serving right now?".
@@ -45,6 +45,11 @@ export interface EngineInfo {
   modelId: string | null;
   /** Pretty name, or null when nothing is known yet. */
   displayName: string | null;
+  /**
+   * Which engine is serving: decides the sampling values Studio sends. The proxy's stats are
+   * the authority; with nothing reported yet the Qwen4 family is assumed (the live server).
+   */
+  family: ModelFamily;
   /** Quantisation tag from the id (managed GGUF files), or null. */
   quant: string | null;
   /** Header chip text: `Qwen4 35B A3B` or `Inkling 2 Mini · IQ3_M`. */
@@ -68,8 +73,7 @@ export function engineInfoFrom(stats: Stats | null, rememberedId: string | null 
   const engine = stats?.engine ?? null;
   const models = stats?.models?.data ?? [];
   const external = stats?.external === true;
-  const family: "qwen4" | "inkling" | null =
-    stats?.engine_family ?? stats?.config?.engine ?? null;
+  const family: ModelFamily = stats?.engine_family ?? stats?.config?.engine ?? "qwen4";
   // Qwen4 keeps its model path under `qwen4.model`; the flat `model` belongs to Inkling.
   const configPath = family === "qwen4" ? stats?.config?.qwen4?.model : stats?.config?.model;
   const modelId = models[0]?.id ?? engine?.model ?? modelIdFromPath(configPath) ?? rememberedId;
@@ -93,6 +97,7 @@ export function engineInfoFrom(stats: Stats | null, rememberedId: string | null 
   return {
     modelId,
     displayName,
+    family,
     quant,
     chip: displayName ? (quant ? `${displayName} · ${quant}` : displayName) : null,
     external,

@@ -103,30 +103,21 @@ export interface Stats {
   };
 }
 
-/** Focused / Balanced / Creative are the presets; Custom is any hand-tuned mix. */
-export type ParamPreset = "focused" | "balanced" | "creative" | "custom";
-export type NamedPreset = Exclude<ParamPreset, "custom">;
-
 /** Per-request MTP: "default" leaves the server's own setting alone. */
 export type MtpMode = "default" | "on" | "off";
 
+/**
+ * The sampling choices Studio sends. Everything else the model card fixes lives in
+ * `fixedSampling` (lib/sampling.ts), so no other value can be sent by accident.
+ */
 export interface Params {
   temperature: number;
-  top_p: number;
-  top_k: number;
-  min_p: number;
-  repeat_penalty: number;
-  presence_penalty: number;
-  frequency_penalty: number;
   max_tokens: number;
   /** -1 means "pick a fresh seed for every request". The UI never sends -1. */
   seed: number;
-  reasoning_effort: string;
-  enable_thinking: boolean;
+  /** The Qwen4 model's own four levels; inkling has none (always "none"). */
+  reasoning_effort: Effort;
   mtp: MtpMode;
-  preset: ParamPreset;
-  /** The preset a Custom set started from, so the summary can say what changed. */
-  basePreset?: NamedPreset;
 }
 
 export interface ChatMessage {
@@ -166,27 +157,13 @@ export interface BenchRun {
   at: number;
 }
 
-export const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"] as const;
-
 /**
- * Today's defaults stay the default: greedy so a benchmark repeats, which is the same
- * set of values as the Focused preset (see lib/sampling.ts).
+ * The Qwen4 model card's reasoning levels, in the words its template and its API use:
+ * Off, Low, High, X-High. `Minimal` and `Medium` are not levels of this model.
  */
-export const DEFAULT_PARAMS: Params = {
-  temperature: 0,
-  top_p: 1,
-  top_k: 1,
-  min_p: 0,
-  repeat_penalty: 1,
-  presence_penalty: 0,
-  frequency_penalty: 0,
-  max_tokens: 512,
-  seed: 42,
-  reasoning_effort: "high",
-  enable_thinking: true,
-  mtp: "default",
-  preset: "focused",
-};
+export const EFFORTS = ["none", "low", "high", "xhigh"] as const;
+
+export type Effort = (typeof EFFORTS)[number];
 
 /* ------------------------------------------------------------------ *
  * Models on disk (`GET /api/models`, proxy issue #97)

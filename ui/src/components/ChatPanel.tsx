@@ -6,6 +6,7 @@ import { Composer } from "./Composer";
 import { useStudio, uid } from "@/lib/store";
 import { useEngineInfo } from "@/lib/engineInfo";
 import { streamChat, type StreamUsage, type StreamTimings } from "@/lib/api";
+import { samplingSummary } from "@/lib/sampling";
 import type { ChatMessage } from "@/lib/types";
 import { cn } from "cn";
 
@@ -158,6 +159,7 @@ export function ChatPanel({ onSettings }: { onSettings: () => void }) {
       streamChat(
         wire,
         params,
+        engine.family,
         {
           onReasoning: (chunk) => {
             setPhase("decode");
@@ -217,7 +219,7 @@ export function ChatPanel({ onSettings }: { onSettings: () => void }) {
         ctrl.signal,
       );
     },
-    [params, patchMessage, setPhase, pushTps, resetTps, setLiveTps],
+    [params, engine.family, patchMessage, setPhase, pushTps, resetTps, setLiveTps],
   );
 
   /** Append the user turn and stream the answer. */
@@ -355,6 +357,9 @@ export function ChatPanel({ onSettings }: { onSettings: () => void }) {
 
       )}
       <Composer onSettings={onSettings} onSend={(text) => runTurn(activeId, text)} onStop={onStop} busy={busy} disabled={!engineUp} />
+      <p className="mx-auto w-full max-w-[39rem] shrink-0 px-3 pb-2 text-center text-[11px] leading-tight text-[var(--ds-text-muted)] sm:px-6">
+        {samplingSummary(params)}
+      </p>
       {msgs.length === 0 && <div className="mb-auto" />}
     </div>
   );
