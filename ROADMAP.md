@@ -163,8 +163,35 @@ keeps it", and "keep the qwen recommended sampling defaults for top_k, p and oth
 - Answered from the official model card: the template's `reasoning_effort` has exactly `xhigh`, `high` (default), `low`,
   `off`; the model may answer without thinking at any level except `off`; lower effort can cost more time in agent tasks.
 
-Not merged, waiting: issue 111 (Studio without presets; reasoning effort and temperature as the only sampling settings) is
-parked behind issue 109 (the Studio redesign in another session, which owns `ui/src/**`); the spec was left on 109.
+### Merged on 6 Dec, night: the reasoning rule widened, and Studio sends the reasoning back (issues 115 and 116, PRs 118 and 117)
+
+The owner: "No, always require reasoning, tool or not."
+- With thinking on, the reasoning of every earlier assistant turn must come back, whether or not that turn made a tool
+  call, and whether or not the request carries tools; otherwise 400. Tool-call turns show that they reasoned by their
+  marked id (issue 110). A text-only turn has no id, so the server remembers it: a table of at most 4096 keys (a hash of
+  the digest of the message before the turn and the turn's answer text); only answers made with thinking on and a
+  non-empty reasoning are stored, so a turn that reasoned nothing is never refused. Fail-open after a restart.
+- Studio sent only role and content back; it now sends `reasoning_content` on assistant turns that reasoned (PR 117; live
+  on the PC since 20:04 IST, static files only).
+- Manager's round on the owner's server (PR 118): `cargo test` 102 passed; tool-call turns 10 of 10 and text turns without
+  tools 9 of 9 live checks; a three-question Studio chat with thinking on answers 408, 372 and 924; Claude Code and
+  OpenCode on both endpoints complete a tool task and a second question in one conversation; Crush completes its tool task;
+  `openai` SDK 12 of 12; `anthropic` SDK 10 of 10; the 18-check script 18 of 18. Engine reload 13 s.
+
+### Speed window of 6 Dec, 19:15 IST (the owner's go; script `q_win_c.ps1`)
+- The K/V in host RAM is not a decode cost (same 4K prompt, 256 tokens: VRAM 5.12 and 5.08 s, host RAM 4.91, 5.99 and
+  5.05 s). The afternoon's lead is dropped.
+- Decode is the expert store: after a prefill the store is empty; over 256 tokens after a 4K prompt 74.5 % hits, 25,580
+  misses on the CPU, 2,974 uploads; `moe` 70 % and `moe_upload` 22 % of the time, of which copying missed experts'
+  weights is 2.06 s of 5.05 s.
+- Prefill 1,725 tok/s on the 16K prompt in that run; `QWEN4_PFT` prints chunk timestamps only, so the split is still
+  not measured.
+- Next: a 1,024-token run for the warm hit rate and step time; keep the store across a prefill and fill it from earlier
+  answers; a per-part prefill timing in the engine.
+
+Still waiting on the owner: issue 111 (Studio without presets; reasoning effort and temperature as the only sampling settings).
+The owner of issue 109 (the Studio redesign, PR 112) declined to include it; the choice is between doing it now on master
+or after PR 112 merges.
 
 ## STATE at 4 Dec 2026, evening: work stopped by the owner (agent-minmax)
 
