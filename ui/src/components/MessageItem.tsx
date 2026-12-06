@@ -161,7 +161,7 @@ export const MessageItem = memo(function MessageItem({
   };
 
   const stats = message.timings;
-  const showStats = !isUser && stats && !message.streaming;
+  const showStats = !isUser && !!stats && !message.streaming && !!message.content;
 
   return (
     <article
@@ -231,6 +231,8 @@ export const MessageItem = memo(function MessageItem({
                 <span className="size-1.5 animate-pulse rounded-full bg-primary" />
                 {message.content ? "streaming" : "thinking"}
               </span>
+            ) : message.stopped ? (
+              <span className="text-[11.5px] text-muted-foreground/80">stopped</span>
             ) : null}
           </div>
 
@@ -273,14 +275,21 @@ export const MessageItem = memo(function MessageItem({
             </div>
           ) : (
             <div className="min-w-0">
-              {message.content ? <Markdown text={message.content} /> : null}
+              {message.content ? (
+                <Markdown text={message.content} />
+              ) : !message.streaming ? (
+                <p className="text-[13.5px] text-muted-foreground">
+                  {message.stopped ? "Stopped before the answer began." : "No answer was recorded."} Use Regenerate to try
+                  again.
+                </p>
+              ) : null}
               {message.streaming && message.content ? (
                 <span className="ml-0.5 inline-block h-[1.05em] w-[2px] translate-y-[0.15em] animate-pulse bg-primary align-middle" />
               ) : null}
             </div>
           )}
 
-          {!message.streaming && (message.content || showStats) ? (
+          {!message.streaming ? (
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-0.5">
               {showStats ? (
                 <span className="metric flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground/80 [&>span+span]:before:mr-2 [&>span+span]:before:text-border [&>span+span]:before:content-['·']">

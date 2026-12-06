@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, RefreshCw, ServerCrash, Sparkles, WifiOff } from "lucide-react";
+import { ArrowDown, RefreshCw, ServerCrash, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MessageItem } from "./MessageItem";
 import { Composer } from "./Composer";
@@ -40,6 +40,7 @@ export function ChatPanel() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const metricRef = useRef({ send: 0, first: 0, count: 0, lastPush: 0 });
+  const abortedRef = useRef(false);
   const [atBottom, setAtBottom] = useState(true);
 
   const busy = phase !== "idle";
@@ -73,11 +74,13 @@ export function ChatPanel() {
       const ctrl = new AbortController();
       abortRef.current = ctrl;
       metricRef.current = { send: performance.now(), first: 0, count: 0, lastPush: 0 };
+      abortedRef.current = false;
       resetTps();
       setPhase("prefill");
       stickRef.current = true;
       patchMessage(sid, aid, {
         streaming: true,
+        stopped: false,
         error: undefined,
         timings: undefined,
         ...(clear ? { content: "", reasoning: "" } : {}),
@@ -127,16 +130,21 @@ export function ChatPanel() {
             const decodeMs = m.first ? now - m.first : 0;
             const tps = decodeMs > 0 ? (m.count / decodeMs) * 1000 : 0;
             setLiveTps(tps);
+            const stopped = abortedRef.current;
             patchMessage(sid, aid, {
               streaming: false,
-              timings: {
-                prefill_ms: timings.prefill_ms ?? prefillMs,
-                decode_ms: timings.decode_ms ?? decodeMs,
-                tps,
-                drafted: timings.dflash2_drafted ?? 0,
-                accepted: timings.dflash2_accepted ?? 0,
-                cached: usage.cached_tokens ?? 0,
-              },
+              stopped,
+              timings:
+                stopped && m.count === 0
+                  ? undefined
+                  : {
+                      prefill_ms: timings.prefill_ms ?? prefillMs,
+                      decode_ms: timings.decode_ms ?? decodeMs,
+                      tps,
+                      drafted: timings.dflash2_drafted ?? 0,
+                      accepted: timings.dflash2_accepted ?? 0,
+                      cached: usage.cached_tokens ?? 0,
+                    },
             });
             setPhase("idle");
             abortRef.current = null;
@@ -202,6 +210,7 @@ export function ChatPanel() {
   );
 
   const onStop = useCallback(() => {
+    abortedRef.current = true;
     abortRef.current?.abort();
     abortRef.current = null;
     setPhase("idle");
@@ -313,12 +322,6 @@ export function ChatPanel() {
       </div>
 
       <Composer onSend={(text) => runTurn(activeId, text)} onStop={onStop} busy={busy} disabled={!engineUp} />
-
-      {!engineUp ? (
-        <div className="flex items-center justify-center gap-1.5 pb-2 text-[11.5px] text-warning/80">
-          <WifiOff className="size-3" /> You can keep typing — Send resumes when the engine answers.
-        </div>
-      ) : null}
     </div>
   );
 }

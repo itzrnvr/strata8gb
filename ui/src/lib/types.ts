@@ -128,6 +128,8 @@ export interface ChatMessage {
   createdAt: number;
   timings?: { prefill_ms: number; decode_ms: number; tps: number; drafted: number; accepted: number; cached: number };
   streaming?: boolean;
+  /** The reader pressed Stop; the answer is partial (or empty). */
+  stopped?: boolean;
   error?: string;
 }
 
