@@ -252,6 +252,33 @@ fn ppt_loop(t: Instant) {
     });
 }
 
+/// Add a part that was read from a counter rather than timed (the chunked path reads what step_fast2 and r_moe count).
+fn ppt_add_ms(i: usize, ms: f64) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.ms[i] += ms;
+        }
+    });
+}
+
+/// The parts this path can time; the rest print "-". `nested` names parts that were measured inside another part, so
+/// they are printed but do not enter the sum of the parts.
+fn ppt_only(parts: &[usize], nested: &[usize]) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.on = [false; PPT_N];
+            for &i in parts {
+                p.on[i] = true;
+            }
+            for &i in nested {
+                p.nested[i] = true;
+            }
+        }
+    });
+}
+
 /// The prefill ended: its wall time since the first line, the decode warm start inside it, and the block.
 fn ppt_end(t: Instant, warm_ms: Option<f64>) {
     PPT.with(|c| {
@@ -12259,7 +12286,30 @@ impl<'a> Model<'a> {
 
     /// GPU-resident batch step (up to 8 tokens); same contract as step_batch.
     pub fn step_fast(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
-        self.step_fast2(st, toks, want_logits, false, false)
+        // issue #121: the chunked path (a prompt under 256 tokens, or QWEN4_NO_LM) times the wall of the call and the
+        // four counters step_fast2 and r_moe already fill. The parts inside step_fast2 are not timed: that function is
+        // another issue's region, so its parts print "-" and land in the gap.
+        let ppt = ppt_begin("chunked prefill (step_fast)",
+            "step_fast2 is not edited by issue #121: only the counters it and r_moe already fill are timed here; moe, ple, moe_miss_cpu and moe_upload are the rise of the decode profile's counters 3, 5, 9 and 10 over one call, and 9 and 10 sit inside moe (they are printed, not added to the sum); every '-' line and the gap are code inside step_fast2",
+            toks.len(), self.hp.n_layer, self.hp.recr.iter().filter(|&&r| r).count()) > 0;
+        if !ppt {
+            return self.step_fast2(st, toks, want_logits, false, false);
+        }
+        let g = self.gpu.as_ref().ok_or("--fast not enabled")?;
+        let read = || -> [u64; 11] { std::array::from_fn(|i| PROF[i].load(std::sync::atomic::Ordering::Relaxed)) };
+        g.cu.sync()?;
+        let before = read();
+        let t = Instant::now();
+        let out = self.step_fast2(st, toks, want_logits, false, false);
+        g.cu.sync()?;
+        let out = out?;
+        let after = read();
+        for (part, idx) in [(PPT_MOE, 3usize), (PPT_MOE_MISS, 9), (PPT_MOE_UP, 10), (PPT_PLE, 5)] {
+            ppt_add_ms(part, after[idx].saturating_sub(before[idx]) as f64 / 1e3);
+        }
+        ppt_only(&[PPT_MOE, PPT_MOE_MISS, PPT_MOE_UP, PPT_PLE], &[PPT_MOE_MISS, PPT_MOE_UP]);
+        ppt_end(t, None);
+        Ok(out)
     }
 
     /// all_logits: logits for every token (t x vocab); snap: keep the recurrent state after the first token (MTP verify)
