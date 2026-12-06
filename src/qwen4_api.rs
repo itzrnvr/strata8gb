@@ -15,6 +15,7 @@
 //! 5. the Anthropic Messages API: request -> the same message list, and the response/stream event builders.
 
 use crate::json::{self, Val};
+use std::collections::{HashMap, VecDeque};
 
 // =====================================================================================================================
 // 1. Values: Python's `str()` for error messages, Jinja's `tojson`
@@ -1648,82 +1649,192 @@ fn template_settings(body: &Val, default_effort: &str) -> Result<(String, bool),
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// 2b. The reasoning a tool loop must pass back (issue #110, section A)
+// 2b. The reasoning of every earlier assistant turn (issue #110, then issue #115, section A): the digest of a turn,
+//     the key of a text turn, the turns this server remembers, and the one check both APIs run
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// The chat API's 400 when a turn drops a marked call's reasoning (issue #110, rule A.2).
+/// The chat API's 400 when a turn drops the reasoning it was produced with (issue #115, section B).
 const CHAT_REASONING_MISSING: &str = "reasoning_content is missing. This assistant turn was produced with thinking on, so its reasoning must be passed back: send the message as the response gave it, reasoning_content included.";
 
-/// The Messages API's 400 when a turn drops a marked `tool_use`'s thinking block (issue #110, rule A.2).
+/// The Messages API's 400 when a turn drops the thinking block it was produced with (issue #115, section B).
 const MESSAGES_THINKING_MISSING: &str = "the thinking block is missing. This assistant turn was produced with thinking on, so pass back the assistant's complete content, the thinking block included.";
 
-/// The reasoning a chat assistant turn carries back: `reasoning_content` (DeepSeek's field, and the one this server
-/// sends) or the `reasoning` alias the message carries next to it, so a client that keeps either is not refused.
-fn chat_reasoning_present(m: &Val) -> bool {
+/// A step of FNV-1a over some bytes: every digest below is this applied to a message's fields, in order.
+fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// One tagged field of a digest: the tag, then the byte length (little-endian), then the bytes. The length keeps two
+/// neighbouring fields from reading alike (`("a", "bc")` and `("ab", "c")` differ).
+fn digest_field(h: u64, tag: &str, text: &str) -> u64 {
+    let h = fnv1a(h, tag.as_bytes());
+    let h = fnv1a(h, &(text.len() as u64).to_le_bytes());
+    fnv1a(h, text.as_bytes())
+}
+
+/// The text a message carries: a string `content`, or the text parts of an array `content` joined (an image part adds
+/// nothing, as in the prompt). Reasoning is never part of it.
+fn message_text(m: &Val) -> String {
+    match m.get("content") {
+        Some(Val::Str(text)) => text.clone(),
+        Some(Val::Arr(items)) => {
+            let mut out = String::new();
+            for item in items {
+                match item {
+                    Val::Str(text) => out.push_str(text),
+                    Val::Obj(_) => {
+                        if item.get("type").and_then(|t| t.as_str()) == Some("text") {
+                            out.push_str(&text_field(item));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// A tool call's `name` or `arguments`, in the shape the template reads (`function.name`) or the flat one
+/// `render_tool_calls` also accepts.
+fn call_field<'a>(call: &'a Val, key: &str) -> Option<&'a Val> {
+    call.get("function").and_then(|f| f.get(key)).or_else(|| call.get(key))
+}
+
+/// A tool call's arguments as a digest reads them: the string as given, or the text of the parsed object.
+fn arguments_text(v: Option<&Val>) -> String {
+    match v {
+        Some(Val::Str(text)) => text.clone(),
+        Some(other) => tojson(other),
+        None => String::new(),
+    }
+}
+
+/// The running digest after one message (issue #115, section A): its role, its text, its `tool_call_id`, and for each
+/// tool call the id, the name and the arguments. Reasoning fields, and every other field, are never mixed in, so a turn
+/// keeps its digest when a client drops or adds reasoning.
+pub fn message_digest(h: u64, m: &Val) -> u64 {
+    let mut h = digest_field(h, "role", m.get("role").and_then(|r| r.as_str()).unwrap_or(""));
+    h = digest_field(h, "text", message_text(m).trim());
+    if let Some(id) = m.get("tool_call_id").and_then(|v| v.as_str()) {
+        h = digest_field(h, "tool_call_id", id);
+    }
+    if let Some(calls) = m.get("tool_calls").and_then(|c| c.as_arr()) {
+        for call in calls {
+            h = digest_field(h, "call", call.get("id").and_then(|v| v.as_str()).unwrap_or(""));
+            h = digest_field(h, "name", call_field(call, "name").and_then(|v| v.as_str()).unwrap_or(""));
+            h = digest_field(h, "args", &arguments_text(call_field(call, "arguments")));
+        }
+    }
+    h
+}
+
+/// The digest of a message list from the start: what a turn's key is computed from.
+pub fn digest_of(messages: &[Val]) -> u64 {
+    messages.iter().fold(0u64, |h, m| message_digest(h, m))
+}
+
+/// The key of a text turn (issue #115, section A): the running digest of everything before it (`0` when there is
+/// nothing) and its own text, trimmed. The server stores the key after it answers, and the client's next request
+/// recomputes it from the same history, so the two agree while the server keeps no session.
+pub fn turn_key(before: u64, content: &str) -> u64 {
+    digest_field(before, "key", content.trim())
+}
+
+/// The key of the message at `i` when it is a text turn: the digest of the messages before it and its own text.
+pub fn turn_key_at(messages: &[Val], i: usize) -> u64 {
+    let before = digest_of(&messages[..i.min(messages.len())]);
+    turn_key(before, &messages.get(i).map(message_text).unwrap_or_default())
+}
+
+/// The assistant turns of this server process that were produced with thinking on, a non-empty reasoning and no tool
+/// call (issue #115, section A), by the key of section A. A turn that reasoned nothing is never stored, so it is never
+/// refused; a key that is not stored (a restarted server, an evicted entry, a history the client changed) means "not
+/// remembered", which passes.
+pub struct Remembered {
+    keys: HashMap<u64, ()>,
+    order: VecDeque<u64>,
+    cap: usize,
+}
+
+impl Remembered {
+    /// A table of at most `cap` keys; the oldest leaves first.
+    pub fn new(cap: usize) -> Remembered {
+        Remembered { keys: HashMap::new(), order: VecDeque::new(), cap }
+    }
+
+    /// Remember one turn. A key already stored keeps its place, and a full table drops its oldest key.
+    pub fn insert(&mut self, key: u64) {
+        if self.cap == 0 || self.keys.contains_key(&key) {
+            return;
+        }
+        while self.order.len() >= self.cap {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.keys.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(key);
+        self.keys.insert(key, ());
+    }
+
+    pub fn contains(&self, key: u64) -> bool {
+        self.keys.contains_key(&key)
+    }
+}
+
+/// The reasoning an assistant turn carries back: `reasoning_content` (DeepSeek's field, and the one this server sends)
+/// or the `reasoning` alias the message carries next to it, so a client that keeps either is not refused; on the
+/// Messages API the conversion marks a `redacted_thinking` block with `reasoning_redacted` (the client passed back what
+/// it could not decode). A ` thinking…</think>` block at the start of `content` is already reasoning by now
+/// (`normalize_messages`).
+fn reasoning_present(m: &Val) -> bool {
     ["reasoning_content", "reasoning"]
         .iter()
         .any(|k| m.get(k).and_then(|v| v.as_str()).map(|t| !t.is_empty()).unwrap_or(false))
+        || m.get("reasoning_redacted").and_then(|v| v.as_bool()) == Some(true)
 }
 
-/// Rule A.2 of the chat API, on the unified message list: an assistant turn that holds a tool call the server marked
-/// (`call_r…`) must hold its reasoning. A ` thinking…</think>` block at the start of `content` is already reasoning by
-/// now (`normalize_messages`). The server is stateless, so the marker on the id is what tells it the turn reasoned.
-fn check_chat_reasoning(messages: &[Val]) -> Result<(), ApiError> {
+/// The one rule of both APIs (issue #115, section B), on the unified message list: in a request whose thinking is on —
+/// with or without tools — an assistant turn must carry its reasoning when it holds a tool call the server marked
+/// (`call_r…` / `toolu_r…`), or when it holds no tool call and this server remembers it (`Remembered`). A turn that
+/// reasoned nothing is never marked and never remembered, so it always passes. `index_of[i]` is the index of unified
+/// message `i` in the request's own `messages`; `messages_api` picks the wording of the 400.
+pub fn check_reasoning(messages: &[Val], index_of: &[usize], remembered: &Remembered, messages_api: bool) -> Result<(), ApiError> {
+    let mut before = 0u64;
     for (i, m) in messages.iter().enumerate() {
-        if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
-            continue;
-        }
-        let marked = match m.get("tool_calls").and_then(|c| c.as_arr()) {
-            Some(calls) => calls
+        if m.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+            let calls = m.get("tool_calls").and_then(|c| c.as_arr()).unwrap_or(&[]);
+            let marked = calls
                 .iter()
-                .any(|c| c.get("id").and_then(|id| id.as_str()).map(id_requires_reasoning).unwrap_or(false)),
-            None => false,
-        };
-        if marked && !chat_reasoning_present(m) {
-            return Err(ApiError::bad("invalid_request_error", format!("messages.{}: {}", i, CHAT_REASONING_MISSING)));
+                .any(|c| c.get("id").and_then(|id| id.as_str()).map(id_requires_reasoning).unwrap_or(false));
+            // (b) a turn with no tool call shows that it reasoned by its key, not by an id
+            let required = marked || (calls.is_empty() && remembered.contains(turn_key(before, &message_text(m))));
+            if required && !reasoning_present(m) {
+                let at = index_of.get(i).copied().unwrap_or(i);
+                let message = if messages_api {
+                    format!("messages.{}.content: {}", at, MESSAGES_THINKING_MISSING)
+                } else {
+                    format!("messages.{}: {}", at, CHAT_REASONING_MISSING)
+                };
+                return Err(ApiError::bad("invalid_request_error", message));
+            }
         }
-    }
-    Ok(())
-}
-
-/// Rule A.2 of the Messages API, on the request's own `messages` list (its blocks, not the shared list built from
-/// them): an assistant turn whose content holds a `tool_use` block the server marked (`toolu_r…`) must hold a
-/// `thinking` block with text, or a `redacted_thinking` block. The index is the one in the request's list.
-fn check_messages_reasoning(messages: &[Val]) -> Result<(), ApiError> {
-    for (i, m) in messages.iter().enumerate() {
-        if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
-            continue;
-        }
-        // a string turn holds no tool_use block, so it cannot drop one
-        let blocks = match m.get("content").and_then(|c| c.as_arr()) {
-            Some(blocks) => blocks,
-            None => continue,
-        };
-        let marked = blocks.iter().any(|b| {
-            b.get("type").and_then(|t| t.as_str()) == Some("tool_use")
-                && b.get("id").and_then(|id| id.as_str()).map(id_requires_reasoning).unwrap_or(false)
-        });
-        if !marked {
-            continue;
-        }
-        let kept = blocks.iter().any(|b| match b.get("type").and_then(|t| t.as_str()) {
-            Some("thinking") => b.get("thinking").and_then(|t| t.as_str()).map(|t| !t.is_empty()).unwrap_or(false),
-            // the client kept a block it could not decode; the content it was given is passed back
-            Some("redacted_thinking") => true,
-            _ => false,
-        });
-        if !kept {
-            return Err(ApiError::bad(
-                "invalid_request_error",
-                format!("messages.{}.content: {}", i, MESSAGES_THINKING_MISSING),
-            ));
-        }
+        // the running digest, so the check reads the history once (`turn_key_at` computes the same key)
+        before = message_digest(before, m);
     }
     Ok(())
 }
 
 /// An OpenAI chat completions request (`POST /v1/chat/completions`).
-pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
+pub fn openai_request(body: &Val, default_effort: &str, remembered: &Remembered) -> Result<ApiRequest, ApiError> {
     let messages = match body.get("messages").and_then(|m| m.as_arr()) {
         Some(m) if !m.is_empty() => normalize_messages(m).map_err(template_error)?,
         _ => return Err(ApiError::bad("invalid_request_error", "missing 'messages'".to_string())),
@@ -1736,9 +1847,11 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
     let choice = parse_tool_choice(body.get("tool_choice"), &tools)?;
     let (effort, preserve_thinking) = template_settings(body, default_effort)?;
     let thinking = effort != "off";
-    // issue #110, rule A.2: only a request that offers tools in thinking mode can drop a marked call's reasoning
-    if thinking && !tools.is_empty() {
-        check_chat_reasoning(&messages)?;
+    // issue #115, section B: every earlier assistant turn that was produced with thinking on must come back with its
+    // reasoning - in a request that carries tools and in one that does not
+    if thinking {
+        let index_of: Vec<usize> = (0..messages.len()).collect();
+        check_reasoning(&messages, &index_of, remembered, false)?;
     }
     // `max_completion_tokens` wins over `max_tokens`; a value that is not a positive integer is ignored, as before
     let max_tokens = body
@@ -1773,20 +1886,28 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
 }
 
 /// An Anthropic Messages request (`POST /v1/messages`), converted into the same message list (decision 1).
-pub fn anthropic_request(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
-    let mut req = anthropic_parts(body, default_effort)?;
+pub fn anthropic_request(body: &Val, default_effort: &str, remembered: &Remembered) -> Result<ApiRequest, ApiError> {
+    let mut req = anthropic_parts(body, default_effort, remembered)?;
     req.max_tokens = anthropic_max_tokens(body, req.thinking)?;
     Ok(req)
 }
 
-/// The prompt of a `POST /v1/messages/count_tokens` body (no `max_tokens` there).
-pub fn anthropic_prompt(body: &Val, default_effort: &str) -> Result<String, ApiError> {
-    let req = anthropic_parts(body, default_effort)?;
+/// The prompt of a `POST /v1/messages/count_tokens` body (no `max_tokens` there). The reasoning rule is the same:
+/// `count_tokens` parses a body the way `/v1/messages` does, so it refuses a dropped thinking block too.
+pub fn anthropic_prompt(body: &Val, default_effort: &str, remembered: &Remembered) -> Result<String, ApiError> {
+    let req = anthropic_parts(body, default_effort, remembered)?;
     render_request(&req).map_err(template_error)
 }
 
-fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
+/// The index of a unified message the request's own `messages` does not number: the `system` field. The check only
+/// ever names assistant turns, which always come from `messages`, so this is never read.
+const NO_REQUEST_INDEX: usize = usize::MAX;
+
+fn anthropic_parts(body: &Val, default_effort: &str, remembered: &Remembered) -> Result<ApiRequest, ApiError> {
     let mut messages: Vec<Val> = Vec::new();
+    // the request's own index of every unified message the conversion builds (issue #115, decision 2), so the 400
+    // names the turn the client sent
+    let mut index_of: Vec<usize> = Vec::new();
     match body.get("system") {
         None | Some(Val::Null) => {}
         Some(Val::Str(text)) => {
@@ -1818,6 +1939,10 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
             ))
         }
     }
+    if !messages.is_empty() {
+        // the `system` field is not one of the request's `messages`
+        index_of.push(NO_REQUEST_INDEX);
+    }
     let list = match body.get("messages").and_then(|m| m.as_arr()) {
         Some(m) if !m.is_empty() => m,
         _ => return Err(ApiError::bad("invalid_request_error", "messages: Field required".to_string())),
@@ -1841,16 +1966,21 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
                 ))
             }
         }
+        // one request turn can build several unified messages (a user turn with tool results builds a `tool` message
+        // per result); all of them are the request's message `i`
+        while index_of.len() < messages.len() {
+            index_of.push(i);
+        }
     }
     let tools: Vec<Val> = anthropic_tools(body.get("tools"))?;
     let choice = parse_tool_choice(body.get("tool_choice"), &tools)?;
     let effort = anthropic_effort(body, default_effort)?;
     let preserve_thinking = resolve_preserve_thinking(body.get("preserve_thinking")).map_err(template_error)?;
     let thinking = effort != "off";
-    // issue #110, rule A.2: the same rule as the chat side, on the request's own blocks (the conversion above keeps
-    // only a thinking block's text, so a dropped one is invisible afterwards)
-    if thinking && !tools.is_empty() {
-        check_messages_reasoning(list)?;
+    // issue #115, section B: the same rule as the chat side, on the unified list. The conversion above kept every
+    // thinking block's text (and marked a redacted one), so a dropped block is visible here.
+    if thinking {
+        check_reasoning(&messages, &index_of, remembered, true)?;
     }
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     Ok(ApiRequest {
@@ -1977,12 +2107,14 @@ fn anthropic_assistant_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(),
             let mut text = String::new();
             let mut reasoning = String::new();
             let mut calls: Vec<Val> = Vec::new();
+            let mut redacted = false;
             for (j, b) in blocks.iter().enumerate() {
                 match b.get("type").and_then(|t| t.as_str()) {
                     Some("text") => text.push_str(&text_field(b)),
                     Some("thinking") => reasoning.push_str(b.get("thinking").and_then(|t| t.as_str()).unwrap_or("")),
-                    // A redacted thinking block is encrypted text the model cannot read; it is not replayable.
-                    Some("redacted_thinking") => {}
+                    // A redacted thinking block is encrypted text the model cannot read; it is not replayable. The turn
+                    // still carried reasoning, so the check must not refuse it (issue #115, section B).
+                    Some("redacted_thinking") => redacted = true,
                     Some("tool_use") => {
                         let name = b.get("name").and_then(|n| n.as_str()).ok_or_else(|| {
                             ApiError::bad(
@@ -2023,6 +2155,9 @@ fn anthropic_assistant_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(),
             let mut fields = vec![("role", s("assistant")), ("content", s(&text))];
             if !reasoning.is_empty() {
                 fields.push(("reasoning_content", s(&reasoning)));
+            }
+            if redacted {
+                fields.push(("reasoning_redacted", Val::Bool(true)));
             }
             if !calls.is_empty() {
                 fields.push(("tool_calls", Val::Arr(calls)));
@@ -2597,6 +2732,11 @@ mod tests {
 
     fn parse(text: &str) -> Val {
         json::parse(text).unwrap_or_else(|e| panic!("bad test JSON {:?}: {}", text, e))
+    }
+
+    /// A table on which this server remembered no turn: what a fresh server has, and what most tests need.
+    fn no_turns() -> Remembered {
+        Remembered::new(0)
     }
 
     fn goldens() -> Vec<Val> {
@@ -3269,31 +3409,31 @@ mod tests {
         assert_eq!(default_max_tokens(false), 8192);
         assert_eq!(default_max_tokens(true), 65536);
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
-        let off = openai_request(&body, "off").unwrap();
+        let off = openai_request(&body, "off", &no_turns()).unwrap();
         assert!(!off.thinking);
         assert_eq!(off.max_tokens, 8192);
         assert_eq!(off.sampling, qwen_recommended_sampling(false));
         assert_eq!(off.model, None);
-        let on = openai_request(&body, "high").unwrap();
+        let on = openai_request(&body, "high", &no_turns()).unwrap();
         assert!(on.thinking);
         assert_eq!(on.max_tokens, 65536);
         assert_eq!(on.sampling, qwen_recommended_sampling(true));
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0.3,"model":"qwen4-35b-a3b","max_completion_tokens":40}"#);
-        let req = openai_request(&body, "high").unwrap();
+        let req = openai_request(&body, "high", &no_turns()).unwrap();
         assert_eq!(req.sampling.temperature, 0.3, "a temperature the request sends is used as sent");
         assert_eq!(req.model.as_deref(), Some("qwen4-35b-a3b"), "the model name the request named");
         assert_eq!(req.max_tokens, 40);
         let anthropic = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"model":"any-name"}"#);
-        let req = anthropic_request(&anthropic, "off").unwrap();
+        let req = anthropic_request(&anthropic, "off", &no_turns()).unwrap();
         assert_eq!(req.max_tokens, 65536);
         assert_eq!(req.model.as_deref(), Some("any-name"));
         assert_eq!(req.sampling, qwen_recommended_sampling(true));
         // `stream_options.include_usage` is read on the OpenAI side only
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true}}"#);
-        let req = openai_request(&body, "off").unwrap();
+        let req = openai_request(&body, "off", &no_turns()).unwrap();
         assert!(req.stream && req.include_usage);
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"#);
-        assert!(!openai_request(&body, "off").unwrap().include_usage);
+        assert!(!openai_request(&body, "off", &no_turns()).unwrap().include_usage);
     }
 
     #[test]
@@ -3352,10 +3492,10 @@ mod tests {
     #[test]
     fn the_resolved_effort_reaches_the_template() {
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"reasoning_effort":"max"}"#);
-        let prompt = render_request(&openai_request(&body, "off").unwrap()).unwrap();
+        let prompt = render_request(&openai_request(&body, "off", &no_turns()).unwrap()).unwrap();
         assert!(prompt.starts_with("<|im_start|>system\nReasoning effort is set to xhigh."), "{}", prompt);
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"output_config":{"effort":"none"}}"#);
-        let prompt = render_request(&anthropic_request(&body, "high").unwrap()).unwrap();
+        let prompt = render_request(&anthropic_request(&body, "high", &no_turns()).unwrap()).unwrap();
         assert!(prompt.starts_with("<|im_start|>system\nReasoning effort is set to off."), "{}", prompt);
         assert!(prompt.ends_with(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, THINK_CLOSE)), "{}", prompt);
     }
@@ -3365,7 +3505,7 @@ mod tests {
         let body = parse(
             r#"{"messages":[{"role":"user","content":"Weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"stop":["\nEND"],"max_tokens":64}"#,
         );
-        let req = openai_request(&body, "off").unwrap();
+        let req = openai_request(&body, "off", &no_turns()).unwrap();
         assert_eq!(req.effort, "off");
         assert_eq!(req.stops, vec!["\nEND".to_string()]);
         assert_eq!(req.max_tokens, 64);
@@ -3385,7 +3525,7 @@ mod tests {
                 compact(&tools),
                 choice
             ));
-            openai_request(&body, "off")
+            openai_request(&body, "off", &no_turns())
         };
         let none = mk(r#""none""#).unwrap();
         assert!(none.pass_tools.is_empty());
@@ -3398,22 +3538,22 @@ mod tests {
         assert_eq!(named.choice, ToolChoice::Function("get_weather".into()));
         assert!(render_request(&named).unwrap().contains("You must call the function get_weather now."));
         let no_tools = parse(r#"{"messages":[{"role":"user","content":"Go"}],"tool_choice":"required"}"#);
-        assert_eq!(openai_request(&no_tools, "off").unwrap_err().message, "'tool_choice' asks for a tool but 'tools' is empty");
+        assert_eq!(openai_request(&no_tools, "off", &no_turns()).unwrap_err().message, "'tool_choice' asks for a tool but 'tools' is empty");
     }
 
     #[test]
     fn openai_request_reads_effort_from_the_body_and_chat_template_kwargs() {
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"reasoning_effort":"low"}}"#);
-        assert_eq!(openai_request(&body, "off").unwrap().effort, "low");
+        assert_eq!(openai_request(&body, "off", &no_turns()).unwrap().effort, "low");
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"enable_thinking":true}"#);
-        assert_eq!(openai_request(&body, "off").unwrap().effort, "high");
+        assert_eq!(openai_request(&body, "off", &no_turns()).unwrap().effort, "high");
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"enable_thinking":false,"reasoning_effort":"high"}"#);
         assert_eq!(
-            openai_request(&body, "off").unwrap_err().message,
+            openai_request(&body, "off", &no_turns()).unwrap_err().message,
             "Conflicting thinking settings: enable_thinking=false with reasoning_effort=high."
         );
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
-        assert_eq!(openai_request(&body, "xhigh").unwrap().effort, "xhigh");
+        assert_eq!(openai_request(&body, "xhigh", &no_turns()).unwrap().effort, "xhigh");
     }
 
     // ---------- 4b. issue #110: the reasoning a tool loop must pass back ----------
@@ -3453,51 +3593,52 @@ mod tests {
 
     #[test]
     fn the_chat_api_refuses_a_marked_call_without_its_reasoning() {
-        // issue #110, rule A.2, on the chat API's unified message list
+        // issue #110's rule (a): the turn holds a call the server marked, on the unified message list
         let marked = marked_tool_call_id("call_", "req", 1);
         let plain = tool_call_id("call_", "req", 1);
         let missing = "messages.1: reasoning_content is missing. This assistant turn was produced with thinking on, so its reasoning must be passed back: send the message as the response gave it, reasoning_content included.";
         // missing: the 400 of the rule, naming the request's own index
         let body = chat_loop_body(chat_assistant(None, &marked), &marked, true);
-        let e = openai_request(&body, "high").unwrap_err();
+        let e = openai_request(&body, "high", &no_turns()).unwrap_err();
         assert_eq!(e.status, 400);
         assert_eq!(e.kind, "invalid_request_error");
         assert_eq!(e.message, missing);
         // an empty reasoning string is the omission (`reasoning_content: ""`)
         let body = chat_loop_body(chat_assistant(Some(""), &marked), &marked, true);
-        assert_eq!(openai_request(&body, "high").unwrap_err().message, missing);
+        assert_eq!(openai_request(&body, "high", &no_turns()).unwrap_err().message, missing);
         // present: accepted, and it reaches the prompt as the turn's reasoning
         let body = chat_loop_body(chat_assistant(Some("I need the weather"), &marked), &marked, true);
-        let req = openai_request(&body, "high").unwrap();
+        let req = openai_request(&body, "high", &no_turns()).unwrap();
         assert!(req.thinking);
         let prompt = render_request(&req).unwrap();
         assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, "I need the weather")), "{}", prompt);
         // an unmarked id was made with thinking off or with empty reasoning: never refused
         let body = chat_loop_body(chat_assistant(None, &plain), &plain, true);
-        assert!(openai_request(&body, "high").is_ok());
+        assert!(openai_request(&body, "high", &no_turns()).is_ok());
         // thinking off: never refused, whoever the id belongs to
         let mut body = chat_loop_body(chat_assistant(None, &marked), &marked, true);
         set_field(&mut body, "enable_thinking", Val::Bool(false));
-        assert!(!openai_request(&body, "high").unwrap().thinking);
-        // no tools: never refused
+        assert!(!openai_request(&body, "high", &no_turns()).unwrap().thinking);
+        // issue #115: a request without tools is refused too - the rule no longer looks at `tools`
         let body = chat_loop_body(chat_assistant(None, &marked), &marked, false);
-        assert!(openai_request(&body, "high").is_ok());
+        assert_eq!(openai_request(&body, "high", &no_turns()).unwrap_err().message, missing);
         // the `reasoning` alias the response sends next to `reasoning_content` is enough
         let mut turn = chat_assistant(None, &marked);
         set_field(&mut turn, "reasoning", s("I need the weather"));
-        assert!(openai_request(&chat_loop_body(turn, &marked, true), "high").is_ok());
+        assert!(openai_request(&chat_loop_body(turn, &marked, true), "high", &no_turns()).is_ok());
         // a `</think>…` block left at the start of `content` is reasoning after normalisation
         let mut turn = chat_assistant(None, &marked);
         set_field(&mut turn, "content", s(&format!("{}I need the weather{}", THINK_OPEN, THINK_CLOSE)));
-        let req = openai_request(&chat_loop_body(turn, &marked, true), "high").unwrap();
+        let req = openai_request(&chat_loop_body(turn, &marked, true), "high", &no_turns()).unwrap();
         assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
         // ... and an empty block left there is not
         let mut turn = chat_assistant(None, &marked);
         set_field(&mut turn, "content", s(&format!("{}{}", THINK_OPEN, THINK_CLOSE)));
-        assert_eq!(openai_request(&chat_loop_body(turn, &marked, true), "high").unwrap_err().message, missing);
-        // a marked id on a turn with no tool call is not a tool loop
+        assert_eq!(openai_request(&chat_loop_body(turn, &marked, true), "high", &no_turns()).unwrap_err().message, missing);
+        // a marked id on a turn with no tool call says nothing about that turn: its key decides, and it is not
+        // remembered here
         let turn = obj(vec![("role", s("assistant")), ("content", s("hi"))]);
-        assert!(openai_request(&chat_loop_body(turn, &marked, true), "high").is_ok());
+        assert!(openai_request(&chat_loop_body(turn, &marked, true), "high", &no_turns()).is_ok());
     }
 
     #[test]
@@ -3536,7 +3677,7 @@ mod tests {
                 "stop_sequences":["END"],
                 "messages":[{"role":"user","content":[{"type":"text","text":"Weather in Paris?"}]}]}"#,
         );
-        let req = anthropic_request(&body, "off").unwrap();
+        let req = anthropic_request(&body, "off", &no_turns()).unwrap();
         assert_eq!(req.effort, "off");
         assert_eq!(req.max_tokens, 128);
         assert_eq!(req.stops, vec!["END".to_string()]);
@@ -3559,7 +3700,7 @@ mod tests {
                   {"role":"user","content":"Thanks"}
                 ]}"#,
         );
-        let req = anthropic_request(&body, "high").unwrap();
+        let req = anthropic_request(&body, "high", &no_turns()).unwrap();
         assert_eq!(req.messages.len(), 4);
         assert_eq!(req.messages[1].get("reasoning_content"), None);
         assert_eq!(
@@ -3646,7 +3787,7 @@ mod tests {
                 ]),
             ),
         ]);
-        let req = openai_request(&follow_up, "high").unwrap();
+        let req = openai_request(&follow_up, "high", &no_turns()).unwrap();
         let prompt = render_request(&req).unwrap();
         assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, "I need the weather")), "{}", prompt);
         // the Messages API: the thinking block is passed back before the tool_use block
@@ -3656,7 +3797,7 @@ mod tests {
         let calls = calls_of(&events);
         let blocks = anthropic_content(true, "I need the weather", "", &calls);
         let body = messages_loop_body(blocks.as_arr().unwrap().to_vec(), &calls[0].id, true);
-        let req = anthropic_request(&body, "high").unwrap();
+        let req = anthropic_request(&body, "high", &no_turns()).unwrap();
         assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
     }
 
@@ -3668,69 +3809,366 @@ mod tests {
         let missing = "messages.1.content: the thinking block is missing. This assistant turn was produced with thinking on, so pass back the assistant's complete content, the thinking block included.";
         // missing: the 400 of the rule, naming the index in the request's list
         let body = messages_loop_body(vec![messages_tool_use(&marked)], &marked, true);
-        let e = anthropic_request(&body, "high").unwrap_err();
+        let e = anthropic_request(&body, "high", &no_turns()).unwrap_err();
         assert_eq!(e.status, 400);
         assert_eq!(e.kind, "invalid_request_error");
         assert_eq!(e.message, missing);
         // `POST /v1/messages/count_tokens` parses the same body and refuses the same way
-        assert_eq!(anthropic_prompt(&body, "high").unwrap_err().message, missing);
+        assert_eq!(anthropic_prompt(&body, "high", &no_turns()).unwrap_err().message, missing);
         // present: accepted, and it reaches the shared message list as the turn's reasoning
         let body = messages_loop_body(
             vec![messages_thinking("I need the weather"), messages_tool_use(&marked)],
             &marked,
             true,
         );
-        let req = anthropic_request(&body, "high").unwrap();
+        let req = anthropic_request(&body, "high", &no_turns()).unwrap();
         assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
         // an empty thinking block is the omission
         let body = messages_loop_body(vec![messages_thinking(""), messages_tool_use(&marked)], &marked, true);
-        assert_eq!(anthropic_request(&body, "high").unwrap_err().message, missing);
+        assert_eq!(anthropic_request(&body, "high", &no_turns()).unwrap_err().message, missing);
         // a redacted_thinking block is the client passing back what it could not decode
         let body = messages_loop_body(
             vec![obj(vec![("type", s("redacted_thinking")), ("data", s("opaque"))]), messages_tool_use(&marked)],
             &marked,
             true,
         );
-        assert!(anthropic_request(&body, "high").is_ok());
+        assert!(anthropic_request(&body, "high", &no_turns()).is_ok());
         // an unmarked id was made with thinking off or with empty reasoning: never refused
         let body = messages_loop_body(vec![messages_tool_use(&plain)], &plain, true);
-        assert!(anthropic_request(&body, "high").is_ok());
+        assert!(anthropic_request(&body, "high", &no_turns()).is_ok());
         // thinking off: never refused, whoever the id belongs to
         let mut body = messages_loop_body(vec![messages_tool_use(&marked)], &marked, true);
         set_field(&mut body, "thinking", obj(vec![("type", s("disabled"))]));
-        assert!(!anthropic_request(&body, "high").unwrap().thinking);
-        // no tools: never refused
+        assert!(!anthropic_request(&body, "high", &no_turns()).unwrap().thinking);
+        // issue #115: a request without tools is refused too - the rule no longer looks at `tools`
         let body = messages_loop_body(vec![messages_tool_use(&marked)], &marked, false);
-        assert!(anthropic_request(&body, "high").is_ok());
-        // a text-only assistant turn holds no tool_use block
+        assert_eq!(anthropic_request(&body, "high", &no_turns()).unwrap_err().message, missing);
+        // a text-only assistant turn holds no tool_use block: its key decides, and it is not remembered here
         let body = messages_loop_body(vec![obj(vec![("type", s("text")), ("text", s("hi"))])], &marked, true);
-        assert!(anthropic_request(&body, "high").is_ok());
+        assert!(anthropic_request(&body, "high", &no_turns()).is_ok());
+    }
+
+    // ---------- 5c. issue #115: the digest of a turn and the turns the server remembers ----------
+
+    fn chat_user(text: &str) -> Val {
+        obj(vec![("role", s("user")), ("content", s(text))])
+    }
+
+    fn chat_call(id: &str, name: &str, arguments: &str) -> Val {
+        obj(vec![
+            ("id", s(id)),
+            ("type", s("function")),
+            ("function", obj(vec![("name", s(name)), ("arguments", parse(arguments))])),
+        ])
+    }
+
+    #[test]
+    fn a_digest_ignores_reasoning_and_unknown_fields() {
+        let base = obj(vec![("role", s("assistant")), ("content", s("Paris is sunny."))]);
+        let with_reasoning = obj(vec![
+            ("role", s("assistant")),
+            ("content", s("Paris is sunny.")),
+            ("reasoning_content", s("the user asks about Paris")),
+            ("reasoning", s("the user asks about Paris")),
+            ("reasoning_redacted", Val::Bool(true)),
+            ("some_unknown_field", Val::Num(1.0)),
+        ]);
+        assert_eq!(message_digest(7, &base), message_digest(7, &with_reasoning));
+        // the base of the chain is part of the digest
+        assert_ne!(message_digest(7, &base), message_digest(9, &base));
+        // the text is trimmed, so a client that pads it still matches
+        let padded = obj(vec![("role", s("assistant")), ("content", s("  Paris is sunny.\n"))]);
+        assert_eq!(message_digest(7, &base), message_digest(7, &padded));
+        // the role and the text are read
+        assert_ne!(message_digest(7, &base), message_digest(7, &chat_user("Paris is sunny.")));
+        assert_ne!(message_digest(7, &base), message_digest(7, &chat_user("Paris is rainy.")));
+        // an array content digests as its text parts joined (an image part adds nothing)
+        let parts = obj(vec![
+            ("role", s("assistant")),
+            (
+                "content",
+                Val::Arr(vec![
+                    obj(vec![("type", s("text")), ("text", s("Paris is"))]),
+                    obj(vec![("type", s("image"))]),
+                    obj(vec![("type", s("text")), ("text", s(" sunny."))]),
+                ]),
+            ),
+        ]);
+        assert_eq!(message_digest(7, &base), message_digest(7, &parts));
+    }
+
+    #[test]
+    fn a_digest_carries_tool_calls_and_their_results() {
+        let base = obj(vec![
+            ("role", s("assistant")),
+            ("content", Val::Null),
+            ("tool_calls", Val::Arr(vec![chat_call("call_1", "get_weather", r#"{"city":"Paris"}"#)])),
+        ]);
+        // the reasoning of the turn is never part of it
+        let mut reasoned = base.clone();
+        set_field(&mut reasoned, "reasoning_content", s("I need the weather"));
+        assert_eq!(message_digest(0, &base), message_digest(0, &reasoned));
+        // the id, the name and the arguments each change the digest
+        let mut other = base.clone();
+        set_field(&mut other, "tool_calls", Val::Arr(vec![chat_call("call_2", "get_weather", r#"{"city":"Paris"}"#)]));
+        assert_ne!(message_digest(0, &base), message_digest(0, &other));
+        let mut other = base.clone();
+        set_field(&mut other, "tool_calls", Val::Arr(vec![chat_call("call_1", "get_moon", r#"{"city":"Paris"}"#)]));
+        assert_ne!(message_digest(0, &base), message_digest(0, &other));
+        let mut other = base.clone();
+        set_field(&mut other, "tool_calls", Val::Arr(vec![chat_call("call_1", "get_weather", r#"{"city":"Rome"}"#)]));
+        assert_ne!(message_digest(0, &base), message_digest(0, &other));
+        // a second call, and a different shape of the same call (the flat form)
+        let mut two = base.clone();
+        set_field(
+            &mut two,
+            "tool_calls",
+            Val::Arr(vec![
+                chat_call("call_1", "get_weather", r#"{"city":"Paris"}"#),
+                chat_call("call_2", "get_moon", r#"{"city":"Paris"}"#),
+            ]),
+        );
+        assert_ne!(message_digest(0, &base), message_digest(0, &two));
+        // a tool result names its call
+        let result = obj(vec![("role", s("tool")), ("tool_call_id", s("call_1")), ("content", s("21 C"))]);
+        let mut other = result.clone();
+        set_field(&mut other, "tool_call_id", s("call_2"));
+        assert_ne!(message_digest(0, &result), message_digest(0, &other));
+    }
+
+    #[test]
+    fn a_turn_key_is_the_same_in_the_request_and_the_next_one() {
+        // request 1: what the builder hands to the model, and the answer it produced
+        let messages = normalize_messages(&[chat_user("What is the weather in Paris?")]).unwrap();
+        let key = turn_key(digest_of(&messages), "Paris is sunny.");
+        // request 2: the client appends the assistant answer (with its reasoning) and asks again
+        let mut next = messages.clone();
+        next.push(obj(vec![
+            ("role", s("assistant")),
+            ("content", s("Paris is sunny.")),
+            ("reasoning_content", s("The user asks about Paris.")),
+        ]));
+        next.push(chat_user("Thanks."));
+        assert_eq!(turn_key_at(&next, 1), key, "the same history computes the same key");
+        // the reasoning is not part of the key: dropping or keeping it changes nothing
+        let mut without = next.clone();
+        without[1] = obj(vec![("role", s("assistant")), ("content", s("Paris is sunny."))]);
+        assert_eq!(turn_key_at(&without, 1), key);
+        // neither is whitespace around the text
+        let mut padded = next.clone();
+        set_field(&mut padded[1], "content", s("\nParis is sunny.\n"));
+        assert_eq!(turn_key_at(&padded, 1), key);
+        // a changed earlier turn, or a changed answer, is another turn
+        let mut changed = next.clone();
+        changed[0] = chat_user("What is the weather in Rome?");
+        assert_ne!(turn_key_at(&changed, 1), key);
+        let mut other = next.clone();
+        set_field(&mut other[1], "content", s("Rome is sunny."));
+        assert_ne!(turn_key_at(&other, 1), key);
+        // turn_key_at is the running digest at every index, which is how the check computes it in one pass
+        let mut before = 0u64;
+        for (i, m) in next.iter().enumerate() {
+            assert_eq!(turn_key_at(&next, i), turn_key(before, &message_text(m)));
+            before = message_digest(before, m);
+        }
+    }
+
+    #[test]
+    fn remembered_keeps_the_newest_keys_up_to_its_cap() {
+        let mut r = Remembered::new(3);
+        assert!(!r.contains(1));
+        r.insert(1);
+        r.insert(2);
+        assert!(r.contains(1) && r.contains(2));
+        r.insert(3);
+        assert!(r.contains(1), "the table is not full yet");
+        // one over the cap: the oldest leaves
+        r.insert(4);
+        assert!(!r.contains(1));
+        assert!(r.contains(2) && r.contains(3) && r.contains(4));
+        // inserting a key twice keeps its place, so it is not the next to leave
+        r.insert(2);
+        r.insert(5);
+        assert!(!r.contains(2), "2 was the oldest once 1 had left");
+        assert!(r.contains(3) && r.contains(4) && r.contains(5));
+        // a table of no entries remembers nothing
+        let mut none = Remembered::new(0);
+        none.insert(1);
+        assert!(!none.contains(1));
+    }
+
+    // ---------- 5d. issue #115: the check both APIs run ----------
+
+    /// The table as `qwen4_serve` leaves it after answering `content` to `messages` (decision 4): one key, when the
+    /// answer reasoned and made no tool call.
+    fn remembered_after(messages: &[Val], content: &str, cap: usize) -> Remembered {
+        let mut r = Remembered::new(cap);
+        r.insert(turn_key(digest_of(messages), content));
+        r
+    }
+
+    fn chat_body(messages: Vec<Val>) -> Val {
+        obj(vec![("messages", Val::Arr(messages))])
+    }
+
+    #[test]
+    fn a_text_turn_the_server_remembered_is_refused_without_its_reasoning() {
+        // the chat API: a two-question conversation with no tools at all
+        let first = normalize_messages(&[chat_user("What is the weather in Paris?")]).unwrap();
+        let remembered = remembered_after(&first, "Paris is sunny.", 8);
+        let mut second = first.clone();
+        second.push(obj(vec![("role", s("assistant")), ("content", s("Paris is sunny."))]));
+        second.push(chat_user("And tomorrow?"));
+        let missing = "messages.1: reasoning_content is missing. This assistant turn was produced with thinking on, so its reasoning must be passed back: send the message as the response gave it, reasoning_content included.";
+        // dropped: refused. The turn made no tool call and the request carries no tools, and the rule does not care
+        let e = openai_request(&chat_body(second.clone()), "high", &remembered).unwrap_err();
+        assert_eq!(e.status, 400);
+        assert_eq!(e.kind, "invalid_request_error");
+        assert_eq!(e.message, missing);
+        // an empty reasoning is the omission
+        let mut empty = second.clone();
+        set_field(&mut empty[1], "reasoning_content", s(""));
+        assert_eq!(openai_request(&chat_body(empty), "high", &remembered).unwrap_err().message, missing);
+        // passed back, under either field name: accepted, and it reaches the prompt as the turn's reasoning
+        let mut with = second.clone();
+        set_field(&mut with[1], "reasoning_content", s("The user asks about Paris."));
+        let req = openai_request(&chat_body(with), "high", &remembered).unwrap();
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, "The user asks about Paris.")), "{}", prompt);
+        let mut alias = second.clone();
+        set_field(&mut alias[1], "reasoning", s("The user asks about Paris."));
+        assert!(openai_request(&chat_body(alias), "high", &remembered).is_ok());
+        // thinking off: never refused
+        let mut off = chat_body(second.clone());
+        set_field(&mut off, "enable_thinking", Val::Bool(false));
+        assert!(!openai_request(&off, "high", &remembered).unwrap().thinking);
+        // nothing stores a turn that reasoned nothing, so an empty table never refuses it
+        assert!(openai_request(&chat_body(second.clone()), "high", &no_turns()).is_ok());
+        // another answer, a changed earlier turn and an evicted entry are all "not remembered", which passes
+        let other_answer = remembered_after(&first, "Paris is rainy.", 8);
+        assert!(openai_request(&chat_body(second.clone()), "high", &other_answer).is_ok());
+        let mut changed = second.clone();
+        changed[0] = chat_user("What is the weather in Rome?");
+        assert!(openai_request(&chat_body(changed), "high", &remembered).is_ok());
+        let mut evicted = Remembered::new(1);
+        evicted.insert(turn_key(digest_of(&first), "Paris is sunny."));
+        evicted.insert(1234);
+        assert!(openai_request(&chat_body(second.clone()), "high", &evicted).is_ok());
+        // a rememberable turn that did keep its reasoning is accepted with the tools of the next request too
+        let mut with_tools = second.clone();
+        set_field(&mut with_tools[1], "reasoning_content", s("The user asks about Paris."));
+        let with_tools = obj(vec![("messages", Val::Arr(with_tools)), ("tools", tools_fixture())]);
+        assert!(openai_request(&with_tools, "high", &remembered).is_ok());
+        // the server's own answer, as `openai_message` sends it, sent back unchanged: accepted; with the reasoning
+        // fields stripped (what Studio sends today): refused
+        let answer = openai_message("The user asks about Paris.", "Paris is sunny.", &[]);
+        let mut turn = vec![chat_user("What is the weather in Paris?"), answer, chat_user("And tomorrow?")];
+        assert!(openai_request(&chat_body(turn.clone()), "high", &remembered).is_ok());
+        turn[1] = obj(vec![("role", s("assistant")), ("content", s("Paris is sunny."))]);
+        assert_eq!(openai_request(&chat_body(turn), "high", &remembered).unwrap_err().message, missing);
+    }
+
+    #[test]
+    fn the_messages_api_remembers_a_text_turn_and_names_the_request_index() {
+        // the Messages API: one user turn, then the assistant's answer, as the server itself sends it
+        let first = anthropic_request(&parse(r#"{"messages":[{"role":"user","content":"Hello"}]}"#), "high", &no_turns()).unwrap();
+        let remembered = remembered_after(&first.messages, "Hi! How can I help?", 8);
+        let assistant = |blocks: Vec<Val>| obj(vec![("role", s("assistant")), ("content", Val::Arr(blocks))]);
+        let answer = anthropic_content(true, "The user greets me.", "Hi! How can I help?", &[]);
+        let blocks = answer.as_arr().unwrap();
+        assert_eq!(blocks.len(), 2, "a thinking block, then the text block");
+        let text_answer = blocks[1..].to_vec();
+        let body = |blocks: Vec<Val>| {
+            obj(vec![(
+                "messages",
+                Val::Arr(vec![
+                    obj(vec![("role", s("user")), ("content", s("Hello"))]),
+                    assistant(blocks),
+                    obj(vec![("role", s("user")), ("content", s("Say it in French"))]),
+                ]),
+            )])
+        };
+        let missing = "messages.1.content: the thinking block is missing. This assistant turn was produced with thinking on, so pass back the assistant's complete content, the thinking block included.";
+        // the thinking block dropped: refused, and `count_tokens` refuses the same body the same way
+        assert_eq!(anthropic_request(&body(text_answer.clone()), "high", &remembered).unwrap_err().message, missing);
+        assert_eq!(anthropic_prompt(&body(text_answer.clone()), "high", &remembered).unwrap_err().message, missing);
+        // the answer sent back unchanged passes, and its thinking block reaches the shared list as the reasoning
+        let req = anthropic_request(&body(blocks.to_vec()), "high", &remembered).unwrap();
+        assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("The user greets me."));
+        // an empty thinking block is not the reasoning
+        let mut empty = vec![messages_thinking("")];
+        empty.extend(text_answer.clone());
+        assert_eq!(anthropic_request(&body(empty), "high", &remembered).unwrap_err().message, missing);
+        // a redacted_thinking block is the client passing back what it could not decode
+        let mut redacted = vec![obj(vec![("type", s("redacted_thinking")), ("data", s("opaque"))])];
+        redacted.extend(text_answer.clone());
+        assert!(anthropic_request(&body(redacted), "high", &remembered).is_ok());
+        // thinking off, no table, and another answer: never refused
+        let mut off = body(text_answer.clone());
+        set_field(&mut off, "thinking", obj(vec![("type", s("disabled"))]));
+        assert!(!anthropic_request(&off, "high", &remembered).unwrap().thinking);
+        assert!(anthropic_request(&body(text_answer.clone()), "high", &no_turns()).is_ok());
+        let other_answer = remembered_after(&first.messages, "Hello.", 8);
+        assert!(anthropic_request(&body(text_answer), "high", &other_answer).is_ok());
+    }
+
+    #[test]
+    fn the_messages_error_names_the_requests_own_index() {
+        // a user turn with a tool_result *and* text builds two unified messages, so the unified index runs ahead of
+        // the request's from there on; the 400 must name the request's own index (issue #115, section B)
+        let first_body = parse(
+            r#"{"messages":[
+              {"role":"user","content":"Weather in Paris?"},
+              {"role":"assistant","content":[
+                {"type":"thinking","thinking":"I need the weather."},
+                {"type":"tool_use","id":"toolu_r1","name":"get_weather","input":{"city":"Paris"}}]},
+              {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"toolu_r1","content":"21 C"},
+                {"type":"text","text":"Thanks"}]}
+            ]}"#,
+        );
+        let first = anthropic_request(&first_body, "high", &no_turns()).unwrap();
+        assert_eq!(first.messages.len(), 4, "user, assistant, tool result, user");
+        let remembered = remembered_after(&first.messages, "You are welcome.", 8);
+        let mut turns = first_body.get("messages").and_then(|m| m.as_arr()).unwrap().to_vec();
+        turns.push(obj(vec![("role", s("assistant")), ("content", s("You are welcome."))]));
+        let e = anthropic_request(&obj(vec![("messages", Val::Arr(turns.clone()))]), "high", &remembered).unwrap_err();
+        assert!(e.message.starts_with("messages.3.content: "), "the request's index 3, not the unified 4: {}", e.message);
+        // the `system` field shifts every unified index by one and is not numbered by the request: still index 3
+        let mut with_system = first_body.clone();
+        set_field(&mut with_system, "system", s("Be terse."));
+        let first = anthropic_request(&with_system, "high", &no_turns()).unwrap();
+        assert_eq!(first.messages.len(), 5);
+        let remembered = remembered_after(&first.messages, "You are welcome.", 8);
+        let body = obj(vec![("system", s("Be terse.")), ("messages", Val::Arr(turns))]);
+        let e = anthropic_request(&body, "high", &remembered).unwrap_err();
+        assert!(e.message.starts_with("messages.3.content: "), "{}", e.message);
     }
 
     #[test]
     fn anthropic_system_may_be_empty_a_string_or_text_blocks() {
         let body = parse(r#"{"max_tokens":4,"system":"","messages":[{"role":"user","content":"Hi"}]}"#);
-        assert_eq!(anthropic_request(&body, "off").unwrap().messages.len(), 1, "an empty system adds no turn");
+        assert_eq!(anthropic_request(&body, "off", &no_turns()).unwrap().messages.len(), 1, "an empty system adds no turn");
         let body = parse(r#"{"max_tokens":4,"system":[{"type":"text","text":"A"},{"type":"text","text":"B"}],"messages":[{"role":"user","content":"Hi"}]}"#);
-        let req = anthropic_request(&body, "off").unwrap();
+        let req = anthropic_request(&body, "off", &no_turns()).unwrap();
         assert_eq!(req.messages.len(), 2);
         assert!(render_request(&req).unwrap().contains("<|im_start|>system\nAB<|im_end|>\n"));
         let body = parse(r#"{"max_tokens":4,"system":{"text":"A"},"messages":[{"role":"user","content":"Hi"}]}"#);
-        assert!(anthropic_request(&body, "off").unwrap_err().message.contains("'system' must be a string"));
+        assert!(anthropic_request(&body, "off", &no_turns()).unwrap_err().message.contains("'system' must be a string"));
     }
 
     #[test]
     fn anthropic_turns_may_be_system_but_not_tool() {
         // issue #106, section E: a system message between turns is a system turn at its place
         let body = parse(r#"{"messages":[{"role":"system","content":"Be terse."},{"role":"user","content":"Hi"}]}"#);
-        let req = anthropic_request(&body, "off").unwrap();
+        let req = anthropic_request(&body, "off", &no_turns()).unwrap();
         assert_eq!(req.messages.len(), 2);
         assert_eq!(req.messages[0].get("role").and_then(|v| v.as_str()), Some("system"));
         let prompt = render_request(&req).unwrap();
         assert!(prompt.contains("<|im_start|>system\nBe terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"), "{}", prompt);
         // any other role is still refused
         let body = parse(r#"{"messages":[{"role":"tool","content":"Hi"}]}"#);
-        let e = anthropic_request(&body, "off").unwrap_err();
+        let e = anthropic_request(&body, "off", &no_turns()).unwrap_err();
         assert!(e.message.contains("unexpected role tool"), "{}", e.message);
         assert!(e.message.contains("user, assistant and system"), "{}", e.message);
     }
@@ -3756,7 +4194,7 @@ mod tests {
                 "output_config":{"effort":"high"},
                 "stream":true}"##,
         );
-        let req = anthropic_request(&body, "off").unwrap();
+        let req = anthropic_request(&body, "off", &no_turns()).unwrap();
         assert_eq!(req.effort, "high");
         assert!(req.thinking);
         assert!(req.stream);
@@ -3785,7 +4223,7 @@ mod tests {
             ]"#,
         );
         let body = parse(&format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"tools":{}}}"#, compact(&tools)));
-        let req = anthropic_request(&body, "off").unwrap();
+        let req = anthropic_request(&body, "off", &no_turns()).unwrap();
         assert_eq!(req.pass_tools.len(), 2, "{}", compact(&Val::Arr(req.pass_tools.clone())));
         let sent = compact(&Val::Arr(req.pass_tools.clone()));
         assert!(sent.contains(r#""name":"plain""#), "{}", sent);
@@ -3807,7 +4245,7 @@ mod tests {
                  ]}]}
                ]}"#,
         );
-        let req = anthropic_request(&body, "off").unwrap();
+        let req = anthropic_request(&body, "off", &no_turns()).unwrap();
         let tool = &req.messages[2];
         assert_eq!(tool.get("role").and_then(|v| v.as_str()), Some("tool"));
         assert_eq!(tool.get("tool_call_id").and_then(|v| v.as_str()), Some("toolu_1"));
@@ -3822,7 +4260,7 @@ mod tests {
             r#"{"model":"claude-opus-5-5","metadata":{"user_id":"x"},"container":null,"mcp_servers":[],
                 "service_tier":"auto","max_tokens":16,"messages":[{"role":"user","content":"Hi"}]}"#,
         );
-        let req = anthropic_request(&body, "off").unwrap();
+        let req = anthropic_request(&body, "off", &no_turns()).unwrap();
         assert_eq!(req.model.as_deref(), Some("claude-opus-5-5"), "the response gives the name back");
         assert!(render_request(&req).is_ok());
     }
@@ -3831,15 +4269,15 @@ mod tests {
     fn anthropic_max_tokens_is_optional() {
         // issue #106, section B: absent is 8192 with thinking off and 65536 with it on
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
-        assert_eq!(anthropic_request(&body, "off").unwrap().max_tokens, 8192);
-        assert_eq!(anthropic_request(&body, "high").unwrap().max_tokens, 65536);
+        assert_eq!(anthropic_request(&body, "off", &no_turns()).unwrap().max_tokens, 8192);
+        assert_eq!(anthropic_request(&body, "high", &no_turns()).unwrap().max_tokens, 65536);
         let body = parse(r#"{"max_tokens":0,"messages":[{"role":"user","content":"Hi"}]}"#);
-        let e = anthropic_request(&body, "off").unwrap_err();
+        let e = anthropic_request(&body, "off", &no_turns()).unwrap_err();
         assert_eq!(e.status, 400);
         assert_eq!(e.kind, "invalid_request_error");
         assert_eq!(e.message, "max_tokens: must be a positive integer");
         let body = parse(r#"{"max_tokens":640,"messages":[{"role":"user","content":"Hi"}]}"#);
-        assert_eq!(anthropic_request(&body, "high").unwrap().max_tokens, 640);
+        assert_eq!(anthropic_request(&body, "high", &no_turns()).unwrap().max_tokens, 640);
     }
 
     #[test]
@@ -3894,14 +4332,14 @@ mod tests {
     fn anthropic_count_tokens_prompt_needs_no_max_tokens() {
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
         assert_eq!(
-            anthropic_prompt(&body, "off").unwrap(),
+            anthropic_prompt(&body, "off", &no_turns()).unwrap(),
             format!("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{}{}", THINK_OPEN, THINK_CLOSE)
         );
         assert_eq!(compact(&token_count(42)), r#"{"input_tokens":42}"#);
         // count_tokens does not read max_tokens: a value `/v1/messages` refuses is not its business
         let body = parse(r#"{"max_tokens":0,"messages":[{"role":"user","content":"Hi"}]}"#);
-        assert!(anthropic_request(&body, "off").is_err());
-        assert!(anthropic_prompt(&body, "off").is_ok());
+        assert!(anthropic_request(&body, "off", &no_turns()).is_err());
+        assert!(anthropic_prompt(&body, "off", &no_turns()).is_ok());
     }
 
     #[test]
@@ -3990,7 +4428,7 @@ mod tests {
     #[test]
     fn a_tool_round_trip_through_the_openai_api() {
         let body = parse(r#"{"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}"#);
-        let req = openai_request(&body, "off").unwrap();
+        let req = openai_request(&body, "off", &no_turns()).unwrap();
         assert!(render_request(&req).unwrap().contains("# Tools"));
         let mut sc = Scanner::new(false, &req.stops, &req.tools, "call_", "chatcmpl-qwen4-1", true);
         let mut events = sc.push("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>");
@@ -4006,7 +4444,7 @@ mod tests {
             compact(msg.get("tool_calls").unwrap()),
             calls[0].id
         ));
-        let prompt = render_request(&openai_request(&follow_up, "off").unwrap()).unwrap();
+        let prompt = render_request(&openai_request(&follow_up, "off", &no_turns()).unwrap()).unwrap();
         assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, "I need the weather")), "{}", prompt);
         assert!(prompt.contains("<function=get_weather>\n<parameter=city>\nParis\n</parameter>"), "{}", prompt);
         assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
@@ -4015,7 +4453,7 @@ mod tests {
     #[test]
     fn a_tool_round_trip_through_the_anthropic_api() {
         let body = parse(r#"{"max_tokens":64,"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":[{"name":"get_weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}]}"#);
-        let req = anthropic_request(&body, "off").unwrap();
+        let req = anthropic_request(&body, "off", &no_turns()).unwrap();
         assert!(render_request(&req).unwrap().contains("# Tools"));
         let mut sc = Scanner::new(false, &req.stops, &req.tools, "toolu_", "msg_qwen4_1", true);
         let mut events = sc.push("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>");
@@ -4028,7 +4466,7 @@ mod tests {
             compact(resp.get("content").unwrap()),
             calls[0].id
         ));
-        let prompt = render_request(&anthropic_request(&follow_up, "off").unwrap()).unwrap();
+        let prompt = render_request(&anthropic_request(&follow_up, "off", &no_turns()).unwrap()).unwrap();
         assert!(prompt.contains("<function=get_weather>\n<parameter=city>\nParis\n</parameter>"), "{}", prompt);
         assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
     }
