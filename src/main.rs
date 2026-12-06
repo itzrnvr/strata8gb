@@ -29,6 +29,7 @@ mod qwen4_qsa;
 mod qwen4;
 mod qwen4_api;
 mod qwen4_serve;
+mod ptx_cache;
 
 mod win {
     use super::*;
@@ -552,22 +553,17 @@ mod cu {
         }
 
         pub fn compile_or_load_ptx(&self, src: &str, arch: &str, name: &str) -> Result<Vec<u8>, String> {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for &b in src.as_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            for &b in arch.as_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            let cache_dir = std::env::temp_dir().join("strata8gb_ptx_cache");
+            let temp = std::env::temp_dir();
+            let cache_dir = ptx_cache::cache_dir(std::env::var("LOCALAPPDATA").ok().as_deref(), &temp);
             let _ = fs::create_dir_all(&cache_dir);
-            let cache_path = cache_dir.join(format!("{}_{}_{:016x}.ptx", name, arch, h));
-            if let Ok(bytes) = fs::read(&cache_path) {
-                if bytes.last() == Some(&0) && bytes.len() > 16 {
-                    return Ok(bytes);
+            let cache_path = cache_dir.join(ptx_cache::file_name(name, arch, ptx_cache::key(src, arch)));
+            // outside the temp folder since 7 Dec 2026 (it was emptied on the PC): a file of the old place is used once
+            let old_dir = ptx_cache::old_dir(&cache_dir, &temp);
+            if let Some(f) = ptx_cache::load(&cache_path, old_dir.as_deref()) {
+                if let Some(e) = &f.write_err {
+                    ptx_not_cached(&cache_path, e, "a file of the old cache folder (the temp folder) serves until that folder is emptied");
                 }
+                return Ok(f.bytes);
             }
 
             let c_src = CString::new(src).map_err(|e| e.to_string())?;
@@ -595,10 +591,19 @@ mod cu {
                 let mut ptx = vec![0u8; ptx_sz];
                 (self.nvrtc_ptx)(prog, ptx.as_mut_ptr() as *mut c_char);
                 (self.nvrtc_destroy)(&mut prog);
-                let _ = fs::write(&cache_path, &ptx);
+                // the cache is a saving: a run goes on without it, and says so (about 62 s a start on this PC)
+                if let Err(e) = fs::write(&cache_path, &ptx) {
+                    ptx_not_cached(&cache_path, &e.to_string(), "the compiled PTX is not cached, so every start compiles it again");
+                }
                 Ok(ptx)
             }
         }
+    }
+
+    /// A PTX is not in the cache folder (no right, no disk): said once a source, with what it costs. Its own prefix:
+    /// `ptx:` alone is the five fields and the path of --warm-ptx's lines.
+    fn ptx_not_cached(path: &Path, err: &str, what: &str) {
+        eprintln!("[strata8gb] ptx cache: {} ({}): {}", what, path.display(), err);
     }
 
     pub struct CuContextState {
