@@ -29,6 +29,13 @@ Targets still open: 4-5K tok/s fresh prefill, 60+ tok/s decode on every run.
 strata8gb --qwen4 <model.gguf> --serve [--host 127.0.0.1] [--port 8092] [--api-key KEY] --ctx 500000 --mtp --kv q8_0
 ```
 
+- `--mtp` turns the block on and drafts one token a step (the default, unchanged). `--mtp-drafts N` (1 to 7, default 1;
+  `QWEN4_MTP_DRAFTS` overrides the flag, `QWEN4_MTP_PMIN` stops the chain at a low draft probability) chains the block's
+  own output for up to N drafts and verifies them in one window of N + 1 rows (issue #120). A draft beyond the first takes
+  about 79 MB of recurrent snapshots out of the MTP share of the VRAM budget; with 2 or more the `MTP:` line also prints
+  the drafts a step, the acceptance of each draft position and the rollback time. `QWEN4_MTP_MARGIN` applies to the
+  one-draft path only.
+
 - Endpoints:
   - `GET /health` and `GET /v1/kv/status`: status, busy flag, counters, last request timing;
   - `GET /v1/models`;

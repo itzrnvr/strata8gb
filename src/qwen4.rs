@@ -8995,6 +8995,11 @@ impl<'a> Model<'a> {
         // snapshot slots: one a row of a verify window (issue #120). 1 without MTP and on the one-draft path, which is
         // the allocation this engine always had; a longer draft takes one row a draft.
         let snap_n = if use_mtp { mtp_drafts_n() } else { 1 };
+        if snap_n >= 2 {
+            let (row, ple) = self.snap_row_bytes();
+            eprintln!("[qwen4] MTP: {} drafts a step; verify snapshots {} rows of {:.2} MB (recurrent) + {:.3} MB (PLE)",
+                snap_n, snap_n, snap_n as f64 * row as f64 / 1e6, snap_n as f64 * ple as f64 / 1e6);
+        }
         let all: Vec<&Layer> = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).collect();
         for (il, l) in all.iter().enumerate() {
             let mix = match &l.mixer {
