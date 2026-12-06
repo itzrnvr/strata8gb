@@ -18,8 +18,10 @@ import hashlib
 import importlib.util
 import json
 import os
+import socket
 import struct
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -156,32 +158,161 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(proxy.family_of({"engine": "qwen4"}), "qwen4")
 
 
-class EngineStartRecordTests(unittest.TestCase):
-    def test_a_crash_retry_is_not_counted_in_the_start_cap(self):
-        old = (proxy.EXE, proxy.LOG_PATH, proxy._cfg, proxy._proc, proxy._want_running,
-               list(proxy._guard["starts"]))
-        try:
-            with tempfile.TemporaryDirectory() as d:
-                proxy.EXE = os.path.join(d, "no-such-engine.exe")     # never a real program
-                proxy.LOG_PATH = os.path.join(d, "engine.log")
-                cfg = proxy.default_config()
-                cfg["engine"] = "qwen4"
-                cfg["qwen4"] = dict(cfg["qwen4"], model=os.path.join(d, "x.gguf"))
-                proxy._cfg = cfg
-                proxy._proc, proxy._want_running = None, False
-                proxy._guard["starts"] = []
-                # Pretend the paths exist so the launch is attempted; Popen is a mock, so nothing runs.
-                with mock.patch.object(proxy, "missing_input", return_value=None), \
-                        mock.patch.object(proxy.subprocess, "Popen", side_effect=OSError("no launch")):
-                    self.assertIs(proxy.engine_start(manual=False, wait=False, record=False)["ok"], False)
-                    self.assertEqual(proxy._guard["starts"], [])          # a crash retry never consumes the cap
-                    self.assertIs(proxy.engine_start(manual=False, wait=False)["ok"], False)
-                    self.assertEqual(len(proxy._guard["starts"]), 1)      # a guard restart does
-                self.assertIsNone(proxy._proc)                            # a failed launch sets no record
-        finally:
-            (proxy.EXE, proxy.LOG_PATH, proxy._cfg, proxy._proc, proxy._want_running,
-             starts) = old
-            proxy._guard["starts"] = starts
+class DeadProc:
+    """A process that has already exited."""
+
+    pid = 4242
+
+    def __init__(self, code=3):
+        self.code = code
+
+    def poll(self):
+        return self.code
+
+
+class LifecycleTests(unittest.TestCase):
+    """One automatic start path: a crash is recorded, the guard restarts it, the watchdog never starts."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = os.path.join(self.tmp.name, "engine.log")
+        self.old = (proxy._proc, proxy._proc_started, proxy._want_running, proxy._adopted, proxy._adopted_at,
+                    proxy._log_from, proxy.LOG_PATH, proxy._cfg, json.loads(json.dumps(proxy._guard)))
+        proxy.LOG_PATH = self.log
+        proxy._proc, proxy._proc_started = None, 0
+        proxy._want_running, proxy._adopted, proxy._adopted_at = False, False, 0.0
+        proxy._log_from = 0
+        proxy._cfg = proxy.default_config()
+        proxy._guard.update(proxy.guard_new())
+
+    def tearDown(self):
+        (proxy._proc, proxy._proc_started, proxy._want_running, proxy._adopted, proxy._adopted_at,
+         proxy._log_from, proxy.LOG_PATH, proxy._cfg, guard) = self.old
+        proxy._guard.clear()
+        proxy._guard.update(guard)
+        self.tmp.cleanup()
+
+    def _dead(self, code=3):
+        """A proxy-owned engine that exited 12.3 s after its start, after writing one log line."""
+        with open(self.log, "wb") as f:
+            f.write(b"a line from an older run\n")
+        proxy._log_from = os.path.getsize(self.log)
+        with open(self.log, "ab") as f:
+            f.write(b"Error: Unknown argument '--qwen4'. Pass --help for options.\n")
+        proxy._proc, proxy._proc_started = DeadProc(code), time.time() - 12.3
+        proxy._want_running = True
+
+    def test_a_crash_records_why_it_ended(self):
+        self._dead()
+        self.assertIs(proxy._engine_ended(), True)
+        reason = proxy._guard["stop_reason"]
+        self.assertEqual(reason["what"], "ended")
+        self.assertIn("after 12.3 s", reason["detail"])
+        self.assertIn("exit code 3", reason["detail"])
+        self.assertIn("Unknown argument '--qwen4'", reason["detail"])
+        self.assertNotIn("older run", reason["detail"])       # only this run's log line
+        self.assertIs(proxy._engine_ended(), False)           # recorded once
+
+    def test_a_requested_stop_is_not_a_crash(self):
+        proxy._proc, proxy._want_running, proxy._adopted = None, False, False
+        self.assertIs(proxy._engine_ended(), False)
+        self.assertIsNone(proxy._guard["stop_reason"])
+
+    def test_a_guard_stop_keeps_its_own_reason(self):
+        proxy._guard["stop_reason"] = {"what": "charger", "detail": "AC offline for 4 s", "at": 0}
+        proxy._proc, proxy._want_running = DeadProc(1), True
+        self.assertIs(proxy._engine_ended(), False)
+        self.assertEqual(proxy._guard["stop_reason"]["what"], "charger")
+
+    def test_the_watchdog_records_but_never_starts(self):
+        self._dead()
+        with mock.patch.object(proxy, "engine_start", side_effect=AssertionError("must not start")):
+            self.assertIs(proxy._watchdog_step(), True)
+        self.assertEqual(proxy._guard["stop_reason"]["what"], "ended")
+
+    def test_a_crash_restarts_only_after_every_gate(self):
+        st = proxy.guard_new()
+        st["stop_reason"] = {"what": "ended", "detail": "engine ended after 1.0 s (exit code 3)", "at": 0}
+        first = None
+        for t in range(0, 40):
+            if first is None and step(st, t, False) == "start":
+                first = t
+        self.assertEqual(first, 15)          # no engine 15 s, AC 10 s, cool 15 s, all from t=0
+        self.assertIsNone(step(st, 40, True))  # running again: no second start
+
+    def test_a_crash_does_not_restart_while_the_cap_is_paused(self):
+        st = proxy.guard_new()
+        for t in (0, 1, 2):
+            proxy.guard_record_start(st, manual=False, now=t)      # three automatic starts
+        st["stop_reason"] = {"what": "ended", "detail": "engine ended after 1.0 s (exit code 3)", "at": 0}
+        self.assertNotIn("start", [step(st, t, False) for t in range(3, 100)])
+        proxy.guard_record_start(st, manual=True, now=100)         # the owner presses Start: pause lifted
+        self.assertEqual(step(st, 100, False), "start")
+
+    def test_ended_detail_formats_the_reason(self):
+        self.assertEqual(proxy.ended_detail(12.34, 3, "Error: nope"),
+                         "engine ended after 12.3 s (exit code 3): Error: nope")
+        self.assertEqual(proxy.ended_detail(2.0, None), "engine ended after 2.0 s")
+        self.assertEqual(proxy.ended_detail(2.0, 1), "engine ended after 2.0 s (exit code 1)")
+
+
+class AdoptionTests(unittest.TestCase):
+    """A proxy started next to a live engine adopts it and never starts a second one."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.srv = socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(64)
+        self.old = (proxy._proc, proxy._want_running, proxy._adopted, proxy._adopted_at, proxy._cfg,
+                    proxy.ENGINE_HOST, proxy.ENGINE_PORT, json.loads(json.dumps(proxy._guard)))
+        proxy.ENGINE_HOST, proxy.ENGINE_PORT = "127.0.0.1", self.srv.getsockname()[1]
+        proxy._proc, proxy._want_running, proxy._adopted, proxy._adopted_at = None, False, False, 0.0
+        proxy._cfg = proxy.default_config()
+        proxy._guard.update(proxy.guard_new())
+
+    def tearDown(self):
+        self.srv.close()
+        (proxy._proc, proxy._want_running, proxy._adopted, proxy._adopted_at, proxy._cfg,
+         proxy.ENGINE_HOST, proxy.ENGINE_PORT, guard) = self.old
+        proxy._guard.clear()
+        proxy._guard.update(guard)
+        self.tmp.cleanup()
+
+    def test_a_live_engine_is_adopted_and_not_started(self):
+        with mock.patch.object(proxy, "engine_start", side_effect=AssertionError("must not start")):
+            self.assertEqual(proxy._startup_action(), "adopted")
+        self.assertIs(proxy.engine_running(), True)
+        s = proxy._stats()
+        self.assertIs(s["engine_proc"]["running"], True)
+        self.assertIs(s["engine_proc"]["managed"], False)
+
+    def test_a_live_adopted_engine_is_never_declared_ended(self):
+        self.assertEqual(proxy._startup_action(), "adopted")
+        self.assertIs(proxy._engine_ended(), False)
+        self.assertIsNone(proxy._guard["stop_reason"])
+
+    def test_stopping_an_adopted_engine_clears_it(self):
+        self.assertEqual(proxy._startup_action(), "adopted")
+        with mock.patch.object(proxy.subprocess, "run", return_value=None):
+            self.assertIs(proxy.engine_stop()["ok"], True)
+        self.assertIs(proxy._adopted, False)
+        self.srv.close()
+        self.assertIs(proxy.engine_running(), False)
+
+    def test_an_adopted_engine_that_dies_gets_the_ended_reason(self):
+        self.assertEqual(proxy._startup_action(), "adopted")
+        self.srv.close()
+        self.assertIs(proxy._engine_ended(), True)
+        self.assertEqual(proxy._guard["stop_reason"]["what"], "ended")
+        self.assertIn("already running", proxy._guard["stop_reason"]["detail"])
+
+    def test_autostart_waits_for_a_free_port(self):
+        self.srv.close()
+        proxy._cfg = dict(proxy._cfg, autostart=True)
+        self.assertEqual(proxy._startup_action(), "start")     # main() starts the thread, this call does not
+        proxy._cfg = dict(proxy._cfg, autostart=False)
+        self.assertEqual(proxy._startup_action(), "idle")
 
 
 class EngineStartPreflightTests(unittest.TestCase):
@@ -619,7 +750,7 @@ class GuardRestartTests(unittest.TestCase):
         self.assertIs(st["paused"], True)
         proxy.guard_record_start(st, manual=True, now=3)
         self.assertIs(st["paused"], False)
-        self.assertEqual(len([t for t in st["starts"] if t >= 0]), 4)
+        self.assertEqual(st["starts"], [])          # a requested start resets the automatic-start budget
 
     def test_view_has_the_contract_keys(self):
         v = proxy.guard_view(proxy.guard_new())
