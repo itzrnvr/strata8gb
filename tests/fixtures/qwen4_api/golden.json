@@ -465,6 +465,122 @@
   "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nDev rule<|im_end|>\n<|im_start|>user\nHello again<|im_end|>\n<|im_start|>assistant\n<think>"
  },
  {
+  "name": "tool-nonascii",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "grüße",
+     "description": "Ünïcode 中文 😀 & <x>",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"\\u00dcn\\u00efcode \\u4e2d\\u6587 \\ud83d\\ude00 \\u0026 \\u003cx\\u003e\", \"name\": \"gr\\u00fc\\u00dfe\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "content-not-a-string",
+  "messages": [
+   {
+    "role": "user",
+    "content": 42
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n42<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "reasoning-blocks",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Q1"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": [
+     {
+      "type": "text",
+      "text": "one "
+     },
+     {
+      "type": "summary",
+      "text": "two"
+     },
+     " three"
+    ],
+    "content": "A1"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nQ1<|im_end|>\n<|im_start|>assistant\n<think>one {\"text\": \"two\", \"type\": \"summary\"} three</think>A1<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool-call-flat",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "name": "ping",
+      "arguments": {
+       "n": 2
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "pong"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nGo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=ping>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\npong\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
   "name": "conflict-on",
   "messages": [
    {
@@ -561,5 +677,27 @@
   "add_generation_prompt": true,
   "settings": {},
   "error": "Unexpected argument types. Expected dict."
+ },
+ {
+  "name": "bad-content-part",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look:"
+     },
+     {
+      "type": "file",
+      "file": "x"
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {},
+  "error": "Unexpected content part type file. Supported types are text, image, image_url, video, video_url, audio and audio_url."
  }
 ]

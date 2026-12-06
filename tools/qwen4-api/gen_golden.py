@@ -89,6 +89,19 @@ cases = [
         {"role": "developer", "content": [{"type": "text", "text": "Dev rule"}]},
         {"role": "user", "content": [{"type": "text", "text": "Hello"}, {"type": "text", "text": " again"}]}], "tools": None, "add_generation_prompt": True},
      {"enable_thinking": True}),
+    # tojson beyond ASCII, content that is not a string, reasoning blocks, a call without the function wrapper
+    ("tool-nonascii", {"messages": [{"role": "user", "content": "Hi"}], "tools": [
+        {"type": "function", "function": {"name": "grüße", "description": "Ünïcode 中文 😀 & <x>", "parameters": {"type": "object", "properties": {}}}}],
+        "add_generation_prompt": True}, {"reasoning_effort": "off"}),
+    ("content-not-a-string", {"messages": [{"role": "user", "content": 42}], "tools": None, "add_generation_prompt": True}, {"reasoning_effort": "off"}),
+    ("reasoning-blocks", {"messages": [
+        {"role": "user", "content": "Q1"},
+        {"role": "assistant", "reasoning_content": [{"type": "text", "text": "one "}, {"type": "summary", "text": "two"}, " three"], "content": "A1"}],
+        "tools": None, "add_generation_prompt": True}, {"reasoning_effort": "high"}),
+    ("tool-call-flat", {"messages": [
+        {"role": "user", "content": "Go"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "ping", "arguments": {"n": 2}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "pong"}], "tools": [BARE], "add_generation_prompt": True}, {"reasoning_effort": "off"}),
 ]
 errors = [
     ("conflict-on", {"messages": [{"role": "user", "content": "Hi"}], "tools": None, "add_generation_prompt": True}, {"enable_thinking": True, "reasoning_effort": "off"}),
@@ -97,6 +110,8 @@ errors = [
     ("bad-role", {"messages": [{"role": "robot", "content": "Hi"}], "tools": None, "add_generation_prompt": True}, {}),
     ("bad-arguments", {"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "", "tool_calls": [
         {"id": "c", "type": "function", "function": {"name": "ping", "arguments": "not-a-dict"}}]}], "tools": [BARE], "add_generation_prompt": True}, {}),
+    ("bad-content-part", {"messages": [{"role": "user", "content": [{"type": "text", "text": "Look:"}, {"type": "file", "file": "x"}]}],
+        "tools": None, "add_generation_prompt": True}, {}),
 ]
 
 out = []
