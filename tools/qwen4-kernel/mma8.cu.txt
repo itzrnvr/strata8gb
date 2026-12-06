@@ -1,0 +1,490 @@
+// ---- expert GEMM v8. The per-output arithmetic and its operation order are those of mma3 / mma3s, so the results are
+// bit-identical; only the schedule differs.
+//
+// Why (kbench, per-warp clocks on this card): a global read needs about 2500 cycles to land when every SM is busy, and
+// one k stage (two 32-weight blocks) takes about 1500 cycles to compute. mma3 asks for the next stage's data one stage
+// ahead, so every stage waits twice. Here everything a stage needs is in shared memory before the stage starts, and
+// nothing is held in registers across stages:
+//   X tile          a three-slot ring; the copy for stage st + 2 is issued in stage st (two stages of lead)
+//   packed weights  a three-slot ring, fetched three stages ahead and unpacked to int8 one stage ahead
+//   block header    one header serves four stages; a two-slot ring, issued two stages before its first use
+// One cp.async commit group per stage; `wait_group 1` leaves only the newest group in flight.
+//
+// Tile: 64 token rows x 128 output columns, 8 warps (2 x 4), each warp 32 rows x 32 columns = 2 x 4 m16n8 tiles.
+// Shared rows are 64 bytes; the 16-byte chunk c of row r is stored at chunk index c ^ ((r >> 1) & 3), which keeps the
+// ldmatrix reads conflict-free. Two barriers per stage: after the wait (the X slot and the raw-weight slots are
+// refilled) and between the compute and the unpack (the int8 tile is single-buffered).
+// Needs an even number of 32-weight blocks per row, whole block groups (a multiple of 8), and at least 3 stages.
+#ifdef Q4_KBENCH_TIMING
+__device__ unsigned long long q4_tprof[1024][8][8];   // [cta][warp] {wait+barrier, compute, barrier+unpack, issue, total, stages, -, -}
+#endif
+// four 8x8 int8 matrices with one ldmatrix; the 32 lanes give 32 row addresses of 16 bytes
+__device__ __forceinline__ void q4_ldm4(unsigned addr, int (&r)[4]) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+__device__ __forceinline__ void q4_lds128(unsigned addr, float& a, float& b, float& c, float& d) {
+    asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(a), "=f"(b), "=f"(c), "=f"(d) : "r"(addr));
+}
+__device__ __forceinline__ void q4_lds128u(unsigned addr, unsigned (&v)[4]) {
+    asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(addr));
+}
+// a 16-byte copy through L1 (cp.async.ca); the engine's q4_cpa16 is cp.async.cg, which goes to L2 only
+__device__ __forceinline__ void q4_cpa16ca(void* s, const void* g, bool v) {
+    unsigned sa = (unsigned)__cvta_generic_to_shared(s);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(g), "r"(v ? 16 : 0));
+}
+// both halves of a packed pair of f16 to f32 (the same cvt.f32.f16 as f16_to_f32), and the low half alone
+__device__ __forceinline__ void q4_h2f(unsigned v, float& lo, float& hi) {
+    asm("{ .reg .b16 a, b;\n mov.b32 {a, b}, %2;\n cvt.f32.f16 %0, a;\n cvt.f32.f16 %1, b;\n }" : "=f"(lo), "=f"(hi) : "r"(v));
+}
+__device__ __forceinline__ float q4_hf(unsigned v) {
+    float r;
+    asm("{ .reg .b16 a, b;\n mov.b32 {a, b}, %1;\n cvt.f32.f16 %0, a;\n }" : "=f"(r) : "r"(v));
+    return r;
+}
+// Raw layouts in the shared rings, per weight row:
+//   header of one block group (8 x 32 weights, read by four stages): IQ4_XS h0 h1 = 8 bytes at the group base
+//   (d, scale bytes); Q4_K / Q5_K h0..h3 = 16 bytes (d, dmin, 12 scale bytes), Q5_K then its 32 qh bytes
+//   packed bytes of one stage (two blocks): IQ4_XS r0..r3 = the block's own 16 bytes; Q4_K / Q5_K r0..r7 = the block
+//   pair's 32 bytes (the low nibbles of both blocks come first)
+enum { Q4_NR_QS_23 = 4, Q4_NR_QS_12 = 8, Q4_NR_QS_13 = 16 };
+template <int TY> __device__ __forceinline__ void kq_unpack8_r(const int* r, int kb, int* v) {
+    const int j = kb & 7;
+    if (TY == 23) {
+        int4 q = make_int4(r[0], r[1], r[2], r[3]);
+        int2 a = table16_lookup(c_kvalues_iq4nl, q.x), b = table16_lookup(c_kvalues_iq4nl, q.y);
+        int2 c = table16_lookup(c_kvalues_iq4nl, q.z), d = table16_lookup(c_kvalues_iq4nl, q.w);
+        v[0] = a.x; v[4] = a.y; v[1] = b.x; v[5] = b.y; v[2] = c.x; v[6] = c.y; v[3] = d.x; v[7] = d.y;
+        return;
+    }
+    const int sh = 4 * (j & 1);
+    if (TY == 12) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = (r[i] >> sh) & 0x0F0F0F0F;
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = ((r[i] >> sh) & 0x0F0F0F0F) | (((r[8 + i] >> j) & 0x01010101) << 4);
+        v[4 + i] = ((r[4 + i] >> sh) & 0x0F0F0F0F) | (((r[12 + i] >> j) & 0x01010101) << 4);
+    }
+}
+template <int TY> __device__ __forceinline__ void kq_dm_r(const int* h, int kb, float& d, float& m) {
+    const int j = kb & 7;
+    if (TY == 23) {
+        int ls = (int)(((((h[1] >> (8 * (j >> 1))) >> (4 * (j & 1))) & 0x0F) | (((((h[0] >> 16) & 0xFFFF) >> (2 * j)) & 3) << 4))) - 32;
+        d = f16_to_f32((uint16_t)(h[0] & 0xFFFFu)) * (float)ls; m = 0.0f; return;
+    }
+    const int s0 = (h[1 + (j >> 2)] >> (8 * (j & 3))) & 0xFF;
+    const int s4 = (h[2 + (j >> 2)] >> (8 * (j & 3))) & 0xFF;
+    int s_, mm;
+    if (j < 4) { s_ = s0 & 63; mm = s4 & 63; }
+    else { s_ = (s4 & 0xF) | ((((h[1] >> (8 * (j & 3))) & 0xFF) >> 6) << 4); mm = (s4 >> 4) | ((s0 >> 6) << 4); }
+    d = f16_to_f32((uint16_t)(h[0] & 0xFFFFu)) * (float)s_;
+    m = f16_to_f32((uint16_t)((h[0] >> 16) & 0xFFFFu)) * (float)mm;
+}
+// Shared memory of one block. After the main loop every member is dead and the fused-silu epilogue uses the whole
+// array as its 64 x 64 float scratch. (mma3 borrowed 16 KB starting at a 10 KB array, which only worked because of
+// the order the compiler happened to place its arrays in.)
+//   Xs   [3 slots][72 rows][16 int]: rows 0..63 hold one stage's 64 int8 of a token row; rows 64..71 the stage's
+//        (d, s) headers, word (r, j) at 1024 + 32 * (r >> 4) + 4 * (r & 7) + 2 * ((r >> 3) & 1) + j, so the four
+//        words a lane needs (token rows grp and grp + 8, k blocks 0 and 1) are one 16-byte load
+//   Ws   [128 rows][16 int]: the int8 of one stage (two 32-weight blocks)
+//   dps  weight scales of one stage: with a min term (Q4_K, Q5_K) [d(j0) d(j1) m(j0) m(j1)] per row, else
+//        (IQ4_XS) [d(j0,r0) d(j1,r0) d(j0,r1) d(j1,r1)] per row pair
+//   rq   [3 slots] the packed bytes of one stage per row;  rh [2 slots] the block-group header
+template <int DPS, int HB> struct Q4M8Live {
+    __align__(16) int Xs[3][72][16];
+    __align__(16) int Ws[128][16];
+    __align__(16) float dps[DPS][4];
+    __align__(16) uint8_t rq[3][128][32];
+    __align__(16) uint8_t rh[2][128][HB];
+};
+template <int DPS, int HB> union Q4M8Sh { Q4M8Live<DPS, HB> s; __align__(16) float ub[64 * 64]; };
+template <int TY, bool SILU, bool DIRECT, bool PX = false, bool PW = false, bool NS = false, bool KB = false, bool WC = false, bool II = true>
+__device__ __forceinline__ void q4_moe_mma8_body(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ,
+        int ff, int N, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) {
+    enum { MIN = TY != 23, WC_ = WC && TY != 23, G = TY == 23 ? 136 : (TY == 12 ? 144 : 176),   // WC_: bench, weight copies through L1
+           HB = TY == 23 ? 8 : (TY == 12 ? 16 : 48),
+           DPS = MIN ? 128 : 64, XBUF = 72 * 16 };   // the min term applies to Q4_K and Q5_K, as in mma3
+    __shared__ __align__(16) Q4M8Sh<DPS, HB> sh;
+    auto& Xs = sh.s.Xs; auto& Ws = sh.s.Ws; auto& dps = sh.s.dps; auto& rq = sh.s.rq; auto& rh = sh.s.rh;
+    int e, t0;
+    if (tiles != nullptr) { if ((int)blockIdx.y >= tiles[0]) return; e = tiles[2 + 2 * blockIdx.y]; t0 = tiles[3 + 2 * blockIdx.y]; }
+    else { e = blockIdx.z; t0 = blockIdx.y * 64; }
+    int cnt = seg_cnt[e];
+    if (t0 >= cnt) return;
+    const uint8_t* W = (const uint8_t*)(uintptr_t)slots[e];
+    int r0 = seg_start[e];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 2, wn = warp & 3;
+    int nkb = K >> 5, nst = nkb >> 1;
+    size_t rowb = type_row_bytes_dev(TY, K);   // one weight row (G bytes per block group of 256 weights)
+    int n0 = blockIdx.x * (SILU ? 64 : 128);
+    int wr = tid >> 1, wj = tid & 1;            // this thread's weight row, and its k block inside a stage
+    bool wv = SILU ? (n0 + (wr & 63) < ff) : (n0 + wr < N);
+    const uint8_t* wrow = W + (size_t)(wv ? (SILU ? (wr < 64 ? n0 + wr : ff + n0 + wr - 64) : n0 + wr) : 0) * rowb;
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+#ifdef Q4_KBENCH_TIMING
+    unsigned long long tp0 = 0, tp1 = 0, tp2 = 0, tp3 = 0, tp4 = 0, tp5 = 0; int tn = 0;
+#endif
+    // A CTA reuses this tile's token IDs through every K stage (rows past the segment's end read its first row and
+    // are dropped by the zero-fill below).
+    auto source_row = [&](int row) {
+        if (!DIRECT) return r0 + (t0 + row < cnt ? t0 + row : 0);
+        if (t0 + row >= cnt) return 0;
+        int sorted = r0 + t0 + row;
+        return sorted < pairs ? perm[sorted] : sorted - pairs;
+    };
+    // X sources: one pointer per copied word (36-byte Q8_1 blocks, advanced two blocks per stage) and the word's place
+    // in an X slot. Thread i copies word q = tid & 7 of k block j = (tid >> 3) & 1 of row (tid + 256 * i) >> 4:
+    // 16-byte chunk (2 * j + (q >> 2)) of the row, word (q & 3) of the chunk.
+    const Q81Block* xp[5]; bool xv[5]; int xoff[5];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int row = (tid + i * 256) >> 4, j = (tid >> 3) & 1, q = tid & 7;
+        xv[i] = t0 + row < cnt;
+        xp[i] = X + (size_t)source_row(row) * nkb + j;
+        xoff[i] = row * 16 + 4 * ((2 * j + (q >> 2)) ^ ((row >> 1) & 3)) + (q & 3);
+    }
+    int hrow = tid >> 1;
+    xv[4] = tid < 128 && t0 + hrow < cnt;
+    xp[4] = X + (size_t)source_row(hrow) * nkb + (tid & 1);
+    xoff[4] = 1024 + 32 * (hrow >> 4) + 4 * (hrow & 7) + 2 * ((hrow >> 3) & 1) + (tid & 1);
+    int* xdst;                                  // the X slot the next copies go to
+    auto xword = [&](int i) { q4_cpa4(xdst + xoff[i], (const int*)xp[i] + 1 + (tid & 7), xv[i]); xp[i] += 2; };
+    auto xhead = [&] { if (tid < 128) { q4_cpa4(xdst + xoff[4], xp[4], xv[4]); xp[4] += 2; } };
+    auto xload = [&](int* xt) { xdst = xt; xword(0); xword(1); xword(2); xword(3); xhead(); };
+    // The packed bytes of stage st go to ring slot st % 3. IQ4_XS: each thread copies its own block's 16 bytes;
+    // Q4_K / Q5_K: one thread of the row copies the block pair's 32 bytes. (A remap that lets one instruction write
+    // consecutive ring bytes was 19 percent slower; this pattern is conflict-free as it is: 8 lanes at a 32-byte
+    // stride cover the 32 banks.)
+    auto wq_fetch = [&](int st, int qs) {
+        if (wv) {
+            const uint8_t* b = wrow + (size_t)(st >> 2) * G;
+            uint8_t* d = &rq[qs][wr][0];
+            if (TY == 23) {
+                const uint8_t* q = b + 8 + ((st * 2 + wj) & 7) * 16;
+                q4_cpa8(d + wj * 16, q, true); q4_cpa8(d + wj * 16 + 8, q + 8, true);
+            } else if (wj == 0) {
+                const uint8_t* q = b + (TY == 12 ? 16 : 48) + 32 * (st & 3);
+                if (WC_) { q4_cpa16ca(d, q, true); q4_cpa16ca(d + 16, q + 16, true); } else { q4_cpa16(d, q, true); q4_cpa16(d + 16, q + 16, true); }
+            }
+        }
+    };
+    // The header of block group g (its four stages are 4g .. 4g + 3), read by the unpack of those stages.
+    auto wh_fetch = [&](int g) {
+        if (wv && wj == 0) {
+            const uint8_t* b = wrow + (size_t)g * G;
+            uint8_t* h = &rh[g & 1][wr][0];
+            if (TY == 23) q4_cpa8(h, b, true); else if (WC_) q4_cpa16ca(h, b, true); else q4_cpa16(h, b, true);
+            if (TY == 13) { if (WC_) { q4_cpa16ca(h + 16, b + 16, true); q4_cpa16ca(h + 32, b + 32, true); } else { q4_cpa16(h + 16, b + 16, true); q4_cpa16(h + 32, b + 32, true); } }
+        }
+    };
+    // Unpack stage ss's weight bytes (already in shared memory) into the int8 tile and the scale slots.
+    auto wstore = [&](int ss, int qs) {
+        int w8[8], r[16], h[4]; float pdw = 0.f, pmw = 0.f;
+        if (wv) {
+            const uint8_t* q = &rq[qs][wr][0];
+            const uint8_t* hb = &rh[(ss >> 2) & 1][wr][0];
+            if (TY == 23) {
+                int4 x = *(const int4*)(q + wj * 16); r[0] = x.x; r[1] = x.y; r[2] = x.z; r[3] = x.w;
+                int2 y = *(const int2*)hb; h[0] = y.x; h[1] = y.y;
+            } else {
+                int4 lo = *(const int4*)q, hi = *(const int4*)(q + 16);
+                r[0] = lo.x; r[1] = lo.y; r[2] = lo.z; r[3] = lo.w; r[4] = hi.x; r[5] = hi.y; r[6] = hi.z; r[7] = hi.w;
+                int4 y = *(const int4*)hb; h[0] = y.x; h[1] = y.y; h[2] = y.z; h[3] = y.w;
+                if (TY == 13) {
+                    int4 a = *(const int4*)(hb + 16), c = *(const int4*)(hb + 32);
+                    r[8] = a.x; r[9] = a.y; r[10] = a.z; r[11] = a.w; r[12] = c.x; r[13] = c.y; r[14] = c.z; r[15] = c.w;
+                }
+            }
+            kq_unpack8_r<TY>(r, ss * 2 + wj, w8); kq_dm_r<TY>(h, ss * 2 + wj, pdw, pmw);
+        } else {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) w8[q] = 0;
+        }
+        const int swz = (wr >> 1) & 3;           // the row's chunk swizzle
+        *(int4*)&Ws[wr][4 * ((2 * wj) ^ swz)] = make_int4(w8[0], w8[1], w8[2], w8[3]);
+        *(int4*)&Ws[wr][4 * ((2 * wj + 1) ^ swz)] = make_int4(w8[4], w8[5], w8[6], w8[7]);
+        if (MIN) { dps[wr][wj] = pdw; dps[wr][2 + wj] = pmw; }
+        else dps[wr >> 1][2 * (wr & 1) + wj] = pdw;
+#ifdef Q4_KBENCH_DEBUG
+        if (tid < 2 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)
+            printf("wstore ss %d kb %d tid %d: r %08x %08x %08x %08x h %08x %08x | w8 %08x %08x %08x %08x %08x %08x %08x %08x d %.6g m %.6g\n",
+                   ss, ss * 2 + wj, tid, r[0], r[1], r[2], r[3], h[0], h[1], w8[0], w8[1], w8[2], w8[3], w8[4], w8[5], w8[6], w8[7], pdw, pmw);
+#endif
+    };
+    // Shared addresses of this lane, hoisted. X: its token row (lane & 15) of the warp's 32 rows, the 16-byte chunk of
+    // k block 0 and of k block 1 in that row, and the header quad of its token rows grp and grp + 8 (relative to the
+    // row address). W: its weight row (8 * (lane >> 4) + (lane & 7)) of the warp's 32 columns and the chunk of k block
+    // j in it. Scales: the slot of weight rows (2 * tig, 2 * tig + 1), or of that row pair.
+    const unsigned xbase = (unsigned)__cvta_generic_to_shared(&Xs[0][0][0]);
+    const unsigned wbase = (unsigned)__cvta_generic_to_shared(&Ws[0][0]);
+    const unsigned dbase = (unsigned)__cvta_generic_to_shared(&dps[MIN ? (wn * 32 + tig * 2) : ((wn * 32 >> 1) + tig)][0]);
+    const int xrow = 2048 * wm + 64 * (lane & 15), xswz = ((lane & 15) >> 1) & 3;   // a warp covers 32 rows
+    const int ax0 = 16 * ((lane >> 4) ^ xswz), ax1 = 16 * ((2 + (lane >> 4)) ^ xswz);
+    const int xhh = 4096 - 1792 * wm - 64 * (lane & 15) + 16 * grp;               // header quad, relative to xrow
+    const int wrowo = 2048 * wn + 64 * (((lane >> 4) << 3) + (lane & 7)), wswz = ((lane & 7) >> 1) & 3;
+    const int bx0 = 16 * (((lane >> 3) & 1) ^ wswz), bx1 = 16 * ((2 + ((lane >> 3) & 1)) ^ wswz);
+    const int bias = Q4_I2F_BIAS;
+    // Prologue, three commit groups, numbered like the loop's groups three, two and one stage back: the first block
+    // group's header; X(0) with the packed weights of stages 0 and 1; X(1) with the packed weights of stage 2. After
+    // the first wait everything but the last group has landed: all that stage 0 computes with.
+    if (!PW) wh_fetch(0);
+    asm volatile("cp.async.commit_group;\n" ::);
+    if (!PX) xload(&Xs[0][0][0]);
+    if (!PW) { wq_fetch(0, 0); if (nst > 1) wq_fetch(1, 1); }
+    asm volatile("cp.async.commit_group;\n" ::);
+    if (!PX) xload(&Xs[1][0][0]);
+    if (!PW) { if (nst > 2) wq_fetch(2, 2); }
+    asm volatile("cp.async.commit_group;\n" ::);
+    if (!PX || !PW) asm volatile("cp.async.wait_group 1;\n" ::);
+    __syncthreads();
+    if (!PW) wstore(0, 0);
+    int bi = 0, qs = 0;                          // X slot and raw-weight slot of the current stage
+    // where in its compute stream a warp issues the copies for later stages: one of the four 8-column groups, a
+    // different one for each of the four warps of a scheduler (warps w and w + 4 of two blocks share one), so a
+    // stalled copy holds back one warp while the other three compute
+    const int seg = (((warp >> 2) << 1) | (warp & 1)) ^ (blockIdx.x & 1);
+    for (int st = 0; st < nst; ++st) {
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long ta = clock64();
+#endif
+        // X(st) was copied two stages ago, and the packed weights and header that the unpack below reads were fetched
+        // at least two stages ago. The group committed last stage may still be in flight. The barrier also releases
+        // the X slot that stage st - 1 has finished reading and the raw-weight slot of stage st.
+        if (!PX || !PW) asm volatile("cp.async.wait_group 1;\n" ::);
+        if (KB || !PX || !PW) __syncthreads();
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long tb = clock64(), t4b = tp4;
+#endif
+        // One commit group with everything for later stages: X(st + 2) into the slot that stage st - 1 has just
+        // finished reading; the packed weights of stage st + 3 into the slot that held stage st's (read by the
+        // unpack of the previous loop turn); the block header of the group that starts at stage st + 4 (its slot
+        // held the header of the group before the previous one, last read by the unpack of stage st - 1). All of
+        // it is free to be issued from the barrier above on.
+        auto issue = [&] {
+#ifdef Q4_KBENCH_TIMING
+            unsigned long long ti = clock64();
+#endif
+            if (!PX && st + 2 < nst) { xdst = &Xs[bi == 0 ? 2 : bi - 1][0][0]; xword(0); xword(1); xword(2); xword(3); xhead(); }
+            if (!PW) { if (st + 3 < nst) wq_fetch(st + 3, qs); if (st + 4 < nst && (st & 3) == 0) wh_fetch((st + 4) >> 2); }
+#ifdef Q4_KBENCH_TIMING
+            tp4 += clock64() - ti;
+#endif
+        };
+        const unsigned xb = xbase + bi * (XBUF * 4) + xrow;
+        unsigned h4[2][4];                       // [mt][2 * hb + j]: the (d, s) header word of token row grp + 8 * hb
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) q4_lds128u(xb + xhh + 128 * mt, h4[mt]);
+        int af[2][2][4];                         // A fragments [j][mt]
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) q4_ldm4(xb + 1024 * mt + (j ? ax1 : ax0), af[j][mt]);
+#pragma unroll
+        for (int np = 0; np < 2; ++np) {
+            int bb[2][4];                        // B fragments [j] of the warp's 8-column group np
+#pragma unroll
+            for (int j = 0; j < 2; ++j) q4_ldm4(wbase + wrowo + 1024 * np + (j ? bx1 : bx0), bb[j]);
+#pragma unroll
+            for (int nt2 = 0; nt2 < 2; ++nt2) {
+                if (II && seg == 2 * np + nt2) issue();
+                const int nt = 2 * np + nt2;
+                // weight scales of rows 2 * tig (fd 0, 1) and 2 * tig + 1 (fd 2, 3), k blocks 0 and 1
+                float fd[4], fm[4];
+                if (MIN) {
+                    q4_lds128(dbase + nt * 128, fd[0], fd[1], fm[0], fm[1]);
+                    q4_lds128(dbase + nt * 128 + 16, fd[2], fd[3], fm[2], fm[3]);
+                } else {
+                    q4_lds128(dbase + nt * 64, fd[0], fd[1], fd[2], fd[3]);
+                }
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    float dA[2][2], sA[2][2];    // [mt][hb]: activation scale of token row grp + 8 * hb in k block j
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        if (MIN) { q4_h2f(h4[mt][j], dA[mt][0], sA[mt][0]); q4_h2f(h4[mt][2 + j], dA[mt][1], sA[mt][1]); }
+                        else { dA[mt][0] = q4_hf(h4[mt][j]); dA[mt][1] = q4_hf(h4[mt][2 + j]); }
+                    }
+                    int c[2][4];
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt)
+                        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                            : "=r"(c[mt][0]), "=r"(c[mt][1]), "=r"(c[mt][2]), "=r"(c[mt][3])
+                            : "r"(af[j][mt][0]), "r"(af[j][mt][1]), "r"(af[j][mt][2]), "r"(af[j][mt][3]),
+                              "r"(bb[j][2 * nt2]), "r"(bb[j][2 * nt2 + 1]), "r"(bias));
+#ifdef Q4_KBENCH_DEBUG
+                    if (tid == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && st == 0)
+                        printf("NEW j %d nt %d: c %d %d %d %d | a0 %08x a1 %08x a2 %08x a3 %08x b0 %08x b1 %08x | dB %g %g\n", j, nt,
+                               c[0][0], c[0][1], c[0][2], c[0][3], af[j][0][0], af[j][0][1], af[j][0][2], af[j][0][3], bb[j][2 * nt2], bb[j][2 * nt2 + 1],
+                               fd[2 * (lane & 1)], fd[1 + 2 * (lane & 1)]);
+#endif
+                    // the two updates of mma3, in its order of operations: the scale of output row grp + 8 * (q >> 1)
+                    // in k block j times the scale of weight row 2 * tig + (q & 1) in k block j
+                    if (!NS)
+#pragma unroll
+                        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                acc[mt][nt][q] += q4_b2f(c[mt][q]) * (dA[mt][q >> 1] * fd[2 * (q & 1) + j]);
+                                if (MIN) acc[mt][nt][q] -= sA[mt][q >> 1] * fm[2 * (q & 1) + j];
+                            }
+                }
+            }
+        }
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long tc = clock64(), t4c = tp4;
+#endif
+        // the int8 tile and the scale slots are single-buffered: every warp must be done with stage st
+        if (KB || !PX || !PW) __syncthreads();
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long tu = clock64();
+#endif
+        // The packed weights of stage st + 1 (fetched two stages ago) and its block header (issued at least two
+        // stages ago) have landed for every thread before the barrier above.
+        int qs1 = qs == 2 ? 0 : qs + 1, bi1 = bi == 2 ? 0 : bi + 1;
+        if (!PW && st + 1 < nst) wstore(st + 1, qs1);
+#ifdef Q4_KBENCH_TIMING
+        tp5 += clock64() - tu;
+#endif
+        if (!II) issue();
+        asm volatile("cp.async.commit_group;\n" ::);
+        bi = bi1; qs = qs1;
+#ifdef Q4_KBENCH_TIMING
+        // compute and barrier+unpack without the time spent in issue(), which is its own column
+        { unsigned long long td = clock64(); tp0 += tb - ta; tp1 += tc - tb - (t4c - t4b); tp2 += td - tc - (tp4 - t4c); tp3 += td - ta; tn++; }
+#endif
+    }
+    // nothing reads the rings any more, but the copies of the last stages may still be in flight: let them land before
+    // the epilogue reuses the memory
+    if (!PX || !PW) asm volatile("cp.async.wait_group 0;\n" ::);
+#ifdef Q4_KBENCH_TIMING
+    { int cb = (int)(blockIdx.z * gridDim.y * gridDim.x + blockIdx.y * gridDim.x + blockIdx.x); if (cb < 1024) {
+        unsigned long long* o = q4_tprof[cb][warp]; o[0] = tp0; o[1] = tp1; o[2] = tp2; o[3] = tp3; o[4] = tp4; o[5] = (unsigned long long)nst; o[6] = tp5; } }
+#endif
+    if (SILU) {
+        // epilogue: silu(gate) * up -> Q8_1 (warps 0-1 hold gate columns, 2-3 the matching up columns)
+
+        __syncthreads();
+        float* ub = sh.ub;   // 64 x 64 floats over the arrays of the main loop, all dead now
+        if (wn >= 2) {
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        int row = wm * 32 + mt * 16 + grp + (q >> 1) * 8, c = (wn - 2) * 32 + nt * 8 + tig * 2 + (q & 1);
+                        ub[row * 64 + c] = acc[mt][nt][q];
+                    }
+        }
+        __syncthreads();
+        if (wn < 2) {
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    int row = wm * 32 + mt * 16 + grp + hf * 8;
+                    float hv[8], amax = 0.f, sum = 0.f;
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+                            float gv = acc[mt][nt][hf * 2 + q], uv = ub[row * 64 + wn * 32 + nt * 8 + tig * 2 + q];
+                            float h = gv * q4_sigmoid(gv) * uv;
+                            hv[nt * 2 + q] = h; amax = fmaxf(amax, fabsf(h)); sum += h;
+                        }
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1)); amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    sum += __shfl_xor_sync(0xffffffffu, sum, 1); sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+                    if (t0 + row < cnt) {
+                        float d = q8_1_finite(q8_1_div(amax, 127.0f));
+                        Q81Block* blk = AQ + (size_t)(r0 + t0 + row) * (ff >> 5) + (n0 >> 5) + wn;
+#pragma unroll
+                        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                            for (int q = 0; q < 2; ++q) {
+                                int qi = 0;
+                                if (amax != 0.0f) { float qf = roundf(q8_1_div(hv[nt * 2 + q], d)); qi = (int)(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf)); }
+                                blk->qs[nt * 8 + tig * 2 + q] = (int8_t)qi;
+                            }
+                        if (tig == 0) { blk->d = f32_to_f16(d); blk->s = f32_to_f16(q8_1_finite(sum)); }
+                    }
+                }
+        }
+    } else {
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int ra = t0 + wm * 32 + mt * 16 + grp, rc = ra + 8;
+                int cc = n0 + wn * 32 + nt * 8 + tig * 2;
+                if (ra < cnt) { float* y = Y + (size_t)(r0 + ra) * N + cc; if (cc < N) y[0] = acc[mt][nt][0]; if (cc + 1 < N) y[1] = acc[mt][nt][1]; }
+                if (rc < cnt) { float* y = Y + (size_t)(r0 + rc) * N + cc; if (cc < N) y[0] = acc[mt][nt][2]; if (cc + 1 < N) y[1] = acc[mt][nt][3]; }
+            }
+    }
+}
+#define Q4_MMA8_ENTRY7(NAME, TY, SILU, DIRECT, PX, PW, NS, KB) \
+extern "C" __global__ void __launch_bounds__(256, 2) NAME(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start, \
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ, \
+        int ff, int nn, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) { \
+    q4_moe_mma8_body<TY, SILU, DIRECT, PX, PW, NS, KB>(slots, seg_start, seg_cnt, X, Y, AQ, ff, nn, K, tiles, perm, pairs); }
+#define Q4_MMA8_ENTRY6(NAME, TY, SILU, DIRECT, PX, PW, NS) Q4_MMA8_ENTRY7(NAME, TY, SILU, DIRECT, PX, PW, NS, false)
+#define Q4_MMA8_ENTRY(NAME, TY, SILU, DIRECT) Q4_MMA8_ENTRY7(NAME, TY, SILU, DIRECT, false, false, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s23, 23, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s12, 12, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s13, 13, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8sd23, 23, true, true)
+Q4_MMA8_ENTRY(q4_moe_mma8sd12, 12, true, true)
+Q4_MMA8_ENTRY(q4_moe_mma8sd13, 13, true, true)
+Q4_MMA8_ENTRY(q4_moe_mma8p23, 23, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8p12, 12, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8p13, 13, false, false)
+#ifdef Q4_KBENCH
+// weight copies through L1 (cp.async.ca for the 16-byte copies of Q4_K / Q5_K), bench only
+#define Q4_MMA8_ENTRYC(NAME, TY, SILU, DIRECT) \
+extern "C" __global__ void __launch_bounds__(256, 2) NAME(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start, \
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ, \
+        int ff, int nn, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) { \
+    q4_moe_mma8_body<TY, SILU, DIRECT, false, false, false, false, true>(slots, seg_start, seg_cnt, X, Y, AQ, ff, nn, K, tiles, perm, pairs); }
+// copies issued after the unpack (the earlier schedule), bench only
+#define Q4_MMA8_ENTRYE(NAME, TY, SILU, DIRECT) \
+extern "C" __global__ void __launch_bounds__(256, 2) NAME(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start, \
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ, \
+        int ff, int nn, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) { \
+    q4_moe_mma8_body<TY, SILU, DIRECT, false, false, false, false, false, false>(slots, seg_start, seg_cnt, X, Y, AQ, ff, nn, K, tiles, perm, pairs); }
+Q4_MMA8_ENTRYE(q4_moe_mma8e23, 23, false, false)
+Q4_MMA8_ENTRYE(q4_moe_mma8e12, 12, false, false)
+Q4_MMA8_ENTRYE(q4_moe_mma8e13, 13, false, false)
+Q4_MMA8_ENTRYC(q4_moe_mma8c23, 23, false, false)
+Q4_MMA8_ENTRYC(q4_moe_mma8c12, 12, false, false)
+Q4_MMA8_ENTRYC(q4_moe_mma8c13, 13, false, false)
+// ablation entries, standalone kernel bench only: PX = X tile preloaded once, PW = weights preloaded once, NS = no scaling,
+// KB = keep the barriers when everything is preloaded
+Q4_MMA8_ENTRY6(q4_moe_mma8x23, 23, false, false, true, false, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8y23, 23, false, false, false, true, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8z23, 23, false, false, true, true, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8n23, 23, false, false, false, false, true)
+Q4_MMA8_ENTRY6(q4_moe_mma8w23, 23, false, false, true, true, true)
+Q4_MMA8_ENTRY6(q4_moe_mma8x12, 12, false, false, true, false, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8y12, 12, false, false, false, true, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8z12, 12, false, false, true, true, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8n12, 12, false, false, false, false, true)
+Q4_MMA8_ENTRY6(q4_moe_mma8w12, 12, false, false, true, true, true)
+Q4_MMA8_ENTRY6(q4_moe_mma8x13, 13, false, false, true, false, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8y13, 13, false, false, false, true, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8z13, 13, false, false, true, true, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8n13, 13, false, false, false, false, true)
+Q4_MMA8_ENTRY6(q4_moe_mma8w13, 13, false, false, true, true, true)
+Q4_MMA8_ENTRY6(q4_moe_mma8t23, 23, false, false, false, false, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8t12, 12, false, false, false, false, false)
+Q4_MMA8_ENTRY6(q4_moe_mma8t13, 13, false, false, false, false, false)
+Q4_MMA8_ENTRY7(q4_moe_mma8b23, 23, false, false, true, true, false, true)
+#endif
