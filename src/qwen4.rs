@@ -2355,20 +2355,109 @@ fn top_k_idx(logits: &[f32], top_k: usize) -> Vec<usize> {
     idx
 }
 
-fn sample(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut Rng) -> i32 {
-    if temp <= 0.0 {
+/// Per-request sampling controls (issue #96). The `Default` is the sampler as it was before: top_k 20, top_p 0.95,
+/// greedy temperature, no penalty. The order is penalties on the logits, top-k, temperature, min-p, top-p, draw.
+/// With every penalty at its default `penalised` returns `None`, so the logits are read as they are (no copy, no
+/// arithmetic) and the tokens stay bit-identical to the pre-change sampler for the same seed.
+#[derive(Clone, Copy)]
+pub struct Sampling {
+    pub temp: f32,              // 0 = greedy
+    pub top_k: usize,           // candidates kept before min-p/top-p
+    pub top_p: f32,
+    pub min_p: f32,             // 0 = keep every candidate
+    pub repeat_penalty: f32,    // 1 = off
+    pub presence_penalty: f32,  // 0 = off
+    pub frequency_penalty: f32, // 0 = off
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Sampling { temp: 0.0, top_k: 20, top_p: 0.95, min_p: 0.0, repeat_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0 }
+    }
+}
+
+impl Sampling {
+    /// Temperature, top-k and top-p given, every penalty at its default (the command-line path).
+    fn plain(temp: f32, top_k: usize, top_p: f32) -> Sampling {
+        Sampling { temp, top_k, top_p, ..Sampling::default() }
+    }
+
+    /// How many of the front entries of a normalised, logit-descending candidate list survive min_p: those whose
+    /// probability is at least `min_p` times the best one. Every entry at `min_p == 0` (no arithmetic at the default).
+    fn min_p_keep(&self, p: &[f32]) -> usize {
+        if self.min_p <= 0.0 {
+            return p.len();
+        }
+        let cut = self.min_p * p[0];
+        p.iter().position(|&v| v < cut).unwrap_or(p.len()).max(1)
+    }
+}
+
+/// `logits` with the penalties of `sp` applied to the tokens of the context `ctx` (the prompt plus the tokens generated
+/// so far): repeat_penalty divides a positive logit and multiplies a negative one, presence_penalty is subtracted once
+/// for a token that occurs, frequency_penalty once per occurrence. `None` when no penalty is set: the caller then reads
+/// `logits` as it is. Both row shapes `cands` takes are handled; on the GPU's compact top-K row only its K candidates
+/// exist, so a penalised one can drop below a token the GPU did not send (a full row, QWEN4_FULL_LOGITS, sees all).
+fn penalised(logits: &[f32], sp: &Sampling, ctx: &[i32]) -> Option<Vec<f32>> {
+    if sp.repeat_penalty == 1.0 && sp.presence_penalty == 0.0 && sp.frequency_penalty == 0.0 {
+        return None;
+    }
+    let mut row = logits.to_vec();
+    let mut cnt: std::collections::HashMap<i32, u32> = std::collections::HashMap::new();
+    for &t in ctx {
+        *cnt.entry(t).or_insert(0) += 1;
+    }
+    let pen = |l: f32, n: u32| {
+        let mut v = l;
+        if sp.repeat_penalty != 1.0 {
+            v = if v > 0.0 { v / sp.repeat_penalty } else { v * sp.repeat_penalty };
+        }
+        if sp.presence_penalty != 0.0 {
+            v -= sp.presence_penalty;
+        }
+        if sp.frequency_penalty != 0.0 {
+            v -= sp.frequency_penalty * n as f32;
+        }
+        v
+    };
+    if row.len() == 1 + 2 * TOPK && row[0].to_bits() == TOPK_TAG {
+        // compact row: [tag, idx x K (bits), logit x K]
+        for j in 0..TOPK {
+            if let Some(&n) = cnt.get(&(row[1 + j].to_bits() as i32)) {
+                let i = 1 + TOPK + j;
+                let v = pen(row[i], n);
+                row[i] = v;
+            }
+        }
+    } else {
+        for (&t, &n) in cnt.iter() {
+            if t >= 0 && (t as usize) < row.len() {
+                let i = t as usize;
+                let v = pen(row[i], n);
+                row[i] = v;
+            }
+        }
+    }
+    Some(row)
+}
+
+fn sample(logits: &[f32], sp: &Sampling, ctx: &[i32], rng: &mut Rng) -> i32 {
+    let pen = penalised(logits, sp, ctx);
+    let logits: &[f32] = pen.as_deref().unwrap_or(logits);
+    if sp.temp <= 0.0 {
         return cands(logits, 1).0[0] as i32;
     }
-    let (idx, lv) = cands(logits, top_k);
+    let (idx, lv) = cands(logits, sp.top_k.max(1));
     let mx = lv[0];
-    let mut p: Vec<f32> = lv.iter().map(|&l| ((l - mx) / temp).exp()).collect();
+    let mut p: Vec<f32> = lv.iter().map(|&l| ((l - mx) / sp.temp).exp()).collect();
     let s: f32 = p.iter().sum();
     p.iter_mut().for_each(|v| *v /= s);
+    let nmax = sp.min_p_keep(&p);
     let mut cum = 0.0;
-    let mut n = p.len();
-    for (i, v) in p.iter().enumerate() {
+    let mut n = nmax;
+    for (i, v) in p.iter().enumerate().take(nmax) {
         cum += v;
-        if cum >= top_p {
+        if cum >= sp.top_p {
             n = i + 1;
             break;
         }
@@ -2385,24 +2474,27 @@ fn sample(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut Rng) ->
 }
 
 /// Speculative check of a greedy draft d against the target logits. Greedy: accept iff argmax == d.
-/// Sampling: accept with the target probability of d (same top-k/top-p/temperature as `sample`);
-/// on rejection draw from the target with d removed. Either way the output follows the target distribution.
-fn spec_accept(logits: &[f32], d: i32, temp: f32, rng: &mut Rng) -> (bool, i32) {
-    if temp <= 0.0 {
+/// Sampling: accept with the target probability of d — the same penalties, top-k, min-p, top-p and temperature as
+/// `sample`, so the check and the draw use one distribution — and on rejection draw from the target with d removed.
+/// Either way the output follows the target distribution.
+fn spec_accept(logits: &[f32], d: i32, sp: &Sampling, ctx: &[i32], rng: &mut Rng) -> (bool, i32) {
+    let pen = penalised(logits, sp, ctx);
+    let logits: &[f32] = pen.as_deref().unwrap_or(logits);
+    if sp.temp <= 0.0 {
         let y = cands(logits, 1).0[0] as i32;
         return (y == d, y);
     }
-    let top_k = 20usize;
-    let (mut idx, lv) = cands(logits, top_k);
+    let (mut idx, lv) = cands(logits, sp.top_k.max(1));
     let mx = lv[0];
-    let mut pr: Vec<f32> = lv.iter().map(|&l| ((l - mx) / temp).exp()).collect();
+    let mut pr: Vec<f32> = lv.iter().map(|&l| ((l - mx) / sp.temp).exp()).collect();
     let sm: f32 = pr.iter().sum();
     pr.iter_mut().for_each(|v| *v /= sm);
+    let nmax = sp.min_p_keep(&pr);
     let mut cum = 0.0;
-    let mut n = pr.len();
-    for (i, v) in pr.iter().enumerate() {
+    let mut n = nmax;
+    for (i, v) in pr.iter().enumerate().take(nmax) {
         cum += v;
-        if cum >= 0.95 { n = i + 1; break; }
+        if cum >= sp.top_p { n = i + 1; break; }
     }
     idx.truncate(n);
     pr.truncate(n);
@@ -2686,6 +2778,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut n_done = 0;
     use std::io::Write;
     let argmax = |v: &[f32]| cands(v, 1).0[0] as i32;
+    // the command-line path keeps its sampler: top_k 20, top_p 0.95, the --temp given, no penalty
+    let sp = Sampling::plain(temp, 20, 0.95);
     if use_mtp {
         let (mut drafted, mut accepted) = (0usize, 0usize);
         let (mut t_verify, mut t_draft) = (0f64, 0f64);
@@ -2702,7 +2796,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             let (ids, logits) = cands(v, 2);
             (ids[0] as i32, logits[0] - logits[1])
         };
-        let mut x = sample(&logits, temp, 20, 0.95, &mut rng);
+        let mut x = sample(&logits, &sp, &st.tokens, &mut rng);
         let dl = model.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
         let (mut d, mut margin) = pick_draft(&dl);
         let mut emit = |id: i32, bytes: &mut Vec<u8>, printed: &mut usize, n_done: &mut usize| {
@@ -2743,7 +2837,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             t_verify += tv.elapsed().as_secs_f64();
             let nv = lg.len() / 2;
             let (l0, l1) = lg.split_at(nv);
-            let (ok, y) = spec_accept(l0, d, temp, &mut rng);
+            let (ok, y) = spec_accept(l0, d, &sp, &st.tokens[..st.tokens.len() - 1], &mut rng);
             drafted += 1;
             if margin_stats {
                 let bin = margins.partition_point(|cutoff| margin >= *cutoff);
@@ -2756,7 +2850,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                     break;
                 }
                 emit(d, &mut bytes, &mut printed, &mut n_done);
-                let x2 = sample(l1, temp, 20, 0.95, &mut rng);
+                let x2 = sample(l1, &sp, &st.tokens, &mut rng);
                 let p2 = st.pos - 2;
                 let tm = Instant::now();
                 let dl = model.mtp_forward(&mut st, &[d, x2], 0, p2, true)?.unwrap();
@@ -2786,7 +2880,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     }
     for _ in 0..if use_mtp { 0 } else { n_gen } {
         let th = Instant::now();
-        let id = sample(&logits, temp, 20, 0.95, &mut rng);
+        let id = sample(&logits, &sp, &st.tokens, &mut rng);
         if stop.contains(&id) {
             break;
         }
@@ -9174,6 +9268,7 @@ impl<'a> Model<'a> {
     pub fn serve_generate(&self, ids: &[i32], n_gen: usize, temp: f32, top_p: f32, seed: u64, use_mtp: bool, chunk: usize,
                           stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
+        let sp = Sampling::plain(temp, 20, top_p);
         self.reset_state()?;
         let mut st = State::new(self);
         let use_mtp = use_mtp && self.mtp.is_some();
@@ -9205,7 +9300,7 @@ impl<'a> Model<'a> {
         let argmax = |v: &[f32]| cands(v, 1).0[0] as i32;
         let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
         if use_mtp {
-            let mut x = sample(&logits, temp, 20, top_p, &mut rng);
+            let mut x = sample(&logits, &sp, &st.tokens, &mut rng);
             let dl = self.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
             let mut d = argmax(&dl);
             while n < n_gen && !stop.contains(&x) {
@@ -9214,14 +9309,15 @@ impl<'a> Model<'a> {
                 let lg = self.step_fast2(&mut st, &[x, d], true, true, true)?.unwrap();
                 let nv = lg.len() / 2;
                 let (l0, l1) = lg.split_at(nv);
-                let (ok, y) = spec_accept(l0, d, temp, &mut rng);
+                // the prefix that produced l0 ends at x: the draft d is in st.tokens but not in that prefix
+                let (ok, y) = spec_accept(l0, d, &sp, &st.tokens[..st.tokens.len() - 1], &mut rng);
                 drafted += 1;
                 if ok {
                     accepted += 1;
                     if stop.contains(&d) { break; }
                     n += 1;
                     if !on_tok(d) || n >= n_gen { break; }
-                    let x2 = sample(l1, temp, 20, top_p, &mut rng);
+                    let x2 = sample(l1, &sp, &st.tokens, &mut rng);
                     let p2 = st.pos - 2;
                     let dl = self.mtp_forward(&mut st, &[d, x2], 0, p2, true)?.unwrap();
                     x = x2;
@@ -9236,7 +9332,7 @@ impl<'a> Model<'a> {
             }
         } else {
             while n < n_gen {
-                let id = sample(&logits, temp, 20, top_p, &mut rng);
+                let id = sample(&logits, &sp, &st.tokens, &mut rng);
                 if stop.contains(&id) { break; }
                 n += 1;
                 if !on_tok(id) || n >= n_gen { break; }
