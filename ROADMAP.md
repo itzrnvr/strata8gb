@@ -109,7 +109,41 @@ cap, so kernels are compared interleaved only.
 Not built yet, in the order the owner asked: a draft length above one (the model ships one MTP layer; a lookup drafter or
 a trained draft head would be a second source); the decode work above; the prefill profile; the expert kernel's unpack
 interleaved with its compute (up to about 1.7x on that kernel); a default reasoning effort in the Studio settings
-(today `QWEN4_EFFORT_DEFAULT` in the engine's environment, else off).
+(today `QWEN4_EFFORT_DEFAULT` in the engine's environment, else `high` since issue 106).
+
+### Merged on 6 Dec, evening: the API for real clients as DeepSeek's (issue 106, PR 107, master `bafbc6c`)
+
+The owner: "check deepseek v4.1 api docs for openai an anthropic client, and their req res system and format and just copy
+that over". Found with the real clients before the change: Claude Code 2.1.326 was refused on its first request (`400
+messages.1: unexpected role system`; it puts a `system` message inside `messages`), and it turns thinking on with
+`thinking: {type: "adaptive"}` and `output_config: {effort: "high"}`, which the server ignored; a DeepSeek effort word
+such as `none` was a 400; thinking was off by default where DeepSeek and the model card have it on.
+
+What the server does now (`docs/qwen4-api-format.md`): DeepSeek's thinking controls and effort words on both endpoints;
+thinking on at `high` when a request says nothing (`QWEN4_EFFORT_DEFAULT` still names the level); `max_tokens` 8192 or
+65536 and optional on `/v1/messages`; temperature 1.0 with thinking on when the request sends none; a `system` message
+between turns; tools with `defer_loading`; DeepSeek's usage objects and stream frames; the requested `model` echoed back.
+On purpose not DeepSeek's: the 400 for a tool loop without reasoning (OpenCode and Crush send exactly that), dropping
+earlier reasoning without tools, the 400 for a forced tool choice with thinking on.
+
+The manager's round on the owner's server: `cargo test` 89 passed; the 18-check script 18 of 18; `openai` SDK 3.65.0
+12 of 12; `anthropic` SDK 2.17.0 10 of 10; Claude Code completes a two-tool task in 3 turns (20 to 23 s) with its
+reasoning passed back each round; OpenCode 2.3.2 on both endpoints and Crush work, with thinking in every round; Studio
+checked in a browser. Two engine reloads through the proxy, 9.2 s and 9.3 s.
+
+Three parser rules came out of that round (183b70b): a value the model wrote as a tag (`<parameter=Hangzhou>` on the
+value's line, seen about once in a hundred calls) is the value; a missing `</parameter>` no longer makes the value
+swallow the next parameter (told apart from a value that mentions the markup by the schema); prose after a finished call
+no longer ends the generation, so a second call after a sentence is read (up to 400 bytes are held). Two engine log lines
+to watch in real use: `a tool call inside the reasoning was not emitted` and `a tool call argument starts with markup`.
+
+Real clients can be run against the owner's server from the control-desk Mac (recipes in the project's `AGENTS.md`): the
+Studio proxy is reachable at `http://100.99.110.94:8080`; a small recording proxy on the Mac writes every request and
+response; Claude Code, OpenCode and Crush run with their own config directories, so the owner's settings are untouched.
+
+Open after this: the Studio preset Focused samples greedily with thinking on, where the model card asks for temperature
+1.0 for thinking mode; with thinking on by default, clients that send no thinking setting are slower on this PC.
+
 
 ## STATE at 4 Dec 2026, evening: work stopped by the owner (agent-minmax)
 
