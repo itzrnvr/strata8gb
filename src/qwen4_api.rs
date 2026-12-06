@@ -358,13 +358,47 @@ pub fn default_max_tokens(thinking: bool) -> usize {
     }
 }
 
-/// `temperature` when a request leaves it out (issue #106, section B): 1.0 with thinking on (the model card's
-/// thinking sample), 0.0 with it off.
-pub fn default_temperature(thinking: bool) -> f32 {
+/// The sampling values of the Qwen4-35B-A3B model card ("Best Practices"), resolved for one request (issue #110,
+/// section B). `src/qwen4_serve.rs` builds `crate::qwen4::Sampling` from it for chat completions and Messages.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplingValues {
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: usize,
+    pub min_p: f64,
+    pub repeat_penalty: f64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
+}
+
+/// The model card's values for the mode (issue #110, section B): thinking on is its reasoning sample, thinking off its
+/// non-reasoning one. `frequency_penalty` is 0 in both, as it was; the card names no value for it.
+pub fn qwen_recommended_sampling(thinking: bool) -> SamplingValues {
     if thinking {
-        1.0
+        SamplingValues { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, repeat_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0 }
     } else {
-        0.0
+        SamplingValues { temperature: 0.7, top_p: 0.80, top_k: 20, min_p: 0.0, repeat_penalty: 1.0, presence_penalty: 1.5, frequency_penalty: 0.0 }
+    }
+}
+
+/// The sampling of one chat or Messages request (issue #110, decision 3): a value the request sends is used as sent,
+/// with today's guards (`top_k` at least 1, `repeat_penalty` above 0 and finite, `min_p` clamped to 0..1); a value it
+/// leaves out is the mode's recommended one. A value that is not a usable number falls back to the recommended one.
+pub fn resolve_sampling(body: &Val, thinking: bool) -> SamplingValues {
+    let d = qwen_recommended_sampling(thinking);
+    let number = |key: &str| body.get(key).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+    let repeat_penalty = match number("repeat_penalty").or_else(|| number("repetition_penalty")) {
+        Some(v) if v > 0.0 => v,
+        _ => d.repeat_penalty,
+    };
+    SamplingValues {
+        temperature: number("temperature").unwrap_or(d.temperature),
+        top_p: number("top_p").unwrap_or(d.top_p),
+        top_k: body.get("top_k").and_then(|v| v.as_i64()).map(|k| k.max(1) as usize).unwrap_or(d.top_k),
+        min_p: number("min_p").map(|v| v.clamp(0.0, 1.0)).unwrap_or(d.min_p),
+        repeat_penalty,
+        presence_penalty: number("presence_penalty").unwrap_or(d.presence_penalty),
+        frequency_penalty: number("frequency_penalty").unwrap_or(d.frequency_penalty),
     }
 }
 
@@ -821,14 +855,33 @@ impl ToolCall {
     }
 }
 
-/// `call_` or `toolu_` + 24 hex characters from the request id and a counter (decision 6).
+/// `call_` or `toolu_` + 24 hex characters from the request id and a counter (decision 6). A call made on a turn with
+/// non-empty reasoning gets `marked_tool_call_id` instead (issue #110, decision 1).
 pub fn tool_call_id(prefix: &str, request_id: &str, n: usize) -> String {
+    format!("{}{:016x}{:08x}", prefix, id_hash(request_id), n as u32)
+}
+
+/// The id of a tool call the server produced on a turn with non-empty reasoning (issue #110, decision 1): `call_r` or
+/// `toolu_r` + the same 24 hex characters. The `r` is not a hex digit, so `id_requires_reasoning` reads the marker
+/// back without a table, and an id made with thinking off or with empty reasoning keeps the shape it always had.
+pub fn marked_tool_call_id(prefix: &str, request_id: &str, n: usize) -> String {
+    format!("{}r{:016x}{:08x}", prefix, id_hash(request_id), n as u32)
+}
+
+/// True for an id the server marked as made with non-empty reasoning: `call_r…` or `toolu_r…` (issue #110, rule A.1).
+/// Tool call ids are opaque to clients and come back unchanged with the tool results.
+pub fn id_requires_reasoning(id: &str) -> bool {
+    id.starts_with("call_r") || id.starts_with("toolu_r")
+}
+
+/// The hash both id forms carry: FNV-1a over the request id.
+fn id_hash(request_id: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in request_id.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{}{:016x}{:08x}", prefix, h, n as u32)
+    h
 }
 
 /// How the generation ended (`Stop::None` while it is still running).
@@ -986,6 +1039,19 @@ impl Scanner {
         std::mem::take(&mut self.markup_calls)
     }
 
+    /// The id of the call this generation is about to emit: `marked_tool_call_id` when the turn's reasoning is not
+    /// empty at this moment, `tool_call_id` otherwise (issue #110, decision 1). The server marks the harm — a call
+    /// made while the model reasoned — and nothing else, so a turn that reasoned nothing keeps today's id and is
+    /// never refused.
+    fn next_call_id(&self) -> String {
+        let n = self.calls + 1;
+        if self.reasoning.is_empty() {
+            tool_call_id(&self.id_prefix, &self.request_id, n)
+        } else {
+            marked_tool_call_id(&self.id_prefix, &self.request_id, n)
+        }
+    }
+
     pub fn push(&mut self, piece: &str) -> Vec<Event> {
         let mut ev = Vec::new();
         if self.stage == Stage::Done {
@@ -1032,8 +1098,8 @@ impl Scanner {
                 let found = if self.parse_calls { parse_complete_calls(&self.reasoning, &self.schemas) } else { Vec::new() };
                 if !found.is_empty() {
                     for (name, arguments) in found {
+                        let id = self.next_call_id();
                         self.calls += 1;
-                        let id = tool_call_id(&self.id_prefix, &self.request_id, self.calls);
                         ev.push(Event::ToolCall(ToolCall { id, name, arguments }));
                     }
                     self.finish_stop(Stop::ToolCall, None, &mut ev);
@@ -1179,7 +1245,7 @@ impl Scanner {
                     self.take("</tool_call>".len());
                     match parse_tool_call(&inner, &self.schemas) {
                         Ok((name, arguments)) => {
-                            let id = tool_call_id(&self.id_prefix, &self.request_id, self.calls + 1);
+                            let id = self.next_call_id();
                             self.calls += 1;
                             if arguments_hold_markup(&arguments) {
                                 self.markup_calls.push(inner.clone());
@@ -1484,8 +1550,8 @@ pub fn anthropic_error_body(e: &ApiError) -> Val {
 
 /// One request, reduced to what both APIs share. `tools` is every tool the request offered (the scanner types the
 /// parameters with it); `pass_tools` is what the template sees (after `tool_choice`). `max_tokens` is resolved (the
-/// request's own, else section B's default), `temperature` only when the request sent one, `model` the name it asked
-/// for (issue #106, decision 1).
+/// request's own, else section B's default), `sampling` is resolved (the request's own values, else the model card's
+/// for the mode - issue #110, decision 3), `model` the name it asked for (issue #106, decision 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApiRequest {
     pub messages: Vec<Val>,
@@ -1499,7 +1565,7 @@ pub struct ApiRequest {
     pub include_usage: bool,
     pub thinking: bool,
     pub max_tokens: usize,
-    pub temperature: Option<f64>,
+    pub sampling: SamplingValues,
     pub model: Option<String>,
 }
 
@@ -1581,6 +1647,81 @@ fn template_settings(body: &Val, default_effort: &str) -> Result<(String, bool),
     Ok((effort, preserve))
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// 2b. The reasoning a tool loop must pass back (issue #110, section A)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The chat API's 400 when a turn drops a marked call's reasoning (issue #110, rule A.2).
+const CHAT_REASONING_MISSING: &str = "reasoning_content is missing. This assistant turn was produced with thinking on, so its reasoning must be passed back: send the message as the response gave it, reasoning_content included.";
+
+/// The Messages API's 400 when a turn drops a marked `tool_use`'s thinking block (issue #110, rule A.2).
+const MESSAGES_THINKING_MISSING: &str = "the thinking block is missing. This assistant turn was produced with thinking on, so pass back the assistant's complete content, the thinking block included.";
+
+/// The reasoning a chat assistant turn carries back: `reasoning_content` (DeepSeek's field, and the one this server
+/// sends) or the `reasoning` alias the message carries next to it, so a client that keeps either is not refused.
+fn chat_reasoning_present(m: &Val) -> bool {
+    ["reasoning_content", "reasoning"]
+        .iter()
+        .any(|k| m.get(k).and_then(|v| v.as_str()).map(|t| !t.is_empty()).unwrap_or(false))
+}
+
+/// Rule A.2 of the chat API, on the unified message list: an assistant turn that holds a tool call the server marked
+/// (`call_r…`) must hold its reasoning. A ` thinking…</think>` block at the start of `content` is already reasoning by
+/// now (`normalize_messages`). The server is stateless, so the marker on the id is what tells it the turn reasoned.
+fn check_chat_reasoning(messages: &[Val]) -> Result<(), ApiError> {
+    for (i, m) in messages.iter().enumerate() {
+        if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        let marked = match m.get("tool_calls").and_then(|c| c.as_arr()) {
+            Some(calls) => calls
+                .iter()
+                .any(|c| c.get("id").and_then(|id| id.as_str()).map(id_requires_reasoning).unwrap_or(false)),
+            None => false,
+        };
+        if marked && !chat_reasoning_present(m) {
+            return Err(ApiError::bad("invalid_request_error", format!("messages.{}: {}", i, CHAT_REASONING_MISSING)));
+        }
+    }
+    Ok(())
+}
+
+/// Rule A.2 of the Messages API, on the request's own `messages` list (its blocks, not the shared list built from
+/// them): an assistant turn whose content holds a `tool_use` block the server marked (`toolu_r…`) must hold a
+/// `thinking` block with text, or a `redacted_thinking` block. The index is the one in the request's list.
+fn check_messages_reasoning(messages: &[Val]) -> Result<(), ApiError> {
+    for (i, m) in messages.iter().enumerate() {
+        if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        // a string turn holds no tool_use block, so it cannot drop one
+        let blocks = match m.get("content").and_then(|c| c.as_arr()) {
+            Some(blocks) => blocks,
+            None => continue,
+        };
+        let marked = blocks.iter().any(|b| {
+            b.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+                && b.get("id").and_then(|id| id.as_str()).map(id_requires_reasoning).unwrap_or(false)
+        });
+        if !marked {
+            continue;
+        }
+        let kept = blocks.iter().any(|b| match b.get("type").and_then(|t| t.as_str()) {
+            Some("thinking") => b.get("thinking").and_then(|t| t.as_str()).map(|t| !t.is_empty()).unwrap_or(false),
+            // the client kept a block it could not decode; the content it was given is passed back
+            Some("redacted_thinking") => true,
+            _ => false,
+        });
+        if !kept {
+            return Err(ApiError::bad(
+                "invalid_request_error",
+                format!("messages.{}.content: {}", i, MESSAGES_THINKING_MISSING),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// An OpenAI chat completions request (`POST /v1/chat/completions`).
 pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
     let messages = match body.get("messages").and_then(|m| m.as_arr()) {
@@ -1595,6 +1736,10 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
     let choice = parse_tool_choice(body.get("tool_choice"), &tools)?;
     let (effort, preserve_thinking) = template_settings(body, default_effort)?;
     let thinking = effort != "off";
+    // issue #110, rule A.2: only a request that offers tools in thinking mode can drop a marked call's reasoning
+    if thinking && !tools.is_empty() {
+        check_chat_reasoning(&messages)?;
+    }
     // `max_completion_tokens` wins over `max_tokens`; a value that is not a positive integer is ignored, as before
     let max_tokens = body
         .get("max_completion_tokens")
@@ -1609,7 +1754,6 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
         .and_then(|o| o.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let temperature = body.get("temperature").and_then(|v| v.as_f64());
     let model = body.get("model").and_then(|v| v.as_str()).map(|m| m.to_string());
     Ok(ApiRequest {
         pass_tools: tools_for_choice(&tools, &choice),
@@ -1623,7 +1767,7 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
         stream,
         include_usage,
         max_tokens,
-        temperature,
+        sampling: resolve_sampling(body, thinking),
         model,
     })
 }
@@ -1703,6 +1847,11 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
     let effort = anthropic_effort(body, default_effort)?;
     let preserve_thinking = resolve_preserve_thinking(body.get("preserve_thinking")).map_err(template_error)?;
     let thinking = effort != "off";
+    // issue #110, rule A.2: the same rule as the chat side, on the request's own blocks (the conversion above keeps
+    // only a thinking block's text, so a dropped one is invisible afterwards)
+    if thinking && !tools.is_empty() {
+        check_messages_reasoning(list)?;
+    }
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     Ok(ApiRequest {
         messages,
@@ -1716,7 +1865,7 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
         stream,
         include_usage: false,
         max_tokens: default_max_tokens(thinking),
-        temperature: body.get("temperature").and_then(|v| v.as_f64()),
+        sampling: resolve_sampling(body, thinking),
         model: body.get("model").and_then(|v| v.as_str()).map(|m| m.to_string()),
     })
 }
@@ -2715,7 +2864,9 @@ mod tests {
         let calls = calls_of(&events);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "get_weather");
-        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        // the turn reasoned, so the call carries the marker (issue #110, decision 1)
+        assert_eq!(calls[0].id, marked_tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert!(id_requires_reasoning(&calls[0].id));
         assert_eq!(compact(&calls[0].arguments), r#"{"city":"10 Downing St & <London>","days":3,"metric":true,"opts":{"a":1}}"#);
         assert!(!sc.should_stop(), "whitespace is looked over, so no decision yet");
         let tail = sc.finish();
@@ -2977,6 +3128,72 @@ mod tests {
         assert!(tool_call_id("toolu_", "req-1", 1).starts_with("toolu_"));
     }
 
+    #[test]
+    fn marked_tool_call_ids_carry_the_marker() {
+        // issue #110, rule A.1: the same 24 hex characters, with one `r` in front of them
+        let plain = tool_call_id("call_", "req-1", 1);
+        let marked = marked_tool_call_id("call_", "req-1", 1);
+        assert_eq!(marked, format!("call_r{}", &plain["call_".len()..]));
+        assert_eq!(marked.len(), "call_".len() + 25);
+        assert!(marked.starts_with("call_r"));
+        assert!(id_requires_reasoning(&marked));
+        assert!(!id_requires_reasoning(&plain));
+        assert!(id_requires_reasoning(&marked_tool_call_id("toolu_", "req-1", 1)));
+        assert!(!id_requires_reasoning(&tool_call_id("toolu_", "req-1", 1)));
+        // every other id stays unmarked, including a client's own and a truncated one
+        assert!(!id_requires_reasoning(""));
+        assert!(!id_requires_reasoning("call_"));
+        assert!(!id_requires_reasoning("toolu_000000000000000000000000"));
+        assert!(!id_requires_reasoning("tool_call_1"));
+        // the counter and the request id still separate the marked ids
+        assert_ne!(marked, marked_tool_call_id("call_", "req-1", 2));
+        assert_ne!(marked, marked_tool_call_id("call_", "req-2", 1));
+        assert_ne!(marked, marked_tool_call_id("toolu_", "req-1", 1));
+        assert_eq!(marked, marked_tool_call_id("call_", "req-1", 1));
+    }
+
+    #[test]
+    fn scanner_marks_only_a_call_made_with_reasoning() {
+        // issue #110, decision 1: the marker is the scanner's, chosen when its reasoning is not empty at the moment it
+        // emits the call - a turn that reasoned nothing keeps today's id and is never refused
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#,
+        )];
+        let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+        // thinking on and the model reasoned first: marked
+        let mut reasoned = scanner(true, &[], &tools);
+        let events = reasoned.push(&format!("I will call it.\n{}\n{}", THINK_CLOSE, call));
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, marked_tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert!(id_requires_reasoning(&calls[0].id));
+        // thinking on, an empty think block (the prompt ends inside it), then the call: today's id
+        let mut empty = scanner(true, &[], &tools);
+        let events = empty.push(&format!("{}\n{}", THINK_CLOSE, call));
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert!(!id_requires_reasoning(&calls[0].id));
+        // thinking off: today's id
+        let mut off = scanner(false, &[], &tools);
+        let calls = calls_of(&off.push(call));
+        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert!(!id_requires_reasoning(&calls[0].id));
+        // two calls on one reasoned turn are both marked, and distinct
+        let mut two = scanner(true, &[], &tools);
+        let events = two.push(&format!("Why not.\n{}\n{}{}", THINK_CLOSE, call, call));
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 2);
+        assert!(id_requires_reasoning(&calls[0].id) && id_requires_reasoning(&calls[1].id));
+        assert_eq!(calls[0].id, marked_tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert_eq!(calls[1].id, marked_tool_call_id("call_", "chatcmpl-qwen4-7", 2));
+        // the Messages API's prefix is marked the same way
+        let mut anthropic = Scanner::new(true, &[], &tools, "toolu_", "msg_qwen4_1", true);
+        let calls = calls_of(&anthropic.push(&format!("Checking.\n{}\n{}", THINK_CLOSE, call)));
+        assert_eq!(calls[0].id, marked_tool_call_id("toolu_", "msg_qwen4_1", 1));
+        assert!(id_requires_reasoning(&calls[0].id));
+    }
+
     // ---------- 4. OpenAI requests and responses ----------
 
     fn tools_fixture() -> Val {
@@ -3048,36 +3265,88 @@ mod tests {
 
     #[test]
     fn request_defaults_follow_thinking() {
-        // issue #106, section B: max_tokens 8192 off / 65536 on, temperature 1.0 on / 0.0 off
+        // issue #106, section B: max_tokens 8192 off / 65536 on; issue #110: the model card's sampling per mode
         assert_eq!(default_max_tokens(false), 8192);
         assert_eq!(default_max_tokens(true), 65536);
-        assert_eq!(default_temperature(false), 0.0);
-        assert_eq!(default_temperature(true), 1.0);
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
         let off = openai_request(&body, "off").unwrap();
         assert!(!off.thinking);
         assert_eq!(off.max_tokens, 8192);
-        assert_eq!(off.temperature, None, "the server applies default_temperature");
+        assert_eq!(off.sampling, qwen_recommended_sampling(false));
         assert_eq!(off.model, None);
         let on = openai_request(&body, "high").unwrap();
         assert!(on.thinking);
         assert_eq!(on.max_tokens, 65536);
+        assert_eq!(on.sampling, qwen_recommended_sampling(true));
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0.3,"model":"qwen4-35b-a3b","max_completion_tokens":40}"#);
         let req = openai_request(&body, "high").unwrap();
-        assert_eq!(req.temperature, Some(0.3), "a temperature the request sends is used as sent");
+        assert_eq!(req.sampling.temperature, 0.3, "a temperature the request sends is used as sent");
         assert_eq!(req.model.as_deref(), Some("qwen4-35b-a3b"), "the model name the request named");
         assert_eq!(req.max_tokens, 40);
         let anthropic = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"model":"any-name"}"#);
         let req = anthropic_request(&anthropic, "off").unwrap();
         assert_eq!(req.max_tokens, 65536);
         assert_eq!(req.model.as_deref(), Some("any-name"));
-        assert_eq!(req.temperature, None);
+        assert_eq!(req.sampling, qwen_recommended_sampling(true));
         // `stream_options.include_usage` is read on the OpenAI side only
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true}}"#);
         let req = openai_request(&body, "off").unwrap();
         assert!(req.stream && req.include_usage);
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"#);
         assert!(!openai_request(&body, "off").unwrap().include_usage);
+    }
+
+    #[test]
+    fn sampling_defaults_are_the_model_cards_table() {
+        // issue #110, section B: the Qwen4-35B-A3B card's "Best Practices", row by row
+        let on = qwen_recommended_sampling(true);
+        assert_eq!(on.temperature, 1.0);
+        assert_eq!(on.top_p, 0.95);
+        assert_eq!(on.top_k, 20);
+        assert_eq!(on.min_p, 0.0);
+        assert_eq!(on.repeat_penalty, 1.0);
+        assert_eq!(on.presence_penalty, 0.0);
+        assert_eq!(on.frequency_penalty, 0.0);
+        let off = qwen_recommended_sampling(false);
+        assert_eq!(off.temperature, 0.7);
+        assert_eq!(off.top_p, 0.80);
+        assert_eq!(off.top_k, 20);
+        assert_eq!(off.min_p, 0.0);
+        assert_eq!(off.repeat_penalty, 1.0);
+        assert_eq!(off.presence_penalty, 1.5);
+        assert_eq!(off.frequency_penalty, 0.0);
+        // a request that sends nothing gets the row of its mode
+        assert_eq!(resolve_sampling(&parse("{}"), true), on);
+        assert_eq!(resolve_sampling(&parse("{}"), false), off);
+        // a value the request sends is used as sent, in both modes
+        let sent = parse(
+            r#"{"temperature":0.2,"top_p":0.5,"top_k":7,"min_p":0.1,"repeat_penalty":1.1,"presence_penalty":0.3,"frequency_penalty":0.4}"#,
+        );
+        let want = SamplingValues {
+            temperature: 0.2,
+            top_p: 0.5,
+            top_k: 7,
+            min_p: 0.1,
+            repeat_penalty: 1.1,
+            presence_penalty: 0.3,
+            frequency_penalty: 0.4,
+        };
+        assert_eq!(resolve_sampling(&sent, true), want);
+        assert_eq!(resolve_sampling(&sent, false), want);
+        // `repeat_penalty` is this server's spelling and wins over OpenAI's `repetition_penalty`
+        assert_eq!(resolve_sampling(&parse(r#"{"repeat_penalty":1.2}"#), true).repeat_penalty, 1.2);
+        assert_eq!(resolve_sampling(&parse(r#"{"repetition_penalty":1.3}"#), true).repeat_penalty, 1.3);
+        assert_eq!(resolve_sampling(&parse(r#"{"repeat_penalty":1.2,"repetition_penalty":1.3}"#), true).repeat_penalty, 1.2);
+        // today's guards: top_k at least 1, repeat_penalty above 0 and finite, min_p clamped to 0..1
+        assert_eq!(resolve_sampling(&parse(r#"{"top_k":0}"#), true).top_k, 1);
+        assert_eq!(resolve_sampling(&parse(r#"{"top_k":-5}"#), true).top_k, 1);
+        assert_eq!(resolve_sampling(&parse(r#"{"repeat_penalty":0}"#), true).repeat_penalty, 1.0);
+        assert_eq!(resolve_sampling(&parse(r#"{"repeat_penalty":-2}"#), true).repeat_penalty, 1.0);
+        assert_eq!(resolve_sampling(&parse(r#"{"min_p":1.5}"#), true).min_p, 1.0);
+        assert_eq!(resolve_sampling(&parse(r#"{"min_p":-1}"#), true).min_p, 0.0);
+        // a value that is not a usable number was not sent: the mode's default stands
+        assert_eq!(resolve_sampling(&parse(r#"{"temperature":"hot","top_p":null,"min_p":true,"top_k":"many"}"#), true), on);
+        assert_eq!(resolve_sampling(&parse(r#"{"presence_penalty":"off"}"#), false), off);
     }
 
     #[test]
@@ -3145,6 +3414,90 @@ mod tests {
         );
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
         assert_eq!(openai_request(&body, "xhigh").unwrap().effort, "xhigh");
+    }
+
+    // ---------- 4b. issue #110: the reasoning a tool loop must pass back ----------
+
+    /// One chat assistant turn that holds a tool call (`id`) and, when given, its `reasoning_content`.
+    fn chat_assistant(reasoning: Option<&str>, id: &str) -> Val {
+        let mut fields = vec![("role", s("assistant")), ("content", Val::Null)];
+        if let Some(r) = reasoning {
+            fields.push(("reasoning_content", s(r)));
+        }
+        fields.push((
+            "tool_calls",
+            Val::Arr(vec![obj(vec![
+                ("id", s(id)),
+                ("type", s("function")),
+                ("function", obj(vec![("name", s("get_weather")), ("arguments", obj(vec![("city", s("Paris"))]))])),
+            ])]),
+        ));
+        obj(fields)
+    }
+
+    /// A chat request whose second message is `turn` and whose third carries its result; `tools` offers the tool.
+    fn chat_loop_body(turn: Val, id: &str, tools: bool) -> Val {
+        let mut fields = vec![(
+            "messages",
+            Val::Arr(vec![
+                obj(vec![("role", s("user")), ("content", s("Weather?"))]),
+                turn,
+                obj(vec![("role", s("tool")), ("tool_call_id", s(id)), ("content", s("21 C"))]),
+            ]),
+        )];
+        if tools {
+            fields.push(("tools", tools_fixture()));
+        }
+        obj(fields)
+    }
+
+    #[test]
+    fn the_chat_api_refuses_a_marked_call_without_its_reasoning() {
+        // issue #110, rule A.2, on the chat API's unified message list
+        let marked = marked_tool_call_id("call_", "req", 1);
+        let plain = tool_call_id("call_", "req", 1);
+        let missing = "messages.1: reasoning_content is missing. This assistant turn was produced with thinking on, so its reasoning must be passed back: send the message as the response gave it, reasoning_content included.";
+        // missing: the 400 of the rule, naming the request's own index
+        let body = chat_loop_body(chat_assistant(None, &marked), &marked, true);
+        let e = openai_request(&body, "high").unwrap_err();
+        assert_eq!(e.status, 400);
+        assert_eq!(e.kind, "invalid_request_error");
+        assert_eq!(e.message, missing);
+        // an empty reasoning string is the omission (`reasoning_content: ""`)
+        let body = chat_loop_body(chat_assistant(Some(""), &marked), &marked, true);
+        assert_eq!(openai_request(&body, "high").unwrap_err().message, missing);
+        // present: accepted, and it reaches the prompt as the turn's reasoning
+        let body = chat_loop_body(chat_assistant(Some("I need the weather"), &marked), &marked, true);
+        let req = openai_request(&body, "high").unwrap();
+        assert!(req.thinking);
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, "I need the weather")), "{}", prompt);
+        // an unmarked id was made with thinking off or with empty reasoning: never refused
+        let body = chat_loop_body(chat_assistant(None, &plain), &plain, true);
+        assert!(openai_request(&body, "high").is_ok());
+        // thinking off: never refused, whoever the id belongs to
+        let mut body = chat_loop_body(chat_assistant(None, &marked), &marked, true);
+        set_field(&mut body, "enable_thinking", Val::Bool(false));
+        assert!(!openai_request(&body, "high").unwrap().thinking);
+        // no tools: never refused
+        let body = chat_loop_body(chat_assistant(None, &marked), &marked, false);
+        assert!(openai_request(&body, "high").is_ok());
+        // the `reasoning` alias the response sends next to `reasoning_content` is enough
+        let mut turn = chat_assistant(None, &marked);
+        set_field(&mut turn, "reasoning", s("I need the weather"));
+        assert!(openai_request(&chat_loop_body(turn, &marked, true), "high").is_ok());
+        // a `</think>…` block left at the start of `content` is reasoning after normalisation
+        let mut turn = chat_assistant(None, &marked);
+        set_field(&mut turn, "content", s(&format!("{}I need the weather{}", THINK_OPEN, THINK_CLOSE)));
+        let req = openai_request(&chat_loop_body(turn, &marked, true), "high").unwrap();
+        assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
+        // ... and an empty block left there is not
+        let mut turn = chat_assistant(None, &marked);
+        set_field(&mut turn, "content", s(&format!("{}{}", THINK_OPEN, THINK_CLOSE)));
+        assert_eq!(openai_request(&chat_loop_body(turn, &marked, true), "high").unwrap_err().message, missing);
+        // a marked id on a turn with no tool call is not a tool loop
+        let turn = obj(vec![("role", s("assistant")), ("content", s("hi"))]);
+        assert!(openai_request(&chat_loop_body(turn, &marked, true), "high").is_ok());
     }
 
     #[test]
@@ -3220,6 +3573,138 @@ mod tests {
         assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
         assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}Let me check.", THINK_OPEN, THINK_CLOSE)), "{}", prompt);
         assert_eq!(req.effort, "high");
+    }
+
+    // ---------- 5b. issue #110: the reasoning a Messages tool loop must pass back ----------
+
+    fn messages_tool_use(id: &str) -> Val {
+        obj(vec![
+            ("type", s("tool_use")),
+            ("id", s(id)),
+            ("name", s("get_weather")),
+            ("input", obj(vec![("city", s("Paris"))])),
+        ])
+    }
+
+    fn messages_thinking(text: &str) -> Val {
+        obj(vec![("type", s("thinking")), ("thinking", s(text)), ("signature", s(THINKING_SIGNATURE))])
+    }
+
+    /// A Messages request whose assistant turn is `blocks`, with the tool_use's result after it; `tools` offers it.
+    fn messages_loop_body(blocks: Vec<Val>, id: &str, tools: bool) -> Val {
+        let result = obj(vec![
+            ("role", s("user")),
+            (
+                "content",
+                Val::Arr(vec![obj(vec![
+                    ("type", s("tool_result")),
+                    ("tool_use_id", s(id)),
+                    ("content", s("21 C")),
+                ])]),
+            ),
+        ]);
+        let mut fields = vec![(
+            "messages",
+            Val::Arr(vec![
+                obj(vec![("role", s("user")), ("content", s("Weather?"))]),
+                obj(vec![("role", s("assistant")), ("content", Val::Arr(blocks))]),
+                result,
+            ]),
+        )];
+        if tools {
+            fields.push((
+                "tools",
+                parse(r#"[{"name":"get_weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}]"#),
+            ));
+        }
+        obj(fields)
+    }
+
+    #[test]
+    fn a_reasoned_tool_round_trip_keeps_the_marker_and_passes_the_check() {
+        // the server's own response sent back unchanged: the marker and the reasoning travel together, so no 400
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}"#,
+        )];
+        let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        // chat completions
+        let mut sc = Scanner::new(true, &[], &tools, "call_", "chatcmpl-qwen4-1", true);
+        let mut events = sc.push(&format!("I need the weather.\n{}\n{}", THINK_CLOSE, call));
+        events.extend(sc.finish());
+        let calls = calls_of(&events);
+        assert!(id_requires_reasoning(&calls[0].id), "the turn reasoned");
+        let msg = openai_message("I need the weather", "", &calls);
+        assert_eq!(msg.get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
+        let follow_up = obj(vec![
+            ("tools", Val::Arr(tools.clone())),
+            (
+                "messages",
+                Val::Arr(vec![
+                    obj(vec![("role", s("user")), ("content", s("Weather?"))]),
+                    msg,
+                    obj(vec![("role", s("tool")), ("tool_call_id", s(&calls[0].id)), ("content", s("21 C"))]),
+                ]),
+            ),
+        ]);
+        let req = openai_request(&follow_up, "high").unwrap();
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, "I need the weather")), "{}", prompt);
+        // the Messages API: the thinking block is passed back before the tool_use block
+        let mut sc = Scanner::new(true, &[], &tools, "toolu_", "msg_qwen4_1", true);
+        let mut events = sc.push(&format!("I need the weather.\n{}\n{}", THINK_CLOSE, call));
+        events.extend(sc.finish());
+        let calls = calls_of(&events);
+        let blocks = anthropic_content(true, "I need the weather", "", &calls);
+        let body = messages_loop_body(blocks.as_arr().unwrap().to_vec(), &calls[0].id, true);
+        let req = anthropic_request(&body, "high").unwrap();
+        assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
+    }
+
+    #[test]
+    fn the_messages_api_refuses_a_marked_tool_use_without_its_thinking() {
+        // issue #110, rule A.2, on the request's own content blocks
+        let marked = marked_tool_call_id("toolu_", "req", 1);
+        let plain = tool_call_id("toolu_", "req", 1);
+        let missing = "messages.1.content: the thinking block is missing. This assistant turn was produced with thinking on, so pass back the assistant's complete content, the thinking block included.";
+        // missing: the 400 of the rule, naming the index in the request's list
+        let body = messages_loop_body(vec![messages_tool_use(&marked)], &marked, true);
+        let e = anthropic_request(&body, "high").unwrap_err();
+        assert_eq!(e.status, 400);
+        assert_eq!(e.kind, "invalid_request_error");
+        assert_eq!(e.message, missing);
+        // `POST /v1/messages/count_tokens` parses the same body and refuses the same way
+        assert_eq!(anthropic_prompt(&body, "high").unwrap_err().message, missing);
+        // present: accepted, and it reaches the shared message list as the turn's reasoning
+        let body = messages_loop_body(
+            vec![messages_thinking("I need the weather"), messages_tool_use(&marked)],
+            &marked,
+            true,
+        );
+        let req = anthropic_request(&body, "high").unwrap();
+        assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
+        // an empty thinking block is the omission
+        let body = messages_loop_body(vec![messages_thinking(""), messages_tool_use(&marked)], &marked, true);
+        assert_eq!(anthropic_request(&body, "high").unwrap_err().message, missing);
+        // a redacted_thinking block is the client passing back what it could not decode
+        let body = messages_loop_body(
+            vec![obj(vec![("type", s("redacted_thinking")), ("data", s("opaque"))]), messages_tool_use(&marked)],
+            &marked,
+            true,
+        );
+        assert!(anthropic_request(&body, "high").is_ok());
+        // an unmarked id was made with thinking off or with empty reasoning: never refused
+        let body = messages_loop_body(vec![messages_tool_use(&plain)], &plain, true);
+        assert!(anthropic_request(&body, "high").is_ok());
+        // thinking off: never refused, whoever the id belongs to
+        let mut body = messages_loop_body(vec![messages_tool_use(&marked)], &marked, true);
+        set_field(&mut body, "thinking", obj(vec![("type", s("disabled"))]));
+        assert!(!anthropic_request(&body, "high").unwrap().thinking);
+        // no tools: never refused
+        let body = messages_loop_body(vec![messages_tool_use(&marked)], &marked, false);
+        assert!(anthropic_request(&body, "high").is_ok());
+        // a text-only assistant turn holds no tool_use block
+        let body = messages_loop_body(vec![obj(vec![("type", s("text")), ("text", s("hi"))])], &marked, true);
+        assert!(anthropic_request(&body, "high").is_ok());
     }
 
     #[test]
@@ -3715,7 +4200,7 @@ mod tests {
         let calls = calls_of(&events);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "ping");
-        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert_eq!(calls[0].id, marked_tool_call_id("call_", "chatcmpl-qwen4-7", 1), "the recovery reasoned");
         assert_eq!(compact(&calls[0].arguments), r#"{"n":2}"#);
         assert_eq!(sc.stop(), Stop::ToolCall);
         assert_eq!(sc.calls(), 1);
