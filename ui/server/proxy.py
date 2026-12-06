@@ -798,7 +798,7 @@ def _watchdog():
             alive = engine_running()
         if want and not alive:
             try:
-                engine_start()
+                engine_start(manual=False)    # a crash retry is not a requested start: it cannot unpause the cap
             except Exception:
                 pass
 
