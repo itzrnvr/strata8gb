@@ -47,7 +47,7 @@ function IconButton({
       title={label}
       onClick={onClick}
       className={cn(
-        "size-7 shrink-0 rounded-lg text-[var(--ds-text-secondary)] hover:text-foreground max-md:size-10",
+        "size-9 shrink-0 rounded-lg text-[var(--ds-text-secondary)] hover:text-foreground max-md:size-10",
         active && "bg-[var(--ds-fill-ghost-selected)] text-foreground",
       )}
     >
@@ -79,16 +79,48 @@ function RailTabs({ reserveClose = false }: { reserveClose?: boolean }) {
           aria-pressed={leftTab === id}
           onClick={() => setLeftTab(id)}
           className={cn(
-            "flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg text-[13px] transition-colors focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link max-md:h-10",
+            "flex h-9 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg text-[13px] transition-colors focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link max-md:h-10",
             leftTab === id
               ? "bg-[var(--ds-fill-ghost-selected)] text-foreground"
               : "text-[var(--ds-text-secondary)] hover:bg-[var(--ds-fill-ghost-hover)] hover:text-foreground",
           )}
         >
-          <Icon className="size-3.5" aria-hidden />
+          <Icon className="hidden size-3.5 lg:block" aria-hidden />
           {label}
         </button>
       ))}
+    </div>
+  );
+}
+
+function RailResize({ side, onResize }: { side: "left" | "right"; onResize: (width: number) => void }) {
+  const start = useRef({ x: 0, width: 0 });
+  const direction = side === "left" ? 1 : -1;
+  return (
+    <div
+      role="separator"
+      aria-label={side === "left" ? "Resize chat sidebar" : "Resize metrics sidebar"}
+      aria-orientation="vertical"
+      tabIndex={0}
+      className="group relative z-10 w-1 shrink-0 cursor-col-resize touch-none focus-visible:outline-none"
+      onPointerDown={(event) => {
+        const rail = side === "left" ? event.currentTarget.previousElementSibling : event.currentTarget.nextElementSibling;
+        if (!rail) return;
+        start.current = { x: event.clientX, width: rail.getBoundingClientRect().width };
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={(event) => {
+        if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+        onResize(start.current.width + (event.clientX - start.current.x) * direction);
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        const rail = side === "left" ? event.currentTarget.previousElementSibling : event.currentTarget.nextElementSibling;
+        if (rail) onResize(rail.getBoundingClientRect().width + (event.key === "ArrowRight" ? 16 : -16) * direction);
+      }}
+    >
+      <div className="absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 group-hover:bg-ring group-focus-visible:bg-ring" />
     </div>
   );
 }
@@ -115,6 +147,9 @@ export function StudioShell() {
   const engine = useEngineInfo();
   const isPhone = useIsPhone();
   const [obsDrawer, setObsDrawer] = useState(false);
+  const [samplingRequest, setSamplingRequest] = useState(0);
+  const [chatWidth, setChatWidth] = useState<number>();
+  const [metricsWidth, setMetricsWidth] = useState<number>();
 
   const leftOpen = !isPhone && panels.sessions;
   const rightOpen = !isPhone && panels.obs;
@@ -176,9 +211,9 @@ export function StudioShell() {
             onValueChange={(v) => setCenterTab(v as "chat" | "bench" | "config")}
             className="flex h-dvh flex-col gap-0 overflow-hidden bg-background"
           >
-      <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border px-2 sm:gap-1.5 sm:px-3">
+      <header className="flex h-12 shrink-0 items-center gap-1 border-b border-border px-2 sm:gap-1.5 sm:px-3">
         <IconButton
-          label={leftOpen ? "Hide side panel" : "Show sessions"}
+          label={leftOpen ? "Collapse chat sidebar" : "Expand chat sidebar"}
           active={leftOpen}
           onClick={onSessions}
         >
@@ -192,11 +227,11 @@ export function StudioShell() {
             <span className="hidden items-center gap-1.5 text-xs text-[var(--ds-text-secondary)] sm:flex" aria-live="off">
               <span className="size-1.5 animate-pulse rounded-full bg-link" />
               {phase === "prefill" ? (
-                <span>reading…</span>
+                <span>Prefill</span>
               ) : (
                 <>
                   <span className="metric text-foreground">{liveTps.toFixed(1)}</span>
-                  <span>tok/s</span>
+                  <span>tok/s est.</span>
                 </>
               )}
             </span>
@@ -216,7 +251,7 @@ export function StudioShell() {
                   )}
                 >
                   <CircleDot className={cn("size-3.5", engineUp ? "text-success" : "text-danger-text")} />
-                  <span className="hidden sm:inline">{engineUp ? "Online" : "Offline"}</span>
+                  <span className="hidden lg:inline">{engineUp ? "Online" : "Offline"}</span>
                 </div>
               }
             />
@@ -237,26 +272,26 @@ export function StudioShell() {
                   className="gap-1.5 px-2.5 after:bottom-0 sm:px-3"
                   aria-label="Chat"
                 >
-                  <MessagesSquare className="size-3.5" /> <span className="hidden sm:inline">Chat</span>
+                  <MessagesSquare className="size-3.5" /> <span className="hidden lg:inline">Chat</span>
                 </TabsTrigger>
                 <TabsTrigger
                   value="bench"
                   className="gap-1.5 px-2.5 after:bottom-0 sm:px-3"
                   aria-label="Bench"
                 >
-                  <FlaskConical className="size-3.5" /> <span className="hidden sm:inline">Bench</span>
+                  <FlaskConical className="size-3.5" /> <span className="hidden lg:inline">Bench</span>
                 </TabsTrigger>
                 <TabsTrigger
                   value="config"
                   className="gap-1.5 px-2.5 after:bottom-0 sm:px-3"
                   aria-label="Config"
                 >
-                  <Settings2 className="size-3.5" /> <span className="hidden sm:inline">Config</span>
+                  <Settings2 className="size-3.5" /> <span className="hidden lg:inline">Config</span>
                 </TabsTrigger>
               </TabsList>
           <ThemeMenu />
           <IconButton
-            label={rightOpen ? "Hide metrics" : "Show metrics"}
+            label={rightOpen ? "Collapse settings and metrics" : "Expand settings and metrics"}
             active={rightOpen || obsDrawer}
             onClick={onObs}
           >
@@ -267,7 +302,7 @@ export function StudioShell() {
 
       <div className="flex min-h-0 flex-1">
         {leftOpen ? (
-          <aside className="hidden w-[clamp(10rem,19vw,18rem)] shrink-0 flex-col border-r border-border bg-sidebar md:flex">
+          <aside id="chat-sidebar" style={{ width: chatWidth }} className="hidden w-[clamp(9rem,18vw,17rem)] max-w-[min(28vw,22rem)] max-lg:max-w-[22vw] shrink-0 flex-col border-r border-border bg-sidebar md:flex">
             <RailTabs />
             <div className="min-h-0 flex-1">
               {leftTab === "sessions" ? <SessionsRail /> : <ModelsRail />}
@@ -275,10 +310,15 @@ export function StudioShell() {
           </aside>
         ) : null}
 
+        {leftOpen && <RailResize side="left" onResize={(width) => setChatWidth(Math.max(144, width))} />}
+
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">
           <GuardBanner />
             <TabsContent value="chat" className="min-h-0 flex-1">
-              <ChatPanel />
+              <ChatPanel onSettings={() => {
+                setSamplingRequest((request) => request + 1);
+                if (isPhone || !rightOpen) onObs();
+              }} />
             </TabsContent>
             <TabsContent value="bench" className="min-h-0 flex-1 overflow-auto">
               <BenchPanel />
@@ -288,10 +328,11 @@ export function StudioShell() {
             </TabsContent>
         </main>
 
+        {rightOpen && <RailResize side="right" onResize={(width) => setMetricsWidth(Math.max(208, width))} />}
         {rightOpen ? (
-          <aside className="w-[clamp(13rem,22vw,20rem)] shrink-0 border-l border-border bg-surface-deep">
-            <ObservabilityRail />
-          </aside>
+          <div id="metrics-sidebar" style={{ width: metricsWidth }} className="w-[clamp(13rem,23vw,20rem)] max-w-[min(33vw,30rem)] max-lg:max-w-[27vw] shrink-0 border-l border-border bg-surface-deep">
+            <ObservabilityRail samplingRequest={samplingRequest} />
+          </div>
         ) : null}
       </div>
 
@@ -316,8 +357,8 @@ export function StudioShell() {
       </Sheet>
       <Sheet open={isPhone && obsDrawer} onOpenChange={setObsDrawer}>
         <SheetContent side="right" className="w-[86vw] max-w-80 bg-surface-deep p-0">
-          <SheetTitle className="sr-only">Engine metrics</SheetTitle>
-          <ObservabilityRail />
+          <SheetTitle className="sr-only">Settings and metrics</SheetTitle>
+          <ObservabilityRail samplingRequest={samplingRequest} onManage={() => setObsDrawer(false)} />
         </SheetContent>
       </Sheet>
     </Tabs>

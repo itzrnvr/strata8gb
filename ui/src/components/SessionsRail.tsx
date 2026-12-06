@@ -67,7 +67,7 @@ export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
             setCenterTab("chat");
             onNavigate?.();
           }}
-          className="h-7 w-full justify-start gap-2 px-2 text-[13px] max-md:h-10"
+          className="h-9 w-full justify-start gap-2 px-2 text-[13px] max-md:h-10"
         >
           <Plus className="size-3.5" /> New chat
         </Button>
@@ -85,7 +85,7 @@ export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
               <li key={s.id}>
                 <div
                   className={cn(
-                    "group/row relative flex min-h-8 items-center gap-1 rounded-lg pr-1 transition-colors",
+                    "group/row relative flex min-h-9 items-center gap-1 rounded-lg pr-1 transition-colors",
                     active
                       ? "bg-[var(--ds-fill-ghost-selected)] text-foreground"
                       : "text-[var(--ds-text-secondary)] hover:bg-[var(--ds-fill-ghost-hover)]",

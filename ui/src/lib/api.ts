@@ -8,10 +8,19 @@ export interface StreamTimings {
   dflash2_accepted?: number;
 }
 
+export interface StreamUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cached_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number };
+  prefill_tokens_per_second?: number;
+  decode_tokens_per_second?: number;
+}
+
 export interface StreamHandlers {
   onReasoning?: (chunk: string) => void;
   onContent?: (chunk: string) => void;
-  onUsage?: (u: { prompt_tokens?: number; completion_tokens?: number; cached_tokens?: number }) => void;
+  onUsage?: (u: StreamUsage) => void;
   onTimings?: (t: StreamTimings) => void;
   onDone?: (finishReason: string) => void;
   onError?: (err: string) => void;

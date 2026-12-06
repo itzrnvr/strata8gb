@@ -1,250 +1,128 @@
-import { Activity, Cpu, Database, Gauge, Layers, Zap } from "lucide-react";
-import { Badge } from "./ui/badge";
+import { ChevronDown, Cpu, Database, Gauge, HardDrive, Layers } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ModelMenu } from "./ModelMenu";
 import { Card, Meter, MiniArea, Stat, compact, n } from "./metrics";
+import { ResetSamplingButton, SamplingControls } from "./SamplingControls";
 import { useStudio } from "../lib/store";
 import { useEngineInfo } from "../lib/engineInfo";
-import { cn } from "cn";
-import type { Phase } from "../lib/types";
 
-const PHASE: Record<Phase, { label: string; className: string }> = {
-  idle: { label: "Idle", className: "border-border bg-muted text-muted-foreground" },
-  prefill: { label: "Reading", className: "border-[var(--ds-border-warning)] bg-warning-tint text-warning" },
-  decode: { label: "Writing", className: "border-line-accent bg-link-tint text-link-text" },
-};
+const gib = (value?: number | null, decimals = 2) => value == null ? "—" : `${(value / 1024 ** 3).toFixed(decimals)} GiB`;
+const rate = (value?: number | null) => value == null ? "—" : `${value.toFixed(1)} tok/s`;
+const io = (value?: number | null) => value == null ? "—" : `${(value / 1024 ** 2).toFixed(1)} MiB/s`;
+const rpm = (value?: number | null) => value == null ? "—" : `${value.toLocaleString()} rpm`;
 
-function tempTone(c: number | null | undefined, warn: number, danger: number) {
-  if (c == null || !Number.isFinite(c)) return "default" as const;
-  if (c > danger) return "danger" as const;
-  if (c > warn) return "warning" as const;
-  return "default" as const;
-}
-
-/** "K q8_0 / V q4_0" stays readable as a badge; both halves must survive. */
-function kvShort(format: string | null | undefined): string | null {
-  if (!format) return null;
-  const m = /K\s*([\w.]+)\s*\/\s*V\s*([\w.]+)/i.exec(format);
-  return m ? `K ${m[1]} · V ${m[2]}` : format;
-}
-
-/** "q8_0 / q4_0" for the stat; a mixed cache is never shown as its key half alone. */
-function kvPair(format: string | null | undefined): string | null {
-  if (!format) return null;
-  const m = /K\s*([\w.]+)\s*\/\s*V\s*([\w.]+)/i.exec(format);
-  return m ? `${m[1]} / ${m[2]}` : format;
-}
-
-export function ObservabilityRail() {
+export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?: () => void; samplingRequest?: number }) {
+  const [showSampling, setShowSampling] = useState(true);
+  const [showMetrics, setShowMetrics] = useState(false);
+  const samplingSection = useRef<HTMLElement>(null);
+  const metricsSection = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!samplingRequest) return;
+    setShowSampling(true);
+    const frame = requestAnimationFrame(() => samplingSection.current?.scrollIntoView({ block: "start" }));
+    return () => cancelAnimationFrame(frame);
+  }, [samplingRequest]);
   const stats = useStudio((s) => s.stats);
   const phase = useStudio((s) => s.phase);
   const liveTps = useStudio((s) => s.liveTps);
   const tpsHistory = useStudio((s) => s.tpsHistory);
-  const engineUp = useStudio((s) => s.engineUp);
+  const timings = useStudio((s) => s.sessions.find((session) => session.id === s.activeId)?.messages.findLast((message) => message.timings)?.timings);
   const info = useEngineInfo();
 
-  const engine = stats?.engine ?? null;
-  const gpu = stats?.gpu ?? null;
-  const cpu = stats?.cpu ?? null;
-  const fan = stats?.fan ?? null;
-  const derived = stats?.derived ?? null;
-  const offline = !engineUp || stats?.engine_up === false;
-
-  const lastSample = tpsHistory.length > 0 ? tpsHistory[tpsHistory.length - 1].tps : null;
-  // Only a decode phase produces tokens per second; prefill has no rate to show yet.
-  const speed = phase === "decode" ? liveTps : lastSample;
-  const acceptPct = engine ? (derived?.df2_accept_pct ?? null) : null;
-  const drafts = engine?.dflash2_drafts ?? null;
-  const accepted = engine?.dflash2_accepted ?? null;
-  const draftingEnabled = info.mtpReported ? info.mtp : engine?.dflash2_enabled;
-  const moePct = derived?.moe_gpu_pct ?? null;
-  const contextPct = derived?.context_pct ?? null;
-  const kv = kvShort(engine?.kv_format ?? info.kvFormat);
-  const freeTok = engine && engine.max_context > 0 ? Math.max(0, engine.max_context - engine.pos) : null;
+  const engine = stats?.engine;
+  const gpu = stats?.gpu;
+  const fan = stats?.fan;
+  const cpuTemp = fan?.cpu_temp_c ?? stats?.guard?.cpu_c;
+  const memory = stats?.memory;
+  const disk = stats?.disk;
+  const lastRequest = engine?.last_request?.match(/prefill [\d.]+s \(([\d.]+) tok\/s\).*?\(([\d.]+) tok\/s\)/);
+  const lastPrefill = lastRequest ? Number(lastRequest[1]) : timings?.prefillTps;
+  const lastDecode = lastRequest ? Number(lastRequest[2]) : timings?.tps;
+  const phaseLabel = !stats ? "Connecting" : phase === "prefill" ? "Prefill" : phase === "decode" ? "Decode" : engine?.busy ? "Busy" : stats.engine_up ? "Idle" : "Offline";
 
   return (
-    <aside className="flex h-full min-h-0 w-full flex-col" aria-label="Engine metrics">
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
-        <span className="text-[12px] font-medium text-muted-foreground">Metrics</span>
-        <Badge variant="secondary" className={cn("gap-1.5 text-[12px]", PHASE[phase].className)}>
-          <span className="size-1.5 rounded-full bg-current" />
-          {PHASE[phase].label}
-        </Badge>
+    <aside className="h-full min-h-0 overflow-y-auto overscroll-contain" aria-label="Settings and metrics">
+      <div className="sticky top-0 z-10 flex flex-wrap items-center gap-0.5 border-b border-border bg-surface-deep px-2 pt-10 md:pt-0">
+        <button type="button" aria-expanded={showSampling} onClick={() => {
+          setShowSampling(!showSampling);
+          if (!showSampling) requestAnimationFrame(() => samplingSection.current?.scrollIntoView({ block: "start" }));
+        }} className="flex h-10 items-center gap-0.5 rounded-md px-1.5 text-xs hover:bg-muted">
+          <ChevronDown className={`size-3 ${showSampling ? "" : "-rotate-90"}`} /> Sampling
+        </button>
+        <button type="button" aria-expanded={showMetrics} onClick={() => {
+          setShowMetrics(!showMetrics);
+          if (!showMetrics) requestAnimationFrame(() => metricsSection.current?.scrollIntoView({ block: "start" }));
+        }} className="flex h-10 items-center gap-0.5 rounded-md px-1.5 text-xs hover:bg-muted">
+          <ChevronDown className={`size-3 ${showMetrics ? "" : "-rotate-90"}`} /> Metrics
+        </button>
+        <span className="ml-auto rounded-md bg-muted px-1.5 py-1 text-xs" role="status">{phaseLabel}</span>
       </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <div className="flex flex-col gap-2.5 p-3">
-          {offline ? (
-            <Card title="Engine" icon={<Activity />}>
-              <p className="text-[13px] leading-relaxed text-muted-foreground">
-                {info.displayName ?? "The engine"} is not answering. Metrics resume by themselves when it comes back.
-              </p>
-            </Card>
-          ) : (
-            <>
-              {/* Speed ------------------------------------------------------ */}
-              <Card
-                title="Speed"
-                icon={<Gauge />}
-                right={
-                  <span className="metric text-[12px] text-[var(--ds-text-secondary)]">
-                    {phase !== "idle" ? "live" : lastSample != null ? "last" : ""}
-                  </span>
-                }
-              >
-                <div className="flex min-h-[34px] items-baseline gap-1.5">
-                  {phase === "prefill" ? (
-                    <span className="flex items-center gap-1.5 text-[13px] text-warning">
-                      <span className="size-1.5 animate-pulse rounded-full bg-warning" />
-                      reading the prompt…
-                    </span>
-                  ) : (
-                    <>
-                      <span
-                        className={cn(
-                          "metric text-[30px] leading-none tracking-tight",
-                          phase === "decode" ? "text-link-text" : "text-foreground",
-                        )}
-                      >
-                        {speed != null ? speed.toFixed(1) : "—"}
-                      </span>
-                      {speed != null ? <span className="text-[12px] text-muted-foreground">tok/s</span> : null}
-                    </>
-                  )}
-                </div>
-                <MiniArea data={tpsHistory} />
-                {engine?.last_request ? (
-                  <p
-                    className="line-clamp-2 border-t border-border pt-2 text-[12px] leading-relaxed text-[var(--ds-text-secondary)]"
-                    title={engine.last_request}
-                  >
-                    {engine.last_request}
-                  </p>
-                ) : null}
-                <div className="grid grid-cols-2 gap-x-3 gap-y-2">
-                  <Stat label="Requests" value={n(engine?.requests ?? stats?.counters?.requests)} />
-                  <Stat
-                    label="Tokens out"
-                    value={compact(engine?.total_completion_tokens ?? stats?.counters?.completion_tokens)}
-                  />
-                </div>
-              </Card>
-
-              {/* Context ---------------------------------------------------- */}
-              <Card
-                title="Context"
-                icon={<Layers />}
-                right={
-                  kv ? (
-                    <Badge variant="outline" className="border-border text-[11px] font-normal text-muted-foreground">
-                      {kv}
-                    </Badge>
-                  ) : null
-                }
-              >
-                <Meter
-                  value={engine?.pos}
-                  max={engine?.max_context}
-                  percent={contextPct}
-                  label="Context used"
-                  detail={engine ? `${n(engine.pos) ?? "—"} / ${n(engine.max_context) ?? "—"}` : null}
-                  tone={contextPct != null && contextPct >= 90 ? "warning" : "default"}
-                />
-                <div className="grid grid-cols-2 gap-x-3 gap-y-2">
-                  <Stat label="Free" value={freeTok != null ? `${compact(freeTok)} tok` : null} />
-                  <Stat
-                    label="KV cache"
-                    value={kvPair(engine?.kv_format ?? info.kvFormat)}
-                    sub="keys / values"
-                  />
-                </div>
-              </Card>
-
-              {/* Engine ----------------------------------------------------- */}
-              <Card title="Engine" icon={<Cpu />}>
-                <Meter
-                  value={engine?.moe_gpu_slots}
-                  max={engine?.moe_total_experts}
-                  percent={moePct}
-                  label="Experts in VRAM"
-                  detail={
-                    engine ? `${n(engine.moe_gpu_slots)} / ${n(engine.moe_total_experts)}` : null
-                  }
-                  tone="accent"
-                />
-
-                {info.mtpReported || drafts ? (
-                  <div className="flex items-end justify-between gap-3 border-t border-border pt-2.5">
-                    <Stat
-                      label={info.mtpReported ? "MTP acceptance" : "Draft acceptance"}
-                      value={acceptPct != null ? `${acceptPct.toFixed(1)}%` : null}
-                      sub={drafts ? `${n(accepted) ?? "0"} of ${n(drafts)} drafts` : null}
-                      tone={acceptPct != null && acceptPct >= 50 ? "success" : "default"}
-                    />
-                    <Badge
-                      variant="outline"
-                      className={cn("mb-0.5 border-border text-[11px]", draftingEnabled ? "text-success" : "text-muted-foreground")}
-                    >
-                      {info.mtpReported ? "MTP" : "Drafting"} {draftingEnabled ? "on" : "off"}
-                    </Badge>
-                  </div>
-                ) : null}
-
-                <div className="grid grid-cols-2 gap-x-3 gap-y-2.5 border-t border-border pt-2.5">
-                  <Stat
-                    label="GPU"
-                    value={gpu ? `${Math.round(gpu.temp_c)} °C` : null}
-                    sub={gpu ? `${Math.round(gpu.power_w)} W · ${Math.round(gpu.util)}% load` : null}
-                    tone={tempTone(gpu?.temp_c, 80, 83)}
-                  />
-                  <Stat
-                    label="CPU"
-                    value={fan?.cpu_temp_c != null ? `${Math.round(fan.cpu_temp_c)} °C` : null}
-                    sub={cpu?.util != null ? `${Math.round(cpu.util)}% load` : null}
-                    tone={tempTone(fan?.cpu_temp_c, 85, 88)}
-                  />
-                  <Stat
-                    label="VRAM"
-                    value={gpu ? `${(gpu.mem_used_mib / 1024).toFixed(1)} GB` : null}
-                    sub={gpu ? `${(gpu.mem_free_mib / 1024).toFixed(1)} GB free` : null}
-                  />
-                  <Stat
-                    label="Fans"
-                    value={
-                      fan?.fan1_rpm != null
-                        ? `${compact(fan.fan1_rpm)}${fan.fan2_rpm != null ? ` / ${compact(fan.fan2_rpm)}` : ""}`
-                        : null
-                    }
-                    sub={fan?.fan2_rpm != null ? "left / right rpm" : "rpm"}
-                  />
-                </div>
-              </Card>
-
-              {/* Reusable KV cache — only engines that keep one ---------------- */}
-              {info.supportsSessionCache ? (
-                <Card title="Reuse" icon={<Database />}>
-                  <div className="grid grid-cols-2 gap-x-3 gap-y-2.5">
-                    <Stat
-                      label="Prefix hit rate"
-                      value={stats ? `${(stats.kv_hit_rate * 100).toFixed(1)}%` : null}
-                      tone={stats && stats.kv_hit_rate > 0 ? "success" : "default"}
-                    />
-                    <Stat label="Prefix hits" value={n(engine?.prefix_hits)} />
-                    <Stat label="Tokens saved" value={compact(engine?.prefix_tokens_saved)} />
-                    <Stat label="Parked sessions" value={n(engine?.parked_sessions.length)} />
-                    <Stat label="Checkpoints" value={n(engine?.checkpoints.length)} />
-                  </div>
-                </Card>
-              ) : null}
-
-              <p className="flex items-center gap-1.5 px-1 pt-0.5 text-[11px] text-[var(--ds-text-muted)]">
-                <Zap className="size-3" />
-                Polls every 1.5 s
-              </p>
-            </>
-          )}
+      <section ref={samplingSection} hidden={!showSampling} aria-label="Sampling" className="scroll-mt-24 space-y-3 border-b border-border p-3.5 md:scroll-mt-12">
+        <div className="flex items-center justify-between gap-1">
+          <ModelMenu side="bottom" onManage={onManage} />
+          <ResetSamplingButton />
         </div>
-      </div>
+        <SamplingControls showReasoning={false} />
+      </section>
+
+      <section ref={metricsSection} hidden={!showMetrics} aria-label="Metrics" className="scroll-mt-24 space-y-2.5 p-3.5 md:scroll-mt-12 [&_.metric]:text-[13px] [&_.truncate]:whitespace-normal [&_.truncate]:wrap-anywhere">
+        <Card title="Throughput" icon={<Gauge />}>
+          <div className="grid grid-cols-2 gap-2">
+            <Stat label="Last prefill" value={rate(lastPrefill)} />
+            <Stat label="Last decode" value={rate(lastDecode)} />
+            {phase === "decode" && <Stat label="Live stream estimate" value={rate(liveTps)} />}
+            <Stat label="Requests" value={n(engine?.requests ?? stats?.counters?.requests)} />
+            <Stat label="Tokens out" value={compact(engine?.total_completion_tokens ?? stats?.counters?.completion_tokens)} />
+          </div>
+          {tpsHistory.length > 0 && <MiniArea data={tpsHistory} />}
+        </Card>
+
+        <Card title="Host memory and cooling" icon={<Cpu />}>
+          <div className="grid grid-cols-2 gap-2.5">
+            <Stat label="RAM used" value={gib(memory?.used_bytes)} sub={memory ? `of ${gib(memory.total_bytes)}` : undefined} />
+            <Stat label="VRAM used" value={gib(gpu ? gpu.mem_used_mib * 1024 ** 2 : null)} sub={gpu ? `${gib(gpu.mem_free_mib * 1024 ** 2)} free` : undefined} />
+            <Stat label="Left fan" value={rpm(fan?.fan1_rpm)} />
+            <Stat label="Right fan" value={rpm(fan?.fan2_rpm)} />
+            <Stat label="CPU" value={cpuTemp == null ? "—" : `${Math.round(cpuTemp)} °C`} sub={stats?.cpu?.util != null ? `${Math.round(stats.cpu.util)}% load` : undefined} />
+            <Stat label="GPU" value={gpu ? `${Math.round(gpu.temp_c)} °C` : "—"} sub={gpu ? `${Math.round(gpu.power_w)} W · ${Math.round(gpu.util)}% load` : undefined} />
+          </div>
+        </Card>
+
+        <Card title="Physical disk I/O" icon={<HardDrive />}>
+          <div className="grid grid-cols-2 gap-2">
+            <Stat label="Read" value={io(disk?.read_bytes_s)} />
+            <Stat label="Write" value={io(disk?.write_bytes_s)} />
+            <Stat label="Active time" value={disk?.busy_pct == null ? "—" : `${disk.busy_pct.toFixed(1)}%`} />
+          </div>
+        </Card>
+
+        <Card title="KV cache" icon={<Layers />}>
+          <Meter value={engine?.pos} max={engine?.max_context} label="Context used"
+            detail={engine?.pos != null && engine.max_context != null ? `${n(engine.pos)} / ${n(engine.max_context)}` : null} />
+          <div className="grid grid-cols-2 gap-2">
+            <Stat label="Host allocation" value={gib(engine?.kv_host_bytes, 3)} sub={engine?.kv_host_bytes?.toLocaleString() ? `${engine.kv_host_bytes.toLocaleString()} bytes` : undefined} />
+            <Stat label="VRAM allocation" value={gib(engine?.kv_vram_bytes, 3)} sub={engine?.kv_vram_bytes?.toLocaleString() ? `${engine.kv_vram_bytes.toLocaleString()} bytes` : undefined} />
+            <Stat label="Format" value={info.kvFormat ?? "—"} />
+            <Stat label="Prefix reuse" value={info.supportsSessionCache ? `${((stats?.kv_hit_rate ?? 0) * 100).toFixed(1)}%` : engine?.session_reuse === false ? "Off" : "—"} />
+            {timings?.promptTokens != null && <Stat label="Last chat cache hit" value={`${n(timings.cached)} / ${n(timings.promptTokens)}`} />}
+          </div>
+        </Card>
+
+        {engine && <Card title="Engine" icon={<Database />}>
+          <Meter value={engine.moe_gpu_slots} max={engine.moe_total_experts} label="Experts in VRAM"
+            detail={engine.moe_gpu_slots != null ? `${n(engine.moe_gpu_slots)} / ${n(engine.moe_total_experts)}` : null} />
+          <div className="grid grid-cols-2 gap-2">
+            <Stat label={info.mtpReported ? "MTP" : "Drafting"} value={(info.mtpReported ? info.mtp : engine.dflash2_enabled) ? "On" : "Off"} />
+            <Stat label="Drafts accepted" value={engine.dflash2_drafts ? `${n(engine.dflash2_accepted)} / ${n(engine.dflash2_drafts)}` : null} />
+            {info.supportsSessionCache && <>
+              <Stat label="Prefix hits" value={n(engine.prefix_hits)} />
+              <Stat label="Tokens saved" value={compact(engine.prefix_tokens_saved)} />
+              <Stat label="Parked sessions" value={n(engine.parked_sessions?.length)} />
+              <Stat label="Checkpoints" value={n(engine.checkpoints?.length)} />
+            </>}
+          </div>
+        </Card>}
+      </section>
     </aside>
   );
 }
-
-export default ObservabilityRail;

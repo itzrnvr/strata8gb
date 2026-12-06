@@ -8,7 +8,6 @@ import {
   baseValuesFor,
   isNamedPreset,
   presetLabel,
-  samplingSummary,
 } from "@/lib/sampling";
 import { EFFORTS } from "@/lib/types";
 import type { MtpMode, NamedPreset } from "@/lib/types";
@@ -118,6 +117,8 @@ export function SamplingControls({
   const params = useStudio((s) => s.params);
   const setParams = useStudio((s) => s.setParams);
 
+  const maxTokensId = useId();
+  const effortId = useId();
   const [maxTokensDraft, setMaxTokensDraft] = useState<string | null>(null);
 
   const named = isNamedPreset(params.preset) ? (params.preset as NamedPreset) : null;
@@ -196,13 +197,13 @@ export function SamplingControls({
         />
         <div className="flex flex-col gap-1.5">
           <span className="flex items-baseline justify-between gap-2">
-            <label htmlFor="sampling-max" className="text-[13px] font-medium text-foreground">
+            <label htmlFor={maxTokensId} className="text-[13px] font-medium text-foreground">
               Longest answer
             </label>
             <span className="metric text-[12px] text-muted-foreground">tokens</span>
           </span>
           <input
-            id="sampling-max"
+            id={maxTokensId}
             type="number"
             min={64}
             max={131072}
@@ -315,11 +316,11 @@ export function SamplingControls({
 
       {showReasoning ? (
         <div className="flex flex-col gap-1.5">
-          <label htmlFor="sampling-effort" className="text-[13px] font-medium text-foreground">
+          <label htmlFor={effortId} className="text-[13px] font-medium text-foreground">
             Reasoning effort
           </label>
           <select
-            id="sampling-effort"
+            id={effortId}
             value={params.enable_thinking ? params.reasoning_effort : "none"}
             onChange={(e) => {
               const v = e.target.value;
@@ -369,9 +370,7 @@ export function SamplingControls({
         </p>
       </div>
 
-      <p className="border-t border-border pt-2.5 text-[12px] leading-tight text-[var(--ds-text-muted)]">
-        {samplingSummary(params)}. Saved for this model in this browser.
-      </p>
+
     </div>
   );
 }

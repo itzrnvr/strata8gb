@@ -5,7 +5,7 @@ import { MessageItem } from "./MessageItem";
 import { Composer } from "./Composer";
 import { useStudio, uid } from "@/lib/store";
 import { useEngineInfo } from "@/lib/engineInfo";
-import { streamChat, type StreamTimings } from "@/lib/api";
+import { streamChat, type StreamUsage, type StreamTimings } from "@/lib/api";
 import type { ChatMessage } from "@/lib/types";
 import { cn } from "cn";
 
@@ -29,7 +29,7 @@ function greeting(now = new Date()): string {
   return "Working late";
 }
 
-export function ChatPanel() {
+export function ChatPanel({ onSettings }: { onSettings: () => void }) {
   const activeId = useStudio((s) => s.activeId);
   const messages = useStudio((s) => s.sessions.find((x) => x.id === s.activeId)?.messages);
   const systemPrompt = useStudio((s) => s.systemPrompt);
@@ -153,7 +153,7 @@ export function ChatPanel() {
         if (rafRef.current == null) rafRef.current = requestAnimationFrame(flush);
       };
 
-      let usage: { prompt_tokens?: number; completion_tokens?: number; cached_tokens?: number; decode_tokens_per_second?: number } = {};
+      let usage: StreamUsage = {};
       let timings: StreamTimings = {};
       streamChat(
         wire,
@@ -199,7 +199,9 @@ export function ChatPanel() {
                       tps,
                       drafted: timings.dflash2_drafted ?? 0,
                       accepted: timings.dflash2_accepted ?? 0,
-                      cached: usage.cached_tokens ?? 0,
+                      cached: usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0,
+                      promptTokens: usage.prompt_tokens,
+                      prefillTps: usage.prefill_tokens_per_second ?? (timings.prefill_ms && usage.prompt_tokens != null ? usage.prompt_tokens * 1000 / timings.prefill_ms : undefined),
                     },
             });
             setPhase("idle");
@@ -352,7 +354,7 @@ export function ChatPanel() {
       </div>
 
       )}
-      <Composer onSend={(text) => runTurn(activeId, text)} onStop={onStop} busy={busy} disabled={!engineUp} />
+      <Composer onSettings={onSettings} onSend={(text) => runTurn(activeId, text)} onStop={onStop} busy={busy} disabled={!engineUp} />
       {msgs.length === 0 && <div className="mb-auto" />}
     </div>
   );

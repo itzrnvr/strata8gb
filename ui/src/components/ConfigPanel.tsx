@@ -28,7 +28,6 @@ import { cn } from "cn";
 import { Qwen4Form } from "./engine/Qwen4Form";
 import { InklingForm } from "./engine/InklingForm";
 import { Fold, ReadOnlyRow, Section, formatUptime } from "./engine/Fields";
-import { SamplingControls } from "./SamplingControls";
 import { ThemeChips } from "./ThemeMenu";
 
 function seedDraft(config: ProxyConfig | null, selected: StudioModel | null): SettingsDraft {
@@ -502,17 +501,6 @@ export function ConfigPanel() {
               takes about 60 to 80 seconds; any loaded conversation context is dropped.
             </p>
           </section>
-
-          <Separator className="bg-border" />
-
-          {/* ------------------------------------------------ Sampling */}
-          <Section title="Sampling">
-            <p className="text-xs text-muted-foreground">
-              The same controls as the chat box's Settings, kept per model. They travel with every request, so they
-              apply at once without a restart.
-            </p>
-            <SamplingControls />
-          </Section>
 
           <Separator className="bg-border" />
 
