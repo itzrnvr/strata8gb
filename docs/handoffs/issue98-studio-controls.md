@@ -11,6 +11,7 @@
 - Engine operations live in the store and poll `/api/stats` for up to 180 s; the proxy's "not healthy in 30s" stays visible while the UI keeps waiting (real loads are 60–80 s), and every load shows seconds.
 - The guard banner replaces the generic offline banner only when `guard.stop_reason` exists, so they never stack; Start posts `/api/engine/start` in both auto-restart states.
 - Fold, never hide: Memory/Environment (Qwen4) and Advanced engine settings (Inkling) are collapsed with a one-line summary; every control stays one click away.
+- Issue 111 removed the presets and Focused's greedy default: effort and temperature are the only sampling settings, everything else is Qwen's fixed value for the mode.
 
 ## Measured vs inferred
 - Measured in headless Chrome against the fake same-origin proxy `evidence/issue98/harness.mjs`, driven by `check.mjs`: 36/36 checks, 0 console errors, 0 page errors at 1440×900, 1024×768 and 390×844. Evidence: `evidence/issue98/results.json`, `run.log`, screenshots `shots/{1440,1024,390}-*.png`, request bodies `requests/*.json`.

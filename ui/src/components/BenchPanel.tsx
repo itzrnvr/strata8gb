@@ -5,9 +5,10 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
 import { runCompletion } from "@/lib/api";
 import { useStudio } from "@/lib/store";
+import { useEngineInfo } from "@/lib/engineInfo";
 import type { BenchRun } from "@/lib/types";
 
-const PRESETS = [
+const BENCH_PROMPTS = [
   {
     label: "Fibonacci",
     prompt: "List the first 15 Fibonacci numbers separated by commas: 0, 1, 1,",
@@ -45,12 +46,13 @@ function acceptPct(run: BenchRun): string {
 
 export function BenchPanel() {
   const params = useStudio((s) => s.params);
+  const engine = useEngineInfo();
   const bench = useStudio((s) => s.bench);
   const addBench = useStudio((s) => s.addBench);
   const clearBench = useStudio((s) => s.clearBench);
 
-  const [label, setLabel] = useState<string>(PRESETS[0].label);
-  const [prompt, setPrompt] = useState<string>(PRESETS[0].prompt);
+  const [label, setLabel] = useState<string>(BENCH_PROMPTS[0].label);
+  const [prompt, setPrompt] = useState<string>(BENCH_PROMPTS[0].prompt);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastWallMs, setLastWallMs] = useState<number | null>(null);
@@ -65,7 +67,7 @@ export function BenchPanel() {
     setError(null);
     const started = performance.now();
     try {
-      const res = await runCompletion(prompt, params);
+      const res = await runCompletion(prompt, params, engine.family);
       const wallMs = performance.now() - started;
 
       const promptTokens = res.usage.prompt_tokens;
@@ -109,7 +111,7 @@ export function BenchPanel() {
             </h3>
 
             <div className="flex flex-wrap gap-2">
-              {PRESETS.map((p) => {
+              {BENCH_PROMPTS.map((p) => {
                 const active = label === p.label && prompt === p.prompt;
                 return (
                   <Button
@@ -191,7 +193,7 @@ export function BenchPanel() {
               <div className="panel px-4 py-6 text-center">
                 <p className="text-sm text-muted-foreground">No benchmark runs yet.</p>
                 <p className="mt-1 text-xs text-[var(--ds-text-muted)]">
-                  Pick a preset above and run it to see prefill and decode rates.
+                  Pick a benchmark above and run it to see prefill and decode rates.
                 </p>
               </div>
             ) : (

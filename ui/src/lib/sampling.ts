@@ -1,209 +1,197 @@
-import type { NamedPreset, ParamPreset, Params } from "./types";
-import { DEFAULT_PARAMS } from "./types";
+import type { Effort, ModelFamily, Params } from "./types";
 
 /**
- * Sampling presets, in the spirit of LM Studio's three buttons.
+ * Sampling as the owner asked for it (issue 111): two settings the reader chooses — the
+ * reasoning effort and the temperature — and everything else fixed to the model card's
+ * recommended value for the mode.
  *
- * A preset sets only the sampler values (temperature, top-p, top-k, min-p and the
- * three penalties). The answer length, seed, reasoning effort and MTP are choices
- * about the request, not about how tokens are drawn, so a preset leaves them alone.
+ * There are no presets. `fixedSampling` is the only place the fixed numbers live, both for
+ * the request body (`paramBody` in lib/api.ts) and for the one read-only line under the
+ * temperature, so a value cannot drift between the panel and the wire.
  */
-export interface SamplingPreset {
-  label: string;
-  hint: string;
-  values: Pick<
-    Params,
-    | "temperature"
-    | "top_p"
-    | "top_k"
-    | "min_p"
-    | "repeat_penalty"
-    | "presence_penalty"
-    | "frequency_penalty"
-  >;
+
+/** The sampler values that are not the reader's: Qwen's model-card values, or Inkling's. */
+export interface FixedSampling {
+  top_p: number;
+  top_k: number;
+  min_p: number;
+  repeat_penalty: number;
+  presence_penalty: number;
+  frequency_penalty: number;
 }
 
-export const SAMPLING_PRESETS: Record<NamedPreset, SamplingPreset> = {
-  focused: {
-    label: "Focused",
-    hint: "The same answer every time. Best for code, facts and benchmarks.",
-    values: {
-      temperature: 0,
-      top_p: 1,
-      top_k: 1,
+/**
+ * Inkling has no reasoning and no model card list: the values Studio has always sent it
+ * (the DEFAULT_PARAMS of issue #98) stay fixed.
+ */
+const INKLING_FIXED: FixedSampling = {
+  top_p: 1,
+  top_k: 1,
+  min_p: 0,
+  repeat_penalty: 1,
+  presence_penalty: 0,
+  frequency_penalty: 0,
+};
+
+const FIXED_SAMPLING: Record<ModelFamily, { thinking: FixedSampling; plain: FixedSampling }> = {
+  qwen4: {
+    // Qwen4-35B-A3B model card, thinking on: temperature 1.0, top_p 0.95, top_k 20.
+    thinking: {
+      top_p: 0.95,
+      top_k: 20,
       min_p: 0,
       repeat_penalty: 1,
       presence_penalty: 0,
       frequency_penalty: 0,
     },
-  },
-  balanced: {
-    label: "Balanced",
-    hint: "A little variety, still on task. A good everyday choice.",
-    values: {
-      temperature: 0.7,
-      top_p: 0.95,
-      top_k: 40,
-      min_p: 0.02,
-      repeat_penalty: 1.1,
-      presence_penalty: 0,
+    // The same card without thinking: top_p 0.80, top_k 20, presence penalty 1.5.
+    plain: {
+      top_p: 0.8,
+      top_k: 20,
+      min_p: 0,
+      repeat_penalty: 1,
+      presence_penalty: 1.5,
       frequency_penalty: 0,
     },
   },
-  creative: {
-    label: "Creative",
-    hint: "More variety and less repetition. Best for writing, not for facts.",
-    values: {
-      temperature: 1,
-      top_p: 1,
-      top_k: 80,
-      min_p: 0,
-      repeat_penalty: 1.05,
-      presence_penalty: 0.3,
-      frequency_penalty: 0.2,
-    },
-  },
+  inkling: { thinking: INKLING_FIXED, plain: INKLING_FIXED },
 };
 
-export const PRESET_ORDER: NamedPreset[] = ["focused", "balanced", "creative"];
-
-/** The sampler keys, in the order the panel shows them. */
-export const SAMPLER_KEYS = [
-  "temperature",
-  "top_p",
-  "top_k",
-  "min_p",
-  "repeat_penalty",
-  "presence_penalty",
-  "frequency_penalty",
-] as const;
-
-export type SamplerKey = (typeof SAMPLER_KEYS)[number];
-
-export function isNamedPreset(v: unknown): v is NamedPreset {
-  return v === "focused" || v === "balanced" || v === "creative";
+/** The fixed sampler values for a family and mode. A copy: callers cannot edit the table. */
+export function fixedSampling(family: ModelFamily, thinking: boolean): FixedSampling {
+  return { ...FIXED_SAMPLING[family][thinking ? "thinking" : "plain"] };
 }
 
-/** The sampler values of a preset. */
-export function presetValues(name: NamedPreset): SamplingPreset["values"] {
-  return { ...SAMPLING_PRESETS[name].values };
+/** Thinking is a Qwen4 setting; Inkling has no reasoning, so it always counts as off. */
+export function thinkingFor(family: ModelFamily, effort: Effort): boolean {
+  return family === "qwen4" && effort !== "none";
 }
 
-/** A full Params set for a preset: the sampler values plus the request choices kept from `from`. */
-export function applyPreset(from: Params, name: NamedPreset): Params {
-  return { ...from, ...presetValues(name), preset: name, basePreset: undefined };
-}
-
-export function presetLabel(preset: ParamPreset): string {
-  return preset === "custom" ? "Custom" : SAMPLING_PRESETS[preset].label;
-}
-
-/** Short, plain names for the summary line. */
-export const SAMPLER_LABELS: Record<SamplerKey, string> = {
-  temperature: "temperature",
-  top_p: "top-p",
-  top_k: "top-k",
-  min_p: "min-p",
-  repeat_penalty: "repeat penalty",
-  presence_penalty: "presence penalty",
-  frequency_penalty: "frequency penalty",
-};
-
-function sameNumber(a: number, b: number): boolean {
-  return Math.abs(a - b) < 1e-9;
+/** The model card's temperature for the mode: 1.0 with thinking on, 0.7 with it off. */
+export function defaultTemperature(family: ModelFamily, thinking: boolean): number {
+  if (family !== "qwen4") return 0;
+  return thinking ? 1 : 0.7;
 }
 
 /**
- * The sampler values a Custom set is measured against. When the set started from a
- * preset, that preset; otherwise Balanced, so an old saved set still gets a useful line.
+ * A fresh seed for every request on the Qwen4 family: at temperature 1.0 a fixed seed would
+ * make Regenerate repeat the same answer. Inkling keeps today's fixed 42.
  */
-export function baseValuesFor(params: Params): { name: NamedPreset; values: SamplingPreset["values"] } {
-  const name = isNamedPreset(params.basePreset) ? params.basePreset : "balanced";
-  return { name, values: SAMPLING_PRESETS[name].values };
+export function defaultSeed(family: ModelFamily): number {
+  return family === "qwen4" ? -1 : 42;
 }
 
-/** Values that differ from the preset the set started from (empty when nothing changed). */
-export function samplerDiff(params: Params): SamplerKey[] {
-  const { values } = baseValuesFor(params);
-  return SAMPLER_KEYS.filter((k) => !sameNumber(params[k], values[k]));
+/** The settings a model of this family starts with: effort High, thinking on for Qwen4. */
+export function defaultParamsFor(family: ModelFamily): Params {
+  const thinking = family === "qwen4";
+  return {
+    temperature: defaultTemperature(family, thinking),
+    max_tokens: 512,
+    seed: defaultSeed(family),
+    reasoning_effort: thinking ? "high" : "none",
+    mtp: "default",
+  };
 }
 
-/** One line under the composer: what is set, and which values left the preset. */
+export const EFFORT_LABEL: Record<Effort, string> = {
+  none: "Off",
+  low: "Low",
+  high: "High",
+  xhigh: "X-High",
+};
+
+/**
+ * A stored effort as one of the model's four levels. `minimal` and `medium` were Studio's
+ * words, not the model's; they become the nearest level the model has.
+ */
+const EFFORT_ALIASES: Record<string, Effort> = {
+  none: "none",
+  off: "none",
+  minimal: "low",
+  low: "low",
+  medium: "high",
+  high: "high",
+  xhigh: "xhigh",
+  "x-high": "xhigh",
+};
+
+export function normalizeEffort(value: unknown): Effort {
+  if (typeof value !== "string") return "high";
+  return EFFORT_ALIASES[value.trim().toLowerCase()] ?? "high";
+}
+
+/**
+ * The settings after the reader picks an effort. Crossing the line between On and Off (either
+ * way) brings that mode's temperature back; Low to High leaves the temperature alone.
+ */
+export function applyEffort(params: Params, effort: Effort, family: ModelFamily): Params {
+  const next: Effort = family === "inkling" ? "none" : normalizeEffort(effort);
+  const was = thinkingFor(family, params.reasoning_effort);
+  const now = thinkingFor(family, next);
+  return {
+    ...params,
+    reasoning_effort: next,
+    temperature: was === now ? params.temperature : defaultTemperature(family, now),
+  };
+}
+
+/** 0.80 -> "0.8", 1.50 -> "1.5": a penalty as the line prints it. */
+function penaltyText(value: number): string {
+  return value.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+/** One read-only line: what is fixed for this family and mode, read from the table above. */
+export function fixedSamplingLine(family: ModelFamily, thinking: boolean): string {
+  const f = fixedSampling(family, thinking);
+  const parts = [`top-p ${f.top_p.toFixed(2)}`, `top-k ${f.top_k}`];
+  if (f.min_p !== 0) parts.push(`min-p ${penaltyText(f.min_p)}`);
+  const penalties: string[] = [];
+  if (f.repeat_penalty !== 1) penalties.push(`repeat penalty ${penaltyText(f.repeat_penalty)}`);
+  if (f.presence_penalty !== 0) penalties.push(`presence penalty ${penaltyText(f.presence_penalty)}`);
+  if (f.frequency_penalty !== 0) penalties.push(`frequency penalty ${penaltyText(f.frequency_penalty)}`);
+  const lead =
+    family === "qwen4"
+      ? thinking
+        ? "Qwen's recommended sampling for thinking"
+        : "Qwen's recommended sampling without thinking"
+      : "Fixed sampling for Inkling (it does not reason)";
+  return `${lead}: ${parts.join(", ")}, ${penalties.length > 0 ? penalties.join(", ") : "no penalties"}.`;
+}
+
+/** One line under the composer: the two settings the reader has, and the request choices. */
 export function samplingSummary(params: Params): string {
   const mtp = `${params.mtp === "default" ? "" : ` · MTP ${params.mtp}`}${
     params.seed < 0 ? " · seed random" : ""
   }`;
-  if (params.preset !== "custom") {
-    return (
-      `${presetLabel(params.preset)} · ${params.temperature.toFixed(2)} temp · ` +
-      `${params.top_p.toFixed(2)} top-p · ${params.top_k} top-k · ${params.max_tokens.toLocaleString()} tok${mtp}`
-    );
-  }
-  const { name } = baseValuesFor(params);
-  const changed = samplerDiff(params);
-  const list = changed.map((k) => `${SAMPLER_LABELS[k]} ${formatSampler(k, params[k])}`).join(", ");
-  return changed.length === 0
-    ? `Custom · same values as ${SAMPLING_PRESETS[name].label}${mtp}`
-    : `Custom · ${list} (not ${SAMPLING_PRESETS[name].label})${mtp}`;
-}
-
-/** A sampler value as the panel prints it. */
-export function formatSampler(key: SamplerKey, value: number): string {
-  if (key === "top_k") return String(Math.round(value));
-  if (key === "min_p") return value.toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
-  return value.toFixed(2);
+  const effort = EFFORT_LABEL[params.reasoning_effort] ?? params.reasoning_effort;
+  return `${effort} · temp ${params.temperature.toFixed(2)} · ${params.max_tokens.toLocaleString()} tok${mtp}`;
 }
 
 /**
- * Fill the fields a stored set may lack (older saved params), clamp them to the panel's
- * ranges and make sure the preset matches the values. Never throws: a bad value becomes
- * the default for that field.
+ * A stored settings object as the current shape. Older saves are migrated: a set that still
+ * names a preset loads as the family's defaults (the preset's sampler values go), while a
+ * hand-tuned set — `custom`, or a save from before the presets — keeps the temperature and
+ * seed the reader chose when they are plain numbers. Never throws.
  */
-export function normalizeParams(raw: unknown): Params {
+export function normalizeParams(raw: unknown, family: ModelFamily = "qwen4"): Params {
   const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const num = (key: keyof Params, fallback: number, min: number, max: number) => {
+  const num = (key: string, fallback: number, min: number, max: number) => {
     const v = r[key];
     const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : Number.NaN;
     return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
   };
-  const values = {
-    temperature: num("temperature", DEFAULT_PARAMS.temperature, 0, 2),
-    top_p: num("top_p", DEFAULT_PARAMS.top_p, 0, 1),
-    top_k: Math.round(num("top_k", DEFAULT_PARAMS.top_k, 1, 200)),
-    min_p: num("min_p", DEFAULT_PARAMS.min_p, 0, 1),
-    repeat_penalty: num("repeat_penalty", DEFAULT_PARAMS.repeat_penalty, 0.1, 3),
-    presence_penalty: num("presence_penalty", DEFAULT_PARAMS.presence_penalty, -2, 2),
-    frequency_penalty: num("frequency_penalty", DEFAULT_PARAMS.frequency_penalty, -2, 2),
-  };
-  const declared: ParamPreset =
-    r.preset === "focused" || r.preset === "balanced" || r.preset === "creative" || r.preset === "custom"
-      ? r.preset
-      : "focused";
-  const matches = (name: NamedPreset) =>
-    SAMPLER_KEYS.every((k) => sameNumber(values[k], SAMPLING_PRESETS[name].values[k]));
-  let preset: ParamPreset = declared;
-  let basePreset: NamedPreset | undefined = isNamedPreset(r.basePreset) ? r.basePreset : undefined;
-  if (declared === "focused" && r.preset === undefined) {
-    // A save from before the presets: name the preset these values actually are.
-    const match = PRESET_ORDER.find((name) => matches(name));
-    preset = match ?? "custom";
-    if (!match) basePreset = undefined;
-  } else if (declared !== "custom" && !matches(declared)) {
-    // A named preset that no longer matches its values is a Custom set that started there.
-    preset = "custom";
-    basePreset = declared;
-  }
+  const base = defaultParamsFor(family);
+  const effort: Effort = family === "inkling" ? "none" : normalizeEffort(r.reasoning_effort);
+  const thinking = thinkingFor(family, effort);
+  // `focused` / `balanced` / `creative` set the temperature and the seed themselves: discard them.
+  const fromNamedPreset = typeof r.preset === "string" && r.preset.trim().toLowerCase() !== "custom";
   return {
-    ...values,
-    max_tokens: Math.round(num("max_tokens", DEFAULT_PARAMS.max_tokens, 1, 131072)),
-    seed: Math.round(num("seed", DEFAULT_PARAMS.seed, -1, 2147483647)),
-    reasoning_effort:
-      typeof r.reasoning_effort === "string" && r.reasoning_effort
-        ? r.reasoning_effort
-        : DEFAULT_PARAMS.reasoning_effort,
-    enable_thinking: typeof r.enable_thinking === "boolean" ? r.enable_thinking : DEFAULT_PARAMS.enable_thinking,
+    temperature: fromNamedPreset
+      ? defaultTemperature(family, thinking)
+      : num("temperature", defaultTemperature(family, thinking), 0, 2),
+    max_tokens: Math.round(num("max_tokens", base.max_tokens, 1, 131072)),
+    seed: fromNamedPreset ? defaultSeed(family) : Math.round(num("seed", defaultSeed(family), -1, 2147483647)),
+    reasoning_effort: effort,
     mtp: r.mtp === "on" || r.mtp === "off" || r.mtp === "default" ? r.mtp : "default",
-    preset,
-    basePreset,
   };
 }

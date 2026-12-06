@@ -1,5 +1,6 @@
-import type { ModelsResponse, Params, ProxyConfig, Stats } from "./types";
-import { modelsFromResponse, normalizeProxyConfig } from "./models";
+import type { ModelFamily, ModelsResponse, Params, ProxyConfig, Stats } from "./types";
+import { modelsFromResponse, normalizeProxyConfig } from "./models.ts";
+import { fixedSampling, thinkingFor } from "./sampling.ts";
 
 export interface StreamTimings {
   prefill_ms?: number;
@@ -27,23 +28,21 @@ export interface StreamHandlers {
 }
 
 /**
- * The request fields of engine issue #96. Every value is sent on every request; `mtp`
- * only when the reader picked on or off, because "model default" means "do not say".
- * A seed of -1 means "random": a fresh seed is picked here and sent, never -1.
+ * The request fields of engine issue #96. Every value is sent on every request: the reader's
+ * temperature, the model card's fixed sampler values for the mode (`fixedSampling`), and the
+ * request choices (length, seed, effort). `mtp` is sent only when the reader picked on or off,
+ * because "model default" means "do not say". A seed of -1 means "random": a fresh seed is
+ * picked here and sent, never -1.
  */
-export function paramBody(p: Params) {
+export function paramBody(p: Params, family: ModelFamily) {
+  const thinking = thinkingFor(family, p.reasoning_effort);
   const body: Record<string, unknown> = {
     temperature: p.temperature,
-    top_p: p.top_p,
-    top_k: p.top_k,
-    min_p: p.min_p,
-    repeat_penalty: p.repeat_penalty,
-    presence_penalty: p.presence_penalty,
-    frequency_penalty: p.frequency_penalty,
+    ...fixedSampling(family, thinking),
     max_tokens: p.max_tokens,
     seed: p.seed >= 0 ? Math.floor(p.seed) : Math.floor(Math.random() * 2147483647),
-    reasoning_effort: p.reasoning_effort,
-    enable_thinking: p.enable_thinking,
+    reasoning_effort: family === "inkling" ? "none" : p.reasoning_effort,
+    enable_thinking: thinking,
   };
   if (p.mtp === "on") body.mtp = true;
   if (p.mtp === "off") body.mtp = false;
@@ -53,6 +52,7 @@ export function paramBody(p: Params) {
 export async function streamChat(
   messages: { role: string; content: string; reasoning_content?: string }[],
   params: Params,
+  family: ModelFamily,
   h: StreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -61,7 +61,7 @@ export async function streamChat(
     resp = await fetch("/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify({ messages, stream: true, stream_options: { include_usage: true }, ...paramBody(params) }),
+      body: JSON.stringify({ messages, stream: true, stream_options: { include_usage: true }, ...paramBody(params, family) }),
       signal,
     });
   } catch (e) {
@@ -115,7 +115,7 @@ export async function streamChat(
   h.onDone?.(finish);
 }
 
-export async function runCompletion(prompt: string, params: Params): Promise<{
+export async function runCompletion(prompt: string, params: Params, family: ModelFamily): Promise<{
   text: string;
   usage: { prompt_tokens: number; completion_tokens: number; cached_tokens: number };
   timings: { prefill_ms: number; decode_ms: number; dflash2_drafted: number; dflash2_accepted: number };
@@ -123,7 +123,7 @@ export async function runCompletion(prompt: string, params: Params): Promise<{
   const resp = await fetch("/v1/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ prompt, ...paramBody(params) }),
+    body: JSON.stringify({ prompt, ...paramBody(params, family) }),
   });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
   const j = await resp.json();

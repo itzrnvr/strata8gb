@@ -2,10 +2,9 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { engineAction, getConfig, getModels, getStats, postConfig, type ConfigResponse, type EngineResponse } from "./api";
 import { loadedModel, normalizeProxyConfig } from "./models";
-import { normalizeParams } from "./sampling";
+import { defaultParamsFor, normalizeParams } from "./sampling";
 import { DEFAULT_THEME, persistThemeMode, type ThemeMode } from "./theme";
-import type { BenchRun, ChatMessage, Params, Phase, ProxyConfig, Session, Stats, StudioModel } from "./types";
-import { DEFAULT_PARAMS } from "./types";
+import type { BenchRun, ChatMessage, ModelFamily, Params, Phase, ProxyConfig, Session, Stats, StudioModel } from "./types";
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 
@@ -94,7 +93,7 @@ interface StudioState {
   truncateFrom: (sid: string, mid: string) => void;
   setParams: (p: Partial<Params>) => void;
   /** Move the live params onto another model's saved set (no-op when already there). */
-  bindParams: (key: string) => void;
+  bindParams: (key: string, family: ModelFamily) => void;
   setStats: (s: Stats | null) => void;
   setEngineUp: (b: boolean) => void;
   /** Poll /api/stats once and fold the answer into the store (used by the 1.5 s poll and Retry). */
@@ -167,7 +166,7 @@ export const useStudio = create<StudioState>()(
       return {
         sessions: [first],
         activeId: first.id,
-        params: { ...DEFAULT_PARAMS },
+        params: defaultParamsFor("qwen4"),
         paramsKey: null,
         paramsByModel: {},
         stats: null,
@@ -261,28 +260,15 @@ export const useStudio = create<StudioState>()(
         setParams: (patch) =>
           set((st) => {
             const next: Params = { ...st.params, ...patch };
-            const touchesSampler =
-              "temperature" in patch ||
-              "top_p" in patch ||
-              "top_k" in patch ||
-              "min_p" in patch ||
-              "repeat_penalty" in patch ||
-              "presence_penalty" in patch ||
-              "frequency_penalty" in patch;
-            // A hand-tuned sampler value leaves the preset; request choices (length, seed, MTP) do not.
-            if (touchesSampler && patch.preset === undefined) {
-              next.preset = "custom";
-              next.basePreset = st.params.preset === "custom" ? (st.params.basePreset ?? "balanced") : st.params.preset;
-            }
             const paramsByModel = st.paramsKey ? { ...st.paramsByModel, [st.paramsKey]: next } : st.paramsByModel;
             return { params: next, paramsByModel };
           }),
-        bindParams: (key) =>
+        bindParams: (key, family) =>
           set((st) => {
             if (st.paramsKey === key) return {};
             const paramsByModel = st.paramsKey ? { ...st.paramsByModel, [st.paramsKey]: st.params } : st.paramsByModel;
-            const params = paramsByModel[key] ? normalizeParams(paramsByModel[key]) : normalizeParams(DEFAULT_PARAMS);
-            return { paramsKey: key, paramsByModel, params };
+            // A model never seen before starts on its family's defaults; a saved set is migrated.
+            return { paramsKey: key, paramsByModel, params: normalizeParams(paramsByModel[key], family) };
           }),
         setStats: (s) => set({ stats: s }),
         setEngineUp: (b) => set({ engineUp: b }),

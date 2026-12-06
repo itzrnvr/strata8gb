@@ -158,8 +158,8 @@ export function StudioShell() {
   const samplingKey = useMemo(() => samplingKeyFor(models, stats, engine.modelId), [models, stats, engine.modelId]);
   useEffect(() => {
     if (!stats) return;
-    bindParams(samplingKey);
-  }, [stats, samplingKey, bindParams]);
+    bindParams(samplingKey, engine.family);
+  }, [stats, samplingKey, engine.family, bindParams]);
 
   /* The model list is read once, and again whenever the engine comes back (a restart may have loaded
      another file; a folder may have changed). */
