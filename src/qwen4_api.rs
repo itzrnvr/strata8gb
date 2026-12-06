@@ -1519,11 +1519,13 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
         match role {
             "user" => anthropic_user_turn(m, i, &mut messages)?,
             "assistant" => anthropic_assistant_turn(m, i, &mut messages)?,
+            // a system message between turns (issue #106, section E) becomes a system turn at its place
+            "system" => anthropic_system_turn(m, i, &mut messages)?,
             other => {
                 return Err(ApiError::bad(
                     "invalid_request_error",
                     format!(
-                        "messages.{}: unexpected role {}; only user and assistant are allowed in messages (use the top-level system)",
+                        "messages.{}: unexpected role {}; only user, assistant and system are allowed in messages",
                         i, other
                     ),
                 ))
@@ -1588,7 +1590,7 @@ fn anthropic_user_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiE
                         })?;
                         let content = match b.get("content") {
                             Some(Val::Str(text)) => s(text),
-                            Some(Val::Arr(items)) => Val::Arr(anthropic_tool_result_parts(items, i, j)?),
+                            Some(Val::Arr(items)) => Val::Arr(anthropic_tool_result_parts(items)),
                             None | Some(Val::Null) => s(""),
                             Some(_) => {
                                 return Err(ApiError::bad(
@@ -1637,26 +1639,18 @@ fn anthropic_user_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiE
     }
 }
 
-fn anthropic_tool_result_parts(items: &[Val], i: usize, j: usize) -> Result<Vec<Val>, ApiError> {
+/// The blocks of a `tool_result`'s content array (issue #106, section E): text and images are rendered, and a block
+/// the server cannot render (`tool_reference`, a document, ...) is skipped instead of refused.
+fn anthropic_tool_result_parts(items: &[Val]) -> Vec<Val> {
     let mut parts = Vec::new();
     for b in items {
         match b.get("type").and_then(|t| t.as_str()) {
             Some("text") => parts.push(obj(vec![("type", s("text")), ("text", s(&text_field(b)))])),
             Some("image") => parts.push(obj(vec![("type", s("image"))])),
-            other => {
-                return Err(ApiError::bad(
-                    "invalid_request_error",
-                    format!(
-                        "messages.{}.content.{}.content: unsupported content block type {}",
-                        i,
-                        j,
-                        other.unwrap_or("null")
-                    ),
-                ))
-            }
+            _ => {}
         }
     }
-    Ok(parts)
+    parts
 }
 
 fn anthropic_assistant_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiError> {
@@ -1733,7 +1727,43 @@ fn anthropic_assistant_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(),
     }
 }
 
-/// Anthropic tools (`{name, description, input_schema}`) as the OpenAI shape the template reads.
+/// A `system` message between turns (issue #106, section E): a string or an array of text blocks. `cache_control` is
+/// ignored and a block the server cannot render (a `tool_addition`, ...) is skipped, not refused.
+fn anthropic_system_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiError> {
+    match m.get("content") {
+        Some(Val::Str(text)) => {
+            if !text.is_empty() {
+                out.push(obj(vec![("role", s("system")), ("content", s(text))]));
+            }
+            Ok(())
+        }
+        Some(Val::Arr(blocks)) => {
+            let mut parts = Vec::new();
+            for b in blocks {
+                if b.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    parts.push(obj(vec![("type", s("text")), ("text", s(&text_field(b)))]));
+                }
+            }
+            if !parts.is_empty() {
+                out.push(obj(vec![("role", s("system")), ("content", Val::Arr(parts))]));
+            }
+            Ok(())
+        }
+        None | Some(Val::Null) => Err(ApiError::bad(
+            "invalid_request_error",
+            format!("messages.{}: missing 'content'", i),
+        )),
+        Some(_) => Err(ApiError::bad(
+            "invalid_request_error",
+            format!("messages.{}: 'content' must be a string or an array of blocks", i),
+        )),
+    }
+}
+
+/// Anthropic tools (`{name, description, input_schema}`) as the OpenAI shape the template reads (issue #106,
+/// section E): an entry with no `type` or with `type: "custom"` is a client tool, `defer_loading`, `strict` and
+/// `cache_control` are ignored and every client tool is offered; an entry with any other `type` is a server tool
+/// (web search, code execution, tool search, ...) and is not offered to the model.
 fn anthropic_tools(v: Option<&Val>) -> Result<Vec<Val>, ApiError> {
     match v {
         None | Some(Val::Null) => Ok(Vec::new()),
@@ -1744,6 +1774,10 @@ fn anthropic_tools(v: Option<&Val>) -> Result<Vec<Val>, ApiError> {
                 if has_field(t, "function") {
                     out.push(t.clone());
                     continue;
+                }
+                match t.get("type").and_then(|ty| ty.as_str()) {
+                    None | Some("custom") => {}
+                    Some(_) => continue,
                 }
                 let name = t.get("name").and_then(|n| n.as_str()).ok_or_else(|| {
                     ApiError::bad("invalid_request_error", "tools: every tool needs a 'name'".to_string())
@@ -2801,12 +2835,111 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_turns_must_be_user_or_assistant() {
-        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"system","content":"Hi"}]}"#);
+    fn anthropic_turns_may_be_system_but_not_tool() {
+        // issue #106, section E: a system message between turns is a system turn at its place
+        let body = parse(r#"{"messages":[{"role":"system","content":"Be terse."},{"role":"user","content":"Hi"}]}"#);
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].get("role").and_then(|v| v.as_str()), Some("system"));
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains("<|im_start|>system\nBe terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"), "{}", prompt);
+        // any other role is still refused
+        let body = parse(r#"{"messages":[{"role":"tool","content":"Hi"}]}"#);
         let e = anthropic_request(&body, "off").unwrap_err();
-        assert!(e.message.contains("unexpected role system"), "{}", e.message);
-        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}]}"#);
-        assert_eq!(anthropic_request(&body, "off").unwrap().effort, "off");
+        assert!(e.message.contains("unexpected role tool"), "{}", e.message);
+        assert!(e.message.contains("user, assistant and system"), "{}", e.message);
+    }
+
+    #[test]
+    fn anthropic_accepts_the_claude_code_first_request() {
+        // the request that got a 400 on 6 Dec (docs/claude-code-request-2026-12-06.txt), cut to its shape
+        let body = parse(
+            r##"{"model":"qwen4-35b-a3b","max_tokens":8000,
+                "messages":[
+                  {"role":"user","content":[{"type":"text","text":"Read hello.txt."}]},
+                  {"role":"system","content":[{"type":"text","text":"# Environment\nPlatform: darwin.","cache_control":{"type":"ephemeral"}}]}
+                ],
+                "system":[{"type":"text","text":"You are a Claude agent.","cache_control":{"type":"ephemeral"}}],
+                "tools":[
+                  {"name":"Read","description":"Reads a file","input_schema":{"type":"object","properties":{"file_path":{"type":"string"}}}},
+                  {"name":"ToolSearch","defer_loading":true,"input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},
+                  {"type":"web_search_20250305","name":"web_search","max_uses":1}
+                ],
+                "metadata":{"user_id":"abc"},
+                "context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},
+                "thinking":{"type":"adaptive","display":"omitted"},
+                "output_config":{"effort":"high"},
+                "stream":true}"##,
+        );
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.effort, "high");
+        assert!(req.thinking);
+        assert!(req.stream);
+        assert_eq!(req.model.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(req.messages.len(), 3, "the top-level system, the user turn and the system turn in its place");
+        assert_eq!(req.messages[0].get("role").and_then(|v| v.as_str()), Some("system"));
+        assert_eq!(req.messages[2].get("role").and_then(|v| v.as_str()), Some("system"));
+        // the server tool is not offered; the two client tools are, `defer_loading` ignored
+        assert_eq!(req.pass_tools.len(), 2, "{}", compact(&Val::Arr(req.pass_tools.clone())));
+        assert!(!compact(&Val::Arr(req.pass_tools.clone())).contains("web_search"));
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains("<|im_start|>system\nYou are a Claude agent.<|im_end|>\n<|im_start|>user\nRead hello.txt.<|im_end|>\n"), "{}", prompt);
+        assert!(prompt.contains("<|im_start|>system\n# Environment\nPlatform: darwin.<|im_end|>\n"), "{}", prompt);
+        assert!(prompt.contains(r#""name": "Read""#) && prompt.contains(r#""name": "ToolSearch""#), "{}", prompt);
+    }
+
+    #[test]
+    fn anthropic_tools_are_client_tools_unless_a_server_type() {
+        let tools = parse(
+            r#"[
+              {"name":"plain","input_schema":{"type":"object","properties":{}}},
+              {"name":"custom","type":"custom","strict":true,"cache_control":{"type":"ephemeral"},"input_schema":{"type":"object","properties":{}}},
+              {"type":"web_search_20250305","name":"web_search","max_uses":3},
+              {"type":"code_execution_20250825","name":"code_execution"},
+              {"type":"tool_search_20250624","name":"tool_search"}
+            ]"#,
+        );
+        let body = parse(&format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"tools":{}}}"#, compact(&tools)));
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.pass_tools.len(), 2, "{}", compact(&Val::Arr(req.pass_tools.clone())));
+        let sent = compact(&Val::Arr(req.pass_tools.clone()));
+        assert!(sent.contains(r#""name":"plain""#), "{}", sent);
+        // only name, description and parameters are copied: strict and cache_control are ignored
+        assert!(sent.contains(r#""name":"custom""#) && !sent.contains("strict") && !sent.contains("cache_control"), "{}", sent);
+        assert!(!sent.contains("web_search") && !sent.contains("code_execution") && !sent.contains("tool_search"), "{}", sent);
+        assert!(!render_request(&req).unwrap().contains("web_search"));
+    }
+
+    #[test]
+    fn tool_result_content_skips_blocks_the_server_cannot_render() {
+        let body = parse(
+            r#"{"messages":[
+                 {"role":"user","content":"search tools"},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"search_tools","input":{"query":"weather"}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[
+                     {"type":"text","text":"found get_weather"},
+                     {"type":"tool_reference","tool_name":"get_weather"}
+                 ]}]}
+               ]}"#,
+        );
+        let req = anthropic_request(&body, "off").unwrap();
+        let tool = &req.messages[2];
+        assert_eq!(tool.get("role").and_then(|v| v.as_str()), Some("tool"));
+        assert_eq!(tool.get("tool_call_id").and_then(|v| v.as_str()), Some("toolu_1"));
+        assert_eq!(compact(tool.get("content").unwrap()), r#"[{"type":"text","text":"found get_weather"}]"#);
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains("<|im_start|>tool\nfound get_weather\n<|im_end|>\n"), "{}", prompt);
+    }
+
+    #[test]
+    fn unknown_top_level_fields_are_ignored_and_any_model_name_is_kept() {
+        let body = parse(
+            r#"{"model":"claude-opus-5-5","metadata":{"user_id":"x"},"container":null,"mcp_servers":[],
+                "service_tier":"auto","max_tokens":16,"messages":[{"role":"user","content":"Hi"}]}"#,
+        );
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.model.as_deref(), Some("claude-opus-5-5"), "the response gives the name back");
+        assert!(render_request(&req).is_ok());
     }
 
     #[test]
