@@ -9263,12 +9263,12 @@ impl<'a> Model<'a> {
     }
 
     /// One server request: fresh state, prefill `ids`, then up to `n_gen` tokens (MTP speculative decoding when
-    /// `use_mtp`). `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
+    /// `use_mtp`). `sp` carries the sampling controls of the request; the penalties read the context from `st.tokens`.
+    /// `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
     /// generated, prefill s, decode s, drafts accepted, drafts).
-    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, temp: f32, top_p: f32, seed: u64, use_mtp: bool, chunk: usize,
+    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, chunk: usize,
                           stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
-        let sp = Sampling::plain(temp, 20, top_p);
         self.reset_state()?;
         let mut st = State::new(self);
         let use_mtp = use_mtp && self.mtp.is_some();
@@ -9300,7 +9300,7 @@ impl<'a> Model<'a> {
         let argmax = |v: &[f32]| cands(v, 1).0[0] as i32;
         let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
         if use_mtp {
-            let mut x = sample(&logits, &sp, &st.tokens, &mut rng);
+            let mut x = sample(&logits, sp, &st.tokens, &mut rng);
             let dl = self.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
             let mut d = argmax(&dl);
             while n < n_gen && !stop.contains(&x) {
@@ -9310,14 +9310,14 @@ impl<'a> Model<'a> {
                 let nv = lg.len() / 2;
                 let (l0, l1) = lg.split_at(nv);
                 // the prefix that produced l0 ends at x: the draft d is in st.tokens but not in that prefix
-                let (ok, y) = spec_accept(l0, d, &sp, &st.tokens[..st.tokens.len() - 1], &mut rng);
+                let (ok, y) = spec_accept(l0, d, sp, &st.tokens[..st.tokens.len() - 1], &mut rng);
                 drafted += 1;
                 if ok {
                     accepted += 1;
                     if stop.contains(&d) { break; }
                     n += 1;
                     if !on_tok(d) || n >= n_gen { break; }
-                    let x2 = sample(l1, &sp, &st.tokens, &mut rng);
+                    let x2 = sample(l1, sp, &st.tokens, &mut rng);
                     let p2 = st.pos - 2;
                     let dl = self.mtp_forward(&mut st, &[d, x2], 0, p2, true)?.unwrap();
                     x = x2;
@@ -9332,7 +9332,7 @@ impl<'a> Model<'a> {
             }
         } else {
             while n < n_gen {
-                let id = sample(&logits, &sp, &st.tokens, &mut rng);
+                let id = sample(&logits, sp, &st.tokens, &mut rng);
                 if stop.contains(&id) { break; }
                 n += 1;
                 if !on_tok(id) || n >= n_gen { break; }

@@ -253,6 +253,17 @@ fn handle_chat(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8
     let temp = req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
     let top_p = req.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
     let seed = req.get("seed").and_then(|v| v.as_i64()).unwrap_or(42) as u64;
+    // issue #96: the sampling controls of this request. Every default is the pre-change sampler, so a request that
+    // sets none of them gets the same tokens for the same seed.
+    let top_k = req.get("top_k").and_then(|v| v.as_i64()).unwrap_or(20).max(1) as usize;
+    let min_p = req.get("min_p").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+    let repeat_penalty = req.get("repeat_penalty").or_else(|| req.get("repetition_penalty")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+    let repeat_penalty = if repeat_penalty > 0.0 && repeat_penalty.is_finite() { repeat_penalty as f32 } else { 1.0 };
+    let presence_penalty = req.get("presence_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let frequency_penalty = req.get("frequency_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let sp = crate::qwen4::Sampling { temp, top_k, top_p, min_p, repeat_penalty, presence_penalty, frequency_penalty };
+    // the server's --mtp is the default; a request's "mtp" overrides it for this request only
+    let use_mtp = req.get("mtp").and_then(|v| v.as_bool()).unwrap_or(use_mtp);
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let ids = match tok.encode(&text, true) {
         Ok(v) => v,
@@ -318,7 +329,7 @@ fn handle_chat(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8
         alive
     };
     sh.busy.store(true, Ordering::Relaxed);
-    let res = model.serve_generate(&ids, max_new, temp, top_p, seed, use_mtp, chunk, &stop, &mut on_tok);
+    let res = model.serve_generate(&ids, max_new, &sp, seed, use_mtp, chunk, &stop, &mut on_tok);
     sh.busy.store(false, Ordering::Relaxed);
     let (np, ng, pf, dt, acc, dr) = match res {
         Ok(v) => v,
