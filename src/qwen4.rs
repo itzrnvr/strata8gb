@@ -1255,6 +1255,12 @@ fn mtp_drafts_n() -> usize {
     MTP_DRAFTS.load(std::sync::atomic::Ordering::Relaxed).clamp(1, SNAP_ROWS_MAX)
 }
 
+/// The early stop of a chained draft (`QWEN4_MTP_PMIN`, issue #120): a draft whose top-1 probability is under it ends
+/// the chain before it. 0 is off, the default; llama.cpp's `--spec-draft-p-min` is the same rule.
+fn mtp_pmin() -> f32 {
+    envv("QWEN4_MTP_PMIN").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(1.0)).unwrap_or(0.0)
+}
+
 /// `h_row0` of `mtp_forward` that takes the seed row of a chained draft from the block's own output buffer (one device
 /// row next to `r.hm`) instead of a trunk residual row (issue #120).
 const MTP_SEED_ROW: usize = usize::MAX;
@@ -2997,7 +3003,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             n_done += 1;
             true
         };
-        model.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, &stop, 0.0, &sp, &mut cnt, &mut rng, &mut sink)?;
+        model.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, &stop, mtp_pmin(), &sp, &mut cnt, &mut rng, &mut sink)?;
     }
     if use_mtp && model.mtp_drafts() < 2 {
         let (mut drafted, mut accepted) = (0usize, 0usize);
@@ -9656,10 +9662,11 @@ impl<'a> Model<'a> {
             x = step.next_x;
             d = step.next_d;
         }
-        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step; drafts a step {}; by position: {}; rollback {:.1} ms/step",
+        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step; drafts a step {}; by position: {}; rollback {:.1} ms/step{}",
             stats.accepted, stats.drafted, 100.0 * stats.accepted as f64 / stats.drafted.max(1) as f64,
             1e3 * stats.t_verify / stats.steps.max(1) as f64, 1e3 * stats.t_draft / stats.steps.max(1) as f64,
-            dmax, mtp_pos_line(&stats.by_pos), 1e3 * stats.t_rollback / stats.steps.max(1) as f64);
+            dmax, mtp_pos_line(&stats.by_pos), 1e3 * stats.t_rollback / stats.steps.max(1) as f64,
+            if p_min > 0.0 { format!("; early stop p_min {:.2}", p_min) } else { String::new() });
         Ok((n, stats))
     }
 
@@ -9707,7 +9714,7 @@ impl<'a> Model<'a> {
         let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
         if use_mtp && self.mtp_drafts() >= 2 {
             // issue #120: chained drafts, the same method the command line calls; one step is `mtp_step`
-            let (nn, stt) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, 0.0, sp, &mut cnt, &mut rng, on_tok)?;
+            let (nn, stt) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, mtp_pmin(), sp, &mut cnt, &mut rng, on_tok)?;
             n = nn;
             accepted = stt.accepted;
             drafted = stt.drafted;
