@@ -1,5 +1,5 @@
 import { ChevronDown, Cpu, Database, Gauge, HardDrive, Layers } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ModelMenu } from "./ModelMenu";
 import { Card, Meter, MiniArea, Stat, compact, n } from "./metrics";
 import { ResetSamplingButton, SamplingControls } from "./SamplingControls";
@@ -12,10 +12,11 @@ const io = (value?: number | null) => value == null ? "—" : `${(value / 1024 *
 const rpm = (value?: number | null) => value == null ? "—" : `${value.toLocaleString()} rpm`;
 
 export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?: () => void; samplingRequest?: number }) {
-  const [showSampling, setShowSampling] = useState(true);
-  const [showMetrics, setShowMetrics] = useState(false);
+  const [showSampling, setShowSampling] = useState(false);
+  const [showMetrics, setShowMetrics] = useState(true);
+  const samplingId = useId();
+  const metricsId = useId();
   const samplingSection = useRef<HTMLElement>(null);
-  const metricsSection = useRef<HTMLElement>(null);
   useEffect(() => {
     if (!samplingRequest) return;
     setShowSampling(true);
@@ -42,86 +43,93 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
 
   return (
     <aside className="h-full min-h-0 overflow-y-auto overscroll-contain" aria-label="Settings and metrics">
-      <div className="sticky top-0 z-10 flex flex-wrap items-center gap-0.5 border-b border-border bg-surface-deep px-2 pt-10 md:pt-0">
-        <button type="button" aria-expanded={showSampling} onClick={() => {
-          setShowSampling(!showSampling);
-          if (!showSampling) requestAnimationFrame(() => samplingSection.current?.scrollIntoView({ block: "start" }));
-        }} className="flex h-10 items-center gap-0.5 rounded-md px-1.5 text-xs hover:bg-muted">
-          <ChevronDown className={`size-3 ${showSampling ? "" : "-rotate-90"}`} /> Sampling
-        </button>
-        <button type="button" aria-expanded={showMetrics} onClick={() => {
-          setShowMetrics(!showMetrics);
-          if (!showMetrics) requestAnimationFrame(() => metricsSection.current?.scrollIntoView({ block: "start" }));
-        }} className="flex h-10 items-center gap-0.5 rounded-md px-1.5 text-xs hover:bg-muted">
-          <ChevronDown className={`size-3 ${showMetrics ? "" : "-rotate-90"}`} /> Metrics
-        </button>
-        <span className="ml-auto rounded-md bg-muted px-1.5 py-1 text-xs" role="status">{phaseLabel}</span>
-      </div>
-      <section ref={samplingSection} hidden={!showSampling} aria-label="Sampling" className="scroll-mt-24 space-y-3 border-b border-border p-3.5 md:scroll-mt-12">
-        <div className="flex items-center justify-between gap-1">
-          <ModelMenu side="bottom" onManage={onManage} />
-          <ResetSamplingButton />
+      <section ref={samplingSection} className="border-b border-border pt-10 md:pt-0">
+        <h2>
+          <button type="button" aria-expanded={showSampling} aria-controls={samplingId}
+            onClick={() => setShowSampling((expanded) => !expanded)}
+            className="flex min-h-11 w-full items-center gap-2 px-3.5 text-left text-sm font-medium hover:bg-muted">
+            <ChevronDown aria-hidden className={`size-3.5 ${showSampling ? "" : "-rotate-90"}`} />
+            Sampling
+          </button>
+        </h2>
+        <div id={samplingId} hidden={!showSampling} role="region" aria-label="Sampling" className="space-y-3 px-3.5 pb-3.5">
+          <div className="flex items-center justify-between gap-1">
+            <ModelMenu side="bottom" onManage={onManage} />
+            <ResetSamplingButton />
+          </div>
+          <SamplingControls showReasoning={false} />
         </div>
-        <SamplingControls showReasoning={false} />
       </section>
 
-      <section ref={metricsSection} hidden={!showMetrics} aria-label="Metrics" className="scroll-mt-24 space-y-2.5 p-3.5 md:scroll-mt-12 [&_.metric]:text-[13px] [&_.truncate]:whitespace-normal [&_.truncate]:wrap-anywhere">
-        <Card title="Throughput" icon={<Gauge />}>
-          <div className="grid grid-cols-2 gap-2">
-            <Stat label="Last prefill" value={rate(lastPrefill)} />
-            <Stat label="Last decode" value={rate(lastDecode)} />
-            {phase === "decode" && <Stat label="Live stream estimate" value={rate(liveTps)} />}
-            <Stat label="Requests" value={n(engine?.requests ?? stats?.counters?.requests)} />
-            <Stat label="Tokens out" value={compact(engine?.total_completion_tokens ?? stats?.counters?.completion_tokens)} />
-          </div>
-          {tpsHistory.length > 0 && <MiniArea data={tpsHistory} />}
-        </Card>
+      <section>
+        <h2>
+          <button type="button" aria-expanded={showMetrics} aria-controls={metricsId} aria-label="Metrics"
+            onClick={() => setShowMetrics((expanded) => !expanded)}
+            className="flex min-h-11 w-full items-center gap-2 px-3.5 text-left text-sm font-medium hover:bg-muted">
+            <ChevronDown aria-hidden className={`size-3.5 ${showMetrics ? "" : "-rotate-90"}`} />
+            Metrics
+            <span className="ml-auto rounded-md bg-muted px-1.5 py-1 text-xs font-normal" role="status">{phaseLabel}</span>
+          </button>
+        </h2>
+        <div id={metricsId} hidden={!showMetrics} role="region" aria-label="Metrics"
+          className="space-y-2.5 px-3.5 pb-3.5 [&_.metric]:text-[13px] [&_.truncate]:whitespace-normal [&_.truncate]:wrap-anywhere">
+          <Card title="Throughput" icon={<Gauge />}>
+            <div className="grid grid-cols-2 gap-2">
+              <Stat label="Last prefill" value={rate(lastPrefill)} />
+              <Stat label="Last decode" value={rate(lastDecode)} />
+              {phase === "decode" && <Stat label="Live stream estimate" value={rate(liveTps)} />}
+              <Stat label="Requests" value={n(engine?.requests ?? stats?.counters?.requests)} />
+              <Stat label="Tokens out" value={compact(engine?.total_completion_tokens ?? stats?.counters?.completion_tokens)} />
+            </div>
+            {tpsHistory.length > 0 && <MiniArea data={tpsHistory} />}
+          </Card>
 
-        <Card title="Host memory and cooling" icon={<Cpu />}>
-          <div className="grid grid-cols-2 gap-2.5">
-            <Stat label="RAM used" value={gib(memory?.used_bytes)} sub={memory ? `of ${gib(memory.total_bytes)}` : undefined} />
-            <Stat label="VRAM used" value={gib(gpu ? gpu.mem_used_mib * 1024 ** 2 : null)} sub={gpu ? `${gib(gpu.mem_free_mib * 1024 ** 2)} free` : undefined} />
-            <Stat label="Left fan" value={rpm(fan?.fan1_rpm)} />
-            <Stat label="Right fan" value={rpm(fan?.fan2_rpm)} />
-            <Stat label="CPU" value={cpuTemp == null ? "—" : `${Math.round(cpuTemp)} °C`} sub={stats?.cpu?.util != null ? `${Math.round(stats.cpu.util)}% load` : undefined} />
-            <Stat label="GPU" value={gpu ? `${Math.round(gpu.temp_c)} °C` : "—"} sub={gpu ? `${Math.round(gpu.power_w)} W · ${Math.round(gpu.util)}% load` : undefined} />
-          </div>
-        </Card>
+          <Card title="Host memory and cooling" icon={<Cpu />}>
+            <div className="grid grid-cols-2 gap-2.5">
+              <Stat label="RAM used" value={gib(memory?.used_bytes)} sub={memory ? `of ${gib(memory.total_bytes)}` : undefined} />
+              <Stat label="VRAM used" value={gib(gpu ? gpu.mem_used_mib * 1024 ** 2 : null)} sub={gpu ? `${gib(gpu.mem_free_mib * 1024 ** 2)} free` : undefined} />
+              <Stat label="Left fan" value={rpm(fan?.fan1_rpm)} />
+              <Stat label="Right fan" value={rpm(fan?.fan2_rpm)} />
+              <Stat label="CPU" value={cpuTemp == null ? "—" : `${Math.round(cpuTemp)} °C`} sub={stats?.cpu?.util != null ? `${Math.round(stats.cpu.util)}% load` : undefined} />
+              <Stat label="GPU" value={gpu ? `${Math.round(gpu.temp_c)} °C` : "—"} sub={gpu ? `${Math.round(gpu.power_w)} W · ${Math.round(gpu.util)}% load` : undefined} />
+            </div>
+          </Card>
 
-        <Card title="Physical disk I/O" icon={<HardDrive />}>
-          <div className="grid grid-cols-2 gap-2">
-            <Stat label="Read" value={io(disk?.read_bytes_s)} />
-            <Stat label="Write" value={io(disk?.write_bytes_s)} />
-            <Stat label="Active time" value={disk?.busy_pct == null ? "—" : `${disk.busy_pct.toFixed(1)}%`} />
-          </div>
-        </Card>
+          <Card title="Physical disk I/O" icon={<HardDrive />}>
+            <div className="grid grid-cols-2 gap-2">
+              <Stat label="Read" value={io(disk?.read_bytes_s)} />
+              <Stat label="Write" value={io(disk?.write_bytes_s)} />
+              <Stat label="Active time" value={disk?.busy_pct == null ? "—" : `${disk.busy_pct.toFixed(1)}%`} />
+            </div>
+          </Card>
 
-        <Card title="KV cache" icon={<Layers />}>
-          <Meter value={engine?.pos} max={engine?.max_context} label="Context used"
-            detail={engine?.pos != null && engine.max_context != null ? `${n(engine.pos)} / ${n(engine.max_context)}` : null} />
-          <div className="grid grid-cols-2 gap-2">
-            <Stat label="Host allocation" value={gib(engine?.kv_host_bytes, 3)} sub={engine?.kv_host_bytes?.toLocaleString() ? `${engine.kv_host_bytes.toLocaleString()} bytes` : undefined} />
-            <Stat label="VRAM allocation" value={gib(engine?.kv_vram_bytes, 3)} sub={engine?.kv_vram_bytes?.toLocaleString() ? `${engine.kv_vram_bytes.toLocaleString()} bytes` : undefined} />
-            <Stat label="Format" value={info.kvFormat ?? "—"} />
-            <Stat label="Prefix reuse" value={info.supportsSessionCache ? `${((stats?.kv_hit_rate ?? 0) * 100).toFixed(1)}%` : engine?.session_reuse === false ? "Off" : "—"} />
-            {timings?.promptTokens != null && <Stat label="Last chat cache hit" value={`${n(timings.cached)} / ${n(timings.promptTokens)}`} />}
-          </div>
-        </Card>
+          <Card title="KV cache" icon={<Layers />}>
+            <Meter value={engine?.pos} max={engine?.max_context} label="Context used"
+              detail={engine?.pos != null && engine.max_context != null ? `${n(engine.pos)} / ${n(engine.max_context)}` : null} />
+            <div className="grid grid-cols-2 gap-2">
+              <Stat label="Host allocation" value={gib(engine?.kv_host_bytes, 3)} sub={engine?.kv_host_bytes?.toLocaleString() ? `${engine.kv_host_bytes.toLocaleString()} bytes` : undefined} />
+              <Stat label="VRAM allocation" value={gib(engine?.kv_vram_bytes, 3)} sub={engine?.kv_vram_bytes?.toLocaleString() ? `${engine.kv_vram_bytes.toLocaleString()} bytes` : undefined} />
+              <Stat label="Format" value={info.kvFormat ?? "—"} />
+              <Stat label="Prefix reuse" value={info.supportsSessionCache ? `${((stats?.kv_hit_rate ?? 0) * 100).toFixed(1)}%` : engine?.session_reuse === false ? "Off" : "—"} />
+              {timings?.promptTokens != null && <Stat label="Last chat cache hit" value={`${n(timings.cached)} / ${n(timings.promptTokens)}`} />}
+            </div>
+          </Card>
 
-        {engine && <Card title="Engine" icon={<Database />}>
-          <Meter value={engine.moe_gpu_slots} max={engine.moe_total_experts} label="Experts in VRAM"
-            detail={engine.moe_gpu_slots != null ? `${n(engine.moe_gpu_slots)} / ${n(engine.moe_total_experts)}` : null} />
-          <div className="grid grid-cols-2 gap-2">
-            <Stat label={info.mtpReported ? "MTP" : "Drafting"} value={(info.mtpReported ? info.mtp : engine.dflash2_enabled) ? "On" : "Off"} />
-            <Stat label="Drafts accepted" value={engine.dflash2_drafts ? `${n(engine.dflash2_accepted)} / ${n(engine.dflash2_drafts)}` : null} />
-            {info.supportsSessionCache && <>
-              <Stat label="Prefix hits" value={n(engine.prefix_hits)} />
-              <Stat label="Tokens saved" value={compact(engine.prefix_tokens_saved)} />
-              <Stat label="Parked sessions" value={n(engine.parked_sessions?.length)} />
-              <Stat label="Checkpoints" value={n(engine.checkpoints?.length)} />
-            </>}
-          </div>
-        </Card>}
+          {engine && <Card title="Engine" icon={<Database />}>
+            <Meter value={engine.moe_gpu_slots} max={engine.moe_total_experts} label="Experts in VRAM"
+              detail={engine.moe_gpu_slots != null ? `${n(engine.moe_gpu_slots)} / ${n(engine.moe_total_experts)}` : null} />
+            <div className="grid grid-cols-2 gap-2">
+              <Stat label={info.mtpReported ? "MTP" : "Drafting"} value={(info.mtpReported ? info.mtp : engine.dflash2_enabled) ? "On" : "Off"} />
+              <Stat label="Drafts accepted" value={engine.dflash2_drafts ? `${n(engine.dflash2_accepted)} / ${n(engine.dflash2_drafts)}` : null} />
+              {info.supportsSessionCache && <>
+                <Stat label="Prefix hits" value={n(engine.prefix_hits)} />
+                <Stat label="Tokens saved" value={compact(engine.prefix_tokens_saved)} />
+                <Stat label="Parked sessions" value={n(engine.parked_sessions?.length)} />
+                <Stat label="Checkpoints" value={n(engine.checkpoints?.length)} />
+              </>}
+            </div>
+          </Card>}
+        </div>
       </section>
     </aside>
   );
