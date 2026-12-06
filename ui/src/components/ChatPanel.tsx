@@ -41,6 +41,9 @@ export function ChatPanel() {
   const stickRef = useRef(true);
   const metricRef = useRef({ send: 0, first: 0, count: 0, lastPush: 0 });
   const abortedRef = useRef(false);
+  /** SSE chunks are coalesced to one React update per animation frame during streaming. */
+  const bufRef = useRef({ content: "", reasoning: "" });
+  const rafRef = useRef<number | null>(null);
   const [atBottom, setAtBottom] = useState(true);
 
   const busy = phase !== "idle";
@@ -75,6 +78,7 @@ export function ChatPanel() {
       abortRef.current = ctrl;
       metricRef.current = { send: performance.now(), first: 0, count: 0, lastPush: 0 };
       abortedRef.current = false;
+      bufRef.current = { content: "", reasoning: "" };
       resetTps();
       setPhase("prefill");
       stickRef.current = true;
@@ -101,6 +105,25 @@ export function ChatPanel() {
       const read = (mid: string, key: "content" | "reasoning") =>
         useStudio.getState().sessions.find((s) => s.id === sid)?.messages.find((m) => m.id === mid)?.[key] ?? "";
 
+      /** Append whatever arrived since the last frame, in one store write. */
+      const flush = () => {
+        if (rafRef.current != null) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+        }
+        const buf = bufRef.current;
+        if (!buf.content && !buf.reasoning) return;
+        const next: { content?: string; reasoning?: string } = {};
+        if (buf.content) next.content = read(aid, "content") + buf.content;
+        if (buf.reasoning) next.reasoning = read(aid, "reasoning") + buf.reasoning;
+        buf.content = "";
+        buf.reasoning = "";
+        patchMessage(sid, aid, next);
+      };
+      const schedule = () => {
+        if (rafRef.current == null) rafRef.current = requestAnimationFrame(flush);
+      };
+
       let usage: { prompt_tokens?: number; completion_tokens?: number; cached_tokens?: number } = {};
       let timings: StreamTimings = {};
       streamChat(
@@ -110,12 +133,14 @@ export function ChatPanel() {
           onReasoning: (chunk) => {
             setPhase("decode");
             tick();
-            patchMessage(sid, aid, { reasoning: read(aid, "reasoning") + chunk });
+            bufRef.current.reasoning += chunk;
+            schedule();
           },
           onContent: (chunk) => {
             setPhase("decode");
             tick();
-            patchMessage(sid, aid, { content: read(aid, "content") + chunk });
+            bufRef.current.content += chunk;
+            schedule();
           },
           onUsage: (u) => {
             usage = u;
@@ -124,6 +149,7 @@ export function ChatPanel() {
             timings = t;
           },
           onDone: () => {
+            flush();
             const m = metricRef.current;
             const now = performance.now();
             const prefillMs = m.first ? m.first - m.send : 0;
@@ -150,6 +176,7 @@ export function ChatPanel() {
             abortRef.current = null;
           },
           onError: (err) => {
+            flush();
             patchMessage(sid, aid, { streaming: false, error: err });
             setPhase("idle");
             abortRef.current = null;

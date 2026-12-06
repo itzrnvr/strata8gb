@@ -202,7 +202,7 @@ export function ObservabilityRail() {
                     label="Fans"
                     value={
                       fan?.fan1_rpm != null
-                        ? `${n(fan.fan1_rpm)}${fan.fan2_rpm != null ? ` / ${n(fan.fan2_rpm)}` : ""}`
+                        ? `${compact(fan.fan1_rpm)}${fan.fan2_rpm != null ? ` / ${compact(fan.fan2_rpm)}` : ""}`
                         : null
                     }
                     sub={fan?.fan2_rpm != null ? "left / right rpm" : "rpm"}

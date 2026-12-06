@@ -69,7 +69,7 @@ function CodeBlock({ language, code }: { language: string | null; code: string }
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
-              className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-sm:h-9"
+              className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-sm:h-10"
             >
               <ChevronDown className={cn("size-3.5 transition-transform", expanded && "rotate-180")} />
               {expanded ? "Collapse" : "Expand"}
@@ -78,7 +78,7 @@ function CodeBlock({ language, code }: { language: string | null; code: string }
           <button
             type="button"
             onClick={copy}
-            className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-sm:h-9"
+            className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none max-sm:h-10"
             aria-label={copied ? "Copied" : `Copy ${language ?? "code"}`}
           >
             {copied ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}

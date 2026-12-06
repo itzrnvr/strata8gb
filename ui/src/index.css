@@ -99,7 +99,7 @@
     --secondary: oklch(0.255 0.006 265);
     --secondary-foreground: oklch(0.955 0.003 265);
     --muted: oklch(0.245 0.006 265);
-    --muted-foreground: oklch(0.68 0.01 265);
+    --muted-foreground: oklch(0.735 0.012 265);
     --accent: oklch(0.275 0.012 220);
     --accent-foreground: oklch(0.955 0.003 265);
     --destructive: oklch(0.68 0.17 25);
@@ -134,7 +134,17 @@
   body {
     @apply bg-background text-foreground antialiased;
     font-feature-settings: "cv11", "ss01";
+    overflow-x: clip;
     }
+  /* One visible focus treatment for anything focusable, keyboard only. */
+  :where(a, button, select, input, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid color-mix(in oklch, var(--ring) 75%, transparent);
+    outline-offset: 2px;
+    }
+  ::selection { background: color-mix(in oklch, var(--primary) 32%, transparent); }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+  }
   ::-webkit-scrollbar { width: 9px; height: 9px; }
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb { background: oklch(1 0 0 / 12%); border-radius: 9999px; }
