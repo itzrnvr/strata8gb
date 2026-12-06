@@ -1529,7 +1529,9 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
 
 /// An Anthropic Messages request (`POST /v1/messages`), converted into the same message list (decision 1).
 pub fn anthropic_request(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
-    anthropic_parts(body, default_effort)
+    let mut req = anthropic_parts(body, default_effort)?;
+    req.max_tokens = anthropic_max_tokens(body, req.thinking)?;
+    Ok(req)
 }
 
 /// The prompt of a `POST /v1/messages/count_tokens` body (no `max_tokens` there).
@@ -1600,7 +1602,6 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
     let effort = anthropic_effort(body, default_effort)?;
     let preserve_thinking = resolve_preserve_thinking(body.get("preserve_thinking")).map_err(template_error)?;
     let thinking = effort != "off";
-    let max_tokens = anthropic_max_tokens(body, thinking)?;
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     Ok(ApiRequest {
         messages,
@@ -1613,7 +1614,7 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
         stops: parse_stops(body.get("stop_sequences")),
         stream,
         include_usage: false,
-        max_tokens,
+        max_tokens: default_max_tokens(thinking),
         temperature: body.get("temperature").and_then(|v| v.as_f64()),
         model: body.get("model").and_then(|v| v.as_str()).map(|m| m.to_string()),
     })
@@ -2857,6 +2858,12 @@ mod tests {
         assert_eq!(req.max_tokens, 65536);
         assert_eq!(req.model.as_deref(), Some("any-name"));
         assert_eq!(req.temperature, None);
+        // `stream_options.include_usage` is read on the OpenAI side only
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true}}"#);
+        let req = openai_request(&body, "off").unwrap();
+        assert!(req.stream && req.include_usage);
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"#);
+        assert!(!openai_request(&body, "off").unwrap().include_usage);
     }
 
     #[test]
@@ -3192,6 +3199,10 @@ mod tests {
             format!("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{}{}", THINK_OPEN, THINK_CLOSE)
         );
         assert_eq!(compact(&token_count(42)), r#"{"input_tokens":42}"#);
+        // count_tokens does not read max_tokens: a value `/v1/messages` refuses is not its business
+        let body = parse(r#"{"max_tokens":0,"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert!(anthropic_request(&body, "off").is_err());
+        assert!(anthropic_prompt(&body, "off").is_ok());
     }
 
     #[test]
