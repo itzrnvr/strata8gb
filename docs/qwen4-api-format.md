@@ -1,11 +1,11 @@
-# Thinking and tool calls on the Qwen4 server's two APIs (issues #106 and #110)
+# Thinking and tool calls on the Qwen4 server's two APIs (issues #106, #110 and #115)
 
 What `POST /v1/chat/completions` (OpenAI format) and `POST /v1/messages` (Anthropic format) accept and return, after
 copying DeepSeek's API as documented on 6 Dec 2026:
 <https://api-docs.deepseek.com/guides/thinking_mode>, <https://api-docs.deepseek.com/guides/anthropic_api>,
 <https://api-docs.deepseek.com/api/create-chat-completion>, <https://api-docs.deepseek.com/api/create-message>.
-Since issue #110 the server also refuses a tool loop that drops a turn's reasoning, and its sampling defaults are the
-Qwen4-35B-A3B model card's.
+Since issue #115 the server also refuses any earlier assistant turn whose reasoning is dropped, and its sampling
+defaults are the Qwen4-35B-A3B model card's.
 The logic is `src/qwen4_api.rs`, the HTTP wiring `src/qwen4_serve.rs`, the model's prompt `docs/qwen4-chat-template.jinja`.
 
 ## Thinking controls
@@ -63,30 +63,45 @@ blocks skipped) becomes a system turn at its place; tools with no `type` or `typ
 server cannot render (`tool_reference`, a document, ...) is skipped; unknown top-level fields (`metadata`,
 `context_management`, `container`, `service_tier`, ...) are ignored.
 
-## The reasoning of a tool loop is passed back, or the turn is refused
-DeepSeek answers 400 when a request that carries `tools` in thinking mode passes back an assistant turn without its
-reasoning: the omission changes the prompt of every later turn, so a prefix cache breaks and context the model was
-trained to keep is lost (the Qwen template keeps earlier reasoning, `preserve_thinking`). This server refuses the
-same omission, and only the omission that changes the prompt.
+## The reasoning of every earlier assistant turn is passed back, or the turn is refused
+DeepSeek answers 400 when a request in thinking mode passes back an assistant turn without its reasoning: the omission
+changes the prompt of every later turn, so a prefix cache breaks and context the model was trained to keep is lost (the
+Qwen template keeps earlier reasoning, `preserve_thinking`). This server refuses every such omission — with tools and
+without, tool-call turns and plain text turns — and nothing that does not change the prompt.
 
-It is stateless, so it marks the turns that matter. A tool call the server produced on a turn **with non-empty
-reasoning** gets the id `call_r` + 24 hex (Messages: `toolu_r` + 24 hex); every other call keeps today's id (`call_` /
-`toolu_` + 24 hex). An empty reasoning changes nothing in the prompt (the template writes the same empty think block
-for it either way) and OpenCode, measured on 6 Dec, leaves `reasoning_content` out exactly when the model reasoned
-nothing, so such a turn is never refused. Ids are opaque to clients and come back unchanged with the tool results.
+Two things tell the server that a turn was produced with thinking on:
+1. **A marked tool call.** A tool call the server produced on a turn **with non-empty reasoning** gets the id `call_r` +
+   24 hex (Messages: `toolu_r` + 24 hex); every other call keeps today's id (`call_` / `toolu_` + 24 hex). Ids are
+   opaque to clients and come back unchanged with the tool results (issue #110).
+2. **A remembered text turn.** A text turn has no id, so the server remembers it: after an answer made with thinking on
+   that has **no tool call** and a non-empty reasoning it stores the turn's key, at most 4096 keys, oldest first
+   (issue #115). The key is a 64-bit digest of the message right before the turn and of the turn's own text (trimmed),
+   computed from the same normalised message list on both sides; reasoning fields are never part of it. A client that
+   changed the earlier history, a restarted server, an evicted entry: all mean "not remembered", which passes.
 
-A request whose thinking is on and that carries `tools` gets a 400, `invalid_request_error`, when
-- chat completions: an assistant turn holds a `call_r…` tool call and no non-empty `reasoning_content` — the
-  `reasoning` alias is accepted too, and an opening think block at the start of `content` counts, as it always did:
-  `messages.{i}: reasoning_content is missing. This assistant turn was produced with thinking on, so its reasoning
-  must be passed back: send the message as the response gave it, reasoning_content included.`
-- Messages: an assistant turn holds a `toolu_r…` `tool_use` block and no `thinking` block with text and no
-  `redacted_thinking` block:
-  `messages.{i}.content: the thinking block is missing. This assistant turn was produced with thinking on, so pass
-  back the assistant's complete content, the thinking block included.`
+A request whose thinking is on gets a 400, `invalid_request_error`, whenever one of those turns comes back without its
+reasoning — `reasoning_content` or the `reasoning` alias (either is enough; an opening think block at the start of
+`content` counts as before), or on Messages a `thinking` block with text or a `redacted_thinking` block (a client passing
+back what it could not decode):
+- chat completions: `messages.{i}: reasoning_content is missing. This assistant turn was produced with thinking on, so
+  its reasoning must be passed back: send the message as the response gave it, reasoning_content included.`
+- Messages: `messages.{i}.content: the thinking block is missing. This assistant turn was produced with thinking on, so
+  pass back the assistant's complete content, the thinking block included.`
+  `{i}` is the index in the request's own `messages`; the Messages conversion keeps it while it builds the shared list
+  (one request turn can build several of its messages).
 
-Nothing else is refused: turns without tool calls, calls with today's ids, requests with thinking off, requests without
-tools. `POST /v1/messages/count_tokens` parses a body the same way and refuses it the same way.
+**A turn that reasoned nothing always passes.** The model sometimes answers without thinking ("the model may judge a
+task simple enough to answer directly without thinking"), and OpenCode, measured on 6 Dec, leaves `reasoning_content`
+out exactly then. Such a turn carries no marker and is never stored, so it is never refused; an empty reasoning changes
+nothing in the prompt either (the template writes the same empty think block for it).
+
+Not refused: calls with today's ids, any request whose thinking is off, and any turn the server does not remember. A
+remembered turn that comes back with `reasoning_content: ""` is the omission itself and is refused; a turn that reasoned
+nothing is never stored, so the empty reasoning a client leaves out for it is never asked for. `POST
+/v1/messages/count_tokens` parses a body the same way and runs the same check.
+
+Studio (before its own change) sends only `role` and `content` back, so its second message is refused until it passes the
+reasoning too. Claude Code 2.1.326 and OpenCode 2.3.2 send it on plain text turns as well (measured on 6 Dec).
 
 ## `/v1/chat/completions` responses
 - Message: `role`, `content` (a string, or null when the answer is only tool calls), `reasoning_content` when the
@@ -136,7 +151,8 @@ end the generation in that call. When an argument value still starts with the ca
 line with the model's raw text (`a tool call argument starts with markup`).
 
 ## DeepSeek behaviours that are not copied
-- Dropping earlier turns' reasoning when a request has no `tools`: the template keeps it (`preserve_thinking`).
+- DeepSeek's 400 fires in a request that carries `tools`; here it fires in every request whose thinking is on, and a
+  text turn that reasoned is recognised by the server's own table of keys (issue #115) instead of a per-response id.
 - The 400 for `tool_choice: required` or a named tool with thinking on, and the 422 for `type: "custom"`: accepted.
 - Ignoring `temperature` in thinking mode: a temperature the request sends is used; only the default follows the
   model card.

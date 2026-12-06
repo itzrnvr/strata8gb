@@ -112,10 +112,45 @@ computed on the CPU with other rounding, so two runs of the same greedy request 
 of sampler changes compare against the old sampler in unit tests, not live. And this card's clock drops under its power
 cap, so kernels are compared interleaved only.
 
-Not built yet, in the order the owner asked: a draft length above one (the model ships one MTP layer; a lookup drafter or
-a trained draft head would be a second source); the decode work above; the prefill profile; the expert kernel's unpack
-interleaved with its compute (up to about 1.7x on that kernel); a default reasoning effort in the Studio settings
-(today `QWEN4_EFFORT_DEFAULT` in the engine's environment, else `high` since issue 106).
+Not built yet, in the order the owner asked: a draft length above one (issue 120, in work: see the section of 6 Dec, night);
+the decode work above (the expert store); the prefill profile (issue 121, in work); the expert kernel's unpack interleaved
+with its compute (up to about 1.7x on that kernel); a default reasoning effort in the Studio settings (today
+`QWEN4_EFFORT_DEFAULT` in the engine's environment, else `high` since issue 106).
+
+### Dispatched on 6 Dec, night: chained MTP drafts (issue 120) and the prefill part timing (issue 121)
+
+The owner asked for the status of the draft length, then stopped a design that was not grounded ("check the model card of
+this model and the MTP head and the polystrata and llama cpp impl"). The roadmap's line "a lookup drafter or a trained draft
+head would be a second source" was wrong and is withdrawn. What the four sources say:
+
+- **Model card** (Qwen/Qwen4-35B-A3B): "MTP: 1 layer, trained with multi-steps" (2B parameters). The block is trained to
+  draft token after token from its own output.
+- **The file**: `qwen4exp.block_count = 41`, `nextn_predict_layers = 1`: 40 main layers and one MTP block, `blk.40`.
+- **PolyStrata** (`reference/polystrata/engine/src/qwen35/q36_engine.cu`): `--mtp N` takes 0 to 7 drafts a step (5456).
+  `spec_step` (3960) chains the one block; the window `[x, d1..dD]` goes through the main model once; the accepted rows are
+  committed (`commit`, 3099); the next step's first MTP call re-runs the block over the accepted drafts with the main
+  model's true hidden rows (`forward_mtp`, 3083).
+- **llama.cpp** (`common/speculative.cpp`, `common_speculative_impl_draft_mtp`, master `845648f8a0a7`): with a single
+  trained head each draft step feeds the head's own output hidden back, up to `--spec-draft-n-max` (default 3), and stops
+  early under `--spec-draft-p-min`.
+- **This engine**: one draft a step, hard-coded, in the server's loop and in the command-line loop.
+
+Corrected measurement of 6 Dec (`q_win_d.ps1`; its first version ran MTP in both arms, because the base arguments already
+held `--mtp`, and proved nothing: an arm is what its log line says it is):
+
+| 4K prompt, 0.7 temperature | without MTP | with MTP, one draft |
+| --- | --- | --- |
+| 256 tokens | 5.49 s and 5.53 s (46.5 tok/s) | 4.83 s and 5.03 s (51.9 tok/s); 66 to 72 % of the drafts accepted |
+| 1,024 tokens | 19.38 s (52.9 tok/s) | 17.66 s (58.0 tok/s); 64 % accepted |
+
+One draft a step is 10 to 12 % faster. A step costs 21.5 ms with one row and 30 ms with two: a further row costs about 8.5 ms
+at today's expert-store hit rates (71 to 81 %), so a second draft pays only if the block's second-position acceptance is
+high enough.
+
+In work (base `55c5e10`): issue 120 (`mtp-worker`, `wt/issue120-mtp-drafts`): D drafts a step ported from `spec_step`, one
+snapshot a window row instead of a replay, `--mtp-drafts N` and `QWEN4_MTP_DRAFTS`, D = 1 untouched. Issue 121
+(`ppt-worker`, `wt/issue121-prefill-parts`): `QWEN4_PPT`, a per-part timing of a prefill. The manager's round: a sweep of 1 to
+4 drafts on the 4K prompt, and a 16K and a 4K prefill with the timing on.
 
 ### Merged on 6 Dec, evening: the API for real clients as DeepSeek's (issue 106, PR 107, master `bafbc6c`)
 
@@ -169,8 +204,35 @@ keeps it", and "keep the qwen recommended sampling defaults for top_k, p and oth
 - Answered from the official model card: the template's `reasoning_effort` has exactly `xhigh`, `high` (default), `low`,
   `off`; the model may answer without thinking at any level except `off`; lower effort can cost more time in agent tasks.
 
-Not merged, waiting: issue 111 (Studio without presets; reasoning effort and temperature as the only sampling settings) is
-parked behind issue 109 (the Studio redesign in another session, which owns `ui/src/**`); the spec was left on 109.
+### Merged on 6 Dec, night: the reasoning rule widened, and Studio sends the reasoning back (issues 115 and 116, PRs 118 and 117)
+
+The owner: "No, always require reasoning, tool or not."
+- With thinking on, the reasoning of every earlier assistant turn must come back, whether or not that turn made a tool
+  call, and whether or not the request carries tools; otherwise 400. Tool-call turns show that they reasoned by their
+  marked id (issue 110). A text-only turn has no id, so the server remembers it: a table of at most 4096 keys (a hash of
+  the digest of the message before the turn and the turn's answer text); only answers made with thinking on and a
+  non-empty reasoning are stored, so a turn that reasoned nothing is never refused. Fail-open after a restart.
+- Studio sent only role and content back; it now sends `reasoning_content` on assistant turns that reasoned (PR 117; live
+  on the PC since 20:04 IST, static files only).
+- Manager's round on the owner's server (PR 118): `cargo test` 102 passed; tool-call turns 10 of 10 and text turns without
+  tools 9 of 9 live checks; a three-question Studio chat with thinking on answers 408, 372 and 924; Claude Code and
+  OpenCode on both endpoints complete a tool task and a second question in one conversation; Crush completes its tool task;
+  `openai` SDK 12 of 12; `anthropic` SDK 10 of 10; the 18-check script 18 of 18. Engine reload 13 s.
+
+### Speed window of 6 Dec, 19:15 IST (the owner's go; script `q_win_c.ps1`)
+- The K/V in host RAM is not a decode cost (same 4K prompt, 256 tokens: VRAM 5.12 and 5.08 s, host RAM 4.91, 5.99 and
+  5.05 s). The afternoon's lead is dropped.
+- Decode is the expert store: after a prefill the store is empty; over 256 tokens after a 4K prompt 74.5 % hits, 25,580
+  misses on the CPU, 2,974 uploads; `moe` 70 % and `moe_upload` 22 % of the time, of which copying missed experts'
+  weights is 2.06 s of 5.05 s.
+- Prefill 1,725 tok/s on the 16K prompt in that run; `QWEN4_PFT` prints chunk timestamps only, so the split is still
+  not measured.
+- Next: a 1,024-token run for the warm hit rate and step time; keep the store across a prefill and fill it from earlier
+  answers; a per-part prefill timing in the engine.
+
+Still waiting on the owner: issue 111 (Studio without presets; reasoning effort and temperature as the only sampling settings).
+The owner of issue 109 (the Studio redesign, PR 112) declined to include it; the choice is between doing it now on master
+or after PR 112 merges.
 
 ## STATE at 4 Dec 2026, evening: work stopped by the owner (agent-minmax)
 
