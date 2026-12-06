@@ -406,6 +406,48 @@ class DefaultsTests(unittest.TestCase):
         self.assertEqual(b["qwen4"]["kv"], "q8_0")
 
 
+# --------------------------------------------------------------------------- the guard's sensors
+
+class WindowsSensorTests(unittest.TestCase):
+    """The guard's numbers are read in-process: no PowerShell, no nvidia-smi, and unknown is never a crash."""
+
+    def test_a_sample_starts_no_program_and_never_raises(self):
+        with mock.patch.object(proxy.subprocess, "run", side_effect=AssertionError("no program")), \
+                mock.patch.object(proxy.subprocess, "Popen", side_effect=AssertionError("no program")):
+            s = proxy.pdh_sample()
+            self.assertTrue(s is None or set(s) == {"cpu_c", "util", "perf_pct"})
+            t = proxy.nvml_gpu_temp()
+            self.assertTrue(t is None or isinstance(t, int))
+            self.assertIn(proxy._ac_online(), (True, False, None))
+
+    def test_the_guard_sample_uses_only_in_process_sensors(self):
+        with mock.patch.object(proxy, "pdh_sample", return_value={"cpu_c": 58.9, "util": 3.0, "perf_pct": 90.0}), \
+                mock.patch.object(proxy, "nvml_gpu_temp", return_value=55), \
+                mock.patch.object(proxy, "_ac_online", return_value=None), \
+                mock.patch.object(proxy.subprocess, "run", side_effect=AssertionError("no program")):
+            self.assertEqual(proxy.guard_sample(), {"cpu_c": 58.9, "gpu_c": 55, "ac_online": None})
+
+    def test_cpu_temperature_is_the_zone_named_thrm(self):
+        zones = [(r"\_TZ.THRM", 332.05), (r"\_TZ.TZ01", 293.15)]    # the PC's two zones, 6 Dec 2026
+        self.assertEqual(proxy.pdh_cpu_temp(zones), 58.9)
+        self.assertIsNone(proxy.pdh_cpu_temp([(r"\_TZ.TZ01", 293.15)]))
+        self.assertIsNone(proxy.pdh_cpu_temp([]))
+        self.assertIsNone(proxy.pdh_cpu_temp([(r"\_TZ.THRM", 3131.5)]))   # decikelvin, not Kelvin
+
+    def test_kelvin_conversion(self):
+        self.assertEqual(proxy._kelvin_c(332.05), 58.9)
+        self.assertEqual(proxy._kelvin_c("332.05"), 58.9)
+        self.assertIsNone(proxy._kelvin_c(3131.5))
+        self.assertIsNone(proxy._kelvin_c("nope"))
+
+    def test_utilization_comes_from_the_same_query(self):
+        with mock.patch.object(proxy, "pdh_sample",
+                               return_value={"cpu_c": 58.9, "util": 12.5, "perf_pct": 90.0}):
+            self.assertEqual(proxy._cpu(), {"util": 12.5, "perf_pct": 90.0})
+        with mock.patch.object(proxy, "pdh_sample", return_value=None):
+            self.assertIsNone(proxy._cpu())
+
+
 # --------------------------------------------------------------------------- guard rules
 
 class GuardStopTests(unittest.TestCase):
@@ -544,9 +586,11 @@ class GuardRestartTests(unittest.TestCase):
 
     def test_view_has_the_contract_keys(self):
         v = proxy.guard_view(proxy.guard_new())
-        self.assertEqual(set(v), {"cpu_c", "gpu_c", "ac_online", "ac_blips", "auto_restart", "stop_reason"})
+        self.assertEqual(set(v), {"cpu_c", "gpu_c", "ac_online", "ac_blips", "auto_restart", "stop_reason",
+                                  "cpu_source", "gpu_source"})
         self.assertEqual(v["auto_restart"], "on")
         self.assertIsNone(v["stop_reason"])
+        self.assertEqual((v["cpu_source"], v["gpu_source"]), ("none", "none"))
 
 
 # --------------------------------------------------------------------------- models on disk
@@ -624,7 +668,8 @@ class StatsTests(unittest.TestCase):
             s = proxy._stats()
             self.assertEqual(s["engine_family"], "inkling")
             self.assertEqual(set(s["guard"]),
-                             {"cpu_c", "gpu_c", "ac_online", "ac_blips", "auto_restart", "stop_reason"})
+                             {"cpu_c", "gpu_c", "ac_online", "ac_blips", "auto_restart", "stop_reason",
+                              "cpu_source", "gpu_source"})
             self.assertIn("models_error", s)
             self.assertIs(s["engine_proc"]["managed"], False)  # nothing started here
             self.assertIs(s["external"], False)
