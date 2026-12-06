@@ -1058,7 +1058,8 @@ fn holdback(buf: &str, needles: &[&str]) -> usize {
     keep
 }
 
-/// One `<tool_call>` body: the template's XML form, or a JSON object.
+/// One `<tool_call>` body: the template's XML form, or a JSON object. Tolerant of the slips models make: a missing
+/// `</function>` or `</parameter>` (the value then runs to the next tag) and CRLF line ends.
 fn parse_tool_call(inner: &str, schemas: &[Val]) -> Result<(String, Val), String> {
     let text = inner.trim();
     if text.starts_with('{') || text.starts_with('[') {
@@ -1073,26 +1074,31 @@ fn parse_tool_call(inner: &str, schemas: &[Val]) -> Result<(String, Val), String
     loop {
         let s = cursor.trim_start_matches(|c: char| c == '\n' || c == '\r' || c == ' ' || c == '\t');
         if s.starts_with("</function>") {
-            cursor = &s["</function>".len()..];
             break;
         }
-        let s = s.strip_prefix("<parameter=").ok_or_else(|| "tool call has no <parameter=>".to_string())?;
+        let s = match s.strip_prefix("<parameter=") {
+            Some(rest) => rest,
+            None => break,
+        };
         let gt = s.find('>').ok_or_else(|| "tool call has no end of <parameter=".to_string())?;
         let param = s[..gt].trim().to_string();
         let s = &s[gt + 1..];
-        let close = s.find("</parameter>").ok_or_else(|| "tool call has no </parameter>".to_string())?;
-        let mut value = &s[..close];
-        if let Some(stripped) = value.strip_suffix('\n') {
+        let (raw, next) = match s.find("</parameter>") {
+            Some(i) => (&s[..i], &s[i + "</parameter>".len()..]),
+            None => {
+                let end = s.find("</function>").unwrap_or(s.len());
+                (&s[..end], &s[end..])
+            }
+        };
+        let mut value = raw.trim_end_matches('\n');
+        if let Some(stripped) = value.strip_prefix("\r\n") {
+            value = stripped;
+        } else if let Some(stripped) = value.strip_prefix('\n') {
             value = stripped;
         }
-        if let Some(stripped) = value.strip_prefix('\n') {
-            value = stripped;
-        }
+        let value = value.trim_end_matches('\r');
         arguments.push((param.clone(), param_value(&name, &param, value, schemas)));
-        cursor = &s[close + "</parameter>".len()..];
-    }
-    if !cursor.trim().is_empty() {
-        return Err("unexpected text after </function>".to_string());
+        cursor = next;
     }
     Ok((name, Val::Obj(arguments)))
 }
@@ -2326,6 +2332,20 @@ mod tests {
         assert_eq!(args.get("any"), Some(&Val::Str("7".into())), "a union with string stays text");
         assert_eq!(args.get("unknown"), Some(&Val::Num(7.0)), "no schema: JSON when it parses");
         assert_eq!(args.get("word"), Some(&Val::Str("Paris".into())));
+    }
+
+    #[test]
+    fn scanner_tolerates_the_slips_models_make() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}}}}}"#,
+        )];
+        // CRLF, a missing </function> and a missing </parameter> on the last parameter
+        let mut sc = scanner(false, &[], &tools);
+        let events = sc.push("<tool_call>\r\n<function=f>\r\n<parameter=a>\r\n1\r\n</parameter>\r\n<parameter=b>\r\nhello\r\n</tool_call>");
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "f");
+        assert_eq!(compact(&calls[0].arguments), r#"{"a":1,"b":"hello"}"#);
     }
 
     #[test]
