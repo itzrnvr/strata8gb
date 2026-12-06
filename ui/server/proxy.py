@@ -1191,6 +1191,23 @@ MIME = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".js
         ".woff": "font/woff", ".map": "application/json", ".txt": "text/plain"}
 
 
+def engine_path(path):
+    """The engine's path for a request path. `/v1/...` is the engine's own. The Anthropic Messages API also arrives under
+    DeepSeek's aliases (`/anthropic/v1/messages`, `/anthropic/messages`) and as `/messages` when a client was given a base
+    URL without `/v1` (the AI SDK's anthropic provider does that). The query string is kept."""
+    plain, sep, query = path.partition("?")
+    for prefix in ("/anthropic/v1/", "/anthropic/", "/"):
+        rest = plain[len(prefix):] if plain.startswith(prefix) else None
+        if rest == "messages" or (rest or "").startswith("messages/"):
+            plain = "/v1/" + rest
+            break
+    return plain + sep + query
+
+
+def is_engine_path(p):
+    return p.startswith("/v1/") or engine_path(p) != p
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1249,7 +1266,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"log": tail})
             except Exception:
                 return self._send(200, {"log": ""})
-        if p.startswith("/v1/"):
+        if is_engine_path(p):
             return self._proxy("GET")
         return self._static(p)
 
@@ -1282,12 +1299,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, "config": cfg})
             except Exception as e:
                 return self._send(400, {"error": str(e)})
-        if p.startswith("/v1/"):
+        if is_engine_path(p):
             return self._proxy("POST", body)
         return self._send(404, {"error": "not found"})
 
     def _proxy(self, method, body=None):
-        if body and self.path.startswith("/v1/"):
+        target = engine_path(self.path)
+        if body and target.startswith("/v1/"):
             try:
                 j = json.loads(body)
                 with _lock:
@@ -1299,7 +1317,7 @@ class Handler(BaseHTTPRequestHandler):
                         _counters["prompt_tokens"] += len(str(j["prompt"])) // 4
             except Exception:
                 pass
-        req = urllib.request.Request(ENGINE + self.path, data=body, method=method)
+        req = urllib.request.Request(ENGINE + target, data=body, method=method)
         # Anthropic clients identify themselves and carry their key in these headers (the engine answers
         # /v1/models in Anthropic's shape when it sees anthropic-version, and accepts x-api-key like a bearer token)
         for h in ("Content-Type", "Accept", "Authorization", "x-api-key", "anthropic-version", "anthropic-beta"):
