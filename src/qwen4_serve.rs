@@ -376,6 +376,10 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     // flush what the scanner still holds (an unterminated think block, plain text, or a finished tool call)
     let tail = scan.finish();
     emit(tail, &mut reasoning, &mut content, &mut calls);
+    // the model slipped in a way the parser does not repair: keep its raw text, so the next parser case is exact
+    for raw in scan.take_markup_calls() {
+        eprintln!("[qwen4-serve] request {}: a tool call argument starts with markup, raw call: {:?}", n, raw);
+    }
     sh.prompt_tokens.fetch_add(np as u64, Ordering::Relaxed);
     sh.completion_tokens.fetch_add(ng as u64, Ordering::Relaxed);
     sh.last_pos.store((np + ng) as u64, Ordering::Relaxed);

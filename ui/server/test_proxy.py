@@ -171,6 +171,9 @@ class EnginePathTests(unittest.TestCase):
         self.assertEqual(proxy.engine_path("/anthropic/v1/messages?beta=true"), "/v1/messages?beta=true")
         self.assertEqual(proxy.engine_path("/anthropic/messages"), "/v1/messages")
         self.assertEqual(proxy.engine_path("/anthropic/messages/count_tokens"), "/v1/messages/count_tokens")
+        self.assertEqual(proxy.engine_path("/anthropic/v1/models"), "/v1/models")
+        self.assertEqual(proxy.engine_path("/anthropic/models"), "/v1/models")
+        self.assertTrue(proxy.is_engine_path("/anthropic/v1/models"))
 
     def test_messages_without_v1_maps_to_v1(self):
         self.assertEqual(proxy.engine_path("/messages"), "/v1/messages")
@@ -178,7 +181,7 @@ class EnginePathTests(unittest.TestCase):
         self.assertEqual(proxy.engine_path("/messages/count_tokens"), "/v1/messages/count_tokens")
 
     def test_everything_else_is_not_an_engine_path(self):
-        for p in ("/", "/api/stats", "/index.html", "/assets/app.js", "/models", "/anthropic/models", "/messagesx", "/v1", "/api"):
+        for p in ("/", "/api/stats", "/index.html", "/assets/app.js", "/models", "/messagesx", "/v1", "/api"):
             self.assertEqual(proxy.engine_path(p), p, p)
             self.assertFalse(proxy.is_engine_path(p), p)
 

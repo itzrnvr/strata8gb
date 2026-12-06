@@ -1196,9 +1196,10 @@ def engine_path(path):
     DeepSeek's aliases (`/anthropic/v1/messages`, `/anthropic/messages`) and as `/messages` when a client was given a base
     URL without `/v1` (the AI SDK's anthropic provider does that). The query string is kept."""
     plain, sep, query = path.partition("?")
-    for prefix in ("/anthropic/v1/", "/anthropic/", "/"):
+    # under DeepSeek's `/anthropic` the models list is aliased too; a bare `/models` is not (the Studio page owns it)
+    for prefix, names in (("/anthropic/v1/", ("messages", "models")), ("/anthropic/", ("messages", "models")), ("/", ("messages",))):
         rest = plain[len(prefix):] if plain.startswith(prefix) else None
-        if rest == "messages" or (rest or "").startswith("messages/"):
+        if rest is not None and any(rest == name or rest.startswith(name + "/") for name in names):
             plain = "/v1/" + rest
             break
     return plain + sep + query

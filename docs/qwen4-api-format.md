@@ -86,6 +86,15 @@ The model writes its calls after the close tag. Two additions for the case where
 (the reasoning text stays as it is, and the finish reason is `tool_calls`), and the server logs
 `a tool call inside the reasoning was not emitted` when it saw a call there and emitted none.
 
+## What the tool-call parser tolerates
+The model writes a call as the template asks. For its slips: a value written as a tag (`<parameter=Hangzhou>` on the
+value's line) is the bare value; a missing `</parameter>` ends the value at the next parameter when the schema knows
+that parameter's name (a value that merely mentions such a tag is kept whole); a missing `</function>` is fine; CRLF
+line ends are fine; a JSON object inside `<tool_call>` is read too. After a finished call a sentence may follow
+before the next `<tool_call>`: it is content, and the second call is read. More than 400 bytes of prose after a call
+end the generation in that call. When an argument value still starts with the call markup, the engine log gets one
+line with the model's raw text (`a tool call argument starts with markup`).
+
 ## DeepSeek behaviours that are not copied
 - The 400 for a tool loop whose assistant turns carry no `reasoning_content`: clients written for OpenAI drop it, and
   the template renders such a turn with an empty think block.

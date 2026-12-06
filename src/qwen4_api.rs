@@ -904,9 +904,10 @@ enum Stage {
 ///
 /// The template's tool call is `<tool_call>\n<function=NAME>\n<parameter=ARG>\nVALUE\n</parameter>\n</function>\n</tool_call>`;
 /// a JSON object inside `<tool_call>` is the fallback. A parameter's text is a JSON string when the tool's schema says
-/// `string`, else it is parsed as JSON, else it stays a string. The scanner stops when a tool call is complete and the
-/// text after it does not begin another `<tool_call>` (whitespace is looked over), and when one of the request's stop
-/// sequences appears (the sequence itself is not sent out).
+/// `string`, else it is parsed as JSON, else it stays a string. The scanner stops when a tool call is complete and prose
+/// longer than `AFTER_CALL_WINDOW` follows it without another `<tool_call>` (a shorter sentence between two calls is
+/// content and the second call is read), and when one of the request's stop sequences appears (the sequence itself is
+/// not sent out).
 pub struct Scanner {
     stage: Stage,
     buf: String,
@@ -922,7 +923,14 @@ pub struct Scanner {
     /// The reasoning that went out, kept so a tool call it holds can be recovered at the end (issue #106, section F).
     reasoning: String,
     saw_call: bool,
+    /// The raw text of the calls whose argument value starts with the call markup, for the server's log (manager's
+    /// follow-up of 6 Dec: the model's slips are recorded as they happen in real clients).
+    markup_calls: Vec<String>,
 }
+
+/// How many bytes of prose may follow a finished tool call before the generation ends in that call. A sentence between
+/// two calls is shorter than this; a model that rambles on after its call is cut as before.
+const AFTER_CALL_WINDOW: usize = 400;
 
 impl Scanner {
     /// `thinking`: the answer starts inside `<think>` (the effort is not off). `parse_calls`: read tool calls out of
@@ -943,6 +951,7 @@ impl Scanner {
             stop_seq: None,
             reasoning: String::new(),
             saw_call: false,
+            markup_calls: Vec::new(),
         }
     }
 
@@ -970,6 +979,11 @@ impl Scanner {
     /// The generation wrote `<tool_call>` inside its reasoning (issue #106, section F).
     pub fn saw_call_in_reasoning(&self) -> bool {
         self.saw_call
+    }
+
+    /// The raw text of the calls whose argument value starts with the call markup, each taken once.
+    pub fn take_markup_calls(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.markup_calls)
     }
 
     pub fn push(&mut self, piece: &str) -> Vec<Event> {
@@ -1167,6 +1181,9 @@ impl Scanner {
                         Ok((name, arguments)) => {
                             let id = tool_call_id(&self.id_prefix, &self.request_id, self.calls + 1);
                             self.calls += 1;
+                            if arguments_hold_markup(&arguments) {
+                                self.markup_calls.push(inner.clone());
+                            }
                             ev.push(Event::ToolCall(ToolCall { id, name, arguments }));
                             self.stage = Stage::AfterCall;
                         }
@@ -1198,8 +1215,24 @@ impl Scanner {
                     if "<tool_call>".starts_with(self.buf.as_str()) {
                         return;
                     }
-                    self.buf.clear();
-                    self.finish_stop(Stop::ToolCall, None, ev);
+                    // A sentence between two calls: it is content, and the call that follows it is read (manager's
+                    // follow-up of 6 Dec; before, any prose here ended the generation and lost the second call).
+                    if let Some(ti) = self.buf.find("<tool_call>") {
+                        let text = self.take(ti);
+                        let text = text.trim_end();
+                        if !text.is_empty() {
+                            ev.push(Event::Content(text.to_string()));
+                        }
+                        self.take("<tool_call>".len());
+                        self.stage = Stage::Call;
+                        continue;
+                    }
+                    // The prose is held up to the window; the start of a tag at its edge is waited for
+                    let keep = holdback(&self.buf, &["<tool_call>"]);
+                    if self.buf.len() - keep > AFTER_CALL_WINDOW {
+                        self.buf.clear();
+                        self.finish_stop(Stop::ToolCall, None, ev);
+                    }
                     return;
                 }
                 Stage::Done => return,
@@ -1258,10 +1291,17 @@ fn parse_tool_call(inner: &str, schemas: &[Val]) -> Result<(String, Val), String
         let gt = s.find('>').ok_or_else(|| "tool call has no end of <parameter=".to_string())?;
         let param = s[..gt].trim().to_string();
         let s = &s[gt + 1..];
+        // The value ends at its close tag. A missing close tag is told from a value that merely mentions the markup by
+        // the schema: only a `<parameter=NAME>` whose NAME is a parameter of this tool ends the value (manager's
+        // follow-up of 6 Dec; before, a missing close tag made the value swallow the next parameter).
         let (raw, next) = match s.find("</parameter>") {
-            Some(i) => (&s[..i], &s[i + "</parameter>".len()..]),
+            Some(i) => match s[..i].find("<parameter=").filter(|t| names_a_parameter(&s[*t..], &name, schemas)) {
+                Some(t) => (&s[..t], &s[t..]),
+                None => (&s[..i], &s[i + "</parameter>".len()..]),
+            },
             None => {
-                let end = s.find("</function>").unwrap_or(s.len());
+                // no close tag anywhere: the value ends at the next parameter or at the function's end
+                let end = ["<parameter=", "</function>"].iter().filter_map(|t| s.find(t)).min().unwrap_or(s.len());
                 (&s[..end], &s[end..])
             }
         };
@@ -1272,10 +1312,71 @@ fn parse_tool_call(inner: &str, schemas: &[Val]) -> Result<(String, Val), String
             value = stripped;
         }
         let value = value.trim_end_matches('\r');
-        arguments.push((param.clone(), param_value(&name, &param, value, schemas)));
+        arguments.push((param.clone(), param_value(&name, &param, untag_value(value), schemas)));
         cursor = next;
     }
     Ok((name, Val::Obj(arguments)))
+}
+
+/// A value the model wrote as a tag instead of as a line (`<parameter=Hangzhou>` where the template asks for
+/// `Hangzhou`; seen live once on 6 Dec, about one call in a hundred): when the whole value is that one tag, with or
+/// without its end, the tag's text is the value. Anything else is returned as it is (and flagged for the log).
+fn untag_value(value: &str) -> &str {
+    let trimmed = value.trim();
+    let Some(rest) = trimmed.strip_prefix("<parameter=") else {
+        return value;
+    };
+    let (inner, tail) = match rest.find('>') {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
+    let inner = inner.trim();
+    if !inner.is_empty() && tail.trim().is_empty() {
+        inner
+    } else {
+        value
+    }
+}
+
+/// Whether `s` starts with a parameter tag (`<parameter=NAME>`) whose NAME the tool's schema declares.
+fn names_a_parameter(s: &str, tool: &str, schemas: &[Val]) -> bool {
+    let Some(rest) = s.strip_prefix("<parameter=") else {
+        return false;
+    };
+    let Some(gt) = rest.find('>') else {
+        return false;
+    };
+    let pname = rest[..gt].trim();
+    !pname.is_empty() && schema_has_param(schemas, tool, pname)
+}
+
+/// Whether the tool's schema declares a parameter of that name.
+fn schema_has_param(schemas: &[Val], tool: &str, param: &str) -> bool {
+    for schema in schemas {
+        let f = match schema.get("function") {
+            Some(f @ Val::Obj(_)) => f,
+            _ => schema,
+        };
+        if f.get("name").and_then(|n| n.as_str()) != Some(tool) {
+            continue;
+        }
+        return f.get("parameters").and_then(|p| p.get("properties")).and_then(|p| p.get(param)).is_some();
+    }
+    false
+}
+
+/// Whether a string argument of a parsed call starts with the call markup: the model slipped in a way the parser does
+/// not repair, and the server logs the raw text.
+fn arguments_hold_markup(arguments: &Val) -> bool {
+    match arguments {
+        Val::Arr(items) => items.iter().any(arguments_hold_markup),
+        Val::Obj(fields) => fields.iter().any(|(_, v)| arguments_hold_markup(v)),
+        Val::Str(text) => {
+            let t = text.trim_start();
+            t.starts_with("<parameter=") || t.starts_with("</parameter>") || t.starts_with("<function=")
+        }
+        _ => false,
+    }
 }
 
 /// Every complete `<tool_call>...</tool_call>` in `text` that parses, in order (issue #106, section F).
@@ -2623,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn scanner_reads_a_second_call_only_when_it_follows() {
+    fn scanner_reads_a_second_call_that_follows() {
         let tools = vec![parse(r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#)];
         let mut sc = scanner(false, &[], &tools);
         let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
@@ -2633,16 +2734,129 @@ mod tests {
         events = sc.push(" ");
         assert!(calls_of(&events).is_empty());
         assert!(!sc.should_stop(), "still whitespace, no decision yet");
-        events = sc.push("and then some prose");
-        assert!(events.iter().any(|e| matches!(e, Event::Stop)));
-        assert_eq!(sc.stop(), Stop::ToolCall);
-        // a second call that does follow is parsed, and the first does not end the generation
+        // a second call that follows is parsed, and the first does not end the generation
         let mut sc2 = scanner(false, &[], &tools);
         let events = sc2.push(&format!("{}{}", call, call));
         assert_eq!(calls_of(&events).len(), 2);
         assert!(!sc2.should_stop(), "a second call follows");
         let tail = sc2.finish();
         assert!(tail.iter().any(|e| matches!(e, Event::Stop)));
+        assert_eq!(sc2.stop(), Stop::ToolCall);
+    }
+
+    #[test]
+    fn scanner_reads_a_call_that_follows_a_sentence() {
+        let tools = vec![parse(r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#)];
+        let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+        let mut sc = scanner(false, &[], &tools);
+        let mut events = sc.push(call);
+        events = sc.push("\nNow the second one:\n");
+        assert!(!sc.should_stop(), "a sentence between two calls does not end the generation");
+        assert!(calls_of(&events).is_empty(), "nothing is decided while the sentence is held");
+        events = sc.push(call);
+        assert_eq!(calls_of(&events).len(), 1, "the second call is read after the sentence");
+        assert_eq!(text_of(&events, false), "Now the second one:", "the sentence is content, without the blank lines around it");
+        let tail = sc.finish();
+        assert!(tail.iter().any(|e| matches!(e, Event::Stop)));
+        assert_eq!(sc.stop(), Stop::ToolCall);
+    }
+
+    #[test]
+    fn scanner_ends_in_the_call_when_the_prose_after_it_runs_long() {
+        let tools = vec![parse(r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#)];
+        let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+        let mut sc = scanner(false, &[], &tools);
+        let _ = sc.push(call);
+        let mut events = sc.push(&"word ".repeat(60));
+        assert!(!sc.should_stop(), "prose up to the window is held, in case a call follows");
+        events = sc.push(&"word ".repeat(30));
+        assert!(events.iter().any(|e| matches!(e, Event::Stop)), "past the window the generation ends in the tool call");
+        assert_eq!(sc.stop(), Stop::ToolCall);
+        assert_eq!(calls_of(&events).len(), 0);
+    }
+
+    #[test]
+    fn scanner_waits_for_a_tag_that_starts_at_the_edge_of_the_window() {
+        let tools = vec![parse(r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#)];
+        let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+        let mut sc = scanner(false, &[], &tools);
+        let _ = sc.push(call);
+        let _ = sc.push(&format!("{}<tool", "x".repeat(398)));
+        assert!(!sc.should_stop(), "the first bytes of a tag at the edge are waited for");
+        let events = sc.push("_call>\n<function=ping>\n</function>\n</tool_call>");
+        assert_eq!(calls_of(&events).len(), 1);
+    }
+
+    #[test]
+    fn a_value_the_model_wrote_as_a_tag_becomes_the_value() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"location":{"type":"string"},"date":{"type":"string"}}}}}"#,
+        )];
+        let mut sc = scanner(false, &[], &tools);
+        // the slip seen live on 6 Dec: the value is written as a parameter tag, with and without its end
+        let events = sc.push(
+            "<tool_call>\n<function=get_weather>\n<parameter=location>\n<parameter=Hangzhou>\n</parameter>\n<parameter=date>\n<parameter=2026-12-07\n</parameter>\n</function>\n</tool_call>",
+        );
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(compact(&calls[0].arguments), r#"{"location":"Hangzhou","date":"2026-12-07"}"#);
+        assert!(sc.take_markup_calls().is_empty(), "the repaired call is not flagged");
+        // a value that only starts with such text is kept as it is
+        assert_eq!(untag_value("<parameter=a> and more"), "<parameter=a> and more");
+        assert_eq!(untag_value("  plain  "), "  plain  ");
+    }
+
+    #[test]
+    fn a_missing_close_tag_ends_the_value_at_the_next_parameter() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"location":{"type":"string"},"date":{"type":"string"}}}}}"#,
+        )];
+        let mut sc = scanner(false, &[], &tools);
+        let events = sc.push(
+            "<tool_call>\n<function=get_weather>\n<parameter=location>\nHangzhou\n<parameter=date>\n2026-12-07\n</parameter>\n</function>\n</tool_call>",
+        );
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(compact(&calls[0].arguments), r#"{"location":"Hangzhou","date":"2026-12-07"}"#);
+        assert!(sc.take_markup_calls().is_empty());
+    }
+
+    #[test]
+    fn a_value_that_mentions_the_markup_is_kept_whole() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}"#,
+        )];
+        let mut sc = scanner(false, &[], &tools);
+        // a file that documents this format: the mentioned tag is not a parameter of the tool, so it is content
+        let events = sc.push(
+            "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/doc.md\n</parameter>\n<parameter=content>\nUse <parameter=x> to pass a value\n</parameter>\n</function>\n</tool_call>",
+        );
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            compact(&calls[0].arguments),
+            r#"{"path":"/tmp/doc.md","content":"Use <parameter=x> to pass a value"}"#
+        );
+    }
+
+    #[test]
+    fn a_call_whose_argument_starts_with_markup_is_handed_to_the_log() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}"#,
+        )];
+        let mut sc = scanner(false, &[], &tools);
+        let events = sc.push(
+            "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/a.txt\n</parameter>\n<parameter=content>\n<function=x>\n</parameter>\n</function>\n</tool_call>",
+        );
+        assert_eq!(calls_of(&events).len(), 1);
+        let flagged = sc.take_markup_calls();
+        assert_eq!(flagged.len(), 1, "the model's raw text goes to the log");
+        assert!(flagged[0].contains("<function=write_file>") && flagged[0].contains("<function=x>"));
+        assert!(sc.take_markup_calls().is_empty(), "taken once");
+        // markup inside a legitimate value (a file that documents this format) is not a slip
+        assert!(!arguments_hold_markup(&parse(r#"{"content":"see <parameter=x> and </parameter> in the docs"}"#)));
+        assert!(arguments_hold_markup(&parse(r#"{"content":"\n<parameter=x>"}"#)));
     }
 
     #[test]
