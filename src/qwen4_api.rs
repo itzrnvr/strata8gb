@@ -8,7 +8,7 @@
 //! Layout:
 //! 1. values: Python's `str()` for the template's error messages, and Jinja's `tojson`.
 //! 2. the template: `resolve_effort`, `resolve_preserve_thinking`, `render_template` (+ normalisation of what clients
-//!    send), byte for byte against the template.
+//!    send), byte for byte against the template. 2b: the thinking controls both request formats share (issue #106).
 //! 3. the output side: `Scanner` turns the decoded pieces of a generation into reasoning, content, finished tool calls
 //!    and a stop; `parse_tool_call` reads the template's XML form with a JSON fallback.
 //! 4. the OpenAI chat format: request -> one message list, and the message/stream builders.
@@ -31,14 +31,15 @@ const THINK_CLOSE: &str = "\u{3c}/think\u{3e}";
 /// The fallback the `signature` field of a thinking block carries (decision 7): this server cannot sign.
 pub const THINKING_SIGNATURE: &str = "strata8gb";
 
-/// The effort of a request that names none: `QWEN4_EFFORT_DEFAULT` when it is one of `EFFORTS`, else `off`.
+/// The effort of a request that names none (issue #106, decision 7): `QWEN4_EFFORT_DEFAULT` when it is one of
+/// `EFFORTS`, else `high` (the model card's default; the pre-#106 fallback was `off`).
 pub fn effort_default_from(env: Option<&str>) -> &'static str {
     match env {
         Some("xhigh") => "xhigh",
         Some("high") => "high",
         Some("low") => "low",
         Some("off") => "off",
-        _ => "off",
+        _ => "high",
     }
 }
 
@@ -238,6 +239,132 @@ pub fn resolve_preserve_thinking(v: Option<&Val>) -> Result<bool, String> {
         None | Some(Val::Null) => Ok(true),
         Some(Val::Bool(b)) => Ok(*b),
         Some(other) => Err(format!("Unexpected preserve_thinking {}. Expected true, false or none.", py_str(other))),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2b. The thinking controls both request formats share (issue #106, sections A and B)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// DeepSeek's effort words and the model's own, as the model's level (issue #106, section A): `none` maps to `off`,
+/// `minimal` and `low` to `low`, `medium` and `high` to `high`, `max`, `ultra` and `xhigh` to `xhigh`; the model's own
+/// `off` stays `off`. Anything else is not an effort word.
+pub fn map_effort(word: &str) -> Option<&'static str> {
+    match word {
+        "none" | "off" => Some("off"),
+        "minimal" | "low" => Some("low"),
+        "medium" | "high" => Some("high"),
+        "max" | "ultra" | "xhigh" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+/// A request's effort word (either API) as the model's level; absent or null means the request did not name one.
+fn map_effort_value(v: Option<&Val>, field: &str) -> Result<Option<Val>, ApiError> {
+    match v {
+        None | Some(Val::Null) => Ok(None),
+        Some(other) => match other.as_str().and_then(map_effort) {
+            Some(level) => Ok(Some(s(level))),
+            None => Err(ApiError::bad(
+                "invalid_request_error",
+                format!(
+                    "Unexpected {} {}. Supported efforts are none, minimal, low, medium, high, xhigh, max, ultra and off.",
+                    field,
+                    py_str(other)
+                ),
+            )),
+        },
+    }
+}
+
+/// `thinking.type` as a mode (issue #106, section A): `enabled` and `adaptive` turn thinking on, `disabled` off; any
+/// other value (or no `thinking` object at all) is not given.
+pub fn thinking_toggle(body: &Val) -> Option<bool> {
+    match body.get("thinking").and_then(|t| t.get("type")).and_then(|t| t.as_str()) {
+        Some("enabled") | Some("adaptive") => Some(true),
+        Some("disabled") => Some(false),
+        _ => None,
+    }
+}
+
+/// The level thinking runs at when a request turns it on but names no usable level: the server's default when that is
+/// a level, else `high` (the model card's and DeepSeek's).
+fn thinking_level(level: Option<&str>, default: &str) -> String {
+    match level {
+        Some(e) if e != "off" => e.to_string(),
+        _ => {
+            if default != "off" && EFFORTS.contains(&default) {
+                default.to_string()
+            } else {
+                "high".to_string()
+            }
+        }
+    }
+}
+
+/// The thinking level of a chat completions request (issue #106, section A), in this order: `thinking.type`,
+/// `enable_thinking` (also inside `chat_template_kwargs`), `reasoning_effort`, then the default. A conflict between
+/// `enable_thinking` and `reasoning_effort` is the template's error.
+pub fn openai_effort(body: &Val, default: &str) -> Result<String, ApiError> {
+    let kw = body.get("chat_template_kwargs");
+    let enable = body.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking")));
+    let reasoning = map_effort_value(
+        body.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort"))),
+        "reasoning_effort",
+    )?;
+    match thinking_toggle(body) {
+        // `thinking.type` selects the mode over `reasoning_effort`: `enabled` stays on whatever the effort says.
+        Some(true) => Ok(thinking_level(reasoning.as_ref().and_then(|v| v.as_str()), default)),
+        Some(false) => Ok("off".to_string()),
+        None => resolve_effort(enable, reasoning.as_ref(), default).map_err(template_error),
+    }
+}
+
+/// The thinking level of a Messages request (issue #106, section A), in this order: `thinking.type` (`enabled` and
+/// `adaptive` on, `disabled` off; `budget_tokens` and `display` are ignored), `output_config.effort`, the extras
+/// `enable_thinking` and `reasoning_effort`, then the default.
+pub fn anthropic_effort(body: &Val, default: &str) -> Result<String, ApiError> {
+    let kw = body.get("chat_template_kwargs");
+    let enable = body.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking")));
+    let reasoning = map_effort_value(
+        body.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort"))),
+        "reasoning_effort",
+    )?;
+    let output = map_effort_value(body.get("output_config").and_then(|c| c.get("effort")), "output_config.effort")?;
+    match thinking_toggle(body) {
+        Some(true) => {
+            let level = output
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .or_else(|| reasoning.as_ref().and_then(|v| v.as_str()));
+            Ok(thinking_level(level, default))
+        }
+        Some(false) => Ok("off".to_string()),
+        None => match output.as_ref().and_then(|v| v.as_str()) {
+            // `output_config.effort` outranks the extras: `none` turns thinking off, every other word turns it on.
+            Some(level) => Ok(level.to_string()),
+            None => resolve_effort(enable, reasoning.as_ref(), default).map_err(template_error),
+        },
+    }
+}
+
+/// `max_tokens` when a request leaves it out (issue #106, section B): 8192 with thinking off, 65536 with it on. The
+/// server caps it by the context as it always did.
+pub fn default_max_tokens(thinking: bool) -> usize {
+    if thinking {
+        65536
+    } else {
+        8192
+    }
+}
+
+/// `temperature` when a request leaves it out (issue #106, section B): 1.0 with thinking on (the model card's
+/// thinking sample), 0.0 with it off.
+pub fn default_temperature(thinking: bool) -> f32 {
+    if thinking {
+        1.0
+    } else {
+        0.0
     }
 }
 
@@ -721,9 +848,13 @@ pub enum Finish {
     StopSequence,
 }
 
-/// `hit_length`: the generation ran out of `max_new`. Tool calls that were cut that way are dropped (decision 6).
+/// `hit_length`: the generation ran out of `max_new`. A call the scanner ended on wins over that, so a call recovered
+/// from an open think block at the cut is `tool_calls` (issue #106, section F); a call cut that way is dropped
+/// (decision 6) and never reaches this function.
 pub fn finish_of(stop: Stop, hit_length: bool, calls: usize) -> Finish {
-    if hit_length {
+    if stop == Stop::ToolCall {
+        Finish::ToolCalls
+    } else if hit_length {
         Finish::Length
     } else if stop == Stop::StopSequence {
         Finish::StopSequence
@@ -773,13 +904,13 @@ enum Stage {
 ///
 /// The template's tool call is `<tool_call>\n<function=NAME>\n<parameter=ARG>\nVALUE\n</parameter>\n</function>\n</tool_call>`;
 /// a JSON object inside `<tool_call>` is the fallback. A parameter's text is a JSON string when the tool's schema says
-/// `string`, else it is parsed as JSON, else it stays a string. The scanner stops when a tool call is complete and the
-/// text after it does not begin another `<tool_call>` (whitespace is looked over), and when one of the request's stop
-/// sequences appears (the sequence itself is not sent out).
+/// `string`, else it is parsed as JSON, else it stays a string. The scanner stops when a tool call is complete and prose
+/// longer than `AFTER_CALL_WINDOW` follows it without another `<tool_call>` (a shorter sentence between two calls is
+/// content and the second call is read), and when one of the request's stop sequences appears (the sequence itself is
+/// not sent out).
 pub struct Scanner {
     stage: Stage,
     buf: String,
-    thinking: bool,
     trim_nl: bool,
     stops: Vec<String>,
     schemas: Vec<Val>,
@@ -789,7 +920,17 @@ pub struct Scanner {
     calls: usize,
     stop: Stop,
     stop_seq: Option<String>,
+    /// The reasoning that went out, kept so a tool call it holds can be recovered at the end (issue #106, section F).
+    reasoning: String,
+    saw_call: bool,
+    /// The raw text of the calls whose argument value starts with the call markup, for the server's log (manager's
+    /// follow-up of 6 Dec: the model's slips are recorded as they happen in real clients).
+    markup_calls: Vec<String>,
 }
+
+/// How many bytes of prose may follow a finished tool call before the generation ends in that call. A sentence between
+/// two calls is shorter than this; a model that rambles on after its call is cut as before.
+const AFTER_CALL_WINDOW: usize = 400;
 
 impl Scanner {
     /// `thinking`: the answer starts inside `<think>` (the effort is not off). `parse_calls`: read tool calls out of
@@ -799,7 +940,6 @@ impl Scanner {
         Scanner {
             stage: if thinking { Stage::Think } else { Stage::Text },
             buf: String::new(),
-            thinking,
             trim_nl: false,
             stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
             schemas: schemas.to_vec(),
@@ -809,6 +949,9 @@ impl Scanner {
             calls: 0,
             stop: Stop::None,
             stop_seq: None,
+            reasoning: String::new(),
+            saw_call: false,
+            markup_calls: Vec::new(),
         }
     }
 
@@ -828,6 +971,21 @@ impl Scanner {
         self.calls
     }
 
+    /// The think block is still open: the token being generated is a reasoning token (issue #106, decision 4).
+    pub fn in_reasoning(&self) -> bool {
+        self.stage == Stage::Think
+    }
+
+    /// The generation wrote `<tool_call>` inside its reasoning (issue #106, section F).
+    pub fn saw_call_in_reasoning(&self) -> bool {
+        self.saw_call
+    }
+
+    /// The raw text of the calls whose argument value starts with the call markup, each taken once.
+    pub fn take_markup_calls(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.markup_calls)
+    }
+
     pub fn push(&mut self, piece: &str) -> Vec<Event> {
         let mut ev = Vec::new();
         if self.stage == Stage::Done {
@@ -838,7 +996,28 @@ impl Scanner {
         ev
     }
 
-    /// The generation is over (EOS or `max_new`): flush what is left. A tool call that never closed is dropped.
+    /// Emits a reasoning delta and records it: the whole reasoning is kept, so a call it holds can be recovered at the
+    /// end (issue #106, section F), and a `<tool_call>` split across deltas is still found.
+    fn emit_reasoning(&mut self, text: String, ev: &mut Vec<Event>) {
+        if text.is_empty() {
+            return;
+        }
+        let window = text.len() + 16; // the needle is 11 ASCII bytes: its start cannot be further back than that
+        self.reasoning.push_str(&text);
+        if !self.saw_call {
+            let mut start = self.reasoning.len().saturating_sub(window);
+            while start < self.reasoning.len() && !self.reasoning.is_char_boundary(start) {
+                start += 1;
+            }
+            if self.reasoning[start..].contains("<tool_call>") {
+                self.saw_call = true;
+            }
+        }
+        ev.push(Event::Reasoning(text));
+    }
+
+    /// The generation is over (EOS or `max_new`): flush what is left. A tool call that never closed is dropped, except
+    /// inside an open think block, where a complete one is emitted as a call (issue #106, section F).
     pub fn finish(&mut self) -> Vec<Event> {
         let mut ev = Vec::new();
         if self.stage == Stage::Done {
@@ -846,8 +1025,18 @@ impl Scanner {
         }
         match self.stage {
             Stage::Think => {
-                if !self.buf.is_empty() {
-                    ev.push(Event::Reasoning(self.take_all()));
+                let text = self.take_all();
+                self.emit_reasoning(text, &mut ev);
+                // section F: the generation ended while the think block was open (cut by max_new, or the model stopped
+                // without the close tag). The reasoning text stays as it is; a complete call it holds is a call.
+                let found = if self.parse_calls { parse_complete_calls(&self.reasoning, &self.schemas) } else { Vec::new() };
+                if !found.is_empty() {
+                    for (name, arguments) in found {
+                        self.calls += 1;
+                        let id = tool_call_id(&self.id_prefix, &self.request_id, self.calls);
+                        ev.push(Event::ToolCall(ToolCall { id, name, arguments }));
+                    }
+                    self.finish_stop(Stop::ToolCall, None, &mut ev);
                 }
             }
             Stage::Text => {
@@ -911,13 +1100,13 @@ impl Scanner {
         loop {
             match self.stage {
                 Stage::Think => {
-                    let tag = self.buf.find("</think>");
+                    let tag = self.buf.find(THINK_CLOSE);
                     let stop = self.earliest_stop();
                     if let Some((si, seq)) = stop {
                         if tag.map(|ti| si <= ti).unwrap_or(true) {
                             if si > 0 {
                                 let text = self.take(si);
-                                ev.push(Event::Reasoning(text));
+                                self.emit_reasoning(text, ev);
                             }
                             self.buf.clear();
                             self.finish_stop(Stop::StopSequence, Some(seq), ev);
@@ -927,20 +1116,20 @@ impl Scanner {
                     if let Some(ti) = tag {
                         if ti > 0 {
                             let text = self.take(ti);
-                            ev.push(Event::Reasoning(text));
+                            self.emit_reasoning(text, ev);
                         }
-                        self.take("</think>".len());
+                        self.take(THINK_CLOSE.len());
                         self.stage = Stage::Text;
                         self.trim_nl = true;
                         continue;
                     }
-                    let mut needles: Vec<&str> = vec!["</think>"];
+                    let mut needles: Vec<&str> = vec![THINK_CLOSE];
                     needles.extend(self.stops.iter().map(|s| s.as_str()));
                     let keep = holdback(&self.buf, &needles);
                     let n = self.buf.len() - keep;
                     if n > 0 {
                         let text = self.take(n);
-                        ev.push(Event::Reasoning(text));
+                        self.emit_reasoning(text, ev);
                     }
                     return;
                 }
@@ -992,6 +1181,9 @@ impl Scanner {
                         Ok((name, arguments)) => {
                             let id = tool_call_id(&self.id_prefix, &self.request_id, self.calls + 1);
                             self.calls += 1;
+                            if arguments_hold_markup(&arguments) {
+                                self.markup_calls.push(inner.clone());
+                            }
                             ev.push(Event::ToolCall(ToolCall { id, name, arguments }));
                             self.stage = Stage::AfterCall;
                         }
@@ -1023,8 +1215,24 @@ impl Scanner {
                     if "<tool_call>".starts_with(self.buf.as_str()) {
                         return;
                     }
-                    self.buf.clear();
-                    self.finish_stop(Stop::ToolCall, None, ev);
+                    // A sentence between two calls: it is content, and the call that follows it is read (manager's
+                    // follow-up of 6 Dec; before, any prose here ended the generation and lost the second call).
+                    if let Some(ti) = self.buf.find("<tool_call>") {
+                        let text = self.take(ti);
+                        let text = text.trim_end();
+                        if !text.is_empty() {
+                            ev.push(Event::Content(text.to_string()));
+                        }
+                        self.take("<tool_call>".len());
+                        self.stage = Stage::Call;
+                        continue;
+                    }
+                    // The prose is held up to the window; the start of a tag at its edge is waited for
+                    let keep = holdback(&self.buf, &["<tool_call>"]);
+                    if self.buf.len() - keep > AFTER_CALL_WINDOW {
+                        self.buf.clear();
+                        self.finish_stop(Stop::ToolCall, None, ev);
+                    }
                     return;
                 }
                 Stage::Done => return,
@@ -1083,10 +1291,17 @@ fn parse_tool_call(inner: &str, schemas: &[Val]) -> Result<(String, Val), String
         let gt = s.find('>').ok_or_else(|| "tool call has no end of <parameter=".to_string())?;
         let param = s[..gt].trim().to_string();
         let s = &s[gt + 1..];
+        // The value ends at its close tag. A missing close tag is told from a value that merely mentions the markup by
+        // the schema: only a `<parameter=NAME>` whose NAME is a parameter of this tool ends the value (manager's
+        // follow-up of 6 Dec; before, a missing close tag made the value swallow the next parameter).
         let (raw, next) = match s.find("</parameter>") {
-            Some(i) => (&s[..i], &s[i + "</parameter>".len()..]),
+            Some(i) => match s[..i].find("<parameter=").filter(|t| names_a_parameter(&s[*t..], &name, schemas)) {
+                Some(t) => (&s[..t], &s[t..]),
+                None => (&s[..i], &s[i + "</parameter>".len()..]),
+            },
             None => {
-                let end = s.find("</function>").unwrap_or(s.len());
+                // no close tag anywhere: the value ends at the next parameter or at the function's end
+                let end = ["<parameter=", "</function>"].iter().filter_map(|t| s.find(t)).min().unwrap_or(s.len());
                 (&s[..end], &s[end..])
             }
         };
@@ -1097,10 +1312,86 @@ fn parse_tool_call(inner: &str, schemas: &[Val]) -> Result<(String, Val), String
             value = stripped;
         }
         let value = value.trim_end_matches('\r');
-        arguments.push((param.clone(), param_value(&name, &param, value, schemas)));
+        arguments.push((param.clone(), param_value(&name, &param, untag_value(value), schemas)));
         cursor = next;
     }
     Ok((name, Val::Obj(arguments)))
+}
+
+/// A value the model wrote as a tag instead of as a line (`<parameter=Hangzhou>` where the template asks for
+/// `Hangzhou`; seen live once on 6 Dec, about one call in a hundred): when the whole value is that one tag, with or
+/// without its end, the tag's text is the value. Anything else is returned as it is (and flagged for the log).
+fn untag_value(value: &str) -> &str {
+    let trimmed = value.trim();
+    let Some(rest) = trimmed.strip_prefix("<parameter=") else {
+        return value;
+    };
+    let (inner, tail) = match rest.find('>') {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
+    let inner = inner.trim();
+    if !inner.is_empty() && tail.trim().is_empty() {
+        inner
+    } else {
+        value
+    }
+}
+
+/// Whether `s` starts with a parameter tag (`<parameter=NAME>`) whose NAME the tool's schema declares.
+fn names_a_parameter(s: &str, tool: &str, schemas: &[Val]) -> bool {
+    let Some(rest) = s.strip_prefix("<parameter=") else {
+        return false;
+    };
+    let Some(gt) = rest.find('>') else {
+        return false;
+    };
+    let pname = rest[..gt].trim();
+    !pname.is_empty() && schema_has_param(schemas, tool, pname)
+}
+
+/// Whether the tool's schema declares a parameter of that name.
+fn schema_has_param(schemas: &[Val], tool: &str, param: &str) -> bool {
+    for schema in schemas {
+        let f = match schema.get("function") {
+            Some(f @ Val::Obj(_)) => f,
+            _ => schema,
+        };
+        if f.get("name").and_then(|n| n.as_str()) != Some(tool) {
+            continue;
+        }
+        return f.get("parameters").and_then(|p| p.get("properties")).and_then(|p| p.get(param)).is_some();
+    }
+    false
+}
+
+/// Whether a string argument of a parsed call starts with the call markup: the model slipped in a way the parser does
+/// not repair, and the server logs the raw text.
+fn arguments_hold_markup(arguments: &Val) -> bool {
+    match arguments {
+        Val::Arr(items) => items.iter().any(arguments_hold_markup),
+        Val::Obj(fields) => fields.iter().any(|(_, v)| arguments_hold_markup(v)),
+        Val::Str(text) => {
+            let t = text.trim_start();
+            t.starts_with("<parameter=") || t.starts_with("</parameter>") || t.starts_with("<function=")
+        }
+        _ => false,
+    }
+}
+
+/// Every complete `<tool_call>...</tool_call>` in `text` that parses, in order (issue #106, section F).
+fn parse_complete_calls(text: &str, schemas: &[Val]) -> Vec<(String, Val)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<tool_call>") {
+        let body = &rest[start + "<tool_call>".len()..];
+        let Some(end) = body.find("</tool_call>") else { break };
+        if let Ok(call) = parse_tool_call(&body[..end], schemas) {
+            out.push(call);
+        }
+        rest = &body[end + "</tool_call>".len()..];
+    }
+    out
 }
 
 fn parse_json_call(v: &Val, _schemas: &[Val]) -> Result<(String, Val), String> {
@@ -1192,7 +1483,9 @@ pub fn anthropic_error_body(e: &ApiError) -> Val {
 }
 
 /// One request, reduced to what both APIs share. `tools` is every tool the request offered (the scanner types the
-/// parameters with it); `pass_tools` is what the template sees (after `tool_choice`).
+/// parameters with it); `pass_tools` is what the template sees (after `tool_choice`). `max_tokens` is resolved (the
+/// request's own, else section B's default), `temperature` only when the request sent one, `model` the name it asked
+/// for (issue #106, decision 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApiRequest {
     pub messages: Vec<Val>,
@@ -1203,8 +1496,11 @@ pub struct ApiRequest {
     pub preserve_thinking: bool,
     pub stops: Vec<String>,
     pub stream: bool,
+    pub include_usage: bool,
     pub thinking: bool,
-    pub max_tokens: Option<usize>,
+    pub max_tokens: usize,
+    pub temperature: Option<f64>,
+    pub model: Option<String>,
 }
 
 /// The prompt of a request, with the template's generation prompt.
@@ -1276,13 +1572,12 @@ pub fn parse_tool_choice(choice: Option<&Val>, tools: &[Val]) -> Result<ToolChoi
     Ok(parsed)
 }
 
+/// The template settings of a chat completions request: the thinking level (section A) and `preserve_thinking`.
 fn template_settings(body: &Val, default_effort: &str) -> Result<(String, bool), ApiError> {
     let kw = body.get("chat_template_kwargs");
-    let enable = body.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking")));
-    let effort = body.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort")));
-    let preserve = body.get("preserve_thinking").or_else(|| kw.and_then(|k| k.get("preserve_thinking")));
-    let effort = resolve_effort(enable, effort, default_effort).map_err(template_error)?;
-    let preserve = resolve_preserve_thinking(preserve).map_err(template_error)?;
+    let effort = openai_effort(body, default_effort)?;
+    let preserve = resolve_preserve_thinking(body.get("preserve_thinking").or_else(|| kw.and_then(|k| k.get("preserve_thinking"))))
+        .map_err(template_error)?;
     Ok((effort, preserve))
 }
 
@@ -1299,41 +1594,44 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
     };
     let choice = parse_tool_choice(body.get("tool_choice"), &tools)?;
     let (effort, preserve_thinking) = template_settings(body, default_effort)?;
+    let thinking = effort != "off";
+    // `max_completion_tokens` wins over `max_tokens`; a value that is not a positive integer is ignored, as before
     let max_tokens = body
         .get("max_completion_tokens")
         .or_else(|| body.get("max_tokens"))
         .and_then(|v| v.as_i64())
         .filter(|n| *n > 0)
-        .map(|n| n as usize);
+        .map(|n| n as usize)
+        .unwrap_or_else(|| default_max_tokens(thinking));
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_usage = body
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let temperature = body.get("temperature").and_then(|v| v.as_f64());
+    let model = body.get("model").and_then(|v| v.as_str()).map(|m| m.to_string());
     Ok(ApiRequest {
         pass_tools: tools_for_choice(&tools, &choice),
         messages,
         tools,
         choice,
-        thinking: effort != "off",
+        thinking,
         effort,
         preserve_thinking,
         stops: parse_stops(body.get("stop")),
         stream,
+        include_usage,
         max_tokens,
+        temperature,
+        model,
     })
 }
 
 /// An Anthropic Messages request (`POST /v1/messages`), converted into the same message list (decision 1).
 pub fn anthropic_request(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
     let mut req = anthropic_parts(body, default_effort)?;
-    let max_tokens = match body.get("max_tokens").and_then(|v| v.as_i64()) {
-        Some(n) if n > 0 => n as usize,
-        Some(_) => {
-            return Err(ApiError::bad(
-                "invalid_request_error",
-                "max_tokens: must be a positive integer".to_string(),
-            ))
-        }
-        None => return Err(ApiError::bad("invalid_request_error", "max_tokens: Field required".to_string())),
-    };
-    req.max_tokens = Some(max_tokens);
+    req.max_tokens = anthropic_max_tokens(body, req.thinking)?;
     Ok(req)
 }
 
@@ -1387,11 +1685,13 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
         match role {
             "user" => anthropic_user_turn(m, i, &mut messages)?,
             "assistant" => anthropic_assistant_turn(m, i, &mut messages)?,
+            // a system message between turns (issue #106, section E) becomes a system turn at its place
+            "system" => anthropic_system_turn(m, i, &mut messages)?,
             other => {
                 return Err(ApiError::bad(
                     "invalid_request_error",
                     format!(
-                        "messages.{}: unexpected role {}; only user and assistant are allowed in messages (use the top-level system)",
+                        "messages.{}: unexpected role {}; only user, assistant and system are allowed in messages",
                         i, other
                     ),
                 ))
@@ -1400,38 +1700,37 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
     }
     let tools: Vec<Val> = anthropic_tools(body.get("tools"))?;
     let choice = parse_tool_choice(body.get("tool_choice"), &tools)?;
-    let (effort, preserve_thinking) = anthropic_settings(body, default_effort)?;
+    let effort = anthropic_effort(body, default_effort)?;
+    let preserve_thinking = resolve_preserve_thinking(body.get("preserve_thinking")).map_err(template_error)?;
+    let thinking = effort != "off";
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     Ok(ApiRequest {
         messages,
         pass_tools: tools_for_choice(&tools, &choice),
         tools,
         choice,
-        thinking: effort != "off",
+        thinking,
         effort,
         preserve_thinking,
         stops: parse_stops(body.get("stop_sequences")),
         stream,
-        max_tokens: None,
+        include_usage: false,
+        max_tokens: default_max_tokens(thinking),
+        temperature: body.get("temperature").and_then(|v| v.as_f64()),
+        model: body.get("model").and_then(|v| v.as_str()).map(|m| m.to_string()),
     })
 }
 
-fn anthropic_settings(body: &Val, default_effort: &str) -> Result<(String, bool), ApiError> {
-    let kw = body.get("chat_template_kwargs");
-    let enable = body.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking"))).cloned();
-    let effort = body.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort"))).cloned();
-    let (enable, effort) = if enable.is_none() && effort.is_none() {
-        match body.get("thinking").and_then(|t| t.get("type")).and_then(|t| t.as_str()) {
-            Some("enabled") => (Some(Val::Bool(true)), None),
-            Some("disabled") => (Some(Val::Bool(false)), None),
-            _ => (None, None),
-        }
-    } else {
-        (enable, effort)
-    };
-    let effort = resolve_effort(enable.as_ref(), effort.as_ref(), default_effort).map_err(template_error)?;
-    let preserve = resolve_preserve_thinking(body.get("preserve_thinking")).map_err(template_error)?;
-    Ok((effort, preserve))
+/// The output limit of a Messages request (issue #106, section B): optional now, with section B's default; a value the
+/// request does send must be a positive integer.
+fn anthropic_max_tokens(body: &Val, thinking: bool) -> Result<usize, ApiError> {
+    match body.get("max_tokens") {
+        None | Some(Val::Null) => Ok(default_max_tokens(thinking)),
+        Some(v) => match v.as_i64() {
+            Some(n) if n > 0 => Ok(n as usize),
+            _ => Err(ApiError::bad("invalid_request_error", "max_tokens: must be a positive integer".to_string())),
+        },
+    }
 }
 
 fn anthropic_user_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiError> {
@@ -1456,7 +1755,7 @@ fn anthropic_user_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiE
                         })?;
                         let content = match b.get("content") {
                             Some(Val::Str(text)) => s(text),
-                            Some(Val::Arr(items)) => Val::Arr(anthropic_tool_result_parts(items, i, j)?),
+                            Some(Val::Arr(items)) => Val::Arr(anthropic_tool_result_parts(items)),
                             None | Some(Val::Null) => s(""),
                             Some(_) => {
                                 return Err(ApiError::bad(
@@ -1505,26 +1804,18 @@ fn anthropic_user_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiE
     }
 }
 
-fn anthropic_tool_result_parts(items: &[Val], i: usize, j: usize) -> Result<Vec<Val>, ApiError> {
+/// The blocks of a `tool_result`'s content array (issue #106, section E): text and images are rendered, and a block
+/// the server cannot render (`tool_reference`, a document, ...) is skipped instead of refused.
+fn anthropic_tool_result_parts(items: &[Val]) -> Vec<Val> {
     let mut parts = Vec::new();
     for b in items {
         match b.get("type").and_then(|t| t.as_str()) {
             Some("text") => parts.push(obj(vec![("type", s("text")), ("text", s(&text_field(b)))])),
             Some("image") => parts.push(obj(vec![("type", s("image"))])),
-            other => {
-                return Err(ApiError::bad(
-                    "invalid_request_error",
-                    format!(
-                        "messages.{}.content.{}.content: unsupported content block type {}",
-                        i,
-                        j,
-                        other.unwrap_or("null")
-                    ),
-                ))
-            }
+            _ => {}
         }
     }
-    Ok(parts)
+    parts
 }
 
 fn anthropic_assistant_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiError> {
@@ -1601,7 +1892,43 @@ fn anthropic_assistant_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(),
     }
 }
 
-/// Anthropic tools (`{name, description, input_schema}`) as the OpenAI shape the template reads.
+/// A `system` message between turns (issue #106, section E): a string or an array of text blocks. `cache_control` is
+/// ignored and a block the server cannot render (a `tool_addition`, ...) is skipped, not refused.
+fn anthropic_system_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiError> {
+    match m.get("content") {
+        Some(Val::Str(text)) => {
+            if !text.is_empty() {
+                out.push(obj(vec![("role", s("system")), ("content", s(text))]));
+            }
+            Ok(())
+        }
+        Some(Val::Arr(blocks)) => {
+            let mut parts = Vec::new();
+            for b in blocks {
+                if b.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    parts.push(obj(vec![("type", s("text")), ("text", s(&text_field(b)))]));
+                }
+            }
+            if !parts.is_empty() {
+                out.push(obj(vec![("role", s("system")), ("content", Val::Arr(parts))]));
+            }
+            Ok(())
+        }
+        None | Some(Val::Null) => Err(ApiError::bad(
+            "invalid_request_error",
+            format!("messages.{}: missing 'content'", i),
+        )),
+        Some(_) => Err(ApiError::bad(
+            "invalid_request_error",
+            format!("messages.{}: 'content' must be a string or an array of blocks", i),
+        )),
+    }
+}
+
+/// Anthropic tools (`{name, description, input_schema}`) as the OpenAI shape the template reads (issue #106,
+/// section E): an entry with no `type` or with `type: "custom"` is a client tool, `defer_loading`, `strict` and
+/// `cache_control` are ignored and every client tool is offered; an entry with any other `type` is a server tool
+/// (web search, code execution, tool search, ...) and is not offered to the model.
 fn anthropic_tools(v: Option<&Val>) -> Result<Vec<Val>, ApiError> {
     match v {
         None | Some(Val::Null) => Ok(Vec::new()),
@@ -1612,6 +1939,10 @@ fn anthropic_tools(v: Option<&Val>) -> Result<Vec<Val>, ApiError> {
                 if has_field(t, "function") {
                     out.push(t.clone());
                     continue;
+                }
+                match t.get("type").and_then(|ty| ty.as_str()) {
+                    None | Some("custom") => {}
+                    Some(_) => continue,
                 }
                 let name = t.get("name").and_then(|n| n.as_str()).ok_or_else(|| {
                     ApiError::bad("invalid_request_error", "tools: every tool needs a 'name'".to_string())
@@ -1649,6 +1980,19 @@ fn n(v: usize) -> Val {
     Val::Num(v as f64)
 }
 
+/// The `system_fingerprint` every OpenAI response carries (issue #106, decision 5): one constant, so a client can tell
+/// this server's configuration apart from another's.
+pub const SYSTEM_FINGERPRINT: &str = "fp_strata8gb_qwen4";
+
+/// What a stream chunk's `usage` field is (issue #106, decision 3): not sent, `null` (with
+/// `stream_options.include_usage` on a chunk that is not the last), or the usage object (the last chunk).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UsageField {
+    Absent,
+    Null,
+    Value(Val),
+}
+
 /// A streaming delta that carries reasoning: both field names (decision 9).
 pub fn openai_reasoning_delta(text: &str) -> Val {
     obj(vec![("reasoning_content", s(text)), ("reasoning", s(text))])
@@ -1658,21 +2002,31 @@ pub fn openai_content_delta(text: &str) -> Val {
     obj(vec![("content", s(text))])
 }
 
+/// The first delta of a stream: the role, with the empty content DeepSeek's example opens with.
 pub fn openai_role_delta() -> Val {
-    obj(vec![("role", s("assistant"))])
+    obj(vec![("role", s("assistant")), ("content", s(""))])
 }
 
-/// One finished tool call as a streaming delta: the whole arguments string in one piece (legal for OpenAI clients).
-pub fn openai_tool_delta(call: &ToolCall, index: usize) -> Val {
-    obj(vec![(
+/// One finished tool call as the two stream deltas DeepSeek sends (issue #106, section C): the first carries the
+/// index, id, type and name with empty arguments, the second the arguments.
+pub fn openai_tool_deltas(call: &ToolCall, index: usize) -> [Val; 2] {
+    let first = obj(vec![(
         "tool_calls",
         Val::Arr(vec![obj(vec![
             ("index", n(index)),
             ("id", s(&call.id)),
             ("type", s("function")),
-            ("function", obj(vec![("name", s(&call.name)), ("arguments", s(&call.arguments_json()))])),
+            ("function", obj(vec![("name", s(&call.name)), ("arguments", s(""))])),
         ])]),
-    )])
+    )]);
+    let second = obj(vec![(
+        "tool_calls",
+        Val::Arr(vec![obj(vec![
+            ("index", n(index)),
+            ("function", obj(vec![("arguments", s(&call.arguments_json()))])),
+        ])]),
+    )]);
+    [first, second]
 }
 
 pub fn openai_tool_calls(calls: &[ToolCall]) -> Val {
@@ -1708,25 +2062,33 @@ pub fn openai_message(reasoning: &str, content: &str, calls: &[ToolCall]) -> Val
     obj(fields)
 }
 
-/// One `chat.completion.chunk` choice; `finish` is None while the stream runs.
-pub fn openai_chunk(id: &str, created: u64, model: &str, delta: Val, finish: Option<&str>) -> Val {
-    obj(vec![
+/// One `chat.completion.chunk` frame (issue #106, section C); `finish` is None while the stream runs.
+pub fn openai_chunk(id: &str, created: u64, model: &str, delta: Val, finish: Option<&str>, usage: &UsageField) -> Val {
+    let mut fields = vec![
         ("id", s(id)),
         ("object", s("chat.completion.chunk")),
         ("created", Val::Num(created as f64)),
         ("model", s(model)),
+        ("system_fingerprint", s(SYSTEM_FINGERPRINT)),
         (
             "choices",
             Val::Arr(vec![obj(vec![
                 ("index", n(0)),
                 ("delta", delta),
+                ("logprobs", Val::Null),
                 ("finish_reason", finish.map(s).unwrap_or(Val::Null)),
             ])]),
         ),
-    ])
+    ];
+    match usage {
+        UsageField::Absent => {}
+        UsageField::Null => fields.push(("usage", Val::Null)),
+        UsageField::Value(v) => fields.push(("usage", v.clone())),
+    }
+    obj(fields)
 }
 
-/// A whole chat completion.
+/// A whole chat completion (issue #106, section C).
 pub fn openai_completion(id: &str, created: u64, model: &str, message: Val, finish: &str, usage: Val, timings: Val) -> Val {
     obj(vec![
         ("id", s(id)),
@@ -1738,12 +2100,64 @@ pub fn openai_completion(id: &str, created: u64, model: &str, message: Val, fini
             Val::Arr(vec![obj(vec![
                 ("index", n(0)),
                 ("message", message),
+                ("logprobs", Val::Null),
                 ("finish_reason", s(finish)),
             ])]),
         ),
         ("usage", usage),
+        ("system_fingerprint", s(SYSTEM_FINGERPRINT)),
         ("timings", timings),
     ])
+}
+
+/// The OpenAI usage object (issue #106, section C): DeepSeek's cache fields (this server caches nothing, so every
+/// prompt token is a miss), `cached_tokens` at the top level for Studio, and the reasoning token count.
+pub fn openai_usage(prompt_tokens: usize, completion_tokens: usize, reasoning_tokens: usize) -> Val {
+    obj(vec![
+        ("prompt_tokens", n(prompt_tokens)),
+        ("completion_tokens", n(completion_tokens)),
+        ("total_tokens", n(prompt_tokens + completion_tokens)),
+        (
+            "prompt_tokens_details",
+            obj(vec![
+                ("cached_tokens", n(0)),
+                ("prompt_cache_hit_tokens", n(0)),
+                ("prompt_cache_miss_tokens", n(prompt_tokens)),
+            ]),
+        ),
+        ("prompt_cache_hit_tokens", n(0)),
+        ("prompt_cache_miss_tokens", n(prompt_tokens)),
+        ("cached_tokens", n(0)),
+        ("completion_tokens_details", obj(vec![("reasoning_tokens", n(reasoning_tokens))])),
+    ])
+}
+
+/// The timing fields this server has always added to its OpenAI usage objects, in their order.
+pub fn add_usage_timings(usage: &mut Val, prefill_seconds: f64, decode_seconds: f64, decode_tokens_per_second: f64, prefill_tokens_per_second: f64) {
+    if let Val::Obj(fields) = usage {
+        fields.push(("prefill_seconds".to_string(), Val::Num(prefill_seconds)));
+        fields.push(("decode_seconds".to_string(), Val::Num(decode_seconds)));
+        fields.push(("decode_tokens_per_second".to_string(), Val::Num(decode_tokens_per_second)));
+        fields.push(("prefill_tokens_per_second".to_string(), Val::Num(prefill_tokens_per_second)));
+    }
+}
+
+/// One OpenAI-shaped SSE frame: `data: <json>` and a blank line.
+pub fn openai_frame(v: &Val) -> String {
+    let mut out = String::from("data: ");
+    json::write_compact(v, false, &mut out);
+    out.push_str("\n\n");
+    out
+}
+
+/// One Anthropic-shaped SSE frame: `event: <type>`, `data: <json>` and a blank line.
+pub fn anthropic_frame(v: &Val) -> String {
+    let mut out = String::from("event: ");
+    out.push_str(anthropic_event_name(v));
+    out.push_str("\ndata: ");
+    json::write_compact(v, false, &mut out);
+    out.push_str("\n\n");
+    out
 }
 
 /// Anthropic's `content` array (decision 7): a `thinking` block when thinking was on and reasoning came, then a `text`
@@ -1771,14 +2185,30 @@ pub fn anthropic_content(thinking: bool, reasoning: &str, content: &str, calls: 
     Val::Arr(blocks)
 }
 
+/// The Anthropic usage object (issue #106, section D): the cache fields are 0 (this server caches nothing),
+/// `output_tokens_details.thinking_tokens` is present when thinking was enabled, and the tier is `standard`.
+pub fn anthropic_usage(input_tokens: usize, output_tokens: usize, thinking_tokens: Option<usize>) -> Val {
+    let mut fields = vec![
+        ("input_tokens", n(input_tokens)),
+        ("cache_creation_input_tokens", n(0)),
+        ("cache_read_input_tokens", n(0)),
+        ("output_tokens", n(output_tokens)),
+    ];
+    if let Some(r) = thinking_tokens {
+        fields.push(("output_tokens_details", obj(vec![("thinking_tokens", n(r))])));
+    }
+    fields.push(("service_tier", s("standard")));
+    obj(fields)
+}
+
+/// A whole Anthropic message (issue #106, section D).
 pub fn anthropic_message(
     id: &str,
     model: &str,
     content: Val,
     stop_reason: &str,
     stop_sequence: Option<&str>,
-    input_tokens: usize,
-    output_tokens: usize,
+    usage: Val,
 ) -> Val {
     obj(vec![
         ("id", s(id)),
@@ -1788,11 +2218,12 @@ pub fn anthropic_message(
         ("content", content),
         ("stop_reason", s(stop_reason)),
         ("stop_sequence", stop_sequence.map(s).unwrap_or(Val::Null)),
-        ("usage", obj(vec![("input_tokens", n(input_tokens)), ("output_tokens", n(output_tokens))])),
+        ("usage", usage),
     ])
 }
 
-pub fn anthropic_message_start(id: &str, model: &str, input_tokens: usize) -> Val {
+/// `message_start`: the message with no content, no stop reason and the usage at 0 output tokens.
+pub fn anthropic_message_start(id: &str, model: &str, usage: Val) -> Val {
     obj(vec![
         ("type", s("message_start")),
         (
@@ -1805,10 +2236,20 @@ pub fn anthropic_message_start(id: &str, model: &str, input_tokens: usize) -> Va
                 ("content", Val::Arr(vec![])),
                 ("stop_reason", Val::Null),
                 ("stop_sequence", Val::Null),
-                ("usage", obj(vec![("input_tokens", n(input_tokens)), ("output_tokens", n(0))])),
+                ("usage", usage),
             ]),
         ),
     ])
+}
+
+/// The `ping` event (issue #106, section D: one right after `message_start`).
+pub fn anthropic_ping() -> Val {
+    obj(vec![("type", s("ping"))])
+}
+
+/// The events that open an Anthropic stream, in order: `message_start`, then one `ping`.
+pub fn anthropic_stream_head(id: &str, model: &str, usage: Val) -> Vec<Val> {
+    vec![anthropic_message_start(id, model, usage), anthropic_ping()]
 }
 
 pub fn anthropic_block_start(index: usize, block: Val) -> Val {
@@ -1823,7 +2264,8 @@ pub fn anthropic_block_stop(index: usize) -> Val {
     obj(vec![("type", s("content_block_stop")), ("index", n(index))])
 }
 
-pub fn anthropic_message_delta(stop_reason: &str, stop_sequence: Option<&str>, output_tokens: usize) -> Val {
+/// `message_delta`: the stop reason, and the whole usage object of the message with the final output count.
+pub fn anthropic_message_delta(stop_reason: &str, stop_sequence: Option<&str>, usage: Val) -> Val {
     obj(vec![
         ("type", s("message_delta")),
         (
@@ -1833,7 +2275,7 @@ pub fn anthropic_message_delta(stop_reason: &str, stop_sequence: Option<&str>, o
                 ("stop_sequence", stop_sequence.map(s).unwrap_or(Val::Null)),
             ]),
         ),
-        ("usage", obj(vec![("output_tokens", n(output_tokens))])),
+        ("usage", usage),
     ])
 }
 
@@ -1948,10 +2390,10 @@ impl AnthropicStream {
         out
     }
 
-    pub fn finish(&mut self, stop_reason: &str, stop_sequence: Option<&str>, output_tokens: usize) -> Vec<Val> {
+    pub fn finish(&mut self, stop_reason: &str, stop_sequence: Option<&str>, usage: Val) -> Vec<Val> {
         let mut out = Vec::new();
         self.close(&mut out);
-        out.push(anthropic_message_delta(stop_reason, stop_sequence, output_tokens));
+        out.push(anthropic_message_delta(stop_reason, stop_sequence, usage));
         out.push(anthropic_message_stop());
         out
     }
@@ -2111,10 +2553,12 @@ mod tests {
 
     #[test]
     fn effort_default_comes_from_the_environment_value() {
-        assert_eq!(effort_default_from(None), "off");
+        // issue #106, decision 7: unset or unknown is `high` (the pre-#106 fallback was `off`)
+        assert_eq!(effort_default_from(None), "high");
         assert_eq!(effort_default_from(Some("high")), "high");
         assert_eq!(effort_default_from(Some("xhigh")), "xhigh");
-        assert_eq!(effort_default_from(Some("bogus")), "off");
+        assert_eq!(effort_default_from(Some("off")), "off");
+        assert_eq!(effort_default_from(Some("bogus")), "high");
     }
 
     #[test]
@@ -2280,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn scanner_reads_a_second_call_only_when_it_follows() {
+    fn scanner_reads_a_second_call_that_follows() {
         let tools = vec![parse(r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#)];
         let mut sc = scanner(false, &[], &tools);
         let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
@@ -2290,16 +2734,129 @@ mod tests {
         events = sc.push(" ");
         assert!(calls_of(&events).is_empty());
         assert!(!sc.should_stop(), "still whitespace, no decision yet");
-        events = sc.push("and then some prose");
-        assert!(events.iter().any(|e| matches!(e, Event::Stop)));
-        assert_eq!(sc.stop(), Stop::ToolCall);
-        // a second call that does follow is parsed, and the first does not end the generation
+        // a second call that follows is parsed, and the first does not end the generation
         let mut sc2 = scanner(false, &[], &tools);
         let events = sc2.push(&format!("{}{}", call, call));
         assert_eq!(calls_of(&events).len(), 2);
         assert!(!sc2.should_stop(), "a second call follows");
         let tail = sc2.finish();
         assert!(tail.iter().any(|e| matches!(e, Event::Stop)));
+        assert_eq!(sc2.stop(), Stop::ToolCall);
+    }
+
+    #[test]
+    fn scanner_reads_a_call_that_follows_a_sentence() {
+        let tools = vec![parse(r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#)];
+        let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+        let mut sc = scanner(false, &[], &tools);
+        let mut events = sc.push(call);
+        events = sc.push("\nNow the second one:\n");
+        assert!(!sc.should_stop(), "a sentence between two calls does not end the generation");
+        assert!(calls_of(&events).is_empty(), "nothing is decided while the sentence is held");
+        events = sc.push(call);
+        assert_eq!(calls_of(&events).len(), 1, "the second call is read after the sentence");
+        assert_eq!(text_of(&events, false), "Now the second one:", "the sentence is content, without the blank lines around it");
+        let tail = sc.finish();
+        assert!(tail.iter().any(|e| matches!(e, Event::Stop)));
+        assert_eq!(sc.stop(), Stop::ToolCall);
+    }
+
+    #[test]
+    fn scanner_ends_in_the_call_when_the_prose_after_it_runs_long() {
+        let tools = vec![parse(r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#)];
+        let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+        let mut sc = scanner(false, &[], &tools);
+        let _ = sc.push(call);
+        let mut events = sc.push(&"word ".repeat(60));
+        assert!(!sc.should_stop(), "prose up to the window is held, in case a call follows");
+        events = sc.push(&"word ".repeat(30));
+        assert!(events.iter().any(|e| matches!(e, Event::Stop)), "past the window the generation ends in the tool call");
+        assert_eq!(sc.stop(), Stop::ToolCall);
+        assert_eq!(calls_of(&events).len(), 0);
+    }
+
+    #[test]
+    fn scanner_waits_for_a_tag_that_starts_at_the_edge_of_the_window() {
+        let tools = vec![parse(r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#)];
+        let call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>";
+        let mut sc = scanner(false, &[], &tools);
+        let _ = sc.push(call);
+        let _ = sc.push(&format!("{}<tool", "x".repeat(398)));
+        assert!(!sc.should_stop(), "the first bytes of a tag at the edge are waited for");
+        let events = sc.push("_call>\n<function=ping>\n</function>\n</tool_call>");
+        assert_eq!(calls_of(&events).len(), 1);
+    }
+
+    #[test]
+    fn a_value_the_model_wrote_as_a_tag_becomes_the_value() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"location":{"type":"string"},"date":{"type":"string"}}}}}"#,
+        )];
+        let mut sc = scanner(false, &[], &tools);
+        // the slip seen live on 6 Dec: the value is written as a parameter tag, with and without its end
+        let events = sc.push(
+            "<tool_call>\n<function=get_weather>\n<parameter=location>\n<parameter=Hangzhou>\n</parameter>\n<parameter=date>\n<parameter=2026-12-07\n</parameter>\n</function>\n</tool_call>",
+        );
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(compact(&calls[0].arguments), r#"{"location":"Hangzhou","date":"2026-12-07"}"#);
+        assert!(sc.take_markup_calls().is_empty(), "the repaired call is not flagged");
+        // a value that only starts with such text is kept as it is
+        assert_eq!(untag_value("<parameter=a> and more"), "<parameter=a> and more");
+        assert_eq!(untag_value("  plain  "), "  plain  ");
+    }
+
+    #[test]
+    fn a_missing_close_tag_ends_the_value_at_the_next_parameter() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"location":{"type":"string"},"date":{"type":"string"}}}}}"#,
+        )];
+        let mut sc = scanner(false, &[], &tools);
+        let events = sc.push(
+            "<tool_call>\n<function=get_weather>\n<parameter=location>\nHangzhou\n<parameter=date>\n2026-12-07\n</parameter>\n</function>\n</tool_call>",
+        );
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(compact(&calls[0].arguments), r#"{"location":"Hangzhou","date":"2026-12-07"}"#);
+        assert!(sc.take_markup_calls().is_empty());
+    }
+
+    #[test]
+    fn a_value_that_mentions_the_markup_is_kept_whole() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}"#,
+        )];
+        let mut sc = scanner(false, &[], &tools);
+        // a file that documents this format: the mentioned tag is not a parameter of the tool, so it is content
+        let events = sc.push(
+            "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/doc.md\n</parameter>\n<parameter=content>\nUse <parameter=x> to pass a value\n</parameter>\n</function>\n</tool_call>",
+        );
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            compact(&calls[0].arguments),
+            r#"{"path":"/tmp/doc.md","content":"Use <parameter=x> to pass a value"}"#
+        );
+    }
+
+    #[test]
+    fn a_call_whose_argument_starts_with_markup_is_handed_to_the_log() {
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}"#,
+        )];
+        let mut sc = scanner(false, &[], &tools);
+        let events = sc.push(
+            "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/a.txt\n</parameter>\n<parameter=content>\n<function=x>\n</parameter>\n</function>\n</tool_call>",
+        );
+        assert_eq!(calls_of(&events).len(), 1);
+        let flagged = sc.take_markup_calls();
+        assert_eq!(flagged.len(), 1, "the model's raw text goes to the log");
+        assert!(flagged[0].contains("<function=write_file>") && flagged[0].contains("<function=x>"));
+        assert!(sc.take_markup_calls().is_empty(), "taken once");
+        // markup inside a legitimate value (a file that documents this format) is not a slip
+        assert!(!arguments_hold_markup(&parse(r#"{"content":"see <parameter=x> and </parameter> in the docs"}"#)));
+        assert!(arguments_hold_markup(&parse(r#"{"content":"\n<parameter=x>"}"#)));
     }
 
     #[test]
@@ -2429,6 +2986,112 @@ mod tests {
     }
 
     #[test]
+    fn effort_words_map_to_the_models_levels() {
+        // issue #106, section A
+        let table = [
+            ("none", Some("off")),
+            ("minimal", Some("low")),
+            ("low", Some("low")),
+            ("medium", Some("high")),
+            ("high", Some("high")),
+            ("max", Some("xhigh")),
+            ("ultra", Some("xhigh")),
+            ("xhigh", Some("xhigh")),
+            ("off", Some("off")),
+            ("bogus", None),
+            ("", None),
+        ];
+        for (word, want) in table {
+            assert_eq!(map_effort(word), want, "word {:?}", word);
+        }
+    }
+
+    #[test]
+    fn openai_thinking_settings_are_a_table() {
+        // (body, default, expected level or error) - issue #106, section A, in precedence order
+        let table: &[(&str, &str, Result<&str, &str>)] = &[
+            (r#"{}"#, "high", Ok("high")),
+            (r#"{}"#, "off", Ok("off")),
+            (r#"{"reasoning_effort":"none"}"#, "high", Ok("off")),
+            (r#"{"reasoning_effort":"medium"}"#, "off", Ok("high")),
+            (r#"{"reasoning_effort":"max"}"#, "off", Ok("xhigh")),
+            (r#"{"enable_thinking":true}"#, "off", Ok("high")),
+            (r#"{"enable_thinking":true,"reasoning_effort":"low"}"#, "off", Ok("low")),
+            (
+                r#"{"enable_thinking":true,"reasoning_effort":"none"}"#,
+                "off",
+                Err("Conflicting thinking settings: enable_thinking=true with reasoning_effort=off."),
+            ),
+            (r#"{"thinking":{"type":"enabled"}}"#, "off", Ok("high")),
+            (r#"{"thinking":{"type":"enabled"},"reasoning_effort":"low"}"#, "off", Ok("low")),
+            // thinking.type selects the mode over reasoning_effort
+            (r#"{"thinking":{"type":"enabled"},"reasoning_effort":"none"}"#, "off", Ok("high")),
+            (r#"{"thinking":{"type":"enabled"},"reasoning_effort":"none"}"#, "low", Ok("low")),
+            (r#"{"thinking":{"type":"disabled"},"reasoning_effort":"high"}"#, "high", Ok("off")),
+            (r#"{"thinking":{"type":"disabled"},"enable_thinking":true}"#, "high", Ok("off")),
+            (r#"{"chat_template_kwargs":{"reasoning_effort":"minimal"}}"#, "off", Ok("low")),
+            (
+                r#"{"reasoning_effort":"bogus"}"#,
+                "off",
+                Err("Unexpected reasoning_effort bogus. Supported efforts are none, minimal, low, medium, high, xhigh, max, ultra and off."),
+            ),
+        ];
+        for (body, default, want) in table {
+            match (want, openai_effort(&parse(body), default)) {
+                (Ok(w), Ok(g)) => assert_eq!(&g, w, "body {}", body),
+                (Err(w), Err(e)) => assert_eq!(&e.message, w, "body {}", body),
+                (Ok(w), Err(e)) => panic!("body {}: want {}, got error {}", body, w, e.message),
+                (Err(w), Ok(g)) => panic!("body {}: want error {}, got {}", body, w, g),
+            }
+        }
+    }
+
+    #[test]
+    fn request_defaults_follow_thinking() {
+        // issue #106, section B: max_tokens 8192 off / 65536 on, temperature 1.0 on / 0.0 off
+        assert_eq!(default_max_tokens(false), 8192);
+        assert_eq!(default_max_tokens(true), 65536);
+        assert_eq!(default_temperature(false), 0.0);
+        assert_eq!(default_temperature(true), 1.0);
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
+        let off = openai_request(&body, "off").unwrap();
+        assert!(!off.thinking);
+        assert_eq!(off.max_tokens, 8192);
+        assert_eq!(off.temperature, None, "the server applies default_temperature");
+        assert_eq!(off.model, None);
+        let on = openai_request(&body, "high").unwrap();
+        assert!(on.thinking);
+        assert_eq!(on.max_tokens, 65536);
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0.3,"model":"qwen4-35b-a3b","max_completion_tokens":40}"#);
+        let req = openai_request(&body, "high").unwrap();
+        assert_eq!(req.temperature, Some(0.3), "a temperature the request sends is used as sent");
+        assert_eq!(req.model.as_deref(), Some("qwen4-35b-a3b"), "the model name the request named");
+        assert_eq!(req.max_tokens, 40);
+        let anthropic = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"model":"any-name"}"#);
+        let req = anthropic_request(&anthropic, "off").unwrap();
+        assert_eq!(req.max_tokens, 65536);
+        assert_eq!(req.model.as_deref(), Some("any-name"));
+        assert_eq!(req.temperature, None);
+        // `stream_options.include_usage` is read on the OpenAI side only
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true}}"#);
+        let req = openai_request(&body, "off").unwrap();
+        assert!(req.stream && req.include_usage);
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"#);
+        assert!(!openai_request(&body, "off").unwrap().include_usage);
+    }
+
+    #[test]
+    fn the_resolved_effort_reaches_the_template() {
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"reasoning_effort":"max"}"#);
+        let prompt = render_request(&openai_request(&body, "off").unwrap()).unwrap();
+        assert!(prompt.starts_with("<|im_start|>system\nReasoning effort is set to xhigh."), "{}", prompt);
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"output_config":{"effort":"none"}}"#);
+        let prompt = render_request(&anthropic_request(&body, "high").unwrap()).unwrap();
+        assert!(prompt.starts_with("<|im_start|>system\nReasoning effort is set to off."), "{}", prompt);
+        assert!(prompt.ends_with(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, THINK_CLOSE)), "{}", prompt);
+    }
+
+    #[test]
     fn openai_request_carries_tools_and_history() {
         let body = parse(
             r#"{"messages":[{"role":"user","content":"Weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"stop":["\nEND"],"max_tokens":64}"#,
@@ -2436,7 +3099,7 @@ mod tests {
         let req = openai_request(&body, "off").unwrap();
         assert_eq!(req.effort, "off");
         assert_eq!(req.stops, vec!["\nEND".to_string()]);
-        assert_eq!(req.max_tokens, Some(64));
+        assert_eq!(req.max_tokens, 64);
         assert_eq!(req.tools.len(), 1);
         let prompt = render_request(&req).unwrap();
         assert!(prompt.contains("# Tools"), "{}", prompt);
@@ -2497,10 +3160,15 @@ mod tests {
         assert_eq!(compact(plain.get("content").unwrap()), r#""hello""#);
         assert!(plain.get("tool_calls").is_none());
         assert!(plain.get("reasoning").is_none());
-        let chunk = openai_chunk("id", 7, "m", openai_tool_delta(&call, 0), None);
+        // section C: a tool call is two chunks, the name with empty arguments then the arguments
+        let deltas = openai_tool_deltas(&call, 0);
         assert_eq!(
-            compact(&chunk),
-            r#"{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"ping","arguments":"{\"n\":1}"}}]},"finish_reason":null}]}"#
+            compact(&openai_chunk("id", 7, "m", deltas[0].clone(), None, &UsageField::Absent)),
+            r#"{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_strata8gb_qwen4","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"ping","arguments":""}}]},"logprobs":null,"finish_reason":null}]}"#
+        );
+        assert_eq!(
+            compact(&openai_chunk("id", 7, "m", deltas[1].clone(), None, &UsageField::Null)),
+            r#"{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_strata8gb_qwen4","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"n\":1}"}}]},"logprobs":null,"finish_reason":null}],"usage":null}"#
         );
     }
 
@@ -2517,7 +3185,7 @@ mod tests {
         );
         let req = anthropic_request(&body, "off").unwrap();
         assert_eq!(req.effort, "off");
-        assert_eq!(req.max_tokens, Some(128));
+        assert_eq!(req.max_tokens, 128);
         assert_eq!(req.stops, vec!["END".to_string()]);
         assert_eq!(req.messages.len(), 2);
         assert_eq!(req.messages[0].get("role").and_then(|v| v.as_str()), Some("system"));
@@ -2567,36 +3235,174 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_turns_must_be_user_or_assistant() {
-        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"system","content":"Hi"}]}"#);
+    fn anthropic_turns_may_be_system_but_not_tool() {
+        // issue #106, section E: a system message between turns is a system turn at its place
+        let body = parse(r#"{"messages":[{"role":"system","content":"Be terse."},{"role":"user","content":"Hi"}]}"#);
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0].get("role").and_then(|v| v.as_str()), Some("system"));
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains("<|im_start|>system\nBe terse.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n"), "{}", prompt);
+        // any other role is still refused
+        let body = parse(r#"{"messages":[{"role":"tool","content":"Hi"}]}"#);
         let e = anthropic_request(&body, "off").unwrap_err();
-        assert!(e.message.contains("unexpected role system"), "{}", e.message);
-        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}]}"#);
-        assert_eq!(anthropic_request(&body, "off").unwrap().effort, "off");
+        assert!(e.message.contains("unexpected role tool"), "{}", e.message);
+        assert!(e.message.contains("user, assistant and system"), "{}", e.message);
     }
 
     #[test]
-    fn anthropic_max_tokens_is_required() {
-        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
-        let e = anthropic_request(&body, "off").unwrap_err();
-        assert_eq!(e.status, 400);
-        assert_eq!(e.kind, "invalid_request_error");
-        assert_eq!(e.message, "max_tokens: Field required");
-        let body = parse(r#"{"max_tokens":0,"messages":[{"role":"user","content":"Hi"}]}"#);
-        assert_eq!(anthropic_request(&body, "off").unwrap_err().message, "max_tokens: must be a positive integer");
-    }
-
-    #[test]
-    fn anthropic_thinking_turns_the_effort_on() {
-        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled","budget_tokens":1024}}"#);
+    fn anthropic_accepts_the_claude_code_first_request() {
+        // the request that got a 400 on 6 Dec (docs/claude-code-request-2026-12-06.txt), cut to its shape
+        let body = parse(
+            r##"{"model":"qwen4-35b-a3b","max_tokens":8000,
+                "messages":[
+                  {"role":"user","content":[{"type":"text","text":"Read hello.txt."}]},
+                  {"role":"system","content":[{"type":"text","text":"# Environment\nPlatform: darwin.","cache_control":{"type":"ephemeral"}}]}
+                ],
+                "system":[{"type":"text","text":"You are a Claude agent.","cache_control":{"type":"ephemeral"}}],
+                "tools":[
+                  {"name":"Read","description":"Reads a file","input_schema":{"type":"object","properties":{"file_path":{"type":"string"}}}},
+                  {"name":"ToolSearch","defer_loading":true,"input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},
+                  {"type":"web_search_20250305","name":"web_search","max_uses":1}
+                ],
+                "metadata":{"user_id":"abc"},
+                "context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},
+                "thinking":{"type":"adaptive","display":"omitted"},
+                "output_config":{"effort":"high"},
+                "stream":true}"##,
+        );
         let req = anthropic_request(&body, "off").unwrap();
         assert_eq!(req.effort, "high");
         assert!(req.thinking);
-        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"disabled"}}"#);
-        assert_eq!(anthropic_request(&body, "off").unwrap().effort, "off");
-        // an explicit effort wins over the thinking object
-        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"reasoning_effort":"low"}"#);
-        assert_eq!(anthropic_request(&body, "off").unwrap().effort, "low");
+        assert!(req.stream);
+        assert_eq!(req.model.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(req.messages.len(), 3, "the top-level system, the user turn and the system turn in its place");
+        assert_eq!(req.messages[0].get("role").and_then(|v| v.as_str()), Some("system"));
+        assert_eq!(req.messages[2].get("role").and_then(|v| v.as_str()), Some("system"));
+        // the server tool is not offered; the two client tools are, `defer_loading` ignored
+        assert_eq!(req.pass_tools.len(), 2, "{}", compact(&Val::Arr(req.pass_tools.clone())));
+        assert!(!compact(&Val::Arr(req.pass_tools.clone())).contains("web_search"));
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains("<|im_start|>system\nYou are a Claude agent.<|im_end|>\n<|im_start|>user\nRead hello.txt.<|im_end|>\n"), "{}", prompt);
+        assert!(prompt.contains("<|im_start|>system\n# Environment\nPlatform: darwin.<|im_end|>\n"), "{}", prompt);
+        assert!(prompt.contains(r#""name": "Read""#) && prompt.contains(r#""name": "ToolSearch""#), "{}", prompt);
+    }
+
+    #[test]
+    fn anthropic_tools_are_client_tools_unless_a_server_type() {
+        let tools = parse(
+            r#"[
+              {"name":"plain","input_schema":{"type":"object","properties":{}}},
+              {"name":"custom","type":"custom","strict":true,"cache_control":{"type":"ephemeral"},"input_schema":{"type":"object","properties":{}}},
+              {"type":"web_search_20250305","name":"web_search","max_uses":3},
+              {"type":"code_execution_20250825","name":"code_execution"},
+              {"type":"tool_search_20250624","name":"tool_search"}
+            ]"#,
+        );
+        let body = parse(&format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}],"tools":{}}}"#, compact(&tools)));
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.pass_tools.len(), 2, "{}", compact(&Val::Arr(req.pass_tools.clone())));
+        let sent = compact(&Val::Arr(req.pass_tools.clone()));
+        assert!(sent.contains(r#""name":"plain""#), "{}", sent);
+        // only name, description and parameters are copied: strict and cache_control are ignored
+        assert!(sent.contains(r#""name":"custom""#) && !sent.contains("strict") && !sent.contains("cache_control"), "{}", sent);
+        assert!(!sent.contains("web_search") && !sent.contains("code_execution") && !sent.contains("tool_search"), "{}", sent);
+        assert!(!render_request(&req).unwrap().contains("web_search"));
+    }
+
+    #[test]
+    fn tool_result_content_skips_blocks_the_server_cannot_render() {
+        let body = parse(
+            r#"{"messages":[
+                 {"role":"user","content":"search tools"},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"search_tools","input":{"query":"weather"}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[
+                     {"type":"text","text":"found get_weather"},
+                     {"type":"tool_reference","tool_name":"get_weather"}
+                 ]}]}
+               ]}"#,
+        );
+        let req = anthropic_request(&body, "off").unwrap();
+        let tool = &req.messages[2];
+        assert_eq!(tool.get("role").and_then(|v| v.as_str()), Some("tool"));
+        assert_eq!(tool.get("tool_call_id").and_then(|v| v.as_str()), Some("toolu_1"));
+        assert_eq!(compact(tool.get("content").unwrap()), r#"[{"type":"text","text":"found get_weather"}]"#);
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains("<|im_start|>tool\nfound get_weather\n<|im_end|>\n"), "{}", prompt);
+    }
+
+    #[test]
+    fn unknown_top_level_fields_are_ignored_and_any_model_name_is_kept() {
+        let body = parse(
+            r#"{"model":"claude-opus-5-5","metadata":{"user_id":"x"},"container":null,"mcp_servers":[],
+                "service_tier":"auto","max_tokens":16,"messages":[{"role":"user","content":"Hi"}]}"#,
+        );
+        let req = anthropic_request(&body, "off").unwrap();
+        assert_eq!(req.model.as_deref(), Some("claude-opus-5-5"), "the response gives the name back");
+        assert!(render_request(&req).is_ok());
+    }
+
+    #[test]
+    fn anthropic_max_tokens_is_optional() {
+        // issue #106, section B: absent is 8192 with thinking off and 65536 with it on
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert_eq!(anthropic_request(&body, "off").unwrap().max_tokens, 8192);
+        assert_eq!(anthropic_request(&body, "high").unwrap().max_tokens, 65536);
+        let body = parse(r#"{"max_tokens":0,"messages":[{"role":"user","content":"Hi"}]}"#);
+        let e = anthropic_request(&body, "off").unwrap_err();
+        assert_eq!(e.status, 400);
+        assert_eq!(e.kind, "invalid_request_error");
+        assert_eq!(e.message, "max_tokens: must be a positive integer");
+        let body = parse(r#"{"max_tokens":640,"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert_eq!(anthropic_request(&body, "high").unwrap().max_tokens, 640);
+    }
+
+    #[test]
+    fn anthropic_thinking_settings_are_a_table() {
+        // (body, default, expected level or error) - issue #106, section A, in precedence order
+        let table: &[(&str, &str, Result<&str, &str>)] = &[
+            (r#"{}"#, "high", Ok("high")),
+            (r#"{}"#, "off", Ok("off")),
+            (r#"{"thinking":{"type":"enabled","budget_tokens":1024}}"#, "off", Ok("high")),
+            (r#"{"thinking":{"type":"enabled"}}"#, "low", Ok("low")),
+            (r#"{"thinking":{"type":"adaptive"}}"#, "off", Ok("high")),
+            (r#"{"thinking":{"type":"disabled"}}"#, "high", Ok("off")),
+            (r#"{"output_config":{"effort":"none"}}"#, "high", Ok("off")),
+            (r#"{"output_config":{"effort":"max"}}"#, "off", Ok("xhigh")),
+            (r#"{"output_config":{"effort":"minimal"}}"#, "off", Ok("low")),
+            // the thinking object selects the mode over output_config.effort
+            (r#"{"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}"#, "high", Ok("off")),
+            (r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"none"}}"#, "off", Ok("high")),
+            // output_config.effort outranks the extras
+            (
+                r#"{"thinking":{"type":"enabled"},"output_config":{"effort":"low"},"enable_thinking":false}"#,
+                "high",
+                Ok("low"),
+            ),
+            (r#"{"output_config":{"effort":"low"},"enable_thinking":false}"#, "high", Ok("low")),
+            (r#"{"enable_thinking":true}"#, "off", Ok("high")),
+            (r#"{"reasoning_effort":"low"}"#, "off", Ok("low")),
+            (r#"{"enable_thinking":true,"reasoning_effort":"low"}"#, "off", Ok("low")),
+            (
+                r#"{"enable_thinking":true,"reasoning_effort":"none"}"#,
+                "off",
+                Err("Conflicting thinking settings: enable_thinking=true with reasoning_effort=off."),
+            ),
+            (r#"{"chat_template_kwargs":{"reasoning_effort":"medium"}}"#, "off", Ok("high")),
+            (
+                r#"{"output_config":{"effort":"bogus"}}"#,
+                "off",
+                Err("Unexpected output_config.effort bogus. Supported efforts are none, minimal, low, medium, high, xhigh, max, ultra and off."),
+            ),
+        ];
+        for (body, default, want) in table {
+            match (want, anthropic_effort(&parse(body), default)) {
+                (Ok(w), Ok(g)) => assert_eq!(&g, w, "body {}", body),
+                (Err(w), Err(e)) => assert_eq!(&e.message, w, "body {}", body),
+                (Ok(w), Err(e)) => panic!("body {}: want {}, got error {}", body, w, e.message),
+                (Err(w), Ok(g)) => panic!("body {}: want error {}, got {}", body, w, g),
+            }
+        }
     }
 
     #[test]
@@ -2607,6 +3413,10 @@ mod tests {
             format!("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{}{}", THINK_OPEN, THINK_CLOSE)
         );
         assert_eq!(compact(&token_count(42)), r#"{"input_tokens":42}"#);
+        // count_tokens does not read max_tokens: a value `/v1/messages` refuses is not its business
+        let body = parse(r#"{"max_tokens":0,"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert!(anthropic_request(&body, "off").is_err());
+        assert!(anthropic_prompt(&body, "off").is_ok());
     }
 
     #[test]
@@ -2617,29 +3427,47 @@ mod tests {
             compact(&blocks),
             r#"[{"type":"thinking","thinking":"thinking","signature":"strata8gb"},{"type":"tool_use","id":"toolu_1","name":"ping","input":{"n":1}}]"#
         );
-        let msg = anthropic_message("msg_1", "qwen4", blocks, "tool_use", None, 12, 3);
+        let usage = anthropic_usage(12, 3, Some(2));
+        let msg = anthropic_message("msg_1", "qwen4", blocks, "tool_use", None, usage);
         assert_eq!(compact(msg.get("stop_reason").unwrap()), r#""tool_use""#);
-        assert_eq!(compact(msg.get("usage").unwrap()), r#"{"input_tokens":12,"output_tokens":3}"#);
+        // section D: the whole usage object, with `thinking_tokens` when thinking was on
+        assert_eq!(
+            compact(msg.get("usage").unwrap()),
+            r#"{"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3,"output_tokens_details":{"thinking_tokens":2},"service_tier":"standard"}"#
+        );
         let text = anthropic_content(false, "ignored", "hello", &[]);
         assert_eq!(compact(&text), r#"[{"type":"text","text":"hello"}]"#);
-        let stop = anthropic_message("msg_2", "qwen4", anthropic_content(false, "", "hi", &[]), "stop_sequence", Some("\n\n"), 1, 1);
+        let stop = anthropic_message(
+            "msg_2",
+            "qwen4",
+            anthropic_content(false, "", "hi", &[]),
+            "stop_sequence",
+            Some("\n\n"),
+            anthropic_usage(1, 1, None),
+        );
         assert_eq!(compact(stop.get("stop_sequence").unwrap()), r#""\n\n""#);
+        assert_eq!(
+            compact(stop.get("usage").unwrap()),
+            r#"{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1,"service_tier":"standard"}"#
+        );
     }
 
     #[test]
     fn anthropic_stream_events_are_in_order() {
         let call = ToolCall { id: "toolu_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
         let mut st = AnthropicStream::new();
-        let mut events = Vec::new();
+        let mut events = anthropic_stream_head("msg_1", "m", anthropic_usage(5, 0, Some(0)));
         events.extend(st.reasoning("think"));
         events.extend(st.reasoning(" more"));
         events.extend(st.content("hello"));
         events.extend(st.tool_call(&call));
-        events.extend(st.finish("tool_use", None, 9));
+        events.extend(st.finish("tool_use", None, anthropic_usage(5, 9, Some(3))));
         let names: Vec<&str> = events.iter().map(anthropic_event_name).collect();
         assert_eq!(
             names,
             vec![
+                "message_start",
+                "ping",
                 "content_block_start",
                 "content_block_delta",
                 "content_block_delta",
@@ -2655,19 +3483,23 @@ mod tests {
                 "message_stop"
             ]
         );
-        let thinking = &events[3];
+        let thinking = &events[5];
         assert_eq!(compact(thinking.get("delta").unwrap()), r#"{"type":"signature_delta","signature":"strata8gb"}"#);
-        let text_start = &events[5];
+        let text_start = &events[7];
         assert_eq!(compact(text_start.get("content_block").unwrap()), r#"{"type":"text","text":""}"#);
-        let tool_start = &events[8];
+        let tool_start = &events[10];
         assert_eq!(
             compact(tool_start.get("content_block").unwrap()),
             r#"{"type":"tool_use","id":"toolu_1","name":"ping","input":{}}"#
         );
-        assert_eq!(compact(events[9].get("delta").unwrap()), r#"{"type":"input_json_delta","partial_json":"{\"n\":1}"}"#);
-        assert_eq!(compact(&events[11]), r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":9}}"#);
-        assert_eq!(compact(&events[12]), r#"{"type":"message_stop"}"#);
-        assert_eq!(compact(&anthropic_message_start("msg_1", "m", 5)).contains("message_start"), true);
+        assert_eq!(compact(events[11].get("delta").unwrap()), r#"{"type":"input_json_delta","partial_json":"{\"n\":1}"}"#);
+        assert_eq!(
+            compact(&events[13]),
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":9,"output_tokens_details":{"thinking_tokens":3},"service_tier":"standard"}}"#
+        );
+        assert_eq!(compact(&events[14]), r#"{"type":"message_stop"}"#);
+        assert_eq!(compact(&events[0]).contains(r#""type":"message_start""#), true);
+        assert_eq!(compact(&events[1]), r#"{"type":"ping"}"#);
     }
 
     #[test]
@@ -2681,13 +3513,16 @@ mod tests {
         let calls = calls_of(&events);
         assert_eq!(calls.len(), 1);
         assert_eq!(openai_finish_reason(finish_of(sc.stop(), false, sc.calls())), "tool_calls");
-        let msg = openai_message("", "", &calls);
+        // the whole message goes back, reasoning included, as the DeepSeek sample does with
+        // `messages.append(response.choices[0].message)` (issue #106, acceptance 3)
+        let msg = openai_message("I need the weather", "", &calls);
         let follow_up = parse(&format!(
-            r#"{{"messages":[{{"role":"user","content":"Weather?"}},{{"role":"assistant","content":null,"tool_calls":{}}},{{"role":"tool","tool_call_id":"{}","content":"21 C"}}]}}"#,
+            r#"{{"messages":[{{"role":"user","content":"Weather?"}},{{"role":"assistant","content":null,"reasoning_content":"I need the weather","tool_calls":{}}},{{"role":"tool","tool_call_id":"{}","content":"21 C"}}]}}"#,
             compact(msg.get("tool_calls").unwrap()),
             calls[0].id
         ));
         let prompt = render_request(&openai_request(&follow_up, "off").unwrap()).unwrap();
+        assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, "I need the weather")), "{}", prompt);
         assert!(prompt.contains("<function=get_weather>\n<parameter=city>\nParis\n</parameter>"), "{}", prompt);
         assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
     }
@@ -2702,7 +3537,7 @@ mod tests {
         events.extend(sc.finish());
         let calls = calls_of(&events);
         let blocks = anthropic_content(false, "", "", &calls);
-        let resp = anthropic_message("msg_qwen4_1", "qwen4-35b-a3b", blocks, "tool_use", None, 10, 5);
+        let resp = anthropic_message("msg_qwen4_1", "qwen4-35b-a3b", blocks, "tool_use", None, anthropic_usage(10, 5, None));
         let follow_up = parse(&format!(
             r#"{{"max_tokens":64,"messages":[{{"role":"user","content":"Weather?"}},{{"role":"assistant","content":{}}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{}","content":"21 C"}}]}}]}}"#,
             compact(resp.get("content").unwrap()),
@@ -2728,5 +3563,198 @@ mod tests {
         let list = anthropic_model_list("qwen4-35b-a3b", "2026-01-01T00:00:00Z");
         assert_eq!(compact(list.get("first_id").unwrap()), r#""qwen4-35b-a3b""#);
         assert_eq!(compact(&list).contains(r#""type":"model""#), true);
+    }
+
+    // ---------- 6. issue #106: the response, stream and scanner rules ----------
+
+    #[test]
+    fn openai_usage_is_deepseeks_shape() {
+        let mut usage = openai_usage(7, 11, 4);
+        assert_eq!(
+            compact(&usage),
+            r#"{"prompt_tokens":7,"completion_tokens":11,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7,"cached_tokens":0,"completion_tokens_details":{"reasoning_tokens":4}}"#
+        );
+        add_usage_timings(&mut usage, 0.5, 1.25, 8.75, 4.0);
+        assert_eq!(
+            compact(&usage),
+            r#"{"prompt_tokens":7,"completion_tokens":11,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7,"cached_tokens":0,"completion_tokens_details":{"reasoning_tokens":4},"prefill_seconds":0.5,"decode_seconds":1.25,"decode_tokens_per_second":8.75,"prefill_tokens_per_second":4}"#
+        );
+    }
+
+    #[test]
+    fn openai_completion_is_deepseeks_shape() {
+        let call = ToolCall { id: "call_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
+        let message = openai_message("I think", "", std::slice::from_ref(&call));
+        let timings = obj(vec![("prefill_ms", n(500)), ("decode_ms", n(1250)), ("dflash2_drafted", n(0)), ("dflash2_accepted", n(0))]);
+        let v = openai_completion("chatcmpl-qwen4-1", 7, "qwen4-35b-a3b", message, "tool_calls", openai_usage(7, 11, 4), timings);
+        assert_eq!(
+            compact(&v),
+            r#"{"id":"chatcmpl-qwen4-1","object":"chat.completion","created":7,"model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"I think","reasoning":"I think","tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping","arguments":"{\"n\":1}"}}]},"logprobs":null,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":11,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7,"cached_tokens":0,"completion_tokens_details":{"reasoning_tokens":4}},"system_fingerprint":"fp_strata8gb_qwen4","timings":{"prefill_ms":500,"decode_ms":1250,"dflash2_drafted":0,"dflash2_accepted":0}}"#
+        );
+        // content is a string when the answer has one
+        let plain = openai_completion("id", 1, "m", openai_message("", "Hello", &[]), "stop", openai_usage(1, 1, 0), obj(vec![]));
+        assert_eq!(compact(plain.get("choices").unwrap()), r#"[{"index":0,"message":{"role":"assistant","content":"Hello"},"logprobs":null,"finish_reason":"stop"}]"#);
+        assert_eq!(compact(plain.get("system_fingerprint").unwrap()), r#""fp_strata8gb_qwen4""#);
+    }
+
+    #[test]
+    fn openai_stream_frames_are_deepseeks() {
+        // the frame sequence of one streamed answer, in the order src/qwen4_serve.rs writes it
+        let call = ToolCall { id: "call_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
+        let mk = |delta: Val, finish: Option<&str>, usage: &UsageField| {
+            openai_frame(&openai_chunk("chatcmpl-qwen4-1", 7, "qwen4-35b-a3b", delta, finish, usage))
+        };
+        let mid = UsageField::Null;
+        let mut frames = Vec::new();
+        frames.push(mk(openai_role_delta(), None, &mid));
+        frames.push(mk(openai_reasoning_delta("I think"), None, &mid));
+        frames.push(mk(openai_content_delta("Hi"), None, &mid));
+        for d in openai_tool_deltas(&call, 0) {
+            frames.push(mk(d, None, &mid));
+        }
+        let mut last = openai_chunk(
+            "chatcmpl-qwen4-1",
+            7,
+            "qwen4-35b-a3b",
+            openai_content_delta(""),
+            Some("tool_calls"),
+            &UsageField::Value(openai_usage(7, 11, 4)),
+        );
+        if let Val::Obj(fields) = &mut last {
+            fields.push(("timings".into(), obj(vec![("prefill_ms", n(500))])));
+        }
+        frames.push(openai_frame(&last));
+        frames.push("data: [DONE]\n\n".to_string());
+        assert_eq!(
+            frames.join(""),
+            concat!(
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n",
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"I think\",\"reasoning\":\"I think\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n",
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n",
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"\"}}]},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n",
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"n\\\":1}\"}}]},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n",
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"logprobs\":null,\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":11,\"total_tokens\":18,\"prompt_tokens_details\":{\"cached_tokens\":0,\"prompt_cache_hit_tokens\":0,\"prompt_cache_miss_tokens\":7},\"prompt_cache_hit_tokens\":0,\"prompt_cache_miss_tokens\":7,\"cached_tokens\":0,\"completion_tokens_details\":{\"reasoning_tokens\":4}},\"timings\":{\"prefill_ms\":500}}\n\n",
+                "data: [DONE]\n\n",
+            )
+        );
+        // without stream_options.include_usage the other chunks carry no usage field at all
+        assert_eq!(
+            mk(openai_role_delta(), None, &UsageField::Absent),
+            "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"logprobs\":null,\"finish_reason\":null}]}\n\n"
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_is_deepseeks_event_sequence() {
+        let call = ToolCall { id: "toolu_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
+        let mut st = AnthropicStream::new();
+        let mut events = anthropic_stream_head("msg_qwen4_1", "qwen4-35b-a3b", anthropic_usage(5, 0, Some(0)));
+        events.extend(st.reasoning("I think"));
+        events.extend(st.content("Hi"));
+        events.extend(st.tool_call(&call));
+        events.extend(st.finish("tool_use", None, anthropic_usage(5, 9, Some(3))));
+        let frames: Vec<String> = events.iter().map(anthropic_frame).collect();
+        let expected: Vec<&str> = vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_qwen4_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"qwen4-35b-a3b\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0,\"output_tokens_details\":{\"thinking_tokens\":0},\"service_tier\":\"standard\"}}}\n\n",
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"I think\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"strata8gb\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"ping\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"n\\\":1}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":9,\"output_tokens_details\":{\"thinking_tokens\":3},\"service_tier\":\"standard\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ];
+        assert_eq!(frames.len(), expected.len());
+        for (i, (got, want)) in frames.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(got, want, "frame {}", i);
+        }
+        // a thinking-free message has no output_tokens_details
+        let usage = anthropic_usage(2, 3, None);
+        assert_eq!(compact(&usage), r#"{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3,"service_tier":"standard"}"#);
+    }
+
+    #[test]
+    fn reasoning_tokens_are_counted_while_the_think_block_is_open() {
+        let mut sc = scanner(true, &[], &[]);
+        let mut reasoning_tokens = 0;
+        for piece in ["I", " think", " hard", THINK_CLOSE, "\n\nHi"] {
+            if sc.in_reasoning() {
+                reasoning_tokens += 1;
+            }
+            sc.push(piece);
+        }
+        // the four pieces up to and including the one that carries the close tag: the block was still open when each
+        // was generated
+        assert_eq!(reasoning_tokens, 4);
+        assert!(!sc.in_reasoning(), "the answer has begun");
+        assert!(!sc.saw_call_in_reasoning());
+        let off = scanner(false, &[], &[]);
+        assert!(!off.in_reasoning(), "thinking off starts in the answer");
+    }
+
+    #[test]
+    fn scanner_recovers_a_call_from_an_open_think_block() {
+        // issue #106, section F: the generation ends inside the think block and the reasoning holds a complete call
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}"#,
+        )];
+        let mut sc = Scanner::new(true, &[], &tools, "call_", "chatcmpl-qwen4-7", true);
+        let reasoning = "I will call it.\n<tool_call>\n<function=ping>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call>";
+        let mut events = sc.push(reasoning);
+        assert!(sc.in_reasoning());
+        assert!(sc.saw_call_in_reasoning());
+        assert_eq!(calls_of(&events).len(), 0, "nothing is a call until the generation ends");
+        events.extend(sc.finish());
+        assert_eq!(text_of(&events, true), reasoning, "the reasoning text is left as it is");
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "ping");
+        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert_eq!(compact(&calls[0].arguments), r#"{"n":2}"#);
+        assert_eq!(sc.stop(), Stop::ToolCall);
+        assert_eq!(sc.calls(), 1);
+        // cut by max_new and still a call: the finish reason is tool_calls, not length
+        assert_eq!(finish_of(sc.stop(), true, sc.calls()), Finish::ToolCalls);
+        assert_eq!(openai_finish_reason(finish_of(sc.stop(), true, sc.calls())), "tool_calls");
+        assert_eq!(anthropic_stop_reason(finish_of(sc.stop(), true, sc.calls())), "tool_use");
+    }
+
+    #[test]
+    fn scanner_reports_a_call_it_cannot_emit() {
+        // a `<tool_call>` in the reasoning that never closes: reported (one log line), nothing emitted
+        let mut sc = Scanner::new(true, &[], &[], "call_", "chatcmpl-qwen4-7", true);
+        let mut events = Vec::new();
+        for piece in ["thinking ", "<tool_", "call>\n<function=ping>", "\n</function>"] {
+            events.extend(sc.push(piece));
+        }
+        assert!(sc.saw_call_in_reasoning(), "the tag was split across pieces");
+        events.extend(sc.finish());
+        assert_eq!(calls_of(&events).len(), 0);
+        assert_eq!(sc.calls(), 0);
+        assert_eq!(sc.stop(), Stop::None, "the generation just ended");
+        // a call cut inside the reasoning is not a call either
+        let mut cut = Scanner::new(true, &[], &[], "call_", "chatcmpl-qwen4-7", true);
+        cut.push("thinking <tool_call>\n<function=ping>\n<parameter=n>\n1");
+        let events = cut.finish();
+        assert_eq!(calls_of(&events).len(), 0);
+        // and a raw /v1/completions generation never turns reasoning text into calls
+        let mut raw = Scanner::new(false, &[], &[], "call_", "x", false);
+        raw.push("<tool_call>\n<function=ping>\n</function>\n</tool_call>");
+        assert_eq!(calls_of(&raw.finish()).len(), 0);
+    }
+
+    #[test]
+    fn scanner_does_not_report_a_call_in_the_answer() {
+        // a call after the close tag is content, parsed as usual, and not "inside the reasoning"
+        let mut sc = Scanner::new(true, &[], &[], "call_", "chatcmpl-qwen4-7", true);
+        let events = sc.push("thinking\n</think>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>");
+        assert_eq!(calls_of(&events).len(), 1);
+        assert!(!sc.saw_call_in_reasoning());
     }
 }

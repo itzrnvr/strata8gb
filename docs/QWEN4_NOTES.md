@@ -34,8 +34,8 @@ strata8gb --qwen4 <model.gguf> --serve [--host 127.0.0.1] [--port 8092] [--api-k
   - `GET /v1/models`;
   - `POST /v1/chat/completions`: streams with `"stream": true` (SSE).
 - Each request starts from a fresh state. There is no prefix reuse across requests yet, so every turn re-reads the whole conversation.
-- Thinking is off by default. `"reasoning_effort": "low" | "high" | "xhigh"` or `"enable_thinking": true` turns it on. Reasoning comes back in `reasoning_content`, the answer in `content`.
-- The prompt follows the model's own chat template (GGUF `tokenizer.chat_template`), text only: no tools and no media.
+- Thinking is on by default at effort `high`, as the model card and DeepSeek's API have it (issue #106; before it was off). `"reasoning_effort": "off"`, `"thinking": {"type": "disabled"}` or `"enable_thinking": false` turns it off; `QWEN4_EFFORT_DEFAULT` in the engine's environment names the level of a request that says nothing. Reasoning comes back in `reasoning_content`, the answer in `content`.
+- The prompt follows the model's own chat template (GGUF `tokenizer.chat_template`): tools, tool calls, tool results and reasoning are replayed as the template writes them (issues #103 and #106, `docs/qwen4-api-format.md`). No media: an image is a placeholder.
 - `scripts/qwen4_serve.ps1` starts the server with a watchdog. It stops the engine at CPU 88 C, GPU 83 C, or when the charger has been gone for more than 3 s.
 - `scripts/qwen4_studio.cmd` starts the Studio proxy on port 8080 in external-engine mode (`STRATA_EXTERNAL_ENGINE=1`). In that mode the proxy only forwards to the engine on 8092. It never starts, restarts or stops an engine.
 

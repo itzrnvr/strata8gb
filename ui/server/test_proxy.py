@@ -158,6 +158,34 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(proxy.family_of({"engine": "qwen4"}), "qwen4")
 
 
+class EnginePathTests(unittest.TestCase):
+    """The proxy's path mapping: DeepSeek's Anthropic aliases and a base URL without /v1 reach the engine's /v1."""
+
+    def test_the_engines_own_paths_are_untouched(self):
+        for p in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens?beta=true", "/v1/models", "/v1/completions"):
+            self.assertEqual(proxy.engine_path(p), p)
+            self.assertTrue(proxy.is_engine_path(p))
+
+    def test_deepseeks_anthropic_aliases_map_to_v1(self):
+        self.assertEqual(proxy.engine_path("/anthropic/v1/messages"), "/v1/messages")
+        self.assertEqual(proxy.engine_path("/anthropic/v1/messages?beta=true"), "/v1/messages?beta=true")
+        self.assertEqual(proxy.engine_path("/anthropic/messages"), "/v1/messages")
+        self.assertEqual(proxy.engine_path("/anthropic/messages/count_tokens"), "/v1/messages/count_tokens")
+        self.assertEqual(proxy.engine_path("/anthropic/v1/models"), "/v1/models")
+        self.assertEqual(proxy.engine_path("/anthropic/models"), "/v1/models")
+        self.assertTrue(proxy.is_engine_path("/anthropic/v1/models"))
+
+    def test_messages_without_v1_maps_to_v1(self):
+        self.assertEqual(proxy.engine_path("/messages"), "/v1/messages")
+        self.assertEqual(proxy.engine_path("/messages?beta=true"), "/v1/messages?beta=true")
+        self.assertEqual(proxy.engine_path("/messages/count_tokens"), "/v1/messages/count_tokens")
+
+    def test_everything_else_is_not_an_engine_path(self):
+        for p in ("/", "/api/stats", "/index.html", "/assets/app.js", "/models", "/messagesx", "/v1", "/api"):
+            self.assertEqual(proxy.engine_path(p), p, p)
+            self.assertFalse(proxy.is_engine_path(p), p)
+
+
 class DeadProc:
     """A process that has already exited."""
 
