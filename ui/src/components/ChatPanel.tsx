@@ -23,6 +23,7 @@ export function ChatPanel() {
   const systemPrompt = useStudio((s) => s.systemPrompt);
   const params = useStudio((s) => s.params);
   const engineUp = useStudio((s) => s.engineUp);
+  const guardStopped = useStudio((s) => !!s.stats?.guard?.stop_reason);
   const phase = useStudio((s) => s.phase);
   const refreshing = useStudio((s) => s.refreshing);
   const refreshStats = useStudio((s) => s.refreshStats);
@@ -251,7 +252,7 @@ export function ChatPanel() {
         {liveStatus}
       </p>
 
-      {!engineUp ? (
+      {!engineUp && !guardStopped ? (
         <div
           role="alert"
           className="mx-auto flex w-full max-w-[42rem] shrink-0 items-start gap-2.5 px-4 pt-3 sm:px-6"
@@ -263,7 +264,7 @@ export function ChatPanel() {
               <span className="text-warning/85">
                 {engine.external
                   ? `${modelName} runs outside Studio${engine.engineBase ? ` (${engine.engineBase})` : ""}; it comes back on its own.`
-                  : `${modelName} is not answering. Load it in Config, or retry.`}
+                  : `${modelName} is not answering. Load a model from the Models panel, or retry.`}
               </span>
             </div>
             <Button

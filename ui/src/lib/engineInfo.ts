@@ -68,8 +68,11 @@ export function engineInfoFrom(stats: Stats | null, rememberedId: string | null 
   const engine = stats?.engine ?? null;
   const models = stats?.models?.data ?? [];
   const external = stats?.external === true;
-  const modelId =
-    models[0]?.id ?? engine?.model ?? modelIdFromPath(stats?.config?.model) ?? rememberedId;
+  const family: "qwen4" | "inkling" | null =
+    stats?.engine_family ?? stats?.config?.engine ?? null;
+  // Qwen4 keeps its model path under `qwen4.model`; the flat `model` belongs to Inkling.
+  const configPath = family === "qwen4" ? stats?.config?.qwen4?.model : stats?.config?.model;
+  const modelId = models[0]?.id ?? engine?.model ?? modelIdFromPath(configPath) ?? rememberedId;
   const displayName = modelDisplayName(modelId);
   const quant = modelQuant(modelId);
   const mtp = engine?.mtp === true;
@@ -84,14 +87,17 @@ export function engineInfoFrom(stats: Stats | null, rememberedId: string | null 
       (engine.prefix_hits ?? 0) > 0 ||
       (engine.prefix_tokens_saved ?? 0) > 0);
 
+  const configContext = family === "qwen4" ? stats?.config?.qwen4?.max_context : stats?.config?.max_context;
+  const configKv = family === "qwen4" ? stats?.config?.qwen4?.kv : null;
+
   return {
     modelId,
     displayName,
     quant,
     chip: displayName ? (quant ? `${displayName} · ${quant}` : displayName) : null,
     external,
-    maxContext: engine?.max_context ?? models[0]?.max_model_len ?? stats?.config?.max_context ?? null,
-    kvFormat: engine?.kv_format ?? null,
+    maxContext: engine?.max_context ?? models[0]?.max_model_len ?? configContext ?? null,
+    kvFormat: engine?.kv_format ?? configKv ?? null,
     engineBase: stats?.engine_base ?? null,
     enginePort: stats?.engine_port ?? null,
     online: stats?.engine_up === true,
