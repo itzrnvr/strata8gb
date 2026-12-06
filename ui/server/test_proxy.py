@@ -420,6 +420,43 @@ class WindowsSensorTests(unittest.TestCase):
             self.assertTrue(t is None or isinstance(t, int))
             self.assertIn(proxy._ac_online(), (True, False, None))
 
+    def test_the_nvml_card_matches_the_old_gpu_card_units(self):
+        raw = {"util_gpu": 0, "mem_used_bytes": 7577 * 1048576, "mem_free_bytes": 615 * 1048576,
+               "temp_c": 54, "power_mw": 29085}
+        card = proxy.gpu_card_from_nvml(raw)
+        # 29085 mW = 29.085 W (nvidia-smi's 2-dp print of its own reading lands one hundredth off);
+        # memory is bytes -> whole MiB, exactly what the old nvidia-smi card showed.
+        self.assertEqual(card, {"util": 0.0, "mem_used_mib": 7577, "mem_free_mib": 615,
+                                "temp_c": 54.0, "power_w": 29.09})
+        self.assertEqual(set(card), {"util", "mem_used_mib", "mem_free_mib", "temp_c", "power_w"})
+
+    def test_the_gpu_card_reader_starts_no_program(self):
+        with mock.patch.object(proxy.subprocess, "run", side_effect=AssertionError("no program")), \
+                mock.patch.object(proxy.subprocess, "Popen", side_effect=AssertionError("no program")):
+            card = proxy.nvml_gpu_card()      # None off Windows; a real NVML read on the PC, still no process
+        self.assertTrue(card is None
+                        or set(card) == {"util", "mem_used_mib", "mem_free_mib", "temp_c", "power_w"})
+
+    def test_nvml_is_used_and_nvidia_smi_never_runs_beside_it(self):
+        card = {"util": 0.0, "mem_used_mib": 7577, "mem_free_mib": 615, "temp_c": 54.0, "power_w": 29.09}
+        with mock.patch.object(proxy, "_nvml_open", return_value=True), \
+                mock.patch.object(proxy, "nvml_gpu_card", return_value=card), \
+                mock.patch.object(proxy, "_gpu_nvidia_smi", side_effect=AssertionError("must not run")):
+            self.assertEqual(proxy._gpu(), (card, "nvml"))
+        with mock.patch.object(proxy, "_nvml_open", return_value=True), \
+                mock.patch.object(proxy, "nvml_gpu_card", return_value=None), \
+                mock.patch.object(proxy, "_gpu_nvidia_smi", side_effect=AssertionError("must not run")):
+            self.assertEqual(proxy._gpu(), (None, "none"))
+
+    def test_nvidia_smi_is_only_the_setup_fallback(self):
+        card = {"util": 1.0, "mem_used_mib": 2.0, "mem_free_mib": 3.0, "temp_c": 4.0, "power_w": 5.0}
+        with mock.patch.object(proxy, "_nvml_open", return_value=False), \
+                mock.patch.object(proxy, "_gpu_nvidia_smi", return_value=card):
+            self.assertEqual(proxy._gpu(), (card, "nvidia-smi"))
+        with mock.patch.object(proxy, "_nvml_open", return_value=False), \
+                mock.patch.object(proxy, "_gpu_nvidia_smi", return_value=None):
+            self.assertEqual(proxy._gpu(), (None, "none"))
+
     def test_the_guard_sample_uses_only_in_process_sensors(self):
         with mock.patch.object(proxy, "pdh_sample", return_value={"cpu_c": 58.9, "util": 3.0, "perf_pct": 90.0}), \
                 mock.patch.object(proxy, "nvml_gpu_temp", return_value=55), \
@@ -675,8 +712,20 @@ class StatsTests(unittest.TestCase):
             self.assertIs(s["external"], False)
             self.assertIn("config", s)
             self.assertEqual(s["config"]["engine"], "inkling")
+            self.assertIn(s["gpu_card_source"], ("nvml", "nvidia-smi", "none"))
         finally:
             proxy._proc, proxy._proc_started, proxy._cfg = old
+
+    def test_the_gpu_card_source_reaches_stats(self):
+        old = dict(proxy._snap)
+        try:
+            proxy._snap.update(gpu=None, gpu_card_source="nvidia-smi")
+            self.assertEqual(proxy._stats()["gpu_card_source"], "nvidia-smi")
+            proxy._snap["gpu_card_source"] = None
+            self.assertEqual(proxy._stats()["gpu_card_source"], "none")
+        finally:
+            proxy._snap.clear()
+            proxy._snap.update(old)
 
     def test_family_from_the_live_engine_models(self):
         self.assertEqual(proxy.family_from_models({"data": [{"id": "qwen4-35b-a3b"}]}), "qwen4")
