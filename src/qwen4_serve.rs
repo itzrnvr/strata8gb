@@ -146,19 +146,13 @@ fn obj(f: Vec<(&str, Val)>) -> Val {
 
 /// One OpenAI-shaped SSE frame: `data: <json>`.
 fn sse(s: &mut TcpStream, v: &Val) -> bool {
-    let mut out = String::from("data: ");
-    json::write_compact(v, false, &mut out);
-    out.push_str("\n\n");
+    let out = api::openai_frame(v);
     s.write_all(out.as_bytes()).is_ok() && s.flush().is_ok()
 }
 
 /// One Anthropic-shaped SSE frame: `event: <type>` then `data: <json>`.
 fn sse_event(s: &mut TcpStream, v: &Val) -> bool {
-    let mut out = String::from("event: ");
-    out.push_str(api::anthropic_event_name(v));
-    out.push_str("\ndata: ");
-    json::write_compact(v, false, &mut out);
-    out.push_str("\n\n");
+    let out = api::anthropic_frame(v);
     s.write_all(out.as_bytes()).is_ok() && s.flush().is_ok()
 }
 
@@ -202,7 +196,19 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         }
     };
     let mut max_new = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|v| v.as_i64()).unwrap_or(1024).max(1) as usize;
-    let temp = req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let mut temp = req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let mut include_usage = false;
+    let mut model_name = MODEL_ID.to_string();
+    // a chat or Messages request: section B's defaults and the model name the request asked for (decision 1);
+    // `POST /v1/completions` keeps everything it has today
+    if let Some(r) = &spec {
+        max_new = r.max_tokens.max(1);
+        temp = r.temperature.map(|t| t as f32).unwrap_or_else(|| api::default_temperature(r.thinking));
+        include_usage = r.include_usage;
+        if let Some(m) = &r.model {
+            model_name = m.clone();
+        }
+    }
     let top_p = req.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
     let seed = req.get("seed").and_then(|v| v.as_i64()).unwrap_or(42) as u64;
     // issue #96: the sampling controls of this request. Every default is the pre-change sampler, so a request that
@@ -217,12 +223,6 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     // the server's --mtp is the default; a request's "mtp" overrides it for this request only
     let use_mtp = req.get("mtp").and_then(|v| v.as_bool()).unwrap_or(use_mtp);
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    // the Anthropic API requires max_tokens and it is the output limit of the request
-    if let Some(r) = &spec {
-        if anthropic {
-            max_new = r.max_tokens.unwrap_or(max_new).max(1);
-        }
-    }
     let ids = match tok.encode(&text, true) {
         Ok(v) => v,
         Err(e) => return respond_api_error(s, "400 Bad Request", 400, "invalid_request_error", &format!("tokenizer: {}", e), anthropic),
@@ -252,26 +252,34 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
             ("choices", Val::Arr(vec![obj(vec![("index", Val::Num(0.0)), ("text", text), ("finish_reason", finish)])])),
         ])
     };
-    let chat_chunk = |delta: Val, finish: Option<&str>| api::openai_chunk(&id, created, MODEL_ID, delta, finish);
+    let chat_chunk = |delta: Val, finish: Option<&str>, usage: &api::UsageField| api::openai_chunk(&id, created, &model_name, delta, finish, usage);
+    let (scan_thinking, stops, schemas, id_prefix, parse_calls) = match &spec {
+        Some(r) => (r.thinking, r.stops.clone(), r.tools.clone(), if anthropic { "toolu_" } else { "call_" }, true),
+        None => (false, Vec::new(), Vec::new(), "call_", false),
+    };
+    // with `stream_options.include_usage`, every chunk but the last carries `usage: null` (section C)
+    let chunk_usage = if include_usage { api::UsageField::Null } else { api::UsageField::Absent };
     if stream {
         let h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
         if s.write_all(h.as_bytes()).is_err() {
             return;
         }
         if job == Job::Messages {
-            sse_event(s, &api::anthropic_message_start(&id, MODEL_ID, ids.len()));
+            // `message_start` then one `ping` (section D)
+            let usage = api::anthropic_usage(ids.len(), 0, if scan_thinking { Some(0) } else { None });
+            for v in api::anthropic_stream_head(&id, &model_name, usage) {
+                sse_event(s, &v);
+            }
         } else if job == Job::Chat {
-            sse(s, &chat_chunk(api::openai_role_delta(), None));
+            sse(s, &chat_chunk(api::openai_role_delta(), None, &chunk_usage));
         }
     }
-    let (scan_thinking, stops, schemas, id_prefix, parse_calls) = match &spec {
-        Some(r) => (r.thinking, r.stops.clone(), r.tools.clone(), if anthropic { "toolu_" } else { "call_" }, true),
-        None => (false, Vec::new(), Vec::new(), "call_", false),
-    };
     let mut scan = api::Scanner::new(scan_thinking, &stops, &schemas, id_prefix, &id, parse_calls);
     let mut astream = api::AnthropicStream::new();
     let (mut bytes, mut done_bytes) = (Vec::<u8>::new(), 0usize);
     let (mut reasoning, mut content) = (String::new(), String::new());
+    // the tokens generated while the think block was open (decision 4)
+    let mut reasoning_tokens = 0usize;
     let mut calls: Vec<api::ToolCall> = Vec::new();
     let mut emit = |evs: Vec<api::Event>, reasoning: &mut String, content: &mut String, calls: &mut Vec<api::ToolCall>| -> bool {
         let mut ok = true;
@@ -285,7 +293,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
                                 ok = sse_event(s, &v) && ok;
                             }
                         } else {
-                            ok = sse(s, &chat_chunk(api::openai_reasoning_delta(&text), None)) && ok;
+                            ok = sse(s, &chat_chunk(api::openai_reasoning_delta(&text), None, &chunk_usage)) && ok;
                         }
                     }
                 }
@@ -297,7 +305,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
                                 ok = sse_event(s, &v) && ok;
                             }
                         } else if job == Job::Chat {
-                            ok = sse(s, &chat_chunk(api::openai_content_delta(&text), None)) && ok;
+                            ok = sse(s, &chat_chunk(api::openai_content_delta(&text), None, &chunk_usage)) && ok;
                         } else {
                             ok = sse(s, &raw_chunk(Val::Str(text.clone()), Val::Null)) && ok;
                         }
@@ -311,7 +319,10 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
                                 ok = sse_event(s, &v) && ok;
                             }
                         } else {
-                            ok = sse(s, &chat_chunk(api::openai_tool_delta(&call, index), None)) && ok;
+                            // two chunks: the name, then the arguments (section C)
+                            for delta in api::openai_tool_deltas(&call, index) {
+                                ok = sse(s, &chat_chunk(delta, None, &chunk_usage)) && ok;
+                            }
                         }
                     }
                     calls.push(call);
@@ -322,6 +333,9 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         ok
     };
     let mut on_tok = |t: i32| -> bool {
+        if scan.in_reasoning() {
+            reasoning_tokens += 1;
+        }
         bytes.extend(tok.token_bytes(t));
         let valid = match std::str::from_utf8(&bytes[done_bytes..]) {
             Ok(x) => x.len(),
@@ -382,26 +396,44 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     if scan.calls() > 0 {
         // a live round sees at a glance whether the model's answer became tool calls or stayed text
         eprintln!("[qwen4-serve] request {}: {} tool call(s), finishing {:?}", n, scan.calls(), finish);
+    } else if scan.saw_call_in_reasoning() {
+        // section F: the model wrote a call inside the think block and the generation ended before it closed one
+        eprintln!("[qwen4-serve] request {}: a tool call inside the reasoning was not emitted", n);
     }
     *sh.last.lock().unwrap() = line;
-    let usage = obj(vec![
-        ("prompt_tokens", Val::Num(np as f64)),
-        ("completion_tokens", Val::Num(ng as f64)),
-        ("total_tokens", Val::Num((np + ng) as f64)),
-        ("prefill_seconds", Val::Num(pf as f64)),
-        ("decode_seconds", Val::Num(dt as f64)),
-        ("decode_tokens_per_second", Val::Num((ng as f32 / dt.max(1e-6)) as f64)),
-        ("prefill_tokens_per_second", Val::Num((np as f32 / pf.max(1e-6)) as f64)),
-    ]);
     let timings = obj(vec![
         ("prefill_ms", Val::Num(pf as f64 * 1e3)),
         ("decode_ms", Val::Num(dt as f64 * 1e3)),
         ("dflash2_drafted", Val::Num(dr as f64)),
         ("dflash2_accepted", Val::Num(acc as f64)),
     ]);
+    // the OpenAI usage of section C for the chat API; `POST /v1/completions` keeps its old object
+    let usage = if job == Job::Raw {
+        obj(vec![
+            ("prompt_tokens", Val::Num(np as f64)),
+            ("completion_tokens", Val::Num(ng as f64)),
+            ("total_tokens", Val::Num((np + ng) as f64)),
+            ("prefill_seconds", Val::Num(pf as f64)),
+            ("decode_seconds", Val::Num(dt as f64)),
+            ("decode_tokens_per_second", Val::Num((ng as f32 / dt.max(1e-6)) as f64)),
+            ("prefill_tokens_per_second", Val::Num((np as f32 / pf.max(1e-6)) as f64)),
+        ])
+    } else {
+        let mut u = api::openai_usage(np, ng, reasoning_tokens);
+        api::add_usage_timings(
+            &mut u,
+            pf as f64,
+            dt as f64,
+            (ng as f32 / dt.max(1e-6)) as f64,
+            (np as f32 / pf.max(1e-6)) as f64,
+        );
+        u
+    };
+    // the Anthropic usage object (section D): `thinking_tokens` only when thinking was on
+    let anthropic_usage = || api::anthropic_usage(np, ng, if scan_thinking { Some(reasoning_tokens) } else { None });
     if stream {
         if anthropic {
-            for v in astream.finish(api::anthropic_stop_reason(finish), scan.stop_sequence(), ng) {
+            for v in astream.finish(api::anthropic_stop_reason(finish), scan.stop_sequence(), anthropic_usage()) {
                 sse_event(s, &v);
             }
         } else if job == Job::Raw {
@@ -409,9 +441,13 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
             let _ = s.write_all(b"data: [DONE]\n\n");
             let _ = s.flush();
         } else {
-            let mut last = chat_chunk(Val::Obj(vec![]), Some(api::openai_finish_reason(finish)));
+            // the last chunk: empty content with the finish reason, the usage and the timings (section C)
+            let mut last = chat_chunk(
+                api::openai_content_delta(""),
+                Some(api::openai_finish_reason(finish)),
+                &api::UsageField::Value(usage.clone()),
+            );
             if let Val::Obj(f) = &mut last {
-                f.push(("usage".into(), usage));
                 f.push(("timings".into(), timings));
             }
             sse(s, &last);
@@ -440,17 +476,16 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         let blocks = api::anthropic_content(scan_thinking, &reasoning, &content, &calls);
         let msg = api::anthropic_message(
             &id,
-            MODEL_ID,
+            &model_name,
             blocks,
             api::anthropic_stop_reason(finish),
             scan.stop_sequence(),
-            np,
-            ng,
+            anthropic_usage(),
         );
         respond_json(s, "200 OK", &msg);
     } else {
         let message = api::openai_message(&reasoning, &content, &calls);
-        let v = api::openai_completion(&id, created, MODEL_ID, message, api::openai_finish_reason(finish), usage, timings);
+        let v = api::openai_completion(&id, created, &model_name, message, api::openai_finish_reason(finish), usage, timings);
         respond_json(s, "200 OK", &v);
     }
 }

@@ -3466,7 +3466,7 @@ mod tests {
         assert_eq!(reasoning_tokens, 4);
         assert!(!sc.in_reasoning(), "the answer has begun");
         assert!(!sc.saw_call_in_reasoning());
-        let mut off = scanner(false, &[], &[]);
+        let off = scanner(false, &[], &[]);
         assert!(!off.in_reasoning(), "thinking off starts in the answer");
     }
 
