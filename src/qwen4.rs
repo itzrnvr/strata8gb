@@ -71,6 +71,164 @@ fn prof_add(i: usize, t: Instant) {
     PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
+// ---- issue #121: a per-part timing of one prefill, behind QWEN4_PPT ----
+// QWEN4_PPT unset or 0: no sync, no timer, no line; 1: the totals over the whole prompt; 2: the totals and the same
+// numbers split by kind of layer (a recurrent layer against an attention layer). Counters of their own, a thread-local
+// reset when a prefill starts and printed once when it ends: the decode profile above (`prof_add`, PROF_NAMES, the
+// `[prof]` block) does not change. Every part is drained by a GPU sync on both sides, which ends the overlap between
+// the CPU and the GPU, so a run with the switch is slower than the same run without it: the block prints the wall
+// time of the prefill next to the parts, for that comparison.
+
+/// The parts of the block, in the order it prints them (decision 3 of issue #121).
+const PPT_EMBED: usize = 0;
+const PPT_NORM_ATTN: usize = 1;
+const PPT_GDN: usize = 2;
+const PPT_ATTN: usize = 3;
+const PPT_NORM_FFN: usize = 4;
+const PPT_MOE: usize = 5;
+const PPT_MOE_MISS: usize = 6;
+const PPT_MOE_UP: usize = 7;
+const PPT_PLE: usize = 8;
+const PPT_MTP: usize = 9;
+const PPT_LOGITS: usize = 10;
+/// The loop's own work between the parts (computed, not timed: the loop minus the parts in it).
+const PPT_OTHER: usize = 11;
+const PPT_N: usize = 12;
+const PPT_NAMES: [&str; PPT_N] = ["embed", "norm_mix_attn", "gdn", "attn", "norm_mix_ffn", "moe",
+    "moe_miss_cpu", "moe_upload", "ple", "mtp_fill", "logits", "other"];
+/// The parts that belong to one layer: QWEN4_PPT=2 splits these by kind of layer, the rest sums once.
+const PPT_PER_LAYER: [bool; PPT_N] = [false, true, true, true, true, true, true, true, true, false, false, false];
+
+/// The counters of one prefill, in ms, summed over every tile and every layer of the prompt.
+#[derive(Clone, Copy)]
+struct Ppt {
+    level: u64,            // 0 = off
+    ms: [f64; PPT_N],      // the totals
+    rec: [f64; PPT_N],     // the same parts, recurrent layers only (level 2)
+    attn: [f64; PPT_N],    // the same parts, attention layers only (level 2)
+    on: [bool; PPT_N],     // a part this path does not time prints "-" instead of a number
+    path: &'static str,    // which prefill this is
+    note: &'static str,    // one line about what this path can and cannot time ("" = none)
+    tok: usize,
+    layers: usize,
+    rec_layers: usize,
+    tiles: usize,          // super-chunks the prompt ran in (0 = not one figure per tile)
+    tile_tok: usize,
+    wall_ms: f64,
+    warm_ms: f64,          // the decode warm start inside the wall; -1 = not measured
+}
+
+impl Ppt {
+    fn off() -> Ppt {
+        Ppt { level: 0, ms: [0.0; PPT_N], rec: [0.0; PPT_N], attn: [0.0; PPT_N], on: [true; PPT_N],
+            path: "", note: "", tok: 0, layers: 0, rec_layers: 0, tiles: 0, tile_tok: 0, wall_ms: 0.0, warm_ms: -1.0 }
+    }
+
+    /// One line: the name, the ms and the share of the wall time, in the style of the `[prof]` lines.
+    fn line(&self, name: &str, ms: f64, wall: f64, on: bool) {
+        if on {
+            eprintln!("[ppt] {:16} {:8.1} ms ({:5.1}%)", name, ms, 100.0 * ms / wall);
+        } else {
+            eprintln!("[ppt] {:16} {:>8}     (not timed on this path)", name, "-");
+        }
+    }
+
+    /// The whole block, once, at the end of the prefill. Every number is a share of the wall time.
+    fn print(&self) {
+        let wall = self.wall_ms.max(1e-6);
+        let sum: f64 = self.ms.iter().sum();   // every part, `other` included
+        let what = if self.tiles > 1 {
+            format!("{} tok in {} super-chunks of <= {}", self.tok, self.tiles, self.tile_tok)
+        } else {
+            format!("{} tok", self.tok)
+        };
+        eprintln!("[ppt] ---- per-part timing of the {}: {}, {} layers ({} recurrent), QWEN4_PPT={} ----",
+            self.path, what, self.layers, self.rec_layers, self.level);
+        self.line("wall", self.wall_ms, wall, true);
+        self.line("sum of parts", sum, wall, true);
+        self.line("gap", self.wall_ms - sum, wall, true);
+        for i in 0..PPT_N {
+            self.line(PPT_NAMES[i], self.ms[i], wall, self.on[i]);
+        }
+        if self.level >= 2 {
+            for &is_rec in &[true, false] {
+                let arr = if is_rec { &self.rec } else { &self.attn };
+                let n = if is_rec { self.rec_layers } else { self.layers - self.rec_layers };
+                let sub: f64 = (0..PPT_N).filter(|&i| PPT_PER_LAYER[i]).map(|i| arr[i]).sum();
+                eprintln!("[ppt] ---- the {} layers only: {} of {} ----",
+                    if is_rec { "recurrent" } else { "attention" }, n, self.layers);
+                for i in (0..PPT_N).filter(|&i| PPT_PER_LAYER[i]) {
+                    self.line(PPT_NAMES[i], arr[i], wall, self.on[i]);
+                }
+                self.line("subtotal", sub, wall, true);
+            }
+        }
+        eprintln!("[ppt] note: other = the loop's own work between the parts: sorting, host<->device copies, waits on the expert staging");
+        let warm = if self.warm_ms >= 0.0 {
+            format!("; {:.1} ms of the gap is the decode warm start", self.warm_ms)
+        } else {
+            String::new()
+        };
+        eprintln!("[ppt] note: gap = what is outside the timed loop: setup, the final GPU sync, the expert-cache reset and the decode warm start{}", warm);
+        eprintln!("[ppt] note: QWEN4_PPT drains every part with a GPU sync on both sides, so this wall is at or above the same prefill without the switch");
+        if !self.note.is_empty() {
+            eprintln!("[ppt] note: {}", self.note);
+        }
+    }
+}
+
+thread_local! {
+    /// The prefill being timed on this thread (QWEN4_PPT): reset when it starts, printed once when it ends.
+    static PPT: std::cell::RefCell<Ppt> = std::cell::RefCell::new(Ppt::off());
+}
+
+/// QWEN4_PPT: unset or 0 = off, 1 = the totals over the whole prompt, 2 = the totals and the split by kind of layer.
+/// Anything else set (a typo) and "3" count as 2, so a wrong value still prints the numbers.
+fn ppt_level() -> u64 {
+    match envv("QWEN4_PPT") {
+        None => 0,
+        Some(v) => v.trim().parse::<u64>().map(|n| n.min(2)).unwrap_or(2),
+    }
+}
+
+/// Start timing one prefill on this thread; returns the level, 0 meaning off: the caller then syncs nothing, starts
+/// no timer and prints no line.
+fn ppt_begin(path: &'static str, note: &'static str, tok: usize, layers: usize, rec_layers: usize) -> u64 {
+    let level = ppt_level();
+    if level == 0 {
+        return 0;
+    }
+    PPT.with(|c| *c.borrow_mut() = Ppt { level, path, note, tok, layers, rec_layers, ..Ppt::off() });
+    level
+}
+
+/// The super-chunks the prompt was split into (layer-major prefill only; the header line names them).
+fn ppt_tiles(nch: usize, tile_tok: usize) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.tiles = nch;
+            p.tile_tok = tile_tok;
+        }
+    });
+}
+
+/// The prefill ended: its wall time since the first line, the decode warm start inside it, and the block.
+fn ppt_end(t: Instant, warm_ms: Option<f64>) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level == 0 {
+            return;
+        }
+        p.wall_ms = t.elapsed().as_secs_f64() * 1e3;
+        if let Some(w) = warm_ms {
+            p.warm_ms = w;
+        }
+        p.print();
+        *p = Ppt::off();
+    });
+}
+
 // ---------------------------------------------------------------- thread pool
 
 type JobRef = &'static (dyn Fn(usize) + Sync);
@@ -11012,6 +11170,9 @@ impl<'a> Model<'a> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
+        ppt_begin("layer-major prefill (prefill_lm2)",
+            "moe_miss_cpu / moe_upload = this prefill's own expert staging (the wait for the host gather of a layer's experts, and the H2D of them to VRAM); r_moe is not called on this path, so the decode profile's counters 9 and 10 stay 0",
+            toks.len(), hp.n_layer, hp.recr.iter().filter(|&&r| r).count());
         let (ne, ff, k, nx) = (hp.n_embd, hp.n_ff_exp, hp.n_used, hp.n_expert);
         let hcd = HC * ne;
         if let Some(cm) = g.cpu.as_ref() {
@@ -11062,6 +11223,7 @@ impl<'a> Model<'a> {
         if envv("QWEN4_PROGRESS").is_some() {
             eprintln!("[qwen4] layer-major prefill: {} tokens in {} super-chunk(s) of <= {} (cap {})", toks.len(), nch, PRE_S, s_cap);
         }
+        ppt_tiles(nch, PRE_S);
         let mut off = 2 * lay_bytes;
         let mut carve = |n: usize| { let p = cbase + off as u64; off += (n + 255) / 256 * 256; p };
         let res_all = carve(PRE_S * hcd * 4);
@@ -11698,6 +11860,7 @@ impl<'a> Model<'a> {
             self.warm_experts(h, toks.len(), tw)?;
         }
         if pft { eprintln!("[pft] {:7.1} ms: return", t_pf.elapsed().as_secs_f64() * 1e3); }
+        ppt_end(t_pf, None);
         Ok(logits)
     }
 
