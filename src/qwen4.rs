@@ -90,6 +90,255 @@ fn prof_add(i: usize, t: Instant) {
     PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
+// ---------------------------------------------------------------- GPU time of a decode step (QWEN4_GPUTIME=1)
+// The profile above times the host; these are CUDA events on the main stream, so an interval is GPU timeline time
+// from one record to the next: the kernels queued in between, and idle wherever the stream waits for the host.
+// A layer has five events: before r_norm, before r_moe, after the router launch, after the expert launches and
+// after r_moe_post_norm. A step adds one before the embedding and one after the head's last kernel, a draft call
+// a pair. They are read once the step's own sync has passed: nothing here syncs. Off: no event, no line.
+
+fn gputime_of(v: Option<&str>) -> bool { v.is_some_and(|v| v != "0") }
+fn gputime_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gputime_of(envv("QWEN4_GPUTIME")))
+}
+
+/// What the steps of one row count added up to, in microseconds: GPU timeline (dense, router, exp_k, exp_w, span,
+/// head, draft), host wall (wall, draft_wall), and counts. dense is before r_norm to before r_moe (d_gdn, d_attn:
+/// its recurrent and its attention layers); router to the exported routing (the router, and the dense kernels the
+/// GPU still had in front of it); exp_k to the queued expert launches (the experts the GPU holds); exp_w to the end
+/// of the MoE (the host's wait for the CPU's experts, the combine). The counters of row count 0 hold the draft calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GtSums {
+    steps: u64, dense: u64, router: u64, exp_k: u64, exp_w: u64, span: u64, wall: u64, head: u64, draft: u64, draft_wall: u64,
+    calls: u64,     // draft calls
+    probe: u64,     // host time spent reading the events
+    not_ready: u64, // layers whose events the driver had not completed at the read
+    d_gdn: u64, d_attn: u64, // dense, by the layer's kind
+}
+impl From<[u64; GT_N]> for GtSums {
+    fn from(v: [u64; GT_N]) -> Self {
+        Self { steps: v[0], dense: v[1], router: v[2], exp_k: v[3], exp_w: v[4], span: v[5], wall: v[6], head: v[7], draft: v[8], draft_wall: v[9], calls: v[10], probe: v[11], not_ready: v[12], d_gdn: v[13], d_attn: v[14] }
+    }
+}
+impl GtSums {
+    fn plus(&mut self, o: &GtSums) {
+        let s = self;
+        s.steps += o.steps; s.dense += o.dense; s.router += o.router; s.exp_k += o.exp_k; s.exp_w += o.exp_w; s.span += o.span; s.wall += o.wall;
+        s.head += o.head; s.draft += o.draft; s.draft_wall += o.draft_wall; s.calls += o.calls; s.probe += o.probe; s.not_ready += o.not_ready;
+        s.d_gdn += o.d_gdn; s.d_attn += o.d_attn;
+    }
+}
+/// The counters of one row count, a step at a time: the fields of `GtSums` in their order, as `prof_add` keeps its sums.
+#[derive(Debug)]
+struct GtAcc([std::sync::atomic::AtomicU64; GT_N]);
+impl GtAcc {
+    const fn new() -> Self { Self([const { std::sync::atomic::AtomicU64::new(0) }; GT_N]) }
+    fn add(&self, f: usize, us: u64) { self.0[f].fetch_add(us, std::sync::atomic::Ordering::Relaxed); }
+    /// The sums so far; the counters are zero again.
+    fn take(&self) -> GtSums {
+        GtSums::from(self.0.each_ref().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)))
+    }
+}
+static GT_ACC: [GtAcc; HYB_ROWS + 1] = [const { GtAcc::new() }; HYB_ROWS + 1];
+const GT_N: usize = 15;
+const GT_STEPS: usize = 0;
+const GT_DENSE: usize = 1;
+const GT_ROUTER: usize = 2;
+const GT_EXPK: usize = 3;
+const GT_EXPW: usize = 4;
+const GT_SPAN: usize = 5;
+const GT_WALL: usize = 6;
+const GT_HEAD: usize = 7;
+const GT_DRAFT: usize = 8;
+const GT_DWALL: usize = 9;
+const GT_CALLS: usize = 10;
+const GT_PROBE: usize = 11;
+const GT_NREADY: usize = 12;
+const GT_DGDN: usize = 13;
+const GT_DATTN: usize = 14;
+
+/// A mean in hundredths of a ms a step: `us` microseconds over `n` steps.
+fn gt_hundredths(us: u64, n: u64) -> i64 { ((us as f64 / n.max(1) as f64 / 10.0).round()) as i64 }
+
+/// Hundredths of a ms as text: 7.85.
+fn gt_ms(h: i64) -> String {
+    let a = h.abs();
+    format!("{}{}.{:02}", if h < 0 { "-" } else { "" }, a / 100, a % 100)
+}
+
+/// The line of a generation, the means of a step in ms. The gap is taken from the printed values, so the line adds
+/// up as it reads.
+fn gt_line(s: &GtSums) -> String {
+    let n = s.steps.max(1);
+    let h = |us: u64| gt_hundredths(us, n);
+    let (a, b, e, sp) = (h(s.dense), h(s.router), h(s.exp_k) + h(s.exp_w), h(s.span));
+    format!("[qwen4] gputime: dense {} ms/step, router {}, experts {}, step span {}, host wall {}, gap {} - ({} + {} + {}) = {}, draft {}",
+        gt_ms(a), gt_ms(b), gt_ms(e), gt_ms(sp), gt_ms(h(s.wall)), gt_ms(sp), gt_ms(a), gt_ms(b), gt_ms(e), gt_ms(sp - a - b - e), gt_ms(h(s.draft)))
+}
+
+/// The second line: how the experts and the dense time split, the draft calls, and what reading the events cost
+/// the host.
+fn gt_detail(s: &GtSums) -> String {
+    let n = s.steps.max(1);
+    let h = |us: u64| gt_hundredths(us, n);
+    let between = h(s.span) - h(s.dense) - h(s.router) - h(s.exp_k) - h(s.exp_w) - h(s.head);
+    let (ng, na) = GT_EV.get().map(|g| ((g.nl - g.n_attn) as u64, g.n_attn as u64)).unwrap_or((0, 0)); // the layers of each kind
+    let a_layer = |us: u64, k: u64| us / (n * k.max(1));
+    format!("[qwen4] gputime detail: {} steps; experts = kernels {} + wait {} ms/step (the wait: the CPU's experts, then the combine); dense {}: {} in the {} recurrent layers ({} us a layer), {} in the {} attention layers ({} us a layer); head {} (last layer to the logits), before and between the layers {}; draft {:.2} calls a step, {} ms of GPU timeline, {} ms of host; reading the events {} ms/step; layers not ready {}",
+        s.steps, gt_ms(h(s.exp_k)), gt_ms(h(s.exp_w)), gt_ms(h(s.dense)), gt_ms(h(s.d_gdn)), ng, a_layer(s.d_gdn, ng), gt_ms(h(s.d_attn)), na, a_layer(s.d_attn, na),
+        gt_ms(h(s.head)), gt_ms(between), s.calls as f64 / n as f64, gt_ms(h(s.draft)), gt_ms(h(s.draft_wall)), gt_ms(h(s.probe)), s.not_ready)
+}
+
+/// One row count: the same means, for its own steps only.
+fn gt_rows_line(rows: usize, s: &GtSums) -> String {
+    let n = s.steps.max(1);
+    let h = |us: u64| gt_hundredths(us, n);
+    let (a, b, e, sp) = (h(s.dense), h(s.router), h(s.exp_k) + h(s.exp_w), h(s.span));
+    format!("[qwen4] gputime, {} row{}: {} steps, dense {} (recurrent {}, attention {}), router {}, experts {} (kernels {}, wait {}), step span {}, host wall {}, gap {} ms/step",
+        rows, if rows == 1 { "" } else { "s" }, s.steps, gt_ms(a), gt_ms(h(s.d_gdn)), gt_ms(h(s.d_attn)), gt_ms(b), gt_ms(e), gt_ms(h(s.exp_k)), gt_ms(h(s.exp_w)), gt_ms(sp), gt_ms(h(s.wall)), gt_ms(sp - a - b - e))
+}
+
+/// The lines at the end of a generation: every step, then the steps of one row count. The counters are zero
+/// afterwards, so the server prints a request at a time.
+fn gt_report() {
+    if !gputime_on() { return; }
+    let b: Vec<GtSums> = GT_ACC.iter().map(|a| a.take()).collect();
+    let mut all = GtSums::default();
+    for s in &b { all.plus(s); }
+    if all.steps == 0 {
+        if GT_EV.get().is_some_and(|s| s.ok) { eprintln!("[qwen4] gputime: no decode step was recorded"); }
+        return;
+    }
+    eprintln!("{}", gt_line(&all));
+    eprintln!("{}", gt_detail(&all));
+    for (rows, s) in b.iter().enumerate().skip(1) {
+        if s.steps > 0 { eprintln!("{}", gt_rows_line(rows, s)); }
+    }
+}
+
+// events of a layer, in this order
+const GT_EPL: usize = 5;
+const GT_L0: usize = 0; // before r_norm
+const GT_L1: usize = 1; // before r_moe
+const GT_L2: usize = 2; // after the router launch: the routing is exported
+const GT_LX: usize = 3; // after the expert launches
+const GT_L3: usize = 4; // after r_moe_post_norm
+// the four after the layers
+const GT_S0: usize = 0; // before the embedding
+const GT_S1: usize = 1; // after the head's last kernel
+const GT_D0: usize = 2; // before a draft call's first kernel
+const GT_D1: usize = 3; // after the draft's head
+struct GtEv { e: Vec<usize>, nl: usize, n_attn: usize, ok: bool }
+impl GtEv {
+    fn layer(&self, il: usize, k: usize) -> usize { self.e.get(il * GT_EPL + k).copied().unwrap_or(0) }
+    fn step(&self, k: usize) -> usize { self.e.get(self.nl * GT_EPL + k).copied().unwrap_or(0) }
+}
+static GT_EV: OnceLock<GtEv> = OnceLock::new();
+static GT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // a step's layers are being recorded
+static GT_END: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // what head_logits records: 1 the step's end, 2 a draft's
+static GT_DEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // an event call failed: off from there
+
+/// The events, made on the first step that needs them: flags 0, which time.
+fn gt_events(cu: &CuContextState, hp: &Hp) -> bool {
+    GT_EV.get_or_init(|| {
+        let (nl, n_attn) = (hp.n_layer, hp.recr.iter().filter(|&&r| !r).count());
+        let want = nl * GT_EPL + 4;
+        let mut e = Vec::with_capacity(want);
+        for _ in 0..want {
+            let mut h: crate::cu::CuEvent = std::ptr::null_mut();
+            if unsafe { (cu.api.cu_event_create)(&mut h, 0) } != 0 { break; }
+            e.push(h as usize);
+        }
+        let ok = e.len() == want;
+        eprintln!("[qwen4] gputime: {} timing events on the main stream{}", e.len(), if ok { String::new() } else { format!(" of {want}: cuEventCreate failed, no lines") });
+        GtEv { e, nl, n_attn, ok }
+    }).ok
+}
+
+/// One event on the main stream. A failure ends the measurement; it never touches the generation.
+fn gt_rec(cu: &CuContextState, ev: usize) {
+    if ev != 0 && unsafe { (cu.api.cu_event_record)(ev as crate::cu::CuEvent, cu.st_main) } != 0 { gt_die(); }
+}
+fn gt_die() {
+    use std::sync::atomic::Ordering::Relaxed;
+    GT_OPEN.store(false, Relaxed);
+    GT_END.store(0, Relaxed);
+    if !GT_DEAD.swap(true, Relaxed) { eprintln!("[qwen4] gputime: stopped, a CUDA event call failed"); }
+}
+
+/// A step of `t` rows opens, its first event with it, when it is a decode window (its head follows now or in
+/// mtp_step). None while the switch is off, which leaves the engine as it was.
+fn gt_begin(cu: &CuContextState, hp: &Hp, t: usize, head: bool) -> Option<Instant> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !gputime_on() || GT_DEAD.load(Relaxed) || t > HYB_ROWS || !head || !gt_events(cu, hp) { return None; }
+    GT_OPEN.store(true, Relaxed);
+    GT_END.store(1, Relaxed);
+    let t0 = Instant::now();
+    gt_rec(cu, GT_EV.get().map(|s| s.step(GT_S0)).unwrap_or(0));
+    Some(t0)
+}
+
+/// A draft call of the window opens its pair. None while the switch is off.
+fn gt_draft_begin(cu: &CuContextState, hp: &Hp) -> Option<Instant> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !gputime_on() || GT_DEAD.load(Relaxed) || !gt_events(cu, hp) { return None; }
+    GT_OPEN.store(false, Relaxed);
+    GT_END.store(2, Relaxed);
+    let t0 = Instant::now();
+    gt_rec(cu, GT_EV.get().map(|s| s.step(GT_D0)).unwrap_or(0));
+    Some(t0)
+}
+/// The draft call's sync has passed: its pair is read. The step's line takes it at `gt_report`.
+fn gt_draft_end(cu: &CuContextState, t0: Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if GT_END.swap(0, Relaxed) != 2 { return; }
+    let wall = t0.elapsed().as_micros() as u64;
+    let Some(s) = GT_EV.get().filter(|_| !GT_DEAD.load(Relaxed)) else { return };
+    let Some(us) = gt_us(cu, s.step(GT_D0), s.step(GT_D1)) else { return };
+    let a = &GT_ACC[0];
+    a.add(GT_CALLS, 1);
+    a.add(GT_DRAFT, us);
+    a.add(GT_DWALL, wall);
+}
+
+/// Microseconds between two events of a finished step; None when the driver has not completed them.
+fn gt_us(cu: &CuContextState, a: usize, b: usize) -> Option<u64> {
+    let mut ms = 0f32;
+    if a == 0 || b == 0 || unsafe { (cu.api.cu_event_elapsed_time)(&mut ms, a as crate::cu::CuEvent, b as crate::cu::CuEvent) } != 0 { return None; }
+    Some((ms as f64 * 1e3 + 0.5) as u64)
+}
+
+/// The step of `rows` rows is over and its last sync has passed: its events are read (about 160 driver calls, no
+/// sync) and added to the counters of its row count.
+fn gt_read(cu: &CuContextState, hp: &Hp, rows: usize, t0: Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !GT_OPEN.swap(false, Relaxed) { return; }
+    GT_END.store(0, Relaxed);
+    let wall = t0.elapsed().as_micros() as u64;
+    let tp = Instant::now();
+    let Some(ev) = GT_EV.get().filter(|_| !GT_DEAD.load(Relaxed)) else { return };
+    let mut s = GtSums::default();
+    for il in 0..hp.n_layer {
+        let l = |k: usize| ev.layer(il, k);
+        match (gt_us(cu, l(GT_L0), l(GT_L1)), gt_us(cu, l(GT_L1), l(GT_L2)), gt_us(cu, l(GT_L2), l(GT_LX)), gt_us(cu, l(GT_LX), l(GT_L3))) {
+            (Some(a), Some(b), Some(k), Some(w)) => {
+                s.dense += a; s.router += b; s.exp_k += k; s.exp_w += w;
+                if hp.recr.get(il).copied().unwrap_or(true) { s.d_gdn += a } else { s.d_attn += a }
+            }
+            _ => s.not_ready += 1,
+        }
+    }
+    s.span = gt_us(cu, ev.step(GT_S0), ev.step(GT_S1)).unwrap_or(0);
+    s.head = gt_us(cu, ev.layer(hp.n_layer - 1, GT_L3), ev.step(GT_S1)).unwrap_or(0);
+    s.steps = 1;
+    s.wall = wall;
+    s.probe = tp.elapsed().as_micros() as u64;
+    let a = &GT_ACC[rows.min(HYB_ROWS)];
+    a.add(GT_STEPS, s.steps); a.add(GT_DENSE, s.dense); a.add(GT_ROUTER, s.router); a.add(GT_EXPK, s.exp_k); a.add(GT_EXPW, s.exp_w); a.add(GT_SPAN, s.span);
+    a.add(GT_WALL, s.wall); a.add(GT_HEAD, s.head); a.add(GT_PROBE, s.probe); a.add(GT_NREADY, s.not_ready); a.add(GT_DGDN, s.d_gdn); a.add(GT_DATTN, s.d_attn);
+}
+
 // ---------------------------------------------------------------- thread pool
 
 type JobRef = &'static (dyn Fn(usize) + Sync);
@@ -3152,6 +3401,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     ssd_awake.store(false, std::sync::atomic::Ordering::Relaxed);
     let dt = td.elapsed().as_secs_f32();
     eprintln!("[qwen4] decode {} tok in {:.2}s ({:.2} tok/s)", n_done, dt, n_done as f32 / dt.max(1e-6));
+    gt_report();
     if let Some(p) = model.ple.as_ref() {
         let n = PLE_N.load(std::sync::atomic::Ordering::Relaxed).max(1);
         let st = p.reader.lock().unwrap().stats();
@@ -9352,6 +9602,26 @@ impl<'a> Model<'a> {
             &mut [cp(&mut px), cp(&mut pq), cp(&mut ni), cp(&mut nr)]).unwrap();
     }
 
+    /// One event of layer `il` (QWEN4_GPUTIME=1): nothing while the switch is off or no step is open.
+    fn gt_layer(&self, il: usize, k: usize) {
+        if GT_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(s) = GT_EV.get() { gt_rec(&self.gpu.as_ref().unwrap().cu, s.layer(il, k)); }
+        }
+    }
+
+    /// head_logits has queued its last kernel: the end of the step, or of a draft call, is recorded here before
+    /// its sync.
+    fn gt_head_end(&self) {
+        let k = match GT_END.load(std::sync::atomic::Ordering::Relaxed) { 1 => GT_S1, 2 => GT_D1, _ => return };
+        if let Some(s) = GT_EV.get() { gt_rec(&self.gpu.as_ref().unwrap().cu, s.step(k)); }
+    }
+
+    /// The last sync of the step of `rows` rows has passed (head_logits, or the end of step_fast2): read its events.
+    fn gt_step_read(&self, rows: usize, t0: Instant) {
+        let g = self.gpu.as_ref().unwrap();
+        gt_read(&g.cu, &self.hp, rows, t0);
+    }
+
     fn head_logits(&self, r: &Resident, nl: usize) -> Result<Option<Vec<f32>>, String> {
         self.head_logits_n(r, nl, self.output.n_out)
     }
@@ -9379,6 +9649,7 @@ impl<'a> Model<'a> {
             self.rl(r.f.topk1, (G as u32, nl as u32, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3)]);
             let (mut b0, mut b1, mut b2, mut b3) = (pv, pi, (G * TOPK) as i32, po);
             self.rl(r.f.topk2, (nl as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3)]);
+            self.gt_head_end();
             g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, nl * 2 * TOPK * 4) }, po, g.cu.st_main)?;
             let tw = Instant::now();
             g.cu.sync()?;
@@ -9390,6 +9661,7 @@ impl<'a> Model<'a> {
             }
             return Ok(Some(v));
         }
+        self.gt_head_end();
         g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, nl * n * 4) }, r.out_logits.ptr, g.cu.st_main)?;
         let tw = Instant::now();
         g.cu.sync()?;
@@ -9444,6 +9716,7 @@ impl<'a> Model<'a> {
         if chained && r.mtp_seed.bytes < hcd * 4 {
             return Err("a chained MTP draft needs --mtp-drafts of 2 or more".into());
         }
+        let gt = if want && t <= HYB_ROWS { gt_draft_begin(&g.cu, hp) } else { None }; // a draft of a decode window
         if !self.r_decode_embed_raw(r, next, 1, r.me.ptr) {
             let hres = r.h_res.get();
             let mut emb = vec![0.0; ne];
@@ -9480,7 +9753,9 @@ impl<'a> Model<'a> {
         self.r_hc_mix(r, &mt.head, 1);
         // drafts score the first 32768 ids (QWEN4_DRAFT_VOCAB, 0 = all): draft 3.2 -> 2.2 ms, same output
         let nv: usize = match envv("QWEN4_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(32768usize) { 0 => self.output.n_out, v => v };
-        self.head_logits_n(r, 1, nv)
+        let out = self.head_logits_n(r, 1, nv);
+        if let Some(t0) = gt { gt_draft_end(&g.cu, t0); }
+        out
     }
 
     /// Prefill side of the MTP head: MTP KV cells pos0..pos0+t from trunk residuals at device address `h` (t rows)
@@ -9613,6 +9888,7 @@ impl<'a> Model<'a> {
             lg.extend_from_slice(&part);
             row0 += nl;
         }
+        self.gt_step_read(k + 1, tv);
         stats.t_verify += tv.elapsed().as_secs_f64();
         stats.steps += 1;
         // acceptance position by position, the penalties' context ending at each row's own token
@@ -9787,6 +10063,7 @@ impl<'a> Model<'a> {
                 logits = self.step_fast(&mut st, &[id], true)?.unwrap();
             }
         }
+        gt_report();
         Ok((ids.len(), n, prefill_s, td.elapsed().as_secs_f32(), accepted, drafted))
     }
 
@@ -10397,6 +10674,7 @@ impl<'a> Model<'a> {
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
             (r.logits.ptr, hp.n_expert as i32, k as i32, r.ids.ptr, r.wts.ptr, gl.gsh.ptr, r.mixed.ptr, ne as i32, r.sg.ptr);
         self.rl(r.f.route2, (t as u32, 1, 1), hp.n_expert as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+        self.gt_layer(il, GT_L2);
         // shared expert gate|up (one matrix) runs while the host waits for the routing; rows follow the routed pairs
         let sh_gu = r.ge.ptr + (pairs * 2 * ff * 4) as u64;
         self.rmv(&l.cat_sh, r.mixed.ptr, r.mq8.ptr, sh_gu, t);
@@ -10652,6 +10930,7 @@ impl<'a> Model<'a> {
             }
         }
         prof_add(4, tu);
+        self.gt_layer(il, GT_LX); // this path synced above: from here its expert kernels run
         // routed experts: one grouped launch each for gate, up and down (engine moe_ids_mmvq over the pair ids)
         let nx = hp.n_expert;
         let hs = r.h_slots as *mut u64;
@@ -10793,6 +11072,7 @@ impl<'a> Model<'a> {
             self.rl(r.f.export, (4, 1, 1), 256, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4), cp(&mut e5)]);
         }
         }
+        self.gt_layer(il, GT_L2);
         unsafe { api.ck((api.cu_event_record)(cm.ev_ids as crate::cu::CuEvent, g.cu.st_main), "ids rec").unwrap() };
         // GPU: shared expert and every cached routed expert, no host decision needed
         let sh_gu = r.ge.ptr + (pairs * 2 * ff * 4) as u64;
@@ -10824,6 +11104,7 @@ impl<'a> Model<'a> {
         ids4(ty_d, r.eq8.ptr, r.ed.ptr, 1, ff, ne, down_off);
         self.rmv(&l.down_sh, 0, r.eq8.ptr + (pairs * q8b(ff)) as u64, r.dsh.ptr, t);
         }
+        self.gt_layer(il, GT_LX);
         // promotion bookkeeping while the GPU works: finished DMAs become table entries, queued misses get slots
         {
             let mut c = g.experts.as_ref().unwrap().lock().unwrap();
@@ -12409,6 +12690,8 @@ impl<'a> Model<'a> {
         let hcd = HC * ne;
         let t = toks.len();
         assert!(t >= 1 && t <= r.tb);
+        // GPU time by phases (QWEN4_GPUTIME=1): a window whose head follows now, or in mtp_step
+        let gt = gt_begin(&g.cu, hp, t, want_logits || snap);
         // the recurrent kernels read this while the layers run (a field of Resident: no signature changes, issue #120)
         r.snap_n.store(if snap { st.snap_rows.clamp(1, SNAP_ROWS_MAX) } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         st.tokens.extend_from_slice(toks);
@@ -12450,6 +12733,7 @@ impl<'a> Model<'a> {
                 prof_add(5, t0);
                 normed = false;
             }
+            self.gt_layer(il, GT_L0);
             if !normed {
                 self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, t);
             }
@@ -12461,11 +12745,13 @@ impl<'a> Model<'a> {
             }
             self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
             self.r_hc_mix(r, &l.hc_ffn, t);
+            self.gt_layer(il, GT_L1);
             let t0 = Instant::now();
             self.r_moe(r, il, l, gl, t);
             prof_add(3, t0);
             let next = if il + 1 < hp.n_layer && Some(il + 1) != hp.ple_layer { r.layers[il + 1].hc_attn_norm.ptr } else { 0 };
             self.r_moe_post_norm(r, next, t);
+            self.gt_layer(il, GT_L3);
             normed = next != 0;
         }
         Ok(())
@@ -12481,7 +12767,9 @@ impl<'a> Model<'a> {
         let (first, nl) = if all_logits { (0, t) } else { (t - 1, 1) };
         self.r_norm(r, r.res.ptr + (first * hcd * 4) as u64, r.head_norm.ptr, nl);
         self.r_hc_mix(r, &self.head, nl);
-        self.head_logits(r, nl)
+        let out = self.head_logits(r, nl);
+        if let Some(t0) = gt { self.gt_step_read(t, t0); }
+        out
     }
 }
 
@@ -12936,5 +13224,64 @@ mod hybrid_moe_tests {
     #[should_panic(expected = "past the 64-bit mask")]
     fn a_pair_past_the_mask_is_refused() {
         let _ = pair_mask(&[HYB_PAIRS]);
+    }
+}
+
+/// The GPU-time pieces that need no GPU and no model: the switch, and the lines the sums print as.
+#[cfg(test)]
+mod gputime_tests {
+    use super::*;
+
+    /// The counters of one row count from what a step added up to.
+    fn sums(steps: u64, dense: u64, router: u64, exp_k: u64, exp_w: u64, span: u64, wall: u64, head: u64, draft: u64) -> GtSums {
+        GtSums { steps, dense, router, exp_k, exp_w, span, wall, head, draft, ..GtSums::default() }
+    }
+
+    #[test]
+    fn the_line_is_the_sums_a_step_and_its_gap_is_the_printed_difference() {
+        // two steps: 7.85 + 5.50 + (3.00 + 5.03) of the 22.10 span; the 0.72 left is the head and the time before and
+        // between the layers
+        let s = sums(2, 15_700, 11_000, 6_000, 10_060, 44_200, 46_000, 1_000, 2_400);
+        assert_eq!(gt_line(&s), "[qwen4] gputime: dense 7.85 ms/step, router 5.50, experts 8.03, step span 22.10, host wall 23.00, gap 22.10 - (7.85 + 5.50 + 8.03) = 0.72, draft 1.20");
+        // a mean rounds to a hundredth of a ms; four rounded means leave a gap that may be negative, and it keeps its sign
+        let s = sums(3, 1_000, 1_000, 1_000, 0, 2_900, 3_100, 0, 0);
+        assert_eq!(gt_line(&s), "[qwen4] gputime: dense 0.33 ms/step, router 0.33, experts 0.33, step span 0.97, host wall 1.03, gap 0.97 - (0.33 + 0.33 + 0.33) = -0.02, draft 0.00");
+        // no step at all divides by one and prints zeros rather than nothing
+        assert!(gt_line(&GtSums::default()).ends_with("gap 0.00 - (0.00 + 0.00 + 0.00) = 0.00, draft 0.00"));
+        assert_eq!(gt_ms(0), "0.00");
+        assert_eq!(gt_ms(5), "0.05");
+        assert_eq!(gt_ms(12_345), "123.45");
+        // the other two lines: the draft calls of every row count together, one line a row count with its own steps.
+        // The layer counts come from the events' record, which this test is alone to fill
+        assert!(GT_EV.set(GtEv { e: Vec::new(), nl: 40, n_attn: 10, ok: true }).is_ok(), "the events' record is free in the tests");
+        let s = GtSums { calls: 3, draft_wall: 3_000, probe: 400, d_gdn: 12_000, d_attn: 3_700, ..sums(2, 15_700, 11_000, 6_000, 10_060, 44_200, 46_000, 1_000, 2_400) };
+        assert_eq!(gt_detail(&s), "[qwen4] gputime detail: 2 steps; experts = kernels 3.00 + wait 5.03 ms/step (the wait: the CPU's experts, then the combine); dense 7.85: 6.00 in the 30 recurrent layers (200 us a layer), 1.85 in the 10 attention layers (185 us a layer); head 0.50 (last layer to the logits), before and between the layers 0.22; draft 1.50 calls a step, 1.20 ms of GPU timeline, 1.50 ms of host; reading the events 0.20 ms/step; layers not ready 0");
+        assert_eq!(gt_rows_line(2, &s), "[qwen4] gputime, 2 rows: 2 steps, dense 7.85 (recurrent 6.00, attention 1.85), router 5.50, experts 8.03 (kernels 3.00, wait 5.03), step span 22.10, host wall 23.00, gap 0.72 ms/step");
+        assert!(gt_rows_line(1, &sums(1, 10, 0, 0, 0, 10, 12, 0, 0)).starts_with("[qwen4] gputime, 1 row: 1 steps, dense 0.01 (recurrent 0.00, attention 0.00), router 0.00, experts 0.00 (kernels 0.00, wait 0.00)"));
+    }
+
+    #[test]
+    fn the_counters_hand_over_their_fields_in_order_and_are_zero_afterwards() {
+        // the report sums the row counts: a field read into another one would move time between the phases, so the
+        // counters are filled through the names gt_read uses
+        let acc = GtAcc::new();
+        acc.add(GT_STEPS, 1); acc.add(GT_DENSE, 15_700); acc.add(GT_ROUTER, 11_000); acc.add(GT_EXPK, 6_000); acc.add(GT_EXPW, 10_060); acc.add(GT_SPAN, 44_200);
+        acc.add(GT_WALL, 46_000); acc.add(GT_HEAD, 1_000); acc.add(GT_DRAFT, 2_400); acc.add(GT_DWALL, 0); acc.add(GT_CALLS, 3); acc.add(GT_PROBE, 400); acc.add(GT_NREADY, 0);
+        acc.add(GT_DGDN, 12_000); acc.add(GT_DATTN, 3_700);
+        let want = GtSums { steps: 1, dense: 15_700, router: 11_000, exp_k: 6_000, exp_w: 10_060, span: 44_200, wall: 46_000, head: 1_000, draft: 2_400, draft_wall: 0, calls: 3, probe: 400, not_ready: 0, d_gdn: 12_000, d_attn: 3_700 };
+        assert_eq!(acc.take(), want, "the order of the constants is the order of GtSums");
+        assert_eq!(acc.take(), GtSums::default(), "read counters are zero");
+        let mut both = GtSums::default();
+        both.plus(&want);
+        both.plus(&GtSums::from(std::array::from_fn::<u64, GT_N, _>(|i| (i as u64 + 1) * 2)));
+        assert_eq!((both.steps, both.router, both.draft, both.not_ready, both.d_attn), (3, 11_006, 2_418, 26, 3_730), "every field adds");
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_it_is_set_to_something_but_zero() {
+        assert!(!gputime_of(None), "off by default");
+        assert!(!gputime_of(Some("0")));
+        assert!(gputime_of(Some("1")));
+        assert!(gputime_of(Some("on")), "as the engine's other switches: set is on");
     }
 }
