@@ -42,7 +42,7 @@ export function paramBody(p: Params) {
 }
 
 export async function streamChat(
-  messages: { role: string; content: string }[],
+  messages: { role: string; content: string; reasoning_content?: string }[],
   params: Params,
   h: StreamHandlers,
   signal?: AbortSignal,

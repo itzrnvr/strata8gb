@@ -9,7 +9,16 @@ import { streamChat, type StreamTimings } from "@/lib/api";
 import type { ChatMessage } from "@/lib/types";
 import { cn } from "cn";
 
-type Wire = { role: string; content: string }[];
+/** The history as it goes to the engine. An assistant turn that reasoned carries its reasoning back: the Qwen template
+ * keeps the thinking of earlier turns, and the server refuses a turn that drops it (issues #110, #115, #116). */
+type Wire = { role: string; content: string; reasoning_content?: string }[];
+
+function toWire(m: ChatMessage): Wire[number] {
+  if (m.role === "assistant" && m.reasoning?.trim()) {
+    return { role: m.role, content: m.content, reasoning_content: m.reasoning };
+  }
+  return { role: m.role, content: m.content };
+}
 
 const SUGGESTIONS = [
   "Explain what a tensor core is in two short sentences.",
@@ -207,7 +216,7 @@ export function ChatPanel() {
 
       const history: Wire = (useStudio.getState().sessions.find((s) => s.id === sid)?.messages ?? [])
         .filter((m) => m.id !== aid && !m.error)
-        .map((m) => ({ role: m.role, content: m.content }));
+        .map(toWire);
       const wire: Wire = systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }, ...history] : history;
       startStream(sid, aid, wire, false);
     },
@@ -221,7 +230,7 @@ export function ChatPanel() {
       const all = useStudio.getState().sessions.find((s) => s.id === sid)?.messages ?? [];
       const idx = all.findIndex((m) => m.id === messageId);
       if (idx < 0) return;
-      const history: Wire = all.slice(0, idx).map((m) => ({ role: m.role, content: m.content }));
+      const history: Wire = all.slice(0, idx).map(toWire);
       const wire: Wire = systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }, ...history] : history;
       startStream(sid, messageId, wire, true);
     },
