@@ -1300,7 +1300,9 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         req = urllib.request.Request(ENGINE + self.path, data=body, method=method)
-        for h in ("Content-Type", "Accept", "Authorization"):
+        # Anthropic clients identify themselves and carry their key in these headers (the engine answers
+        # /v1/models in Anthropic's shape when it sees anthropic-version, and accepts x-api-key like a bearer token)
+        for h in ("Content-Type", "Accept", "Authorization", "x-api-key", "anthropic-version", "anthropic-beta"):
             if self.headers.get(h):
                 req.add_header(h, self.headers[h])
         try:
