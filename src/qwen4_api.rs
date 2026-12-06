@@ -31,14 +31,15 @@ const THINK_CLOSE: &str = "\u{3c}/think\u{3e}";
 /// The fallback the `signature` field of a thinking block carries (decision 7): this server cannot sign.
 pub const THINKING_SIGNATURE: &str = "strata8gb";
 
-/// The effort of a request that names none: `QWEN4_EFFORT_DEFAULT` when it is one of `EFFORTS`, else `off`.
+/// The effort of a request that names none (issue #106, decision 7): `QWEN4_EFFORT_DEFAULT` when it is one of
+/// `EFFORTS`, else `high` (the model card's default; the pre-#106 fallback was `off`).
 pub fn effort_default_from(env: Option<&str>) -> &'static str {
     match env {
         Some("xhigh") => "xhigh",
         Some("high") => "high",
         Some("low") => "low",
         Some("off") => "off",
-        _ => "off",
+        _ => "high",
     }
 }
 
@@ -238,6 +239,132 @@ pub fn resolve_preserve_thinking(v: Option<&Val>) -> Result<bool, String> {
         None | Some(Val::Null) => Ok(true),
         Some(Val::Bool(b)) => Ok(*b),
         Some(other) => Err(format!("Unexpected preserve_thinking {}. Expected true, false or none.", py_str(other))),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2b. The thinking controls both request formats share (issue #106, sections A and B)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// DeepSeek's effort words and the model's own, as the model's level (issue #106, section A): `none` maps to `off`,
+/// `minimal` and `low` to `low`, `medium` and `high` to `high`, `max`, `ultra` and `xhigh` to `xhigh`; the model's own
+/// `off` stays `off`. Anything else is not an effort word.
+pub fn map_effort(word: &str) -> Option<&'static str> {
+    match word {
+        "none" | "off" => Some("off"),
+        "minimal" | "low" => Some("low"),
+        "medium" | "high" => Some("high"),
+        "max" | "ultra" | "xhigh" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+/// A request's effort word (either API) as the model's level; absent or null means the request did not name one.
+fn map_effort_value(v: Option<&Val>, field: &str) -> Result<Option<Val>, ApiError> {
+    match v {
+        None | Some(Val::Null) => Ok(None),
+        Some(other) => match other.as_str().and_then(map_effort) {
+            Some(level) => Ok(Some(s(level))),
+            None => Err(ApiError::bad(
+                "invalid_request_error",
+                format!(
+                    "Unexpected {} {}. Supported efforts are none, minimal, low, medium, high, xhigh, max, ultra and off.",
+                    field,
+                    py_str(other)
+                ),
+            )),
+        },
+    }
+}
+
+/// `thinking.type` as a mode (issue #106, section A): `enabled` and `adaptive` turn thinking on, `disabled` off; any
+/// other value (or no `thinking` object at all) is not given.
+pub fn thinking_toggle(body: &Val) -> Option<bool> {
+    match body.get("thinking").and_then(|t| t.get("type")).and_then(|t| t.as_str()) {
+        Some("enabled") | Some("adaptive") => Some(true),
+        Some("disabled") => Some(false),
+        _ => None,
+    }
+}
+
+/// The level thinking runs at when a request turns it on but names no usable level: the server's default when that is
+/// a level, else `high` (the model card's and DeepSeek's).
+fn thinking_level(level: Option<&str>, default: &str) -> String {
+    match level {
+        Some(e) if e != "off" => e.to_string(),
+        _ => {
+            if default != "off" && EFFORTS.contains(&default) {
+                default.to_string()
+            } else {
+                "high".to_string()
+            }
+        }
+    }
+}
+
+/// The thinking level of a chat completions request (issue #106, section A), in this order: `thinking.type`,
+/// `enable_thinking` (also inside `chat_template_kwargs`), `reasoning_effort`, then the default. A conflict between
+/// `enable_thinking` and `reasoning_effort` is the template's error.
+pub fn openai_effort(body: &Val, default: &str) -> Result<String, ApiError> {
+    let kw = body.get("chat_template_kwargs");
+    let enable = body.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking")));
+    let reasoning = map_effort_value(
+        body.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort"))),
+        "reasoning_effort",
+    )?;
+    match thinking_toggle(body) {
+        // `thinking.type` selects the mode over `reasoning_effort`: `enabled` stays on whatever the effort says.
+        Some(true) => Ok(thinking_level(reasoning.as_ref().and_then(|v| v.as_str()), default)),
+        Some(false) => Ok("off".to_string()),
+        None => resolve_effort(enable, reasoning.as_ref(), default).map_err(template_error),
+    }
+}
+
+/// The thinking level of a Messages request (issue #106, section A), in this order: `thinking.type` (`enabled` and
+/// `adaptive` on, `disabled` off; `budget_tokens` and `display` are ignored), `output_config.effort`, the extras
+/// `enable_thinking` and `reasoning_effort`, then the default.
+pub fn anthropic_effort(body: &Val, default: &str) -> Result<String, ApiError> {
+    let kw = body.get("chat_template_kwargs");
+    let enable = body.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking")));
+    let reasoning = map_effort_value(
+        body.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort"))),
+        "reasoning_effort",
+    )?;
+    let output = map_effort_value(body.get("output_config").and_then(|c| c.get("effort")), "output_config.effort")?;
+    match thinking_toggle(body) {
+        Some(true) => {
+            let level = output
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .or_else(|| reasoning.as_ref().and_then(|v| v.as_str()));
+            Ok(thinking_level(level, default))
+        }
+        Some(false) => Ok("off".to_string()),
+        None => match output.as_ref().and_then(|v| v.as_str()) {
+            // `output_config.effort` outranks the extras: `none` turns thinking off, every other word turns it on.
+            Some(level) => Ok(level.to_string()),
+            None => resolve_effort(enable, reasoning.as_ref(), default).map_err(template_error),
+        },
+    }
+}
+
+/// `max_tokens` when a request leaves it out (issue #106, section B): 8192 with thinking off, 65536 with it on. The
+/// server caps it by the context as it always did.
+pub fn default_max_tokens(thinking: bool) -> usize {
+    if thinking {
+        65536
+    } else {
+        8192
+    }
+}
+
+/// `temperature` when a request leaves it out (issue #106, section B): 1.0 with thinking on (the model card's
+/// thinking sample), 0.0 with it off.
+pub fn default_temperature(thinking: bool) -> f32 {
+    if thinking {
+        1.0
+    } else {
+        0.0
     }
 }
 
@@ -1192,7 +1319,9 @@ pub fn anthropic_error_body(e: &ApiError) -> Val {
 }
 
 /// One request, reduced to what both APIs share. `tools` is every tool the request offered (the scanner types the
-/// parameters with it); `pass_tools` is what the template sees (after `tool_choice`).
+/// parameters with it); `pass_tools` is what the template sees (after `tool_choice`). `max_tokens` is resolved (the
+/// request's own, else section B's default), `temperature` only when the request sent one, `model` the name it asked
+/// for (issue #106, decision 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApiRequest {
     pub messages: Vec<Val>,
@@ -1203,8 +1332,11 @@ pub struct ApiRequest {
     pub preserve_thinking: bool,
     pub stops: Vec<String>,
     pub stream: bool,
+    pub include_usage: bool,
     pub thinking: bool,
-    pub max_tokens: Option<usize>,
+    pub max_tokens: usize,
+    pub temperature: Option<f64>,
+    pub model: Option<String>,
 }
 
 /// The prompt of a request, with the template's generation prompt.
@@ -1276,13 +1408,12 @@ pub fn parse_tool_choice(choice: Option<&Val>, tools: &[Val]) -> Result<ToolChoi
     Ok(parsed)
 }
 
+/// The template settings of a chat completions request: the thinking level (section A) and `preserve_thinking`.
 fn template_settings(body: &Val, default_effort: &str) -> Result<(String, bool), ApiError> {
     let kw = body.get("chat_template_kwargs");
-    let enable = body.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking")));
-    let effort = body.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort")));
-    let preserve = body.get("preserve_thinking").or_else(|| kw.and_then(|k| k.get("preserve_thinking")));
-    let effort = resolve_effort(enable, effort, default_effort).map_err(template_error)?;
-    let preserve = resolve_preserve_thinking(preserve).map_err(template_error)?;
+    let effort = openai_effort(body, default_effort)?;
+    let preserve = resolve_preserve_thinking(body.get("preserve_thinking").or_else(|| kw.and_then(|k| k.get("preserve_thinking"))))
+        .map_err(template_error)?;
     Ok((effort, preserve))
 }
 
@@ -1299,42 +1430,43 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
     };
     let choice = parse_tool_choice(body.get("tool_choice"), &tools)?;
     let (effort, preserve_thinking) = template_settings(body, default_effort)?;
+    let thinking = effort != "off";
+    // `max_completion_tokens` wins over `max_tokens`; a value that is not a positive integer is ignored, as before
     let max_tokens = body
         .get("max_completion_tokens")
         .or_else(|| body.get("max_tokens"))
         .and_then(|v| v.as_i64())
         .filter(|n| *n > 0)
-        .map(|n| n as usize);
+        .map(|n| n as usize)
+        .unwrap_or_else(|| default_max_tokens(thinking));
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_usage = body
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let temperature = body.get("temperature").and_then(|v| v.as_f64());
+    let model = body.get("model").and_then(|v| v.as_str()).map(|m| m.to_string());
     Ok(ApiRequest {
         pass_tools: tools_for_choice(&tools, &choice),
         messages,
         tools,
         choice,
-        thinking: effort != "off",
+        thinking,
         effort,
         preserve_thinking,
         stops: parse_stops(body.get("stop")),
         stream,
+        include_usage,
         max_tokens,
+        temperature,
+        model,
     })
 }
 
 /// An Anthropic Messages request (`POST /v1/messages`), converted into the same message list (decision 1).
 pub fn anthropic_request(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiError> {
-    let mut req = anthropic_parts(body, default_effort)?;
-    let max_tokens = match body.get("max_tokens").and_then(|v| v.as_i64()) {
-        Some(n) if n > 0 => n as usize,
-        Some(_) => {
-            return Err(ApiError::bad(
-                "invalid_request_error",
-                "max_tokens: must be a positive integer".to_string(),
-            ))
-        }
-        None => return Err(ApiError::bad("invalid_request_error", "max_tokens: Field required".to_string())),
-    };
-    req.max_tokens = Some(max_tokens);
-    Ok(req)
+    anthropic_parts(body, default_effort)
 }
 
 /// The prompt of a `POST /v1/messages/count_tokens` body (no `max_tokens` there).
@@ -1400,38 +1532,38 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
     }
     let tools: Vec<Val> = anthropic_tools(body.get("tools"))?;
     let choice = parse_tool_choice(body.get("tool_choice"), &tools)?;
-    let (effort, preserve_thinking) = anthropic_settings(body, default_effort)?;
+    let effort = anthropic_effort(body, default_effort)?;
+    let preserve_thinking = resolve_preserve_thinking(body.get("preserve_thinking")).map_err(template_error)?;
+    let thinking = effort != "off";
+    let max_tokens = anthropic_max_tokens(body, thinking)?;
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     Ok(ApiRequest {
         messages,
         pass_tools: tools_for_choice(&tools, &choice),
         tools,
         choice,
-        thinking: effort != "off",
+        thinking,
         effort,
         preserve_thinking,
         stops: parse_stops(body.get("stop_sequences")),
         stream,
-        max_tokens: None,
+        include_usage: false,
+        max_tokens,
+        temperature: body.get("temperature").and_then(|v| v.as_f64()),
+        model: body.get("model").and_then(|v| v.as_str()).map(|m| m.to_string()),
     })
 }
 
-fn anthropic_settings(body: &Val, default_effort: &str) -> Result<(String, bool), ApiError> {
-    let kw = body.get("chat_template_kwargs");
-    let enable = body.get("enable_thinking").or_else(|| kw.and_then(|k| k.get("enable_thinking"))).cloned();
-    let effort = body.get("reasoning_effort").or_else(|| kw.and_then(|k| k.get("reasoning_effort"))).cloned();
-    let (enable, effort) = if enable.is_none() && effort.is_none() {
-        match body.get("thinking").and_then(|t| t.get("type")).and_then(|t| t.as_str()) {
-            Some("enabled") => (Some(Val::Bool(true)), None),
-            Some("disabled") => (Some(Val::Bool(false)), None),
-            _ => (None, None),
-        }
-    } else {
-        (enable, effort)
-    };
-    let effort = resolve_effort(enable.as_ref(), effort.as_ref(), default_effort).map_err(template_error)?;
-    let preserve = resolve_preserve_thinking(body.get("preserve_thinking")).map_err(template_error)?;
-    Ok((effort, preserve))
+/// The output limit of a Messages request (issue #106, section B): optional now, with section B's default; a value the
+/// request does send must be a positive integer.
+fn anthropic_max_tokens(body: &Val, thinking: bool) -> Result<usize, ApiError> {
+    match body.get("max_tokens") {
+        None | Some(Val::Null) => Ok(default_max_tokens(thinking)),
+        Some(v) => match v.as_i64() {
+            Some(n) if n > 0 => Ok(n as usize),
+            _ => Err(ApiError::bad("invalid_request_error", "max_tokens: must be a positive integer".to_string())),
+        },
+    }
 }
 
 fn anthropic_user_turn(m: &Val, i: usize, out: &mut Vec<Val>) -> Result<(), ApiError> {
@@ -2111,10 +2243,12 @@ mod tests {
 
     #[test]
     fn effort_default_comes_from_the_environment_value() {
-        assert_eq!(effort_default_from(None), "off");
+        // issue #106, decision 7: unset or unknown is `high` (the pre-#106 fallback was `off`)
+        assert_eq!(effort_default_from(None), "high");
         assert_eq!(effort_default_from(Some("high")), "high");
         assert_eq!(effort_default_from(Some("xhigh")), "xhigh");
-        assert_eq!(effort_default_from(Some("bogus")), "off");
+        assert_eq!(effort_default_from(Some("off")), "off");
+        assert_eq!(effort_default_from(Some("bogus")), "high");
     }
 
     #[test]
@@ -2429,6 +2563,106 @@ mod tests {
     }
 
     #[test]
+    fn effort_words_map_to_the_models_levels() {
+        // issue #106, section A
+        let table = [
+            ("none", Some("off")),
+            ("minimal", Some("low")),
+            ("low", Some("low")),
+            ("medium", Some("high")),
+            ("high", Some("high")),
+            ("max", Some("xhigh")),
+            ("ultra", Some("xhigh")),
+            ("xhigh", Some("xhigh")),
+            ("off", Some("off")),
+            ("bogus", None),
+            ("", None),
+        ];
+        for (word, want) in table {
+            assert_eq!(map_effort(word), want, "word {:?}", word);
+        }
+    }
+
+    #[test]
+    fn openai_thinking_settings_are_a_table() {
+        // (body, default, expected level or error) - issue #106, section A, in precedence order
+        let table: &[(&str, &str, Result<&str, &str>)] = &[
+            (r#"{}"#, "high", Ok("high")),
+            (r#"{}"#, "off", Ok("off")),
+            (r#"{"reasoning_effort":"none"}"#, "high", Ok("off")),
+            (r#"{"reasoning_effort":"medium"}"#, "off", Ok("high")),
+            (r#"{"reasoning_effort":"max"}"#, "off", Ok("xhigh")),
+            (r#"{"enable_thinking":true}"#, "off", Ok("high")),
+            (r#"{"enable_thinking":true,"reasoning_effort":"low"}"#, "off", Ok("low")),
+            (
+                r#"{"enable_thinking":true,"reasoning_effort":"none"}"#,
+                "off",
+                Err("Conflicting thinking settings: enable_thinking=true with reasoning_effort=off."),
+            ),
+            (r#"{"thinking":{"type":"enabled"}}"#, "off", Ok("high")),
+            (r#"{"thinking":{"type":"enabled"},"reasoning_effort":"low"}"#, "off", Ok("low")),
+            // thinking.type selects the mode over reasoning_effort
+            (r#"{"thinking":{"type":"enabled"},"reasoning_effort":"none"}"#, "off", Ok("high")),
+            (r#"{"thinking":{"type":"enabled"},"reasoning_effort":"none"}"#, "low", Ok("low")),
+            (r#"{"thinking":{"type":"disabled"},"reasoning_effort":"high"}"#, "high", Ok("off")),
+            (r#"{"thinking":{"type":"disabled"},"enable_thinking":true}"#, "high", Ok("off")),
+            (r#"{"chat_template_kwargs":{"reasoning_effort":"minimal"}}"#, "off", Ok("low")),
+            (
+                r#"{"reasoning_effort":"bogus"}"#,
+                "off",
+                Err("Unexpected reasoning_effort bogus. Supported efforts are none, minimal, low, medium, high, xhigh, max, ultra and off."),
+            ),
+        ];
+        for (body, default, want) in table {
+            match (want, openai_effort(&parse(body), default)) {
+                (Ok(w), Ok(g)) => assert_eq!(&g, w, "body {}", body),
+                (Err(w), Err(e)) => assert_eq!(&e.message, w, "body {}", body),
+                (Ok(w), Err(e)) => panic!("body {}: want {}, got error {}", body, w, e.message),
+                (Err(w), Ok(g)) => panic!("body {}: want error {}, got {}", body, w, g),
+            }
+        }
+    }
+
+    #[test]
+    fn request_defaults_follow_thinking() {
+        // issue #106, section B: max_tokens 8192 off / 65536 on, temperature 1.0 on / 0.0 off
+        assert_eq!(default_max_tokens(false), 8192);
+        assert_eq!(default_max_tokens(true), 65536);
+        assert_eq!(default_temperature(false), 0.0);
+        assert_eq!(default_temperature(true), 1.0);
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
+        let off = openai_request(&body, "off").unwrap();
+        assert!(!off.thinking);
+        assert_eq!(off.max_tokens, 8192);
+        assert_eq!(off.temperature, None, "the server applies default_temperature");
+        assert_eq!(off.model, None);
+        let on = openai_request(&body, "high").unwrap();
+        assert!(on.thinking);
+        assert_eq!(on.max_tokens, 65536);
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0.3,"model":"qwen4-35b-a3b","max_completion_tokens":40}"#);
+        let req = openai_request(&body, "high").unwrap();
+        assert_eq!(req.temperature, Some(0.3), "a temperature the request sends is used as sent");
+        assert_eq!(req.model.as_deref(), Some("qwen4-35b-a3b"), "the model name the request named");
+        assert_eq!(req.max_tokens, 40);
+        let anthropic = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"model":"any-name"}"#);
+        let req = anthropic_request(&anthropic, "off").unwrap();
+        assert_eq!(req.max_tokens, 65536);
+        assert_eq!(req.model.as_deref(), Some("any-name"));
+        assert_eq!(req.temperature, None);
+    }
+
+    #[test]
+    fn the_resolved_effort_reaches_the_template() {
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"reasoning_effort":"max"}"#);
+        let prompt = render_request(&openai_request(&body, "off").unwrap()).unwrap();
+        assert!(prompt.starts_with("<|im_start|>system\nReasoning effort is set to xhigh."), "{}", prompt);
+        let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"output_config":{"effort":"none"}}"#);
+        let prompt = render_request(&anthropic_request(&body, "high").unwrap()).unwrap();
+        assert!(prompt.starts_with("<|im_start|>system\nReasoning effort is set to off."), "{}", prompt);
+        assert!(prompt.ends_with(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, THINK_CLOSE)), "{}", prompt);
+    }
+
+    #[test]
     fn openai_request_carries_tools_and_history() {
         let body = parse(
             r#"{"messages":[{"role":"user","content":"Weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"stop":["\nEND"],"max_tokens":64}"#,
@@ -2436,7 +2670,7 @@ mod tests {
         let req = openai_request(&body, "off").unwrap();
         assert_eq!(req.effort, "off");
         assert_eq!(req.stops, vec!["\nEND".to_string()]);
-        assert_eq!(req.max_tokens, Some(64));
+        assert_eq!(req.max_tokens, 64);
         assert_eq!(req.tools.len(), 1);
         let prompt = render_request(&req).unwrap();
         assert!(prompt.contains("# Tools"), "{}", prompt);
@@ -2517,7 +2751,7 @@ mod tests {
         );
         let req = anthropic_request(&body, "off").unwrap();
         assert_eq!(req.effort, "off");
-        assert_eq!(req.max_tokens, Some(128));
+        assert_eq!(req.max_tokens, 128);
         assert_eq!(req.stops, vec!["END".to_string()]);
         assert_eq!(req.messages.len(), 2);
         assert_eq!(req.messages[0].get("role").and_then(|v| v.as_str()), Some("system"));
@@ -2576,27 +2810,66 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_max_tokens_is_required() {
+    fn anthropic_max_tokens_is_optional() {
+        // issue #106, section B: absent is 8192 with thinking off and 65536 with it on
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert_eq!(anthropic_request(&body, "off").unwrap().max_tokens, 8192);
+        assert_eq!(anthropic_request(&body, "high").unwrap().max_tokens, 65536);
+        let body = parse(r#"{"max_tokens":0,"messages":[{"role":"user","content":"Hi"}]}"#);
         let e = anthropic_request(&body, "off").unwrap_err();
         assert_eq!(e.status, 400);
         assert_eq!(e.kind, "invalid_request_error");
-        assert_eq!(e.message, "max_tokens: Field required");
-        let body = parse(r#"{"max_tokens":0,"messages":[{"role":"user","content":"Hi"}]}"#);
-        assert_eq!(anthropic_request(&body, "off").unwrap_err().message, "max_tokens: must be a positive integer");
+        assert_eq!(e.message, "max_tokens: must be a positive integer");
+        let body = parse(r#"{"max_tokens":640,"messages":[{"role":"user","content":"Hi"}]}"#);
+        assert_eq!(anthropic_request(&body, "high").unwrap().max_tokens, 640);
     }
 
     #[test]
-    fn anthropic_thinking_turns_the_effort_on() {
-        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled","budget_tokens":1024}}"#);
-        let req = anthropic_request(&body, "off").unwrap();
-        assert_eq!(req.effort, "high");
-        assert!(req.thinking);
-        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"disabled"}}"#);
-        assert_eq!(anthropic_request(&body, "off").unwrap().effort, "off");
-        // an explicit effort wins over the thinking object
-        let body = parse(r#"{"max_tokens":4,"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"reasoning_effort":"low"}"#);
-        assert_eq!(anthropic_request(&body, "off").unwrap().effort, "low");
+    fn anthropic_thinking_settings_are_a_table() {
+        // (body, default, expected level or error) - issue #106, section A, in precedence order
+        let table: &[(&str, &str, Result<&str, &str>)] = &[
+            (r#"{}"#, "high", Ok("high")),
+            (r#"{}"#, "off", Ok("off")),
+            (r#"{"thinking":{"type":"enabled","budget_tokens":1024}}"#, "off", Ok("high")),
+            (r#"{"thinking":{"type":"enabled"}}"#, "low", Ok("low")),
+            (r#"{"thinking":{"type":"adaptive"}}"#, "off", Ok("high")),
+            (r#"{"thinking":{"type":"disabled"}}"#, "high", Ok("off")),
+            (r#"{"output_config":{"effort":"none"}}"#, "high", Ok("off")),
+            (r#"{"output_config":{"effort":"max"}}"#, "off", Ok("xhigh")),
+            (r#"{"output_config":{"effort":"minimal"}}"#, "off", Ok("low")),
+            // the thinking object selects the mode over output_config.effort
+            (r#"{"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}"#, "high", Ok("off")),
+            (r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"none"}}"#, "off", Ok("high")),
+            // output_config.effort outranks the extras
+            (
+                r#"{"thinking":{"type":"enabled"},"output_config":{"effort":"low"},"enable_thinking":false}"#,
+                "high",
+                Ok("low"),
+            ),
+            (r#"{"output_config":{"effort":"low"},"enable_thinking":false}"#, "high", Ok("low")),
+            (r#"{"enable_thinking":true}"#, "off", Ok("high")),
+            (r#"{"reasoning_effort":"low"}"#, "off", Ok("low")),
+            (r#"{"enable_thinking":true,"reasoning_effort":"low"}"#, "off", Ok("low")),
+            (
+                r#"{"enable_thinking":true,"reasoning_effort":"none"}"#,
+                "off",
+                Err("Conflicting thinking settings: enable_thinking=true with reasoning_effort=off."),
+            ),
+            (r#"{"chat_template_kwargs":{"reasoning_effort":"medium"}}"#, "off", Ok("high")),
+            (
+                r#"{"output_config":{"effort":"bogus"}}"#,
+                "off",
+                Err("Unexpected output_config.effort bogus. Supported efforts are none, minimal, low, medium, high, xhigh, max, ultra and off."),
+            ),
+        ];
+        for (body, default, want) in table {
+            match (want, anthropic_effort(&parse(body), default)) {
+                (Ok(w), Ok(g)) => assert_eq!(&g, w, "body {}", body),
+                (Err(w), Err(e)) => assert_eq!(&e.message, w, "body {}", body),
+                (Ok(w), Err(e)) => panic!("body {}: want {}, got error {}", body, w, e.message),
+                (Err(w), Ok(g)) => panic!("body {}: want error {}, got {}", body, w, g),
+            }
+        }
     }
 
     #[test]
