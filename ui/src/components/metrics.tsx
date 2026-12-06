@@ -1,220 +1,196 @@
-import * as React from "react"
-import { cn } from "cn"
-import {
-  Area,
-  AreaChart,
-  ResponsiveContainer,
-  Tooltip as RechartsTooltip,
-  XAxis,
-  YAxis,
-} from "recharts"
-import { Progress } from "./ui/progress"
+import * as React from "react";
+import { cn } from "cn";
+import { Area, AreaChart, Tooltip as RechartsTooltip, XAxis, YAxis } from "recharts";
 
-export type MetricTone = "default" | "accent" | "success" | "warning" | "danger"
+export type MetricTone = "default" | "accent" | "success" | "warning" | "danger";
 
-/** Tone only ever colors the value, never the label or the surface around it. */
 const TONE_TEXT: Record<MetricTone, string> = {
   default: "text-foreground",
   accent: "text-primary",
   success: "text-success",
   warning: "text-warning",
   danger: "text-destructive",
-}
+};
 
-/** Meter fills use the same semantic budget as the text tones. */
 const TONE_FILL: Record<MetricTone, string> = {
-  default: "[&_[data-slot=progress-indicator]]:bg-primary/60",
-  accent: "[&_[data-slot=progress-indicator]]:bg-primary",
-  success: "[&_[data-slot=progress-indicator]]:bg-success",
-  warning: "[&_[data-slot=progress-indicator]]:bg-warning",
-  danger: "[&_[data-slot=progress-indicator]]:bg-destructive",
+  default: "bg-primary/55",
+  accent: "bg-primary",
+  success: "bg-success",
+  warning: "bg-warning",
+  danger: "bg-destructive",
+};
+
+/** Thousands with thin grouping; never a bare "0" where the engine said nothing. */
+export function n(v: number | null | undefined, digits = 0): string | null {
+  if (v == null || !Number.isFinite(v)) return null;
+  return v.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
-export function Section({
+/** 1_240 -> "1.2k", 23611 -> "23.6k", 500000 -> "500k". */
+export function compact(v: number | null | undefined): string | null {
+  if (v == null || !Number.isFinite(v)) return null;
+  const abs = Math.abs(v);
+  if (abs >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (abs >= 10_000) return `${Math.round(v / 1000)}k`;
+  if (abs >= 1000) return `${(v / 1000).toFixed(1)}k`;
+  return String(Math.round(v));
+}
+
+export function Card({
   title,
   icon,
   right,
   children,
+  className,
 }: {
-  title: string
-  icon?: React.ReactNode
-  right?: React.ReactNode
-  children?: React.ReactNode
+  title: string;
+  icon?: React.ReactNode;
+  right?: React.ReactNode;
+  children?: React.ReactNode;
+  className?: string;
 }) {
   return (
-    <section className="panel p-4">
+    <section className={cn("rounded-xl border border-border/60 bg-card/40 p-3.5", className)}>
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           {icon ? (
-            <span className="inline-flex shrink-0 items-center text-muted-foreground [&>svg]:size-3.5">
-              {icon}
-            </span>
+            <span className="inline-flex shrink-0 items-center text-muted-foreground/80 [&>svg]:size-3.5">{icon}</span>
           ) : null}
-          <h2 className="truncate text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-            {title}
-          </h2>
+          <h2 className="truncate text-[11.5px] font-medium tracking-wider text-muted-foreground uppercase">{title}</h2>
         </div>
         {right ? <div className="flex shrink-0 items-center gap-1.5">{right}</div> : null}
       </div>
       <div className="mt-3 flex flex-col gap-3">{children}</div>
     </section>
-  )
+  );
 }
 
-export function StatTile({
+/**
+ * One reading. The unit is part of the value string (`"58 °C"`), so a missing reading renders
+ * nothing at all — never a dash followed by a stranded "tok".
+ */
+export function Stat({
   label,
   value,
-  unit,
   sub,
   tone = "default",
-  valueClassName,
 }: {
-  label: string
-  value: React.ReactNode
-  unit?: string
-  sub?: React.ReactNode
-  tone?: MetricTone
-  valueClassName?: string
+  label: string;
+  value: React.ReactNode | null;
+  sub?: React.ReactNode;
+  tone?: MetricTone;
 }) {
+  if (value == null) return null;
   return (
     <div className="min-w-0">
-      <div className="truncate text-[11px] uppercase tracking-wider text-muted-foreground">
-        {label}
-      </div>
-      <div className="mt-1 flex items-baseline gap-1">
-        <span
-          className={cn("metric text-2xl leading-none", TONE_TEXT[tone], valueClassName)}
-          title={typeof value === "string" || typeof value === "number" ? String(value) : undefined}
-        >
-          {value}
-        </span>
-        {unit ? (
-          <span className="shrink-0 text-[11px] leading-none text-muted-foreground">{unit}</span>
-        ) : null}
-      </div>
-      {sub ? (
-        <div className="mt-1 text-[11px] leading-tight text-muted-foreground">{sub}</div>
-      ) : null}
+      <div className="truncate text-[11px] text-muted-foreground">{label}</div>
+      <div className={cn("metric mt-0.5 truncate text-[15px] leading-tight", TONE_TEXT[tone])}>{value}</div>
+      {sub ? <div className="mt-0.5 truncate text-[10.5px] leading-tight text-muted-foreground/80">{sub}</div> : null}
     </div>
-  )
+  );
 }
 
-export function MeterBar({
+export function Meter({
   value,
   max,
+  percent,
   tone = "default",
   label,
   detail,
-  percent,
 }: {
-  value: number
-  max: number
-  tone?: MetricTone
-  label?: string
-  detail?: React.ReactNode
-  /** Overrides the computed percentage, for values the server already derives. */
-  percent?: number
+  value?: number | null;
+  max?: number | null;
+  percent?: number | null;
+  tone?: MetricTone;
+  label?: string;
+  detail?: string | null;
 }) {
-  const computed = max > 0 ? (value / max) * 100 : 0
-  const pct = Math.min(100, Math.max(0, percent ?? computed))
-
+  const computed = percent ?? (max && max > 0 && value != null ? (value / max) * 100 : 0);
+  const pct = Math.min(100, Math.max(0, computed));
   return (
     <div className="flex flex-col gap-1.5">
-      {label || detail ? (
-        <div className="flex items-baseline justify-between gap-3">
-          {label ? (
-            <span className="truncate text-[11px] uppercase tracking-wider text-muted-foreground">
-              {label}
-            </span>
-          ) : (
-            <span />
-          )}
-          {detail ? (
-            <span className="metric shrink-0 text-[11px] leading-none text-muted-foreground">
-              {detail}
-            </span>
-          ) : null}
-        </div>
-      ) : null}
+      <div className="flex items-baseline justify-between gap-3">
+        {label ? <span className="truncate text-[11px] text-muted-foreground">{label}</span> : <span />}
+        {detail ? <span className="metric shrink-0 text-[11px] text-muted-foreground/90">{detail}</span> : null}
+      </div>
       <div className="flex items-center gap-2">
-        <Progress
-          value={pct}
-          className={cn(
-            "h-1 min-w-0 flex-1 gap-0",
-            "[&_[data-slot=progress-track]]:h-1",
-            "[&_[data-slot=progress-indicator]]:transition-[width] duration-300 ease-out",
-            TONE_FILL[tone],
-          )}
-        />
-        <span
-          className={cn("metric w-11 shrink-0 text-right text-[11px] leading-none", TONE_TEXT[tone])}
+        <div
+          role="progressbar"
+          aria-valuenow={Math.round(pct)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label={label ?? "progress"}
+          className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-white/10"
         >
-          {pct.toFixed(1)}%
-        </span>
+          <div
+            className={cn("h-full rounded-full transition-[width] duration-300 ease-out", TONE_FILL[tone])}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+        <span className={cn("metric w-10 shrink-0 text-right text-[11px]", TONE_TEXT[tone])}>{pct.toFixed(1)}%</span>
       </div>
     </div>
-  )
+  );
 }
 
-function MiniAreaTooltip({
+function ChartTip({
   active,
   payload,
 }: {
-  active?: boolean
-  payload?: ReadonlyArray<{ value?: unknown }>
+  active?: boolean;
+  payload?: ReadonlyArray<{ value?: unknown }>;
 }) {
-  if (!active || !payload || payload.length === 0) return null
-  const raw = payload[0]?.value
-  const value = typeof raw === "number" ? raw : Number(raw)
-  if (!Number.isFinite(value)) return null
+  if (!active || !payload || payload.length === 0) return null;
+  const raw = payload[0]?.value;
+  const value = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(value)) return null;
   return (
-    <div className="rounded-md border border-border/60 bg-popover px-2 py-1 text-[11px] text-muted-foreground">
-      <span className="metric text-foreground">{value.toFixed(1)}</span>
-      <span className="ml-1">tok/s</span>
+    <div className="rounded-md border border-border/60 bg-popover px-2 py-1 text-[11px] text-muted-foreground shadow-lg">
+      <span className="metric text-foreground">{value.toFixed(1)}</span> tok/s
     </div>
-  )
+  );
 }
 
-export function MiniArea({
-  data,
-  height = 64,
-}: {
-  data: { t: number; tps: number }[]
-  height?: number
-}) {
-  const gradientId = React.useId().replace(/[^a-zA-Z0-9]/g, "")
+/**
+ * Live throughput sparkline. The chart is given an explicit pixel width measured by a
+ * ResizeObserver instead of Recharts' `ResponsiveContainer`, whose `width(-1)` phase logged a
+ * warning on every stats poll while the rail was hidden or still laying out.
+ */
+export function MiniArea({ data, height = 64 }: { data: { t: number; tps: number }[]; height?: number }) {
+  const wrapRef = React.useRef<HTMLDivElement>(null);
+  const [width, setWidth] = React.useState(0);
+  const gradientId = React.useId().replace(/[^a-zA-Z0-9]/g, "");
+
+  React.useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = Math.round(entries[0]?.contentRect.width ?? 0);
+      setWidth((prev) => (prev === w ? prev : w));
+    });
+    ro.observe(el);
+    setWidth(Math.round(el.getBoundingClientRect().width));
+    return () => ro.disconnect();
+  }, []);
+
   const points = React.useMemo(
     () => data.filter((d) => Number.isFinite(d.tps) && Number.isFinite(d.t)),
     [data],
-  )
-
-  if (points.length === 0) {
-    return (
-      <div
-        className="flex items-center justify-center rounded-lg border border-dashed border-border/40 text-[11px] text-muted-foreground"
-        style={{ height }}
-      >
-        No samples yet
-      </div>
-    )
-  }
+  );
 
   return (
-    <div className="w-full" style={{ height }}>
-      <ResponsiveContainer width="100%" height="100%">
-        <AreaChart data={points} margin={{ top: 4, right: 0, bottom: 0, left: 0 }}>
+    <div ref={wrapRef} className="w-full" style={{ height }}>
+      {points.length > 1 && width > 8 ? (
+        <AreaChart width={width} height={height} data={points} margin={{ top: 4, right: 2, bottom: 0, left: 2 }}>
           <defs>
             <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--primary)" stopOpacity={0.18} />
+              <stop offset="0%" stopColor="var(--primary)" stopOpacity={0.22} />
               <stop offset="100%" stopColor="var(--primary)" stopOpacity={0} />
             </linearGradient>
           </defs>
           <XAxis dataKey="t" hide />
           <YAxis hide domain={[0, "auto"]} />
-          <RechartsTooltip
-            cursor={{ stroke: "var(--border)", strokeWidth: 1 }}
-            content={<MiniAreaTooltip />}
-          />
+          <RechartsTooltip cursor={{ stroke: "var(--border)", strokeWidth: 1 }} content={<ChartTip />} />
           <Area
             type="monotone"
             dataKey="tps"
@@ -226,7 +202,14 @@ export function MiniArea({
             isAnimationActive={false}
           />
         </AreaChart>
-      </ResponsiveContainer>
+      ) : (
+        <div
+          className="flex items-center justify-center rounded-lg border border-dashed border-border/50 text-[11px] text-muted-foreground/80"
+          style={{ height }}
+        >
+          {points.length === 0 ? "No samples yet" : "Collecting…"}
+        </div>
+      )}
     </div>
-  )
+  );
 }
