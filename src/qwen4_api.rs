@@ -3299,13 +3299,16 @@ mod tests {
         let calls = calls_of(&events);
         assert_eq!(calls.len(), 1);
         assert_eq!(openai_finish_reason(finish_of(sc.stop(), false, sc.calls())), "tool_calls");
-        let msg = openai_message("", "", &calls);
+        // the whole message goes back, reasoning included, as the DeepSeek sample does with
+        // `messages.append(response.choices[0].message)` (issue #106, acceptance 3)
+        let msg = openai_message("I need the weather", "", &calls);
         let follow_up = parse(&format!(
-            r#"{{"messages":[{{"role":"user","content":"Weather?"}},{{"role":"assistant","content":null,"tool_calls":{}}},{{"role":"tool","tool_call_id":"{}","content":"21 C"}}]}}"#,
+            r#"{{"messages":[{{"role":"user","content":"Weather?"}},{{"role":"assistant","content":null,"reasoning_content":"I need the weather","tool_calls":{}}},{{"role":"tool","tool_call_id":"{}","content":"21 C"}}]}}"#,
             compact(msg.get("tool_calls").unwrap()),
             calls[0].id
         ));
         let prompt = render_request(&openai_request(&follow_up, "off").unwrap()).unwrap();
+        assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, "I need the weather")), "{}", prompt);
         assert!(prompt.contains("<function=get_weather>\n<parameter=city>\nParis\n</parameter>"), "{}", prompt);
         assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
     }

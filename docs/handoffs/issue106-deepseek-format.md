@@ -44,3 +44,4 @@
 Run the live round with Claude Code (two tools) and DeepSeek's sample flow, then read `[qwen4-serve] request N: a tool
 call inside the reasoning was not emitted`: if it appears, the model wrote calls in the think block and the recovery
 found no complete one, which is the next parser case to fix.
+Stale and outside this issue's regions: `docs/QWEN4_NOTES.md:37` still says thinking is off by default (now `high`).
