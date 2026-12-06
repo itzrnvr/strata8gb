@@ -2,15 +2,20 @@
 """Strata Studio proxy + engine manager.
 
 Runs ON the Windows PC. Serves the built UI on 0.0.0.0:8080 (Tailscale-reachable),
-manages the strata8gb engine process (load / unload / reload with full config),
-proxies /v1/* to the engine (SSE-safe), and exposes live /api/stats.
+owns one strata8gb engine process of either family ("inkling" or "qwen4": load /
+unload / reload with the full config, list the models on disk), proxies /v1/* to the
+engine (SSE-safe), exposes live /api/stats, and guards the engine it owns by the
+owner's rules (stop at CPU 88 C, GPU 83 C or charger gone for more than 3 s; start it
+again when the PC is safe, at most 3 starts in 30 minutes).
 
 The engine binary stays a single untouched file; all configuration is passed as
 CLI flags by this manager, so main.rs LOC stays minimal. Stdlib only.
 """
+import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import threading
 import time
@@ -30,10 +35,33 @@ ENGINE = f"http://{ENGINE_HOST}:{ENGINE_PORT}"
 FAN_STATUS = r"D:\FanControl\status.json"
 LOG_PATH = os.path.join(HERE, "engine.log")
 # STRATA_EXTERNAL_ENGINE=1: the engine is started elsewhere (e.g. the Qwen4 server with its own thermal watchdog);
-# the proxy only forwards to it and never starts, restarts or stops an engine process.
+# the proxy only forwards to it and never starts, restarts or stops an engine process, and never guards one.
 EXTERNAL = os.environ.get("STRATA_EXTERNAL_ENGINE") == "1"
 
+# The two engine families this proxy can own. `engine` in the config picks the command line.
+FAMILIES = ("inkling", "qwen4")
+
+# Qwen4 family config (issue #97). Keys the engine's own argument parser accepts (src/qwen4.rs).
+# expert_cache_gb 0 and chunk 0 mean "leave the flag out": the engine keeps its defaults.
+# qwen4.env defaults to QWEN4_NO_KVSTAGE=1: without it the second and later prefills of a server
+# process break (the prefill_lm2 staging; the server's own watchdog script sets it too).
+QWEN4_DEFAULTS = {
+    "model": r"C:\Users\babys\qwen4-issue81\Qwen4-35B-A3B-abliterated-Mix-33G.gguf",
+    "max_context": 500000,
+    "kv": "q8_0",
+    "mtp": True,
+    "threads": 16,
+    "expert_cache_gb": 0,
+    "host_cache_gb": 0,
+    "chunk": 0,
+    "env": {"QWEN4_NO_KVSTAGE": "1"},
+}
+
+# The flat Inkling keys are unchanged: the current UI reads them and sends them back.
 DEFAULT_CONFIG = {
+    "engine": "inkling",
+    "model_dirs": [r"D:\models", r"C:\Users\babys\qwen4-issue81"],
+    "qwen4": QWEN4_DEFAULTS,
     "model": r"D:\models\inkling-unbound\Inkling-2-Mini-Unbound-v3.1-IQ3_M.gguf",
     "draft_model": r"D:\models\inkling-unbound\inkling-dflash2-q4.pack",
     "use_df2": True,
@@ -56,6 +84,23 @@ DEFAULT_CONFIG = {
     "autostart": True,
 }
 
+# The owner's guard rules (issue #97). Read-only towards the PC: no power, fan or clock setting is touched.
+GUARD_CPU_STOP_C = 88.0        # stop the engine at this CPU temperature
+GUARD_GPU_STOP_C = 83.0        # stop the engine at this GPU temperature
+GUARD_AC_GRACE_S = 3.0         # a charger drop longer than this stops the engine; shorter ones are blips
+GUARD_UNKNOWN_S = 3.0          # a temperature that cannot be read for this long stops the engine (fail-safe)
+GUARD_WARMUP_S = 10.0          # no unknown-reading stop in the first seconds of a run (sensors still warming up)
+GUARD_COOL_CPU_C = 84.0        # restart: CPU under this ...
+GUARD_COOL_GPU_C = 80.0        # ... and GPU under this ...
+GUARD_RESTART_ABSENT_S = 15.0  # ... with no engine for this long ...
+GUARD_RESTART_AC_S = 10.0      # ... and AC online for this long ...
+GUARD_RESTART_COOL_S = 15.0    # ... and both temperatures under the limits for this long
+GUARD_MAX_STARTS = 3           # at most this many starts ...
+GUARD_RESTART_WINDOW_S = 1800.0  # ... in this window, then auto restart is paused
+
+MODELS_TTL_S = 10.0            # GET /api/models rescans at most this often
+GGUF_PREFIX_SIZES = (1 << 20, 16 << 20)  # header prefixes tried by the GGUF reader (1 MiB, then 16 MiB)
+
 _lock = threading.RLock()
 _cfg = dict(DEFAULT_CONFIG)
 _proc = None
@@ -63,16 +108,63 @@ _proc_started = 0
 _want_running = not EXTERNAL
 _snap = {"engine": None, "models": None, "gpu": None, "cpu": None, "fan": None, "engine_up": False, "ts": 0}
 _counters = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
+_therm = {"cpu_c": None, "ts": 0.0}          # last CPU temperature sample (Windows counter, Kelvin - 273.15)
+_models_cache = {"key": None, "ts": 0.0, "result": None}
+_models_error = None             # the last model_dirs scan error (managed mode)
+_external_models_error = None    # the live engine's /v1/models error (external mode)
+
+
+# --------------------------------------------------------------------------- config
+
+def default_config():
+    """A deep copy of DEFAULT_CONFIG (it holds a nested dict, so a shallow copy would share it)."""
+    return json.loads(json.dumps(DEFAULT_CONFIG))
+
+
+def family_of(c):
+    """The engine family a config asks for; anything unknown is the Inkling default."""
+    f = str((c or {}).get("engine") or "inkling")
+    return f if f in FAMILIES else "inkling"
+
+
+def merge_config(base, upd):
+    """Merge a partial config into `base` in place and return it. Unknown keys are ignored.
+
+    The nested keys are merged one level (`qwen4`) so a UI that only knows the flat Inkling
+    keys cannot wipe the Qwen4 block, and a partial `qwen4` patch keeps the other fields.
+    """
+    if not isinstance(upd, dict):
+        return base
+    for k, v in upd.items():
+        if k not in DEFAULT_CONFIG:
+            continue
+        if k == "qwen4":
+            if isinstance(v, dict):
+                q = dict(base.get("qwen4") or {})
+                for kk, vv in v.items():
+                    if kk in QWEN4_DEFAULTS:
+                        q[kk] = vv
+                base["qwen4"] = q
+        elif k == "engine":
+            if v in FAMILIES:
+                base["engine"] = v
+        elif k == "model_dirs":
+            if isinstance(v, list):
+                base["model_dirs"] = [str(x) for x in v if str(x).strip()]
+        else:
+            base[k] = v
+    return base
 
 
 def load_cfg():
     global _cfg
+    cfg = default_config()
     try:
         with open(CONFIG_PATH) as f:
             saved = json.load(f)
-        _cfg = {**DEFAULT_CONFIG, **saved}
+        _cfg = merge_config(cfg, saved) if isinstance(saved, dict) else cfg
     except Exception:
-        _cfg = dict(DEFAULT_CONFIG)
+        _cfg = cfg
 
 
 def save_cfg():
@@ -83,7 +175,166 @@ def save_cfg():
         pass
 
 
-def build_args(c):
+def copy_cfg():
+    with _lock:
+        return json.loads(json.dumps(_cfg))
+
+
+# --------------------------------------------------------------------------- GGUF header
+
+class GgufTruncated(Exception):
+    """The buffer ends before the header does: the caller may retry with a longer prefix."""
+
+
+def _gguf_str(b, p):
+    if p + 8 > len(b):
+        raise GgufTruncated()
+    (n,) = struct.unpack_from("<Q", b, p)
+    p += 8
+    if n > (1 << 24) or p + n > len(b):
+        raise GgufTruncated()
+    return b[p:p + n].decode("utf-8", "replace"), p + n
+
+
+def _gguf_scalar(b, p, t):
+    """One GGUF metadata value at `p` (types as in src/main.rs: Cursor::meta_val)."""
+    fmt = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
+           6: "<f", 7: "<B", 10: "<Q", 11: "<q", 12: "<d"}.get(t)
+    if fmt is not None:
+        sz = struct.calcsize(fmt)
+        if p + sz > len(b):
+            raise GgufTruncated()
+        (v,) = struct.unpack_from(fmt, b, p)
+        return (bool(v) if t == 7 else v), p + sz
+    if t == 8:
+        return _gguf_str(b, p)
+    if t == 9:
+        if p + 12 > len(b):
+            raise GgufTruncated()
+        et, cnt = struct.unpack_from("<IQ", b, p)
+        p += 12
+        if cnt > (1 << 24):
+            raise GgufTruncated()
+        arr = []
+        for _ in range(cnt):
+            v, p = _gguf_scalar(b, p, et)
+            arr.append(v)
+        return arr, p
+    raise ValueError(f"unknown GGUF value type {t}")
+
+
+def gguf_meta(data):
+    """The key/value header of a GGUF file (`data` = its first bytes). Raises GgufTruncated/ValueError."""
+    if len(data) < 24 or data[:4] != b"GGUF":
+        raise ValueError("not a GGUF file")
+    version, _n_tensors, n_kv = struct.unpack_from("<IQQ", data, 4)
+    if version not in (2, 3):
+        raise ValueError(f"unsupported GGUF version {version}")
+    p, meta = 24, {}
+    for _ in range(n_kv):
+        k, p = _gguf_str(data, p)
+        if p + 4 > len(data):
+            raise GgufTruncated()
+        (t,) = struct.unpack_from("<I", data, p)
+        v, p = _gguf_scalar(data, p + 4, t)
+        meta[k] = v
+    return meta
+
+
+def gguf_arch(path):
+    """`general.architecture` of a model file, or None when it cannot be read."""
+    for size in GGUF_PREFIX_SIZES:
+        try:
+            with open(path, "rb") as f:
+                data = f.read(size)
+            return gguf_meta(data).get("general.architecture")
+        except GgufTruncated:
+            continue
+        except Exception:
+            return None
+    return None
+
+
+def family_of_arch(arch):
+    """`qwen4exp` is the Qwen4 path (src/qwen4.rs: `arch != "qwen4exp"`); anything else is Inkling."""
+    return "qwen4" if str(arch or "") == "qwen4exp" else "inkling"
+
+
+# --------------------------------------------------------------------------- models on disk
+
+def has_sidecar(path):
+    """True when <model>.gguf.ple-*.bin sits next to the model (src/qwen4_ple.rs writes that name)."""
+    d, base = os.path.dirname(path), os.path.basename(path) + ".ple-"
+    try:
+        return any(f.startswith(base) and f.endswith(".bin") for f in os.listdir(d))
+    except OSError:
+        return False
+
+
+def scan_models(dirs):
+    """Every *.gguf under `dirs` (recursive), with the family from the GGUF header."""
+    models, errors, seen = [], [], set()
+    for d in dirs:
+        d = str(d)
+        if not os.path.isdir(d):
+            errors.append(f"{d}: not a directory")
+            continue
+        try:
+            for root, subdirs, files in os.walk(d):
+                subdirs[:] = sorted(s for s in subdirs if not s.startswith("."))
+                for fn in sorted(files):
+                    if not fn.lower().endswith(".gguf"):
+                        continue
+                    path = os.path.join(root, fn)
+                    if path in seen:
+                        continue
+                    seen.add(path)
+                    try:
+                        st = os.stat(path)
+                        size, modified = int(st.st_size), int(st.st_mtime)
+                    except OSError:
+                        size, modified = 0, 0
+                    family = family_of_arch(gguf_arch(path))
+                    models.append({
+                        "id": hashlib.sha1(path.encode("utf-8", "replace")).hexdigest(),
+                        "name": fn[:-5],
+                        "path": path,
+                        "family": family,
+                        "size_bytes": size,
+                        "modified": modified,
+                        "sidecar": has_sidecar(path) if family == "qwen4" else None,
+                    })
+        except Exception as e:
+            errors.append(f"{d}: {e}")
+    models.sort(key=lambda m: (m["name"].lower(), m["path"].lower()))
+    return {"models": models, "dirs": [str(d) for d in dirs], "error": "; ".join(errors) or None}
+
+
+def models_list(force=False):
+    """The /api/models answer, cached for MODELS_TTL_S (a picker opening twice does not rescan)."""
+    global _models_error
+    with _lock:
+        dirs = tuple(str(d) for d in (_cfg.get("model_dirs") or []))
+        cache = _models_cache
+        if (not force and cache["result"] is not None and cache["key"] == dirs
+                and time.time() - cache["ts"] < MODELS_TTL_S):
+            return cache["result"]
+    res = scan_models(dirs)
+    with _lock:
+        _models_error = res.get("error")
+        _models_cache.update(key=dirs, ts=time.time(), result=res)
+    return res
+
+
+# --------------------------------------------------------------------------- command lines
+
+def _fmt_num(x):
+    """A number for a command line: 4 for 4, 4.2 for 4.2."""
+    f = float(x)
+    return str(int(f)) if f == int(f) else ("%g" % f)
+
+
+def build_args_inkling(c):
     a = [EXE, "--serve", "--host", "127.0.0.1", "--port", str(ENGINE_PORT),
          "--model", c["model"], "--kv", c["kv"], "--max-context", str(int(c["max_context"])),
          "--zha-pool", str(int(c["zha_pool"])), "--zha-max-sel", str(int(c["zha_max_sel"])),
@@ -109,13 +360,54 @@ def build_args(c):
     return a
 
 
+def qwen4_config(c):
+    """The Qwen4 block of a config with every default filled in."""
+    q = json.loads(json.dumps(QWEN4_DEFAULTS))
+    q.update((c or {}).get("qwen4") or {})
+    return q
+
+
+def build_args_qwen4(c):
+    """`strata8gb --qwen4 <model> ...`: --qwen4 must be the first argument (src/main.rs, fn main)."""
+    q = qwen4_config(c)
+    a = [EXE, "--qwen4", str(q["model"]), "--serve", "--host", "127.0.0.1", "--port", str(ENGINE_PORT),
+         "--ctx", str(int(q["max_context"])), "--kv", str(q["kv"]),
+         "--mtp" if q.get("mtp", True) else "--no-mtp"]
+    if float(q.get("expert_cache_gb") or 0) > 0:
+        a += ["--expert-cache-gb", _fmt_num(q["expert_cache_gb"])]
+    if float(q.get("host_cache_gb") or 0) > 0:
+        a += ["--host-cache-gb", _fmt_num(q["host_cache_gb"])]
+    if int(q.get("chunk") or 0) > 0:
+        a += ["--chunk", str(int(q["chunk"]))]
+    if int(q.get("threads") or 0) > 0:
+        a += ["--threads", str(int(q["threads"]))]
+    return a
+
+
+def build_args(c):
+    """The command line of the family the config names."""
+    return build_args_qwen4(c) if family_of(c) == "qwen4" else build_args_inkling(c)
+
+
+def engine_env(c):
+    """The child environment: os.environ plus qwen4.env (None = inherit, for the Inkling family)."""
+    if family_of(c) != "qwen4":
+        return None
+    env = dict(os.environ)
+    env.update({str(k): str(v) for k, v in (qwen4_config(c).get("env") or {}).items()})
+    return env
+
+
+# --------------------------------------------------------------------------- engine process
+
 def engine_running():
     if EXTERNAL:
         return bool(_snap.get("engine_up"))
     return _proc is not None and _proc.poll() is None
 
 
-def engine_start():
+def engine_start(manual=True, wait=True):
+    """Start the configured engine. `manual=False` is a guard restart and does not block on health."""
     global _proc, _proc_started, _want_running
     if EXTERNAL:
         return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
@@ -123,35 +415,61 @@ def engine_start():
         _want_running = True
         if engine_running():
             return {"ok": True, "already": True, "pid": _proc.pid}
+        family = family_of(_cfg)
+        now = time.time()
         try:
             log = open(LOG_PATH, "ab")
-            _proc = subprocess.Popen(build_args(_cfg), stdout=log, stderr=log,
-                                     creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-            _proc_started = time.time()
+            proc = subprocess.Popen(build_args(_cfg), stdout=log, stderr=log, env=engine_env(_cfg),
+                                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         except Exception as e:
+            # A failed launch still counts as a start attempt: three of them pause the auto restart.
+            guard_record_start(_guard, manual, now)
+            _guard["absent_since"] = now
             return {"ok": False, "error": str(e)}
-    for _ in range(60):
+        _proc = proc
+        _proc_started = now
+        pid = proc.pid
+        st = _guard
+        st.update(stop_reason=None, stop_pending=False, absent_since=None, cool_since=None, run_since=None)
+        guard_record_start(st, manual, now)
+    if not wait:
+        return {"ok": True, "pid": pid, "family": family, "ready": False}
+    # The Qwen4 engine page-locks ~19 GB of expert weights on load (60 to 80 s); Inkling is up in seconds.
+    deadline = time.time() + (180.0 if family == "qwen4" else 30.0)
+    while time.time() < deadline:
         time.sleep(0.5)
         try:
             urllib.request.urlopen(ENGINE + "/v1/kv/status", timeout=2).read()
-            return {"ok": True, "pid": _proc.pid}
+            return {"ok": True, "pid": pid, "family": family, "ready": True}
         except Exception:
-            if _proc.poll() is not None:
-                return {"ok": False, "error": "engine exited early; see engine.log"}
-    return {"ok": False, "error": "engine did not become healthy in 30s"}
+            if _proc is None or _proc.poll() is not None:
+                return {"ok": False, "error": "engine exited early; see engine.log", "pid": pid}
+    return {"ok": False, "pid": pid,
+            "error": f"engine did not answer /v1/kv/status in {int(deadline - now)}s; "
+                     f"pid {pid} is still running, see engine.log"}
 
 
-def engine_stop():
+def engine_stop(manual=True):
+    """End the engine process with its whole tree. `manual=False` is a guard stop (the reason stays)."""
     global _proc, _want_running
     if EXTERNAL:
         return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
     with _lock:
         _want_running = False
+        if manual:
+            st = _guard
+            st.update(stop_reason=None, stop_pending=False, absent_since=None, cool_since=None, run_since=None)
         if _proc is None:
-            subprocess.run(["taskkill", "/F", "/IM", "strata8gb.exe"], capture_output=True)
+            try:
+                subprocess.run(["taskkill", "/F", "/IM", "strata8gb.exe"], capture_output=True)
+            except Exception:
+                pass
             return {"ok": True}
         pid = _proc.pid
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+        except Exception as e:
+            return {"ok": False, "pid": pid, "error": f"taskkill failed: {e}"}
         try:
             _proc.wait(timeout=8)
         except Exception:
@@ -159,6 +477,8 @@ def engine_stop():
         _proc = None
         return {"ok": True, "pid": pid}
 
+
+# --------------------------------------------------------------------------- sensors
 
 def _get(url, timeout=3):
     with urllib.request.urlopen(url, timeout=timeout) as r:
@@ -178,13 +498,35 @@ def _gpu():
         return None
 
 
-def _cpu():
+def _kelvin_c(v):
+    """The Windows thermal-zone counter is Kelvin; a sane reading becomes Celsius, anything else None."""
     try:
-        ps = ("(Get-Counter '\\Processor(_Total)\\% Processor Time' -SampleInterval 1 -MaxSamples 1).CounterSamples.CookedValue; "
-              "(Get-Counter '\\Processor Information(_Total)\\% Processor Performance').CounterSamples.CookedValue")
+        k = float(str(v).replace(",", "."))
+    except Exception:
+        return None
+    c = k - 273.15 if k > 100 else k
+    return round(c, 1) if -40.0 <= c <= 150.0 else None
+
+
+def _cpu():
+    """CPU utilization, and the CPU temperature off the same PowerShell call (it feeds the guard)."""
+    global _therm
+    try:
+        ps = ("(Get-Counter '\\Processor(_Total)\\% Processor Time','\\Processor Information(_Total)\\% Processor Performance' "
+              "-SampleInterval 1 -MaxSamples 1 -ErrorAction SilentlyContinue).CounterSamples | ForEach-Object { $_.CookedValue }; "
+              "(Get-Counter '\\Thermal Zone Information(*)\\Temperature' -ErrorAction SilentlyContinue).CounterSamples | "
+              "Where-Object { $_.InstanceName -like '*thrm*' } | ForEach-Object { 'cpu_c ' + $_.CookedValue }")
         out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                             capture_output=True, text=True, timeout=8).stdout.split()
-        vals = [float(x) for x in out if re.match(r"^\d+(\.\d+)?$", x)]
+                             capture_output=True, text=True, timeout=15).stdout
+        vals, cpu_c = [], None
+        for line in out.splitlines():
+            line = line.strip()
+            if line.lower().startswith("cpu_c "):
+                cpu_c = _kelvin_c(line.split(None, 1)[1]) if len(line.split(None, 1)) > 1 else None
+            elif re.match(r"^\d+(\.\d+)?$", line):
+                vals.append(float(line))
+        with _lock:
+            _therm = {"cpu_c": cpu_c, "ts": time.time()}
         return {"util": round(vals[0], 1) if vals else None, "perf_pct": round(vals[1], 1) if len(vals) > 1 else None}
     except Exception:
         return None
@@ -199,7 +541,215 @@ def _fan():
         return None
 
 
+def _cpu_temp_c():
+    """Last CPU temperature from the counter sampler; None when the sample is older than 10 s."""
+    with _lock:
+        v, ts = _therm["cpu_c"], _therm["ts"]
+    if ts and time.time() - ts <= 10.0:
+        return v
+    return None
+
+
+def _ac_online():
+    """AC line status through GetSystemPowerStatus. True / False / None (unknown). Not Windows: None."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        class PowerStatus(ctypes.Structure):
+            _fields_ = [("ACLineStatus", ctypes.c_ubyte), ("BatteryFlag", ctypes.c_ubyte),
+                        ("BatteryLifePercent", ctypes.c_ubyte), ("SystemStatusFlag", ctypes.c_ubyte),
+                        ("BatteryLifeTime", ctypes.c_ulong), ("BatteryFullLifeTime", ctypes.c_ulong)]
+
+        s = PowerStatus()
+        if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s)):
+            return None
+        if s.ACLineStatus == 1:
+            return True
+        if s.ACLineStatus == 0:
+            return False
+        return None
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------- guard (owner's rules)
+
+def guard_new():
+    """A fresh guard state. Every field a pure function reads lives here, so the rules are testable."""
+    return {
+        "cpu_c": None, "gpu_c": None, "ac_online": None,       # last sample, for /api/stats
+        "ac_off_since": None, "ac_on_since": None, "ac_unknown_since": None, "ac_blips": 0,
+        "cpu_unknown_since": None, "gpu_unknown_since": None,
+        "cool_since": None, "absent_since": None, "run_since": None,
+        "stop_reason": None, "stop_pending": False,
+        "starts": [], "paused": False,
+    }
+
+
+_guard = guard_new()
+
+
+def guard_record_start(st, manual, now):
+    """Note a start. The 3-in-30-minutes cap pauses auto restart; a requested start unpauses it."""
+    st["starts"] = [t for t in st["starts"] if now - t < GUARD_RESTART_WINDOW_S] + [now]
+    st["paused"] = len(st["starts"]) >= GUARD_MAX_STARTS
+    if manual:
+        st["paused"] = False
+
+
+def guard_step(st, sample, now, running):
+    """One guard second. Returns "stop", "start" or None, and folds the sample into `st`.
+
+    `sample` = {"cpu_c": float|None, "gpu_c": float|None, "ac_online": True|False|None}.
+    The stop rules are the owner's: CPU 88 C, GPU 83 C, AC gone > 3 s (shorter drops are blips),
+    and a temperature that stays unreadable (fail-safe, like the PC's own watchdog).
+    The start rules: after a guard stop, no engine 15 s, AC online 10 s, CPU < 84 C and GPU < 80 C
+    for 15 s, and fewer than 3 starts in the last 30 minutes.
+    """
+    cpu, gpu, ac = sample.get("cpu_c"), sample.get("gpu_c"), sample.get("ac_online")
+    st["cpu_c"], st["gpu_c"], st["ac_online"] = cpu, gpu, ac
+
+    # Charger: online, offline, or unknown (three unknown seconds read as offline).
+    if ac is True:
+        if st["ac_off_since"] is not None:
+            if now - st["ac_off_since"] <= GUARD_AC_GRACE_S:
+                st["ac_blips"] += 1           # a drop shorter than the rule is one blip
+            st["ac_off_since"] = None
+        st["ac_unknown_since"] = None
+        if st["ac_on_since"] is None:
+            st["ac_on_since"] = now
+    elif ac is False:
+        st["ac_unknown_since"] = None
+        st["ac_on_since"] = None
+        if st["ac_off_since"] is None:
+            st["ac_off_since"] = now
+    else:
+        st["ac_on_since"] = None
+        if st["ac_unknown_since"] is None:
+            st["ac_unknown_since"] = now
+        if now - st["ac_unknown_since"] >= GUARD_AC_GRACE_S and st["ac_off_since"] is None:
+            # Fail-safe: no AC reading for three seconds is treated as AC gone, counted from the first miss.
+            st["ac_off_since"] = st["ac_unknown_since"]
+
+    # Temperature readings that fail are unknown, not zero.
+    if cpu is None:
+        if st["cpu_unknown_since"] is None:
+            st["cpu_unknown_since"] = now
+    else:
+        st["cpu_unknown_since"] = None
+    if gpu is None:
+        if st["gpu_unknown_since"] is None:
+            st["gpu_unknown_since"] = now
+    else:
+        st["gpu_unknown_since"] = None
+
+    if running:
+        if st["run_since"] is None:
+            st["run_since"] = now
+        st["absent_since"] = None
+        st["cool_since"] = None
+        if st["stop_pending"]:
+            return None                        # already asked for this stop
+        reason = None
+        if cpu is not None and cpu >= GUARD_CPU_STOP_C:
+            reason = {"what": "cpu", "detail": f"CPU {cpu:.1f} C >= {GUARD_CPU_STOP_C:.0f} C", "at": now}
+        elif gpu is not None and gpu >= GUARD_GPU_STOP_C:
+            reason = {"what": "gpu", "detail": f"GPU {gpu:.1f} C >= {GUARD_GPU_STOP_C:.0f} C", "at": now}
+        elif st["ac_off_since"] is not None and now - st["ac_off_since"] > GUARD_AC_GRACE_S:
+            reason = {"what": "charger", "detail": f"AC offline for {now - st['ac_off_since']:.0f} s", "at": now}
+        elif (now - st["run_since"] >= GUARD_WARMUP_S
+              and st["cpu_unknown_since"] is not None and now - st["cpu_unknown_since"] >= GUARD_UNKNOWN_S):
+            reason = {"what": "cpu", "detail": f"CPU temperature unknown for {GUARD_UNKNOWN_S:.0f} s", "at": now}
+        elif (now - st["run_since"] >= GUARD_WARMUP_S
+              and st["gpu_unknown_since"] is not None and now - st["gpu_unknown_since"] >= GUARD_UNKNOWN_S):
+            reason = {"what": "gpu", "detail": f"GPU temperature unknown for {GUARD_UNKNOWN_S:.0f} s", "at": now}
+        if reason is not None:
+            st["stop_reason"] = reason
+            st["stop_pending"] = True
+            return "stop"
+        return None
+
+    # Engine not running.
+    st["run_since"] = None
+    st["stop_pending"] = False
+    if st["absent_since"] is None:
+        st["absent_since"] = now
+    # The three restart windows are independent: cooling counts even while the charger is gone.
+    safe = (cpu is not None and gpu is not None
+            and cpu < GUARD_COOL_CPU_C and gpu < GUARD_COOL_GPU_C)
+    if safe:
+        if st["cool_since"] is None:
+            st["cool_since"] = now
+    else:
+        st["cool_since"] = None
+    if st["paused"]:
+        st["starts"] = [t for t in st["starts"] if now - t < GUARD_RESTART_WINDOW_S]
+        if len(st["starts"]) < GUARD_MAX_STARTS:
+            st["paused"] = False           # the 30 minutes are over
+    if st["stop_reason"] is None or st["paused"]:
+        return None                        # nothing to recover from, or the cap is in force
+    if len([t for t in st["starts"] if now - t < GUARD_RESTART_WINDOW_S]) >= GUARD_MAX_STARTS:
+        st["paused"] = True
+        return None
+    if now - st["absent_since"] < GUARD_RESTART_ABSENT_S:
+        return None
+    if st["ac_on_since"] is None or now - st["ac_on_since"] < GUARD_RESTART_AC_S:
+        return None
+    if st["cool_since"] is None or now - st["cool_since"] < GUARD_RESTART_COOL_S:
+        return None
+    return "start"
+
+
+def guard_view(st):
+    """The `guard` object of /api/stats (exactly the six contract keys)."""
+    return {"cpu_c": st["cpu_c"], "gpu_c": st["gpu_c"], "ac_online": st["ac_online"],
+            "ac_blips": st["ac_blips"], "auto_restart": "paused" if st["paused"] else "on",
+            "stop_reason": dict(st["stop_reason"]) if st["stop_reason"] else None}
+
+
+def family_from_models(models):
+    """External mode: the family of the live engine, from its /v1/models id."""
+    try:
+        mid = str(models["data"][0]["id"]).lower()
+    except Exception:
+        return None
+    if not mid:
+        return None
+    return "qwen4" if mid.startswith("qwen4") else "inkling"
+
+
+def _guard_loop():
+    """Owner's guard for the engine this proxy owns. Managed mode only."""
+    while True:
+        time.sleep(1.0)
+        if EXTERNAL:
+            continue
+        with _lock:
+            running = engine_running()
+            active = running or _guard["stop_reason"] is not None or _guard["stop_pending"]
+        if not active:
+            continue
+        g = _gpu()
+        sample = {"gpu_c": (g or {}).get("temp_c"), "cpu_c": _cpu_temp_c(), "ac_online": _ac_online()}
+        with _lock:
+            action = guard_step(_guard, sample, time.time(), running)
+        try:
+            if action == "stop":
+                if not engine_stop(manual=False).get("ok"):
+                    with _lock:
+                        _guard["stop_pending"] = False   # the kill failed: ask again next second
+            elif action == "start":
+                engine_start(manual=False, wait=False)
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- background loops
+
 def _sampler():
+    global _external_models_error
     while True:
         eng, up, models = None, False, None
         try:
@@ -212,8 +762,10 @@ def _sampler():
             # describes a process it does not manage, so it cannot answer for the model.
             try:
                 models = _get(ENGINE + "/v1/models")
-            except Exception:
+                _external_models_error = None
+            except Exception as e:
                 models = None
+                _external_models_error = f"engine /v1/models: {e}"
         gpu, cpu, fan = _gpu(), _cpu(), _fan()
         with _lock:
             _snap.update(engine=eng, models=models, gpu=gpu, cpu=cpu, fan=fan, engine_up=up, ts=time.time())
@@ -252,26 +804,37 @@ def _stats():
         running = engine_running()
         pid = _proc.pid if _proc else None
         uptime = round(time.time() - _proc_started, 1) if running and _proc_started else 0
-        cfg = dict(_cfg)
+        managed = _proc is not None
+        cfg = json.loads(json.dumps(_cfg))
+        guard = guard_view(_guard)
+        family = family_of(cfg)
+        models_error = _models_error
+        ext_models_error = _external_models_error
     eng = s.get("engine") or {}
     models = s.get("models")
     saved = eng.get("prefix_tokens_saved", 0)
     hit_rate = (saved / c["prompt_tokens"]) if c["prompt_tokens"] else 0.0
     s["kv_hit_rate"] = round(hit_rate, 4)
     s["counters"] = c
-    s["engine_proc"] = {"running": running, "pid": pid, "uptime_s": uptime}
+    s["engine_proc"] = {"running": running, "pid": pid, "uptime_s": uptime, "managed": managed}
     # External mode: the process, its model and its uptime belong to whoever started the engine.
     # The stored config stays readable on disk, but it is not a description of the live engine.
     s["external"] = EXTERNAL
     s["engine_port"] = ENGINE_PORT
     s["engine_base"] = ENGINE
     s["config_source"] = "external" if EXTERNAL else "proxy"
+    s["guard"] = guard
     if EXTERNAL:
         s["config"] = None
         s["engine_proc"] = {"running": running, "pid": None,
-                            "uptime_s": _engine_uptime(models) if running else 0, "external": True}
+                            "uptime_s": _engine_uptime(models) if running else 0, "external": True,
+                            "managed": False}
+        s["engine_family"] = family_from_models(models) if running else None
+        s["models_error"] = ext_models_error
     else:
         s["config"] = cfg
+        s["engine_family"] = family
+        s["models_error"] = models_error
     s["models"] = models if EXTERNAL else None
     s["derived"] = {
         "moe_gpu_pct": round(100.0 * eng.get("moe_gpu_slots", 0) / max(1, eng.get("moe_total_experts", 1)), 1),
@@ -331,7 +894,9 @@ class Handler(BaseHTTPRequestHandler):
                                     "external": EXTERNAL, "engine_port": ENGINE_PORT})
         if p == "/api/config":
             with _lock:
-                return self._send(200, {"config": _cfg, "running": engine_running()})
+                return self._send(200, {"config": json.loads(json.dumps(_cfg)), "running": engine_running()})
+        if p == "/api/models":
+            return self._send(200, models_list(force="fresh=1" in self.path))
         if p == "/api/engine/log":
             try:
                 with open(LOG_PATH, "rb") as f:
@@ -360,16 +925,19 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/config":
             try:
                 upd = json.loads(body or b"{}")
+                if not isinstance(upd, dict):
+                    raise ValueError("config must be a JSON object")
                 restart = bool(upd.pop("restart", False))
                 with _lock:
-                    _cfg.update({k: v for k, v in upd.items() if k in DEFAULT_CONFIG})
+                    merge_config(_cfg, upd)
                     save_cfg()
+                    cfg = json.loads(json.dumps(_cfg))
                 if restart:
                     engine_stop()
                     time.sleep(1)
                     res = engine_start()
-                    return self._send(200, {"ok": True, "config": _cfg, "engine": res})
-                return self._send(200, {"ok": True, "config": _cfg})
+                    return self._send(200, {"ok": True, "config": cfg, "engine": res})
+                return self._send(200, {"ok": True, "config": cfg})
             except Exception as e:
                 return self._send(400, {"error": str(e)})
         if p.startswith("/v1/"):
@@ -439,10 +1007,14 @@ def main():
     load_cfg()
     threading.Thread(target=_sampler, daemon=True).start()
     threading.Thread(target=_watchdog, daemon=True).start()
-    if _cfg.get("autostart", True) and not EXTERNAL:
-        threading.Thread(target=lambda: engine_start(), daemon=True).start()
+    if not EXTERNAL:
+        threading.Thread(target=_guard_loop, daemon=True).start()
+        threading.Thread(target=models_list, daemon=True).start()   # so /api/stats has models_error early
+        if _cfg.get("autostart", True):
+            threading.Thread(target=lambda: engine_start(), daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"[strata-studio] proxy 0.0.0.0:{PORT} -> engine {ENGINE}; static {STATIC}", flush=True)
+    print(f"[strata-studio] proxy 0.0.0.0:{PORT} -> engine {ENGINE}; static {STATIC}; "
+          f"family {family_of(_cfg)}{' (external)' if EXTERNAL else ''}", flush=True)
     srv.serve_forever()
 
 

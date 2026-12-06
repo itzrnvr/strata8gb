@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Unit tests for ui/server/proxy.py (stdlib unittest only).
+
+Run from the repo root:
+
+    python3 -m unittest ui/server/test_proxy.py
+    python3 -m py_compile ui/server/proxy.py
+
+The proxy runs on a Windows PC; everything below runs on any OS. The Windows-only helpers
+(nvidia-smi, the thermal-zone counter, GetSystemPowerStatus) answer None off Windows, which is
+why the guard rules are written as the pure function `guard_step` and tested here directly.
+"""
+import hashlib
+import importlib.util
+import json
+import os
+import struct
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_proxy(external=False):
+    """Import proxy.py by path, so the file works under `python -m unittest <path>` and pytest alike."""
+    key = "strata_proxy_under_test" + ("_external" if external else "")
+    spec = importlib.util.spec_from_file_location(key, os.path.join(HERE, "proxy.py"))
+    mod = importlib.util.module_from_spec(spec)
+    old = os.environ.get("STRATA_EXTERNAL_ENGINE")
+    if external:
+        os.environ["STRATA_EXTERNAL_ENGINE"] = "1"
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if old is None:
+            os.environ.pop("STRATA_EXTERNAL_ENGINE", None)
+        else:
+            os.environ["STRATA_EXTERNAL_ENGINE"] = old
+    return mod
+
+
+proxy = _load_proxy()
+
+
+# --------------------------------------------------------------------------- helpers
+
+def gguf_value(t, v):
+    """One GGUF metadata value, encoded the way src/main.rs: Cursor::meta_val reads it."""
+    if t == 8:
+        b = v.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+    if t == 9:
+        et, arr = v
+        return struct.pack("<IQ", et, len(arr)) + b"".join(gguf_value(et, x) for x in arr)
+    fmt = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
+           6: "<f", 7: "<B", 10: "<Q", 11: "<q", 12: "<d"}[t]
+    return struct.pack(fmt, (1 if v else 0) if t == 7 else v)
+
+
+def gguf_bytes(pairs, version=3, n_tensors=0):
+    """A GGUF header: magic, version, tensor count, kv count, then the key/value pairs."""
+    out = bytearray(b"GGUF") + struct.pack("<IQQ", version, n_tensors, len(pairs))
+    for key, (t, val) in pairs:
+        kb = key.encode("utf-8")
+        out += struct.pack("<Q", len(kb)) + kb + struct.pack("<I", t) + gguf_value(t, val)
+    return bytes(out)
+
+
+def step(st, now, running, cpu=50.0, gpu=60.0, ac=True):
+    return proxy.guard_step(st, {"cpu_c": cpu, "gpu_c": gpu, "ac_online": ac}, now, running)
+
+
+# --------------------------------------------------------------------------- command lines
+
+class CommandLineTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = proxy.default_config()
+
+    def test_inkling_is_the_default_family(self):
+        self.assertEqual(self.cfg["engine"], "inkling")
+        a = proxy.build_args(self.cfg)
+        self.assertEqual(a[0], proxy.EXE)
+        self.assertNotIn("--qwen4", a)
+        self.assertIn("--serve", a)
+        self.assertIn("--use-df2", a)
+        self.assertIn("--draft-model", a)
+        self.assertEqual(a[a.index("--model") + 1], self.cfg["model"])
+        self.assertEqual(a[a.index("--max-context") + 1], str(self.cfg["max_context"]))
+        self.assertEqual(a[a.index("--kv") + 1], self.cfg["kv"])
+
+    def test_inkling_optional_flags(self):
+        cfg = dict(self.cfg, expert_swaps=False, loop_bf16=True, attn_requant="q8_0", gpu_experts=8)
+        a = proxy.build_args(cfg)
+        for flag in ("--no-expert-swaps", "--loop-bf16", "--attn-requant", "--gpu-experts"):
+            self.assertIn(flag, a)
+
+    def test_qwen4_fixed_head(self):
+        cfg = dict(self.cfg, engine="qwen4")
+        cfg["qwen4"] = dict(cfg["qwen4"], model=r"C:\m\Qwen4-35B-A3B.gguf", max_context=500000, kv="q8_0")
+        a = proxy.build_args(cfg)
+        self.assertEqual(a[0], proxy.EXE)
+        self.assertEqual(a[1], "--qwen4")                      # must be argv[1] (src/main.rs: fn main)
+        self.assertEqual(a[2], r"C:\m\Qwen4-35B-A3B.gguf")
+        self.assertEqual(a[3:13], ["--serve", "--host", "127.0.0.1", "--port", str(proxy.ENGINE_PORT),
+                                   "--ctx", "500000", "--kv", "q8_0", "--mtp"])
+
+    def test_qwen4_no_mtp_and_zero_flags(self):
+        cfg = dict(self.cfg, engine="qwen4")
+        cfg["qwen4"] = dict(cfg["qwen4"], mtp=False, expert_cache_gb=0, host_cache_gb=0, chunk=0, threads=0)
+        a = proxy.build_args(cfg)
+        self.assertIn("--no-mtp", a)
+        self.assertNotIn("--mtp", a)
+        for flag in ("--expert-cache-gb", "--host-cache-gb", "--chunk", "--threads"):
+            self.assertNotIn(flag, a)
+
+    def test_qwen4_optional_flags(self):
+        cfg = dict(self.cfg, engine="qwen4")
+        cfg["qwen4"] = dict(cfg["qwen4"], expert_cache_gb=4.2, host_cache_gb=8, chunk=512, threads=12)
+        a = proxy.build_args(cfg)
+        self.assertEqual(a[-8:], ["--expert-cache-gb", "4.2", "--host-cache-gb", "8",
+                                  "--chunk", "512", "--threads", "12"])
+
+    def test_changing_the_qwen4_block_changes_the_command_line(self):
+        cfg = proxy.default_config()
+        cfg["engine"] = "qwen4"
+        before = proxy.build_args(cfg)
+        proxy.merge_config(cfg, {"qwen4": {"kv": "f16", "mtp": False, "max_context": 32768,
+                                           "threads": 8, "model": r"C:\other\M.gguf"}})
+        after = proxy.build_args(cfg)
+        self.assertNotEqual(before, after)
+        self.assertEqual(after[2], r"C:\other\M.gguf")
+        self.assertEqual(after[after.index("--ctx") + 1], "32768")
+        self.assertEqual(after[after.index("--kv") + 1], "f16")
+        self.assertIn("--no-mtp", after)
+        self.assertEqual(after[after.index("--threads") + 1], "8")
+
+    def test_qwen4_env_and_inkling_env(self):
+        cfg = dict(self.cfg, engine="qwen4")
+        env = proxy.engine_env(cfg)
+        self.assertEqual(env["QWEN4_NO_KVSTAGE"], "1")
+        self.assertIn("PATH", env)                      # os.environ is kept
+        cfg["qwen4"] = dict(cfg["qwen4"], env={"QWEN4_NO_KVSTAGE": "0", "X": 7})
+        env = proxy.engine_env(cfg)
+        self.assertEqual(env["QWEN4_NO_KVSTAGE"], "0")
+        self.assertEqual(env["X"], "7")
+        self.assertIsNone(proxy.engine_env(self.cfg))   # the Inkling family inherits its environment
+
+    def test_unknown_family_falls_back_to_inkling(self):
+        self.assertEqual(proxy.family_of({"engine": "llama"}), "inkling")
+        self.assertEqual(proxy.family_of({}), "inkling")
+        self.assertEqual(proxy.family_of({"engine": "qwen4"}), "qwen4")
+
+
+# --------------------------------------------------------------------------- GGUF header
+
+class GgufTests(unittest.TestCase):
+    def test_reads_string_int_and_float(self):
+        data = gguf_bytes([
+            ("general.architecture", (8, "qwen4exp")),
+            ("qwen4exp.block_count", (4, 40)),
+            ("qwen4exp.rope_freq_base", (6, 1000000.0)),
+            ("general.alignment", (10, 32)),
+            ("general.name", (8, "Qwen4 35B")),
+            ("x.flag", (7, True)),
+        ])
+        meta = proxy.gguf_meta(data)
+        self.assertEqual(meta["general.architecture"], "qwen4exp")
+        self.assertEqual(meta["qwen4exp.block_count"], 40)
+        self.assertAlmostEqual(meta["qwen4exp.rope_freq_base"], 1000000.0, places=1)
+        self.assertEqual(meta["general.alignment"], 32)
+        self.assertEqual(meta["general.name"], "Qwen4 35B")
+        self.assertIs(meta["x.flag"], True)
+
+    def test_version_two_is_accepted(self):
+        meta = proxy.gguf_meta(gguf_bytes([("general.architecture", (8, "inkling2_loop"))], version=2))
+        self.assertEqual(meta["general.architecture"], "inkling2_loop")
+
+    def test_family_mapping(self):
+        self.assertEqual(proxy.family_of_arch("qwen4exp"), "qwen4")
+        self.assertEqual(proxy.family_of_arch("inkling2_loop"), "inkling")
+        self.assertEqual(proxy.family_of_arch("llama"), "inkling")
+        self.assertEqual(proxy.family_of_arch(None), "inkling")
+
+    def test_bad_magic(self):
+        with self.assertRaises(ValueError):
+            proxy.gguf_meta(b"NOPE" + b"\0" * 40)
+
+    def test_truncated_header(self):
+        data = gguf_bytes([("general.architecture", (8, "qwen4exp"))])
+        with self.assertRaises(proxy.GgufTruncated):
+            proxy.gguf_meta(data[:30])
+
+    def test_reads_architecture_from_a_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "m.gguf")
+            with open(p, "wb") as f:
+                f.write(gguf_bytes([("general.architecture", (8, "qwen4exp")),
+                                    ("qwen4exp.block_count", (4, 40))]) + b"\0" * 64)
+            self.assertEqual(proxy.gguf_arch(p), "qwen4exp")
+            self.assertEqual(proxy.family_of_arch(proxy.gguf_arch(p)), "qwen4")
+
+    def test_missing_architecture_is_inkling(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "m.gguf")
+            with open(p, "wb") as f:
+                f.write(gguf_bytes([("general.name", (8, "no arch here"))]) + b"\0" * 8)
+            self.assertIsNone(proxy.gguf_arch(p))
+            self.assertEqual(proxy.family_of_arch(proxy.gguf_arch(p)), "inkling")
+
+
+# --------------------------------------------------------------------------- config merge
+
+class ConfigTests(unittest.TestCase):
+    def test_partial_merge_keeps_the_other_keys(self):
+        cfg = proxy.default_config()
+        proxy.merge_config(cfg, {"kv": "f16"})
+        self.assertEqual(cfg["kv"], "f16")
+        self.assertEqual(cfg["max_context"], 8192)
+        self.assertEqual(cfg["engine"], "inkling")
+
+    def test_qwen4_block_merges_one_level(self):
+        cfg = proxy.default_config()
+        proxy.merge_config(cfg, {"engine": "qwen4", "qwen4": {"kv": "q4_0", "mtp": False}})
+        self.assertEqual(cfg["engine"], "qwen4")
+        self.assertEqual(cfg["qwen4"]["kv"], "q4_0")
+        self.assertIs(cfg["qwen4"]["mtp"], False)
+        self.assertEqual(cfg["qwen4"]["model"], proxy.QWEN4_DEFAULTS["model"])   # not wiped
+        self.assertEqual(cfg["qwen4"]["env"], {"QWEN4_NO_KVSTAGE": "1"})
+
+    def test_unknown_keys_are_ignored(self):
+        cfg = proxy.default_config()
+        proxy.merge_config(cfg, {"nope": 1, "qwen4": {"nope": 2}, "engine": "llama"})
+        self.assertNotIn("nope", cfg)
+        self.assertNotIn("nope", cfg["qwen4"])
+        self.assertEqual(cfg["engine"], "inkling")
+
+    def test_model_dirs_replace(self):
+        cfg = proxy.default_config()
+        proxy.merge_config(cfg, {"model_dirs": [r"D:\a", "  ", r"E:\b"]})
+        self.assertEqual(cfg["model_dirs"], [r"D:\a", r"E:\b"])
+
+
+class DefaultsTests(unittest.TestCase):
+    def test_qwen4_defaults(self):
+        q = proxy.DEFAULT_CONFIG["qwen4"]
+        self.assertEqual(q["env"], {"QWEN4_NO_KVSTAGE": "1"})
+        self.assertEqual((q["max_context"], q["kv"], q["mtp"], q["threads"]), (500000, "q8_0", True, 16))
+        self.assertEqual((q["expert_cache_gb"], q["host_cache_gb"], q["chunk"]), (0, 0, 0))
+
+    def test_default_config_is_a_deep_copy(self):
+        a, b = proxy.default_config(), proxy.default_config()
+        a["qwen4"]["kv"] = "f16"
+        self.assertEqual(b["qwen4"]["kv"], "q8_0")
+
+
+# --------------------------------------------------------------------------- guard rules
+
+class GuardStopTests(unittest.TestCase):
+    def test_cpu_limit_stops_the_engine(self):
+        st = proxy.guard_new()
+        self.assertEqual(step(st, 0, True, cpu=87.9), None)
+        self.assertEqual(step(st, 1, True, cpu=88.0), "stop")
+        self.assertEqual(st["stop_reason"]["what"], "cpu")
+        self.assertEqual(set(st["stop_reason"]), {"what", "detail", "at"})
+
+    def test_gpu_limit_stops_the_engine(self):
+        st = proxy.guard_new()
+        self.assertEqual(step(st, 0, True, gpu=82.9), None)
+        self.assertEqual(step(st, 1, True, gpu=83.0), "stop")
+        self.assertEqual(st["stop_reason"]["what"], "gpu")
+
+    def test_stop_is_asked_once(self):
+        st = proxy.guard_new()
+        self.assertEqual(step(st, 0, True, cpu=90.0), "stop")
+        self.assertIsNone(step(st, 1, True, cpu=90.0))
+        self.assertEqual(step(st, 2, False), None)          # engine gone: stop_pending cleared
+        self.assertIsNotNone(st["stop_reason"])
+
+    def test_charger_gone_for_more_than_three_seconds(self):
+        st = proxy.guard_new()
+        self.assertIsNone(step(st, 0, True, ac=False))
+        self.assertIsNone(step(st, 2, True, ac=False))
+        self.assertEqual(step(st, 3, True, ac=False), None)   # 3 s is not "more than 3 s"
+        self.assertEqual(step(st, 4, True, ac=False), "stop")
+        self.assertEqual(st["stop_reason"]["what"], "charger")
+
+    def test_short_charger_drop_is_a_blip(self):
+        st = proxy.guard_new()
+        step(st, 0, True, ac=False)
+        step(st, 1, True, ac=False)
+        step(st, 2, True, ac=True)
+        self.assertEqual(st["ac_blips"], 1)
+        self.assertIsNone(st["stop_reason"])
+        step(st, 3, True, ac=False)
+        step(st, 4, True, ac=True)
+        self.assertEqual(st["ac_blips"], 2)
+
+    def test_long_charger_drop_is_not_a_blip(self):
+        st = proxy.guard_new()
+        for t in range(0, 6):
+            step(st, t, True, ac=False)
+        self.assertEqual(st["stop_reason"]["what"], "charger")
+        step(st, 6, True, ac=True)
+        self.assertEqual(st["ac_blips"], 0)
+
+    def test_unknown_temperature_stops_after_three_seconds(self):
+        st = proxy.guard_new()
+        for t in range(0, 12):                     # a known reading for the 10 s warm-up
+            self.assertIsNone(step(st, t, True))
+        self.assertIsNone(step(st, 12, True, cpu=None))
+        self.assertIsNone(step(st, 14, True, cpu=None))
+        self.assertEqual(step(st, 15, True, cpu=None), "stop")
+        self.assertEqual(st["stop_reason"]["what"], "cpu")
+
+    def test_gpu_unknown_also_stops(self):
+        st = proxy.guard_new()
+        for t in range(0, 11):
+            step(st, t, True)
+        step(st, 11, True, gpu=None)
+        self.assertIsNone(step(st, 13, True, gpu=None))
+        self.assertEqual(step(st, 14, True, gpu=None), "stop")
+        self.assertEqual(st["stop_reason"]["what"], "gpu")
+
+    def test_unknown_reading_does_not_stop_during_warmup(self):
+        st = proxy.guard_new()
+        for t in range(0, 10):
+            self.assertIsNone(step(st, t, True, cpu=None, gpu=None))
+        self.assertEqual(step(st, 10, True, cpu=None, gpu=None), "stop")
+
+
+class GuardRestartTests(unittest.TestCase):
+    def _stopped_by_charger(self):
+        """Running with the charger gone from t=0: the stop lands at t=4, absent_since at t=5."""
+        st = proxy.guard_new()
+        for t in range(0, 5):
+            action = step(st, t, True, ac=False)
+        self.assertEqual(action, "stop")
+        self.assertEqual(step(st, 5, False, ac=False), None)
+        return st
+
+    def test_restart_needs_15s_absent_10s_ac_and_15s_cool(self):
+        st = self._stopped_by_charger()
+        first = None
+        for t in range(6, 40):
+            if first is None and step(st, t, False, ac=(t >= 10)) == "start":
+                first = t
+        self.assertEqual(first, 20)      # absent since t=5 + 15 s; AC back at t=10 + 10 s; cool since t=5 + 15 s
+
+    def test_no_restart_without_a_guard_stop(self):
+        st = proxy.guard_new()           # e.g. the owner pressed Stop: no reason, no auto start
+        for t in range(0, 400):
+            self.assertIsNone(step(st, t, False))
+        self.assertIsNone(st["stop_reason"])
+
+    def test_restart_waits_for_ac(self):
+        st = self._stopped_by_charger()
+        actions = [step(st, t, False, ac=False) for t in range(6, 120)]
+        self.assertNotIn("start", actions)
+
+    def test_restart_waits_for_cooling(self):
+        st = self._stopped_by_charger()
+        self.assertIsNone(step(st, 5, False, cpu=85.0))
+        first = None
+        for t in range(6, 60):
+            if first is None and step(st, t, False, cpu=(85.0 if t < 20 else 80.0)) == "start":
+                first = t
+        self.assertEqual(first, 35)      # under 84 C from t=20, then 15 s, all other gates passed
+
+    def test_three_starts_in_thirty_minutes_pause_the_auto_restart(self):
+        st = proxy.guard_new()
+        for t in (0, 1, 2):
+            proxy.guard_record_start(st, manual=False, now=t)
+        self.assertIs(st["paused"], True)
+        self.assertEqual(proxy.guard_view(st)["auto_restart"], "paused")
+        self.assertEqual(step(st, 10, True, cpu=89.0), "stop")
+        first = None
+        for t in range(11, 2000):
+            if first is None and step(st, t, False) == "start":
+                first = t
+        self.assertEqual(first, 1800)    # the 30 minutes of the first start run out
+        self.assertEqual(proxy.guard_view(st)["auto_restart"], "on")
+
+    def test_a_requested_start_unpauses(self):
+        st = proxy.guard_new()
+        for t in (0, 1, 2):
+            proxy.guard_record_start(st, manual=False, now=t)
+        self.assertIs(st["paused"], True)
+        proxy.guard_record_start(st, manual=True, now=3)
+        self.assertIs(st["paused"], False)
+        self.assertEqual(len([t for t in st["starts"] if t >= 0]), 4)
+
+    def test_view_has_the_contract_keys(self):
+        v = proxy.guard_view(proxy.guard_new())
+        self.assertEqual(set(v), {"cpu_c", "gpu_c", "ac_online", "ac_blips", "auto_restart", "stop_reason"})
+        self.assertEqual(v["auto_restart"], "on")
+        self.assertIsNone(v["stop_reason"])
+
+
+# --------------------------------------------------------------------------- models on disk
+
+class ModelsTests(unittest.TestCase):
+    def _tree(self, d):
+        with open(os.path.join(d, "inkling.gguf"), "wb") as f:
+            f.write(gguf_bytes([("general.architecture", (8, "inkling2_loop"))]) + b"\0" * 16)
+        sub = os.path.join(d, "sub")
+        os.makedirs(sub)
+        qpath = os.path.join(sub, "qwen.gguf")
+        with open(qpath, "wb") as f:
+            f.write(gguf_bytes([("general.architecture", (8, "qwen4exp"))]) + b"\0" * 16)
+        with open(qpath + ".ple-0-1024.bin", "wb") as f:
+            f.write(b"\0" * 8)
+        with open(os.path.join(d, "qwen2.gguf"), "wb") as f:
+            f.write(gguf_bytes([("general.architecture", (8, "qwen4exp"))]) + b"\0" * 16)
+        with open(os.path.join(d, "notes.txt"), "w") as f:
+            f.write("not a model")
+        return qpath
+
+    def test_scan_finds_every_gguf_recursively(self):
+        with tempfile.TemporaryDirectory() as d:
+            qpath = self._tree(d)
+            res = proxy.scan_models([d])
+            self.assertIsNone(res["error"])
+            self.assertEqual(res["dirs"], [d])
+            names = {m["name"]: m for m in res["models"]}
+            self.assertEqual(set(names), {"inkling", "qwen", "qwen2"})
+            q = names["qwen"]
+            self.assertEqual(q["path"], qpath)
+            self.assertEqual(q["id"], hashlib.sha1(qpath.encode("utf-8")).hexdigest())
+            self.assertEqual(q["family"], "qwen4")
+            self.assertIs(q["sidecar"], True)
+            self.assertGreater(q["size_bytes"], 0)
+            self.assertGreater(q["modified"], 0)
+            self.assertEqual(names["inkling"]["family"], "inkling")
+            self.assertIsNone(names["inkling"]["sidecar"])
+            self.assertIs(names["qwen2"]["sidecar"], False)
+
+    def test_missing_directory_is_reported_not_fatal(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._tree(d)
+            res = proxy.scan_models([os.path.join(d, "nope"), d])
+            self.assertIsNotNone(res["error"])
+            self.assertIn("not a directory", res["error"])
+            self.assertEqual(len(res["models"]), 3)
+
+    def test_models_list_caches_by_dirs(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._tree(d)
+            cfg = proxy.default_config()
+            cfg["model_dirs"] = [d]
+            old = proxy._cfg
+            try:
+                proxy._cfg = cfg
+                a = proxy.models_list()
+                b = proxy.models_list()
+                self.assertEqual(len(a["models"]), 3)
+                self.assertIs(a, b)                 # served from the cache
+                c = proxy.models_list(force=True)
+                self.assertIsNot(c, b)
+            finally:
+                proxy._cfg = old
+
+
+# --------------------------------------------------------------------------- stats and external mode
+
+class StatsTests(unittest.TestCase):
+    def test_managed_stats_carry_the_new_keys(self):
+        s = proxy._stats()
+        self.assertEqual(s["engine_family"], "inkling")
+        self.assertEqual(set(s["guard"]), {"cpu_c", "gpu_c", "ac_online", "ac_blips", "auto_restart", "stop_reason"})
+        self.assertIn("models_error", s)
+        self.assertIs(s["engine_proc"]["managed"], False)    # nothing started here
+        self.assertIs(s["external"], False)
+        self.assertIn("config", s)
+        self.assertEqual(s["config"]["engine"], "inkling")
+
+    def test_family_from_the_live_engine_models(self):
+        self.assertEqual(proxy.family_from_models({"data": [{"id": "qwen4-35b-a3b"}]}), "qwen4")
+        self.assertEqual(proxy.family_from_models({"data": [{"id": "Inkling-2-Mini"}]}), "inkling")
+        self.assertIsNone(proxy.family_from_models({"data": []}))
+        self.assertIsNone(proxy.family_from_models(None))
+
+
+class ExternalModeTests(unittest.TestCase):
+    def setUp(self):
+        self.ext = _load_proxy(external=True)
+
+    def test_external_never_starts_or_stops(self):
+        self.assertIs(self.ext.EXTERNAL, True)
+        for fn in (self.ext.engine_start, self.ext.engine_stop):
+            res = fn()
+            self.assertIs(res["ok"], False)
+            self.assertIn("STRATA_EXTERNAL_ENGINE", res["error"])
+
+    def test_external_stats(self):
+        s = self.ext._stats()
+        self.assertIs(s["external"], True)
+        self.assertIsNone(s["config"])
+        self.assertIs(s["engine_proc"]["managed"], False)
+        self.assertIs(s["engine_proc"]["external"], True)
+        self.assertIsNone(s["engine_family"])          # no live engine in this test
+
+
+if __name__ == "__main__":
+    unittest.main()
