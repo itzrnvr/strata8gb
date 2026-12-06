@@ -145,6 +145,27 @@ Open after this: the Studio preset Focused samples greedily with thinking on, wh
 1.0 for thinking mode; with thinking on by default, clients that send no thinking setting are slower on this PC.
 
 
+### Merged on 6 Dec, night: the reasoning rule and Qwen's sampling (issue 110, PR 113, master `4896ca2`)
+
+The owner: "make it so it returns error on reasoning omission, it also breaks kv cache, and especially since qwen's template
+keeps it", and "keep the qwen recommended sampling defaults for top_k, p and others".
+
+- A tool loop that drops the reasoning of a marked turn gets the 400 of DeepSeek's thinking mode. The server is stateless
+  and OpenCode leaves an empty reasoning out (Qwen often reasons nothing in later rounds, and an empty reasoning changes
+  nothing in the prompt), so only a tool call made on a turn with non-empty reasoning carries a marked id (`call_r…`,
+  `toolu_r…`). Turns without tool calls are not checked.
+- Qwen4-35B-A3B model card sampling as the defaults of a chat or Messages request that leaves a value out: thinking on
+  temperature 1.0, top_p 0.95, top_k 20, no penalties; thinking off temperature 0.7, top_p 0.80, top_k 20, presence 1.5.
+  Before, thinking off was greedy.
+- Manager's round on the owner's server: `cargo test` 95 passed; the rule 10 of 10 live checks; Claude Code, OpenCode on both
+  endpoints and Crush complete a two-tool task with the rule live; `openai` SDK 12 of 12; `anthropic` SDK 10 of 10; the
+  18-check script 18 of 18. Engine reload 16.6 s.
+- Answered from the official model card: the template's `reasoning_effort` has exactly `xhigh`, `high` (default), `low`,
+  `off`; the model may answer without thinking at any level except `off`; lower effort can cost more time in agent tasks.
+
+Not merged, waiting: issue 111 (Studio without presets; reasoning effort and temperature as the only sampling settings) is
+parked behind issue 109 (the Studio redesign in another session, which owns `ui/src/**`); the spec was left on 109.
+
 ## STATE at 4 Dec 2026, evening: work stopped by the owner (agent-minmax)
 
 The owner stopped all work on this model in the evening and had the GPU freed. No engine is running, the GPU lock and
