@@ -15,6 +15,7 @@ import ctypes
 import hashlib
 import json
 import os
+import socket
 import struct
 import subprocess
 import threading
@@ -106,6 +107,9 @@ _cfg = dict(DEFAULT_CONFIG)
 _proc = None
 _proc_started = 0
 _want_running = not EXTERNAL
+_adopted = False            # an engine already on the port when the proxy started: running, not managed
+_adopted_at = 0.0
+_log_from = 0               # engine.log offset at the last spawn, so a crash detail shows only this run's line
 _snap = {"engine": None, "models": None, "gpu": None, "gpu_card_source": "none", "cpu": None, "fan": None,
          "engine_up": False, "ts": 0}
 _counters = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
@@ -412,7 +416,11 @@ def engine_env(c):
 def engine_running():
     if EXTERNAL:
         return bool(_snap.get("engine_up"))
-    return _proc is not None and _proc.poll() is None
+    if _proc is not None and _proc.poll() is None:
+        return True
+    if _adopted:
+        return _port_alive()      # a busy engine still accepts a connection; a dead one closes the port
+    return False
 
 
 def missing_input(c):
@@ -460,20 +468,20 @@ def exit_error(code, elapsed, last_line=""):
     return msg
 
 
-def engine_start(manual=True, wait=True, record=True):
+def engine_start(manual=True, wait=True):
     """Start the configured engine.
 
-    `manual=False` is a guard restart (it does not block on health). `record=False` keeps a start
-    out of the guard's 3-in-30-minutes history: only guard restarts and requested starts count.
-    A missing binary or model is refused before anything is spawned or recorded.
+    `manual=False` is the guard's automatic restart (it does not block on health). A requested
+    start (`manual=True`) is always allowed and lifts a paused auto restart. A missing binary or
+    model is refused before anything is spawned or recorded.
     """
-    global _proc, _proc_started, _want_running
+    global _proc, _proc_started, _want_running, _log_from, _adopted
     if EXTERNAL:
         return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
     with _lock:
         if engine_running():
             _want_running = True
-            return {"ok": True, "already": True, "pid": _proc.pid}
+            return {"ok": True, "already": True, "pid": _proc.pid if _proc is not None else None}
         missing = missing_input(_cfg)
         if missing is not None:
             # Nothing is spawned, _proc stays unchanged and the guard's start cap is not touched.
@@ -484,24 +492,21 @@ def engine_start(manual=True, wait=True, record=True):
         try:
             log = open(LOG_PATH, "ab")
             try:
-                log_from = log.tell()
+                _log_from = log.tell()
                 proc = subprocess.Popen(build_args(_cfg), stdout=log, stderr=log, env=engine_env(_cfg),
                                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
             finally:
                 log.close()          # the child keeps its own handle: one descriptor per start, not one per proxy life
         except Exception as e:
             # A failed launch still counts as a start attempt: three of them pause the auto restart.
-            if record:
-                guard_record_start(_guard, manual, now)
+            guard_record_start(_guard, manual, now)
             _guard["absent_since"] = now
             return {"ok": False, "error": str(e)}
-        _proc = proc
-        _proc_started = now
+        _proc, _proc_started, _adopted = proc, now, False
         pid = proc.pid
         st = _guard
         st.update(stop_reason=None, stop_pending=False, absent_since=None, cool_since=None, run_since=None)
-        if record:
-            guard_record_start(st, manual, now)
+        guard_record_start(st, manual, now)
     if not wait:
         return {"ok": True, "pid": pid, "family": family, "ready": False}
     # The Qwen4 engine page-locks ~19 GB of expert weights on load (60 to 80 s); Inkling is up in seconds.
@@ -515,7 +520,7 @@ def engine_start(manual=True, wait=True, record=True):
             if _proc is None or _proc.poll() is not None:
                 code = _proc.poll() if _proc is not None else None
                 return {"ok": False, "pid": pid, "exit_code": code,
-                        "error": exit_error(code, time.time() - now, log_last_line(log_from))}
+                        "error": exit_error(code, time.time() - now, log_last_line(_log_from))}
     return {"ok": False, "pid": pid,
             "error": f"engine did not answer /v1/kv/status in {int(deadline - now)}s; "
                      f"pid {pid} is still running, see engine.log"}
@@ -523,7 +528,7 @@ def engine_start(manual=True, wait=True, record=True):
 
 def engine_stop(manual=True):
     """End the engine process with its whole tree. `manual=False` is a guard stop (the reason stays)."""
-    global _proc, _want_running
+    global _proc, _want_running, _adopted
     if EXTERNAL:
         return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
     with _lock:
@@ -532,10 +537,12 @@ def engine_stop(manual=True):
             st = _guard
             st.update(stop_reason=None, stop_pending=False, absent_since=None, cool_since=None, run_since=None)
         if _proc is None:
+            # No child of ours: an adopted engine (or a stray one) is ended by image name, as before.
             try:
                 subprocess.run(["taskkill", "/F", "/IM", "strata8gb.exe"], capture_output=True)
             except Exception:
                 pass
+            _adopted = False
             return {"ok": True}
         pid = _proc.pid
         try:
@@ -546,8 +553,39 @@ def engine_stop(manual=True):
             _proc.wait(timeout=8)
         except Exception:
             pass
-        _proc = None
+        _proc, _adopted = None, False
         return {"ok": True, "pid": pid}
+
+
+def _port_alive():
+    """True when something accepts a connection on the engine port (a busy engine still does)."""
+    try:
+        with socket.create_connection((ENGINE_HOST, ENGINE_PORT), timeout=1.0):
+            return True
+    except Exception:
+        return False
+
+
+def _adopt_running_engine():
+    """At proxy start: never start a second engine next to one that already holds the port.
+
+    A loading engine does not answer /v1/kv/status yet, but it listens, so the port is checked
+    first; that engine is adopted as running and not managed, and rule 1 applies once it is gone.
+    """
+    global _adopted, _adopted_at, _want_running
+    if EXTERNAL or not _port_alive():
+        return False
+    with _lock:
+        _adopted, _adopted_at, _want_running = True, time.time(), True
+        _snap["engine_up"] = True
+    return True
+
+
+def _startup_action():
+    """What main() does at start: adopt an engine already there, autostart one, or stay idle."""
+    if _adopt_running_engine():
+        return "adopted"
+    return "start" if _cfg.get("autostart", True) else "idle"
 
 
 # --------------------------------------------------------------------------- sensors
@@ -841,11 +879,17 @@ _guard = guard_new()
 
 
 def guard_record_start(st, manual, now):
-    """Note a start. The 3-in-30-minutes cap pauses auto restart; a requested start unpauses it."""
+    """Note a start: an automatic one counts toward the cap, a requested one resets it.
+
+    Only automatic starts count, so pressing Start can never use up the guard's restart budget;
+    a requested start is a human decision and gives the guard a fresh budget of three.
+    """
+    if manual:
+        st["starts"] = []
+        st["paused"] = False
+        return
     st["starts"] = [t for t in st["starts"] if now - t < GUARD_RESTART_WINDOW_S] + [now]
     st["paused"] = len(st["starts"]) >= GUARD_MAX_STARTS
-    if manual:
-        st["paused"] = False
 
 
 def guard_step(st, sample, now, running):
@@ -984,6 +1028,8 @@ def _guard_loop():
             continue
         with _lock:
             running = engine_running()
+            if not running:
+                _engine_ended(running=False)   # recorded within a second; the watchdog is the backstop
             active = running or _guard["stop_reason"] is not None or _guard["stop_pending"]
         if not active:
             continue
@@ -1044,18 +1090,52 @@ def _engine_uptime(models):
     return round(max(0.0, time.time() - created), 1)
 
 
+def ended_detail(elapsed, code=None, last_line=""):
+    """The `ended` reason: how long it ran, its exit code and its last log line when known."""
+    msg = f"engine ended after {elapsed:.1f} s"
+    if code is not None:
+        msg += f" (exit code {code})"
+    if last_line:
+        msg += f": {last_line}"
+    return msg
+
+
+def _engine_ended(running=None):
+    """Record that the engine is gone without a guard stop. Never starts anything. True when set.
+
+    The one restart path is the guard loop, so a crash, a kill by another program and a guard stop
+    all end in the same gate. A requested stop clears `_want_running`, so it records nothing.
+    `running` is passed in when the caller already knows it (an adopted engine counts as running
+    while its port is open, so a busy engine is never declared dead).
+    """
+    with _lock:
+        if running is None:
+            running = engine_running()
+        if running or _guard["stop_reason"] is not None or not _want_running:
+            return False
+        now = time.time()
+        if _proc is not None and _proc.poll() is not None:
+            elapsed = max(0.0, now - _proc_started) if _proc_started else 0.0
+            detail = ended_detail(elapsed, _proc.poll(), log_last_line(_log_from))
+        elif _adopted:
+            elapsed = max(0.0, now - _adopted_at) if _adopted_at else 0.0
+            detail = f"engine ended after {elapsed:.1f} s (it was already running when this proxy started)"
+        else:
+            return False
+        _guard["stop_reason"] = {"what": "ended", "detail": detail, "at": now}
+        return True
+
+
+def _watchdog_step():
+    """One watchdog pass: record an engine that ended by itself. It never starts one."""
+    return _engine_ended()
+
+
 def _watchdog():
-    """Self-heal: if the engine should be running but died, restart it."""
+    """Backstop for the crash record; the guard loop is the only thing that starts an engine again."""
     while True:
         time.sleep(5)
-        with _lock:
-            want = _want_running
-            alive = engine_running()
-        if want and not alive:
-            try:
-                engine_start(manual=False, record=False)   # a crash retry is not a guard restart: keep it out of the cap
-            except Exception:
-                pass
+        _watchdog_step()
 
 
 def _stats():
@@ -1267,16 +1347,18 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     load_cfg()
+    startup = "external" if EXTERNAL else "idle"
     threading.Thread(target=_sampler, daemon=True).start()
     threading.Thread(target=_watchdog, daemon=True).start()
     if not EXTERNAL:
         threading.Thread(target=_guard_loop, daemon=True).start()
         threading.Thread(target=models_list, daemon=True).start()   # so /api/stats has models_error early
-        if _cfg.get("autostart", True):
+        startup = _startup_action()
+        if startup == "start":
             threading.Thread(target=lambda: engine_start(), daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"[strata-studio] proxy 0.0.0.0:{PORT} -> engine {ENGINE}; static {STATIC}; "
-          f"family {family_of(_cfg)}{' (external)' if EXTERNAL else ''}", flush=True)
+          f"family {family_of(_cfg)}; engine {startup}", flush=True)
     srv.serve_forever()
 
 
