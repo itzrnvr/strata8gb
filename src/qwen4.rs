@@ -76,6 +76,10 @@ fn pair_mask(cpu_pairs: &[usize]) -> u64 {
     cpu_pairs.iter().fold(0u64, |m, &s| m | (1u64 << s))
 }
 
+/// `QWEN4_BELL=1`: the card decides the misses of a layer and rings a bell in pinned memory; a host thread computes them while
+/// the engine thread queues the rest of the layer. Off: the engine thread waits for the routing and computes them itself.
+fn bell_on() -> bool { envv("QWEN4_BELL").as_deref() == Some("1") }
+
 // coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core, miss_memcpy, miss_dma]
 // CPU_HIST is by CPU-computed pairs a call: one bin a count, up to HYB_PAIRS, since the calls of 1 to 8 rows mix in a run
 static CPU_HIST: [std::sync::atomic::AtomicU64; HYB_PAIRS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; HYB_PAIRS + 1];
@@ -320,6 +324,42 @@ enum RingSt {
     Dma,
 }
 
+/// The bell of the hybrid MoE (`QWEN4_BELL=1`), the Inkling path's `ExpertBell` (`src/main.rs`:5264): pinned memory that the card
+/// writes and the host thread answers. Its mirror is `struct Q4Bell` of the kernel source: the flags sit on a cache line each,
+/// because the card writes `ring` while the host writes `ack` and `abort_flag`.
+#[repr(C)]
+pub struct Q4Bell {
+    pub ring: u32, // the card: the number of the last ring; layer, n, rows, e, w, row are valid under it
+    pub pad0: [u32; 15],
+    pub ack: u32, // the host: the last ring whose CPU rows are in `hout`
+    pub pad1: [u32; 15],
+    pub abort_flag: u32, // the host: 1 ends every wait on the card at once (what it adds is then spoiled)
+    pub pad2: [u32; 15],
+    pub layer: i32,
+    pub n: i32, // jobs under the last ring, at most HYB_PAIRS
+    pub rows: i32,
+    pub pad3: i32,
+    pub e: [i32; HYB_PAIRS], // the expert of job j
+    pub w: [f32; HYB_PAIRS], // its routing weight (the combine weights the row; the host does not read it)
+    pub row: [i32; HYB_PAIRS], // its pair: the job's row of `hout`; its row of `x` is row / k
+}
+
+impl Q4Bell {
+    fn zeroed() -> Self {
+        Self { ring: 0, pad0: [0; 15], ack: 0, pad1: [0; 15], abort_flag: 0, pad2: [0; 15], layer: 0, n: 0, rows: 0, pad3: 0,
+            e: [0; HYB_PAIRS], w: [0.0; HYB_PAIRS], row: [0; HYB_PAIRS] }
+    }
+}
+
+/// The bell's buffers: the pinned `Q4Bell` and its device address, and two device words. `seq`: [0] the ring counter, [1] the ring
+/// that awaits an answer (0: none), the word the combine spins on. `mask`: the CPU pairs of the layer, a bit a pair.
+struct Bell {
+    host: usize, // pinned: the Q4Bell (kept for the life of the process, like the other pinned buffers of CpuMoe)
+    dev: u64,
+    seq: GpuAlloc,
+    mask: GpuAlloc,
+}
+
 /// Hybrid decode MoE. Routed experts missing from the VRAM cache are computed by `pool` straight from the
 /// GGUF mapping (RAM), overlapped with the GPU's cached experts; a copy thread meanwhile stages missed experts
 /// into a pinned ring, and the main thread DMAs them into reserved cache slots on the copy stream (promotion).
@@ -350,6 +390,7 @@ pub struct CpuMoe {
     pending: Mutex<Vec<(usize, usize)>>, // (layer, expert) misses queued for promotion
     mask: std::sync::atomic::AtomicU64,   // CPU-computed pairs of the current layer, for the fused combine: a bit a pair
     warm: Mutex<Option<Warm>>,            // asynchronous warm start after a prefill
+    bell: Option<Bell>,                   // QWEN4_BELL=1: the card rings the misses, a host thread computes them
 }
 
 /// Warm start in the background: a CPU thread stages one layer's hot experts at a time in a pinned half; the decode
@@ -548,6 +589,11 @@ impl CpuMoe {
             Ok(ev as usize)
         };
         let (ev_ids, ev_evict) = (mk_ev()?, mk_ev()?);
+        // the bell's pinned struct is zeroed by alloc_pinned: ring 0, ack 0 (nothing rung, nothing answered)
+        let bell = if bell_on() {
+            let (h, d) = g.cu.alloc_pinned(std::mem::size_of::<Q4Bell>())?;
+            Some(Bell { host: h as usize, dev: d, seq: GpuAlloc::zero(&g.cu, 16)?, mask: GpuAlloc::zero(&g.cu, 8)? })
+        } else { None };
         let mut ents = Vec::new();
         for _ in 0..RING {
             let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
@@ -569,6 +615,7 @@ impl CpuMoe {
             }
         }).map_err(|e| e.to_string())?;
         eprintln!("[qwen4] hybrid MoE: VRAM-missed experts on {} CPU threads (AVX2), async promotion ring {} x {:.2} MB", nt, RING, slot_bytes as f64 / 1e6);
+        if bell.is_some() { eprintln!("[qwen4] bell on (QWEN4_BELL=1): the card rings the misses of a layer, a host thread computes them, the engine thread does not wait"); }
         Ok(Self {
             pool: crate::qwen4_cpu::SpinPool::new(nt),
             scratch: Mutex::new(crate::qwen4_cpu::Scratch::new()),
@@ -578,6 +625,7 @@ impl CpuMoe {
             cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
             miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
             dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
+            bell,
         })
     }
 
@@ -3886,6 +3934,64 @@ extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_h(float* __r
     float* x = res + (size_t)r * ne;
     float g = sg[c];
     const float* src[16];
+    float wj[16];
+    for (int j = 0; j < k; ++j) {
+        int p = c * k + j;
+        src[j] = (((mask >> p) & 1u) ? hout : ed) + (size_t)p * ne;
+        wj[j] = wts[p];
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < ne; i += blockDim.x) {
+        float o = g * dsh[(size_t)c * ne + i];
+        for (int j = 0; j < k; ++j) o += wj[j] * src[j][i];
+        float v = x[i] + o * ws; x[i] = v; ss += v * v;
+    }
+    if (w == nullptr) return;
+    float inv = rsqrtf(block_sum(ss, part) / (float)ne + eps);
+    float* y = xn + (size_t)r * ne;
+    for (int i = threadIdx.x; i < ne; i += blockDim.x) y[i] = x[i] * inv * w[h * ne + i];
+}
+
+// The bell of the hybrid MoE (QWEN4_BELL=1): the mirror of Rust's Q4Bell, pinned host memory that the card writes and a host
+// thread answers (the Inkling path's ExpertBell, src/main.rs:7340). A cache line a flag: the card writes `ring` while the host
+// writes `ack` and `abort_flag`.
+struct Q4Bell {
+    volatile uint32_t ring;
+    uint32_t pad0[15];
+    volatile uint32_t ack;
+    uint32_t pad1[15];
+    volatile uint32_t abort_flag;
+    uint32_t pad2[15];
+    int32_t layer, n, rows, pad3;
+    int32_t e[64];    // the expert of job j
+    float w[64];      // its routing weight (the combine weights the row; the host does not read it)
+    int32_t row[64];  // its pair: the job's row of hout; its row of x is row / k
+};
+
+// q4_moe_post_norm_h under the bell: the CPU rows are not written when the block starts. Thread 0 spins until the host answered
+// the layer's ring (ack reached seq[1]; 0: no miss, nothing to wait for); the barrier and the system fence show the rows to the
+// block (the Inkling bell_sum_fixed_kernel, src/main.rs:9076); the mask is the device word q4_tab_bell wrote. The rows are read
+// volatile: they come from the host while this kernel runs.
+extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_hb(float* __restrict__ res, const float* __restrict__ ed,
+        const volatile float* hout, const unsigned long long* dmask, const float* __restrict__ wts, int k,
+        const float* __restrict__ dsh, const float* __restrict__ sg, const float* __restrict__ inj,
+        const float* __restrict__ w, float* __restrict__ xn, int ne, int hc, float eps, const Q4Bell* bell, const uint32_t* seq) {
+    uint32_t s = seq ? seq[1] : 0u;
+    if (threadIdx.x == 0 && s != 0u && bell) {
+        while (bell->ack < s && !bell->abort_flag) {
+            __nanosleep(500);
+            __threadfence_system();
+        }
+    }
+    __syncthreads();
+    if (s != 0u) __threadfence_system();
+    unsigned long long mask = dmask ? *dmask : 0ull;
+    __shared__ float part[32];
+    int r = blockIdx.x, c = r / hc, h = r % hc;
+    float ws = 2.0f * q4_sigmoid(inj[r]);
+    float* x = res + (size_t)r * ne;
+    float g = sg[c];
+    const volatile float* src[16];
     float wj[16];
     for (int j = 0; j < k; ++j) {
         int p = c * k + j;
@@ -8704,6 +8810,77 @@ extern "C" __global__ void q4_import_rows(const float* __restrict__ hout, float*
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < ne; i += gridDim.x * blockDim.x)
         ed[(size_t)pr * ne + i] = hout[(size_t)pr * ne + i];
 }
+// q4_import_rows under the bell: the wait of q4_moe_post_norm_hb, then the mask from the device word
+extern "C" __global__ void q4_import_rows_bell(const volatile float* hout, float* __restrict__ ed, const unsigned long long* dmask, int ne,
+                                               const Q4Bell* bell, const uint32_t* seq) {
+    uint32_t s = seq ? seq[1] : 0u;
+    if (threadIdx.x == 0 && s != 0u && bell) {
+        while (bell->ack < s && !bell->abort_flag) {
+            __nanosleep(500);
+            __threadfence_system();
+        }
+    }
+    __syncthreads();
+    if (s != 0u) __threadfence_system();
+    unsigned long long mask = dmask ? *dmask : 0ull;
+    int pr = blockIdx.y;
+    if (!((mask >> pr) & 1u)) return;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < ne; i += gridDim.x * blockDim.x)
+        ed[(size_t)pr * ne + i] = hout[(size_t)pr * ne + i];
+}
+// The bell (QWEN4_BELL=1), right after the router: which pairs the slot table does not have, decided on the card from the table
+// as this layer's expert kernels read it (stream order). One block of 256. Threads s < pairs read ids[s] and the layer's
+// slots[ids[s]]; thread 0 makes the mask (a bit a pair: the order of ids and of hout's rows), the job list in pair order, lowest
+// first (e, w, row), and the list of rows with a miss; all threads copy those rows of x to hx. System fence, barrier, then what
+// the host reads under the ring: d_mask, layer, n, rows, fence, ring, fence, seq[1] (the Inkling route_rows_ring_kernel,
+// src/main.rs:8955). seq: [0] the ring counter, [1] the ring that awaits an answer. No job: no ring; seq[1] = 0 and d_mask = 0.
+extern "C" __global__ void __launch_bounds__(256) q4_tab_bell(const int32_t* __restrict__ ids, const float* __restrict__ wts, int pairs,
+        int rows, int k, int layer, const uint64_t* __restrict__ slots, const float* __restrict__ x, float* hx, int ne,
+        Q4Bell* bell, uint32_t* seq, unsigned long long* dmask) {
+    __shared__ int miss[64];
+    __shared__ int rowmiss[8];
+    __shared__ unsigned long long shmask;
+    int tid = threadIdx.x;
+    for (int s = tid; s < pairs; s += blockDim.x) miss[s] = slots[ids[s]] == 0;
+    __syncthreads();
+    if (tid == 0) {
+        unsigned long long mask = 0ull;
+        int j = 0;
+        for (int r = 0; r < rows; ++r) rowmiss[r] = 0;
+        for (int s = 0; s < pairs; ++s) {
+            if (miss[s]) {
+                mask |= 1ull << s;
+                bell->e[j] = ids[s];
+                bell->w[j] = wts[s];
+                bell->row[j] = s;
+                ++j;
+                rowmiss[s / k] = 1;
+            }
+        }
+        shmask = mask;
+    }
+    __syncthreads();
+    unsigned long long mask = shmask;
+    if (mask == 0ull) {
+        if (tid == 0) { *dmask = 0ull; seq[1] = 0u; }
+        return;
+    }
+    int total = rows * ne;
+    for (int i = tid; i < total; i += blockDim.x) if (rowmiss[i / ne]) hx[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *dmask = mask;
+        bell->layer = layer;
+        bell->n = __popc((unsigned)mask) + __popc((unsigned)(mask >> 32));
+        bell->rows = rows;
+        __threadfence_system();
+        uint32_t s = ++seq[0];
+        bell->ring = s;
+        __threadfence_system();
+        seq[1] = s;
+    }
+}
 extern "C" __global__ void q4_tab_set(unsigned long long* tab, int idx, unsigned long long v) { tab[idx] = v; }
 extern "C" __global__ void q4_copy_f32(float* __restrict__ dst, const float* __restrict__ src, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
@@ -8818,7 +8995,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize,
 }
 
 struct GdnConvState {
@@ -8993,7 +9170,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
         };
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
