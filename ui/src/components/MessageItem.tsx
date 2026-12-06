@@ -1,5 +1,5 @@
 import { memo, useCallback, useState } from "react";
-import { AlertTriangle, Check, ChevronDown, Copy, Pencil, RotateCcw, Sparkles, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, Copy, Pencil, RotateCcw, X } from "lucide-react";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Markdown, InlineMarkdown, copyText } from "./Markdown";
@@ -204,7 +204,6 @@ export const MessageItem = memo(function MessageItem({
       ) : (
         <div className="flex min-w-0 flex-col gap-1.5">
           <div className="flex min-h-6 items-center gap-2">
-            <Sparkles className="size-3.5 shrink-0 text-[var(--ds-text-muted)]" aria-hidden />
             <span className="truncate text-[12px] font-medium text-[var(--ds-text-secondary)]">
               {showAuthor ? author : <span className="sr-only">{author}</span>}
             </span>

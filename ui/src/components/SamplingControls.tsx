@@ -1,5 +1,4 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useStudio } from "@/lib/store";
 import {
@@ -359,7 +358,6 @@ export function SamplingControls({
       </div>
 
       <p className="border-t border-border pt-2.5 text-[12px] leading-tight text-[var(--ds-text-muted)]">
-        <Sparkles className="mr-1 inline size-3 text-link-text" aria-hidden />
         {samplingSummary(params)}. Saved for this model in this browser.
       </p>
     </div>
