@@ -2638,6 +2638,49 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_round_trip_through_the_openai_api() {
+        let body = parse(r#"{"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}"#);
+        let req = openai_request(&body, "off").unwrap();
+        assert!(render_request(&req).unwrap().contains("# Tools"));
+        let mut sc = Scanner::new(false, &req.stops, &req.tools, "call_", "chatcmpl-qwen4-1", true);
+        let mut events = sc.push("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>");
+        events.extend(sc.finish());
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(openai_finish_reason(finish_of(sc.stop(), false, sc.calls())), "tool_calls");
+        let msg = openai_message("", "", &calls);
+        let follow_up = parse(&format!(
+            r#"{{"messages":[{{"role":"user","content":"Weather?"}},{{"role":"assistant","content":null,"tool_calls":{}}},{{"role":"tool","tool_call_id":"{}","content":"21 C"}}]}}"#,
+            compact(msg.get("tool_calls").unwrap()),
+            calls[0].id
+        ));
+        let prompt = render_request(&openai_request(&follow_up, "off").unwrap()).unwrap();
+        assert!(prompt.contains("<function=get_weather>\n<parameter=city>\nParis\n</parameter>"), "{}", prompt);
+        assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
+    }
+
+    #[test]
+    fn a_tool_round_trip_through_the_anthropic_api() {
+        let body = parse(r#"{"max_tokens":64,"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":[{"name":"get_weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}]}"#);
+        let req = anthropic_request(&body, "off").unwrap();
+        assert!(render_request(&req).unwrap().contains("# Tools"));
+        let mut sc = Scanner::new(false, &req.stops, &req.tools, "toolu_", "msg_qwen4_1", true);
+        let mut events = sc.push("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>");
+        events.extend(sc.finish());
+        let calls = calls_of(&events);
+        let blocks = anthropic_content(false, "", "", &calls);
+        let resp = anthropic_message("msg_qwen4_1", "qwen4-35b-a3b", blocks, "tool_use", None, 10, 5);
+        let follow_up = parse(&format!(
+            r#"{{"max_tokens":64,"messages":[{{"role":"user","content":"Weather?"}},{{"role":"assistant","content":{}}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{}","content":"21 C"}}]}}]}}"#,
+            compact(resp.get("content").unwrap()),
+            calls[0].id
+        ));
+        let prompt = render_request(&anthropic_request(&follow_up, "off").unwrap()).unwrap();
+        assert!(prompt.contains("<function=get_weather>\n<parameter=city>\nParis\n</parameter>"), "{}", prompt);
+        assert!(prompt.contains("<|im_start|>tool\n21 C\n<|im_end|>\n"), "{}", prompt);
+    }
+
+    #[test]
     fn anthropic_errors_have_anthropics_shape() {
         let e = ApiError::new(529, "overloaded_error", "busy".to_string());
         assert_eq!(compact(&anthropic_error_body(&e)), r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#);
