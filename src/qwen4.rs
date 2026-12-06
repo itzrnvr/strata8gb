@@ -338,7 +338,7 @@ pub struct Q4Bell {
     pub layer: i32,
     pub n: i32, // jobs under the last ring, at most HYB_PAIRS
     pub rows: i32,
-    pub pad3: i32,
+    pub late: i32, // the card: it stopped waiting for the last ring after a second; the CPU rows of that layer are missing
     pub e: [i32; HYB_PAIRS], // the expert of job j
     pub w: [f32; HYB_PAIRS], // its routing weight (the combine weights the row; the host does not read it)
     pub row: [i32; HYB_PAIRS], // its pair: the job's row of `hout`; its row of `x` is row / k
@@ -346,26 +346,60 @@ pub struct Q4Bell {
 
 impl Q4Bell {
     fn zeroed() -> Self {
-        Self { ring: 0, pad0: [0; 15], ack: 0, pad1: [0; 15], abort_flag: 0, pad2: [0; 15], layer: 0, n: 0, rows: 0, pad3: 0,
+        Self { ring: 0, pad0: [0; 15], ack: 0, pad1: [0; 15], abort_flag: 0, pad2: [0; 15], layer: 0, n: 0, rows: 0, late: 0,
             e: [0; HYB_PAIRS], w: [0.0; HYB_PAIRS], row: [0; HYB_PAIRS] }
     }
 }
 
-/// The bell's buffers: the pinned `Q4Bell` and its device address, and two device words. `seq`: [0] the ring counter, [1] the ring
-/// that awaits an answer (0: none), the word the combine spins on. `mask`: the CPU pairs of the layer, a bit a pair.
+/// The bell's buffers: the pinned `Q4Bell` and its device address, two device words, and the thread that answers. `seq`: [0] the
+/// ring counter, [1] the ring that awaits an answer (0: none), the word the combine spins on. `mask`: the CPU pairs of the layer,
+/// a bit a pair.
 struct Bell {
     host: usize, // pinned: the Q4Bell (kept for the life of the process, like the other pinned buffers of CpuMoe)
     dev: u64,
     seq: GpuAlloc,
     mask: GpuAlloc,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>, // Drop: the thread ends after the ring it is on
+    thread: Option<std::thread::JoinHandle<()>>,
+    shared: std::sync::Arc<BellShared>,
+}
+
+/// What the bell thread shares with the engine thread, each piece behind its own lock and no two held together across the
+/// threads. The expert cache is not among them: the bell thread hands the ids of its pairs to `touched`, and the engine thread
+/// makes the LRU stamps under its own cache lock.
+struct BellShared {
+    pool: std::sync::Arc<crate::qwen4_cpu::SpinPool>,
+    scratch: std::sync::Arc<Mutex<crate::qwen4_cpu::Scratch>>,
+    pending: std::sync::Arc<Mutex<Vec<(usize, usize)>>>,
+    miss_cnt: std::sync::Arc<Mutex<(Vec<u8>, u64)>>,
+    touched: Mutex<Vec<(usize, Vec<usize>)>>, // a layer and the ids of all its pairs, in ring order
+    cpu_experts: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    fail: Mutex<Option<String>>, // why a ring was answered without its rows: the engine thread fails at its next hybrid layer
+    hx: usize, hout: usize, hids: usize,
+    layers: Vec<BellLayer>,
+    ne: usize, ff: usize, k: usize,
+}
+
+/// The three expert tensors of a layer, for the bell thread: the slices the engine thread's own job reads, with the borrow of
+/// the GGUF mapping let go. Sound while the thread runs: `CpuMoe` joins it (its Drop), and the mapping outlives the model.
+#[derive(Clone, Copy)]
+struct BellLayer { gate: Mat<'static>, up: Mat<'static>, down: Mat<'static> }
+
+impl BellLayer {
+    fn of(l: &Layer) -> Self {
+        let unbounded = |m: &Mat| -> Mat<'static> {
+            Mat { dev: 0, dev_ty: m.dev_ty, ty: m.ty, data: unsafe { std::slice::from_raw_parts(m.data.as_ptr(), m.data.len()) }, n_in: m.n_in, n_out: m.n_out, rb: m.rb }
+        };
+        Self { gate: unbounded(&l.gate_exps), up: unbounded(&l.up_exps), down: unbounded(&l.down_exps) }
+    }
 }
 
 /// Hybrid decode MoE. Routed experts missing from the VRAM cache are computed by `pool` straight from the
 /// GGUF mapping (RAM), overlapped with the GPU's cached experts; a copy thread meanwhile stages missed experts
 /// into a pinned ring, and the main thread DMAs them into reserved cache slots on the copy stream (promotion).
 pub struct CpuMoe {
-    pool: crate::qwen4_cpu::SpinPool,
-    scratch: Mutex<crate::qwen4_cpu::Scratch>,
+    pool: std::sync::Arc<crate::qwen4_cpu::SpinPool>, // shared with the bell thread (QWEN4_BELL=1)
+    scratch: std::sync::Arc<Mutex<crate::qwen4_cpu::Scratch>>,
     hx: usize,   // pinned: activations of up to HYB_ROWS tokens
     hout: usize, // pinned: expert outputs of up to HYB_PAIRS pairs
     hids: usize, // pinned: routing ids of up to HYB_PAIRS pairs
@@ -377,17 +411,17 @@ pub struct CpuMoe {
     ready: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>>,
     inflight: Mutex<std::collections::HashSet<(u16, u16)>>,
     tx: Mutex<mpsc::Sender<(usize, Vec<(usize, usize)>)>>, // ring index, pieces (src addr, len)
-    pub cpu_experts: std::sync::atomic::AtomicU64,
+    pub cpu_experts: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub promoted: std::sync::atomic::AtomicU64,
     seq: std::sync::atomic::AtomicU64,
-    miss_cnt: Mutex<(Vec<u8>, u64)>, // per (layer, expert) recent misses, and misses since the last decay
+    miss_cnt: std::sync::Arc<Mutex<(Vec<u8>, u64)>>, // per (layer, expert) recent misses, and misses since the last decay
     // device slot table [layer][expert] -> VRAM address of the cached expert, 0 = not cached (pinned mirror on the host)
     dtab: GpuAlloc,
     htab: usize,
     dirty: std::sync::atomic::AtomicBool, // the cache changed outside the hybrid path: rebuild the table
     ev_ids: usize,   // after the routing ids/activations download
     ev_evict: usize, // after the last table update that evicted a slot: promotion DMAs wait for it
-    pending: Mutex<Vec<(usize, usize)>>, // (layer, expert) misses queued for promotion
+    pending: std::sync::Arc<Mutex<Vec<(usize, usize)>>>, // (layer, expert) misses queued for promotion
     mask: std::sync::atomic::AtomicU64,   // CPU-computed pairs of the current layer, for the fused combine: a bit a pair
     warm: Mutex<Option<Warm>>,            // asynchronous warm start after a prefill
     bell: Option<Bell>,                   // QWEN4_BELL=1: the card rings the misses, a host thread computes them
@@ -573,7 +607,7 @@ impl CpuMoe {
             for j in &w.jobs { if j.st != 3 { for &(_, _, _, _, sl) in &j.dsts { c.release(sl); } } }
         }
     }
-    fn new(g: &Gpu, slot_bytes: usize, ne: usize) -> Result<Self, String> {
+    fn new(g: &Gpu, slot_bytes: usize, ne: usize, layers: &[Layer], ff: usize, k: usize) -> Result<Self, String> {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let nt = envv("QWEN4_CPU_THREADS").and_then(|v| v.parse().ok()).unwrap_or(8usize);
         let (hx, dx) = g.cu.alloc_pinned(HYB_ROWS * ne * 4)?;
@@ -589,10 +623,25 @@ impl CpuMoe {
             Ok(ev as usize)
         };
         let (ev_ids, ev_evict) = (mk_ev()?, mk_ev()?);
+        // behind an Arc where the bell thread shares them (QWEN4_BELL=1)
+        let pool = std::sync::Arc::new(crate::qwen4_cpu::SpinPool::new(nt));
+        let scratch = std::sync::Arc::new(Mutex::new(crate::qwen4_cpu::Scratch::new()));
+        let miss_cnt = std::sync::Arc::new(Mutex::new((vec![0u8; 64 * 256], 0)));
+        let pending = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let cpu_experts = std::sync::Arc::new(AtomicU64::new(0));
         // the bell's pinned struct is zeroed by alloc_pinned: ring 0, ack 0 (nothing rung, nothing answered)
         let bell = if bell_on() {
             let (h, d) = g.cu.alloc_pinned(std::mem::size_of::<Q4Bell>())?;
-            Some(Bell { host: h as usize, dev: d, seq: GpuAlloc::zero(&g.cu, 16)?, mask: GpuAlloc::zero(&g.cu, 8)? })
+            let shared = std::sync::Arc::new(BellShared {
+                pool: std::sync::Arc::clone(&pool), scratch: std::sync::Arc::clone(&scratch), pending: std::sync::Arc::clone(&pending),
+                miss_cnt: std::sync::Arc::clone(&miss_cnt), cpu_experts: std::sync::Arc::clone(&cpu_experts),
+                touched: Mutex::new(Vec::new()), fail: Mutex::new(None),
+                hx: hx as usize, hout: hout as usize, hids: hids as usize,
+                layers: layers.iter().map(BellLayer::of).collect(), ne, ff, k,
+            });
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let thread = bell_thread(h as usize, std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop));
+            Some(Bell { host: h as usize, dev: d, seq: GpuAlloc::zero(&g.cu, 16)?, mask: GpuAlloc::zero(&g.cu, 8)?, stop, thread: Some(thread), shared })
         } else { None };
         let mut ents = Vec::new();
         for _ in 0..RING {
@@ -617,14 +666,14 @@ impl CpuMoe {
         eprintln!("[qwen4] hybrid MoE: VRAM-missed experts on {} CPU threads (AVX2), async promotion ring {} x {:.2} MB", nt, RING, slot_bytes as f64 / 1e6);
         if bell.is_some() { eprintln!("[qwen4] bell on (QWEN4_BELL=1): the card rings the misses of a layer, a host thread computes them, the engine thread does not wait"); }
         Ok(Self {
-            pool: crate::qwen4_cpu::SpinPool::new(nt),
-            scratch: Mutex::new(crate::qwen4_cpu::Scratch::new()),
+            pool,
+            scratch,
             hx: hx as usize, hout: hout as usize, hids: hids as usize, dx: dx as u64, dout: dout as u64, dids: dids as u64,
             tabk: std::sync::atomic::AtomicUsize::new(0), ring: ring_addr, slot_bytes,
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
-            cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
-            miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
-            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
+            cpu_experts, promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
+            miss_cnt,
+            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending, mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
             bell,
         })
     }
@@ -663,18 +712,7 @@ impl CpuMoe {
     }
 
     /// Admission: promote an expert on its `QWEN4_PROMOTE_MIN`-th recent miss (counters halve every 4096 misses).
-    fn admit(&self, layer: usize, e: usize) -> bool {
-        let need = envv("QWEN4_PROMOTE_MIN").and_then(|v| v.parse().ok()).unwrap_or(4u8);
-        let mut mc = self.miss_cnt.lock().unwrap();
-        mc.1 += 1;
-        if mc.1 >= 4096 {
-            mc.1 = 0;
-            mc.0.iter_mut().for_each(|x| *x >>= 1);
-        }
-        let k = (layer.min(63)) * 256 + e;
-        mc.0[k] = mc.0[k].saturating_add(1);
-        mc.0[k] >= need
-    }
+    fn admit(&self, layer: usize, e: usize) -> bool { admit_in(&self.miss_cnt, layer, e) }
 
     /// Queue (layer, expert) for promotion into VRAM if a ring slot is free.
     fn request(&self, g: &Gpu, c: &mut ExpertCache, key: (u16, u16), parts: [&[u8]; 3]) {
@@ -740,6 +778,176 @@ impl CpuMoe {
             std::thread::yield_now();
         }
     }
+
+    /// QWEN4_BELL=1: why the bell thread answered a ring without its rows, once the card is past it.
+    fn bell_failure(&self) -> Option<String> {
+        let b = self.bell.as_ref()?;
+        let late = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*(b.host as *const Q4Bell)).late)) };
+        let fail = b.shared.fail.lock().unwrap();
+        if let Some(m) = fail.as_ref() { return Some(m.clone()); }
+        (late != 0).then(|| format!("the card stopped waiting for ring {} after a second: the host did not answer it", unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*(b.host as *const Q4Bell)).ring)) }))
+    }
+}
+
+impl Drop for CpuMoe {
+    /// QWEN4_BELL=1: the thread ends after the ring it is on, and the card's waits end at once (a combine may still be
+    /// queued: what it adds is then spoiled, as the engine is going). The Inkling path's shutdown (`src/main.rs`:17080).
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if let Some(b) = self.bell.as_mut() {
+            b.stop.store(true, Ordering::Release);
+            unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!((*(b.host as *mut Q4Bell)).abort_flag), 1) };
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if let Some(h) = b.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+/// Admission (`CpuMoe::admit`), on either thread: promote an expert on its `QWEN4_PROMOTE_MIN`-th recent miss (counters halve
+/// every 4096 misses).
+fn admit_in(mc: &Mutex<(Vec<u8>, u64)>, layer: usize, e: usize) -> bool {
+    let need = envv("QWEN4_PROMOTE_MIN").and_then(|v| v.parse().ok()).unwrap_or(4u8);
+    let mut mc = mc.lock().unwrap();
+    mc.1 += 1;
+    if mc.1 >= 4096 {
+        mc.1 = 0;
+        mc.0.iter_mut().for_each(|x| *x >>= 1);
+    }
+    let k = (layer.min(63)) * 256 + e;
+    mc.0[k] = mc.0[k].saturating_add(1);
+    mc.0[k] >= need
+}
+
+const BELL_EXPERTS: usize = 256; // the slot table's experts a layer (dtab: layer * 256 + expert)
+
+/// The jobs a ring lists, checked before anything is read through them: `(layer, rows, [(expert, pair)])` for j < n, in the
+/// card's order. That is the pair order, lowest first, of the list the engine thread builds from its own decision.
+fn bell_jobs(bell: &Q4Bell, k: usize, layers: usize) -> Result<(usize, usize, Vec<(usize, usize)>), String> {
+    let say = |what: &str| format!("ring {}: {what} (layer {}, {} jobs, {} rows)", bell.ring, bell.layer, bell.n, bell.rows);
+    let (il, n, rows) = (bell.layer as usize, bell.n as usize, bell.rows as usize);
+    if il >= layers {
+        return Err(say("a layer the model does not have"));
+    }
+    if rows == 0 || rows > HYB_ROWS || n == 0 || n > HYB_PAIRS || rows * k > HYB_PAIRS {
+        return Err(say("a count the pinned buffers do not hold"));
+    }
+    let pairs = rows * k;
+    let jobs = (0..n)
+        .map(|j| {
+            let (e, s) = (bell.e[j] as usize, bell.row[j] as usize);
+            if e >= BELL_EXPERTS || s >= pairs {
+                return Err(say(&format!("job {j}: expert {e}, pair {s} of {pairs}")));
+            }
+            Ok((e, s))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((il, rows, jobs))
+}
+
+/// One CPU job of the hybrid MoE, as both threads build it: pair `s` (row `s / k`) of expert `e`, its unweighted down row at
+/// `hout + s * ne`. The same list gives `qwen4_cpu::moe` the same groups and the same results on either thread.
+fn cpu_expert<'m>(gate: &Mat<'m>, up: &Mat<'m>, down: &Mat<'m>, e: usize, s: usize, k: usize, ff: usize, ne: usize, hout: usize) -> crate::qwen4_cpu::CpuExpert<'m> {
+    let (gm, um, dm) = (gate.expert(e, ff), up.expert(e, ff), down.expert(e, ne));
+    crate::qwen4_cpu::CpuExpert { gate: gm.data, up: um.data, down: dm.data, tg: gm.ty, tu: um.ty, td: dm.ty, x: s / k, out: (hout + s * ne * 4) as *mut f32 }
+}
+
+/// The card's wait in Rust (`q4_moe_post_norm_hb`, `q4_import_rows_bell`): `s` is the ring it waits for, 0 for none.
+fn bell_wait_over(ack: u32, s: u32) -> bool { s == 0 || ack >= s }
+
+fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() { (*s).into() } else if let Some(s) = p.downcast_ref::<String>() { s.clone() } else { "a panic without a message".into() }
+}
+
+impl BellShared {
+    /// Ring `r`: the jobs it lists (rows `s` of `hout`), then the ack the card waits for. Then what is not on the card's path:
+    /// the LRU stamps (through `touched`) and the promotions, the bookkeeping of the engine thread's own decision.
+    fn answer(&self, bell: *const Q4Bell, r: u32) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let t0 = Instant::now();
+        let (b, mut ids, mut jobs) = (unsafe { &*bell }, Vec::new(), Vec::new());
+        let failed = match bell_jobs(b, self.k, self.layers.len()) {
+            Ok((il, rows, js)) => {
+                let l = &self.layers[il];
+                // every pair's id, before the ack: the next layer's router overwrites them once the card is past the combine
+                ids = (0..rows * self.k).map(|i| unsafe { std::ptr::read_volatile((self.hids as *const i32).add(i)) } as usize).collect();
+                let x = unsafe { std::slice::from_raw_parts(self.hx as *const f32, rows * self.ne) };
+                let list: Vec<crate::qwen4_cpu::CpuExpert> = js.iter().map(|&(e, s)| cpu_expert(&l.gate, &l.up, &l.down, e, s, self.k, self.ff, self.ne, self.hout)).collect();
+                jobs = js;
+                let mut sc = self.scratch.lock().unwrap();
+                // a panic must not leave the card waiting: caught, the ack goes out, the engine thread fails at its next layer
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &list)));
+                let m = list.len().min(HYB_PAIRS);
+                CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                CPU_HISTN[m].fetch_add(1, Relaxed);
+                self.cpu_experts.fetch_add(list.len() as u64, Relaxed);
+                run.err().map(panic_text)
+            }
+            Err(e) => Some(e),
+        };
+        prof_add(9, t0);
+        // the card goes on as soon as this lands: the rows of `hout` are complete, or the ring was not one the host could answer
+        std::sync::atomic::fence(Release);
+        unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!((*bell.cast_mut()).ack), r) };
+        let il = match (failed, jobs.is_empty()) {
+            (Some(m), _) => {
+                let mut f = self.fail.lock().unwrap();
+                if f.is_none() { *f = Some(format!("ring {r}: {m}")); }
+                return;
+            }
+            // the card rings only for a layer with a miss: no job under a ring is a ring misread
+            (None, true) => {
+                let mut f = self.fail.lock().unwrap();
+                if f.is_none() { *f = Some(format!("ring {r}: layer {} lists no job", b.layer)); }
+                return;
+            }
+            (None, false) => b.layer as usize,
+        };
+        self.touched.lock().unwrap().push((il, ids));
+        if envv("QWEN4_NO_PROMOTE").is_none() {
+            let mut missed: Vec<usize> = Vec::new();
+            for &(e, _) in &jobs {
+                if !missed.contains(&e) {
+                    missed.push(e);
+                }
+            }
+            let mut pend = self.pending.lock().unwrap();
+            for &e in missed.iter().filter(|&&e| admit_in(&self.miss_cnt, il, e)) {
+                pend.push((il, e));
+            }
+        }
+    }
+}
+
+/// The bell thread (`q4bell`): each new ring is a layer's CPU experts, answered with `ack`. The Inkling loop (`src/main.rs`:
+/// 16482) with its idle ladder: spin, then yield after 250,000 turns, then sleep 500 us. Issue #83 there: one core at full speed
+/// for the life of the process was heat this PC does not need, and a decode rings every layer, so the sleep is never inside one.
+fn bell_thread(bell_addr: usize, sh: std::sync::Arc<BellShared>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering;
+    std::thread::Builder::new().name("q4bell".into()).spawn(move || {
+        let bell = bell_addr as *const Q4Bell;
+        let mut last = 0u32;
+        let mut idle_spins = 0u32;
+        while !stop.load(Ordering::Acquire) {
+            let r = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*bell).ring)) };
+            if r == last {
+                idle_spins += 1;
+                if idle_spins < 250_000 {
+                    std::hint::spin_loop();
+                } else if idle_spins < 4_000_000 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                }
+                continue;
+            }
+            idle_spins = 0;
+            last = r;
+            std::sync::atomic::fence(Ordering::Acquire);
+            sh.answer(bell, r);
+        }
+    }).expect("spawn the bell thread")
 }
 
 impl HostTier {
@@ -1473,7 +1681,7 @@ impl<'a> Model<'a> {
                 hits: 0, misses: 0, _mem: mem, resv: vec![false; n_slots],
             }));
             if cpu_on {
-                g.cpu = Some(CpuMoe::new(&g, slot, ne)?);
+                g.cpu = Some(CpuMoe::new(&g, slot, ne, &self.layers, ff, self.hp.n_used)?);
                 if envv("QWEN4_NO_PREFAULT").is_none() {
                     // map every routed-expert page into the working set now: a soft fault per 4 KB page on the
                     // decode path costs more than the dot products themselves
@@ -3952,6 +4160,15 @@ extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_h(float* __r
     for (int i = threadIdx.x; i < ne; i += blockDim.x) y[i] = x[i] * inv * w[h * ne + i];
 }
 
+// ns since an arbitrary point (sm_70+), and how long the card waits for the host's answer to a ring before it goes on and says
+// so in `late`: the engine thread fails at its next hybrid layer, where an endless spin would have met the Windows watchdog.
+#define Q4_BELL_WAIT_NS 1000000000ull
+__device__ __forceinline__ unsigned long long q4_globaltimer() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
 // The bell of the hybrid MoE (QWEN4_BELL=1): the mirror of Rust's Q4Bell, pinned host memory that the card writes and a host
 // thread answers (the Inkling path's ExpertBell, src/main.rs:7340). A cache line a flag: the card writes `ring` while the host
 // writes `ack` and `abort_flag`.
@@ -3962,7 +4179,8 @@ struct Q4Bell {
     uint32_t pad1[15];
     volatile uint32_t abort_flag;
     uint32_t pad2[15];
-    int32_t layer, n, rows, pad3;
+    int32_t layer, n, rows;
+    volatile int32_t late;   // the card: it stopped waiting for the last ring (Q4_BELL_WAIT_NS); the CPU rows of that layer are missing
     int32_t e[64];    // the expert of job j
     float w[64];      // its routing weight (the combine weights the row; the host does not read it)
     int32_t row[64];  // its pair: the job's row of hout; its row of x is row / k
@@ -3975,12 +4193,14 @@ struct Q4Bell {
 extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_hb(float* __restrict__ res, const float* __restrict__ ed,
         const volatile float* hout, const unsigned long long* dmask, const float* __restrict__ wts, int k,
         const float* __restrict__ dsh, const float* __restrict__ sg, const float* __restrict__ inj,
-        const float* __restrict__ w, float* __restrict__ xn, int ne, int hc, float eps, const Q4Bell* bell, const uint32_t* seq) {
+        const float* __restrict__ w, float* __restrict__ xn, int ne, int hc, float eps, Q4Bell* bell, const uint32_t* seq) {
     uint32_t s = seq ? seq[1] : 0u;
     if (threadIdx.x == 0 && s != 0u && bell) {
+        unsigned long long t0 = q4_globaltimer();
         while (bell->ack < s && !bell->abort_flag) {
             __nanosleep(500);
             __threadfence_system();
+            if (q4_globaltimer() - t0 > Q4_BELL_WAIT_NS) { bell->late = 1; __threadfence_system(); break; }
         }
     }
     __syncthreads();
@@ -8812,12 +9032,14 @@ extern "C" __global__ void q4_import_rows(const float* __restrict__ hout, float*
 }
 // q4_import_rows under the bell: the wait of q4_moe_post_norm_hb, then the mask from the device word
 extern "C" __global__ void q4_import_rows_bell(const volatile float* hout, float* __restrict__ ed, const unsigned long long* dmask, int ne,
-                                               const Q4Bell* bell, const uint32_t* seq) {
+                                               Q4Bell* bell, const uint32_t* seq) {
     uint32_t s = seq ? seq[1] : 0u;
     if (threadIdx.x == 0 && s != 0u && bell) {
+        unsigned long long t0 = q4_globaltimer();
         while (bell->ack < s && !bell->abort_flag) {
             __nanosleep(500);
             __threadfence_system();
+            if (q4_globaltimer() - t0 > Q4_BELL_WAIT_NS) { bell->late = 1; __threadfence_system(); break; }
         }
     }
     __syncthreads();
