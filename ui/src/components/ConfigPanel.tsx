@@ -17,6 +17,7 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useStudio } from "@/lib/store";
+import { useEngineInfo } from "@/lib/engineInfo";
 import { EFFORTS, type Stats } from "@/lib/types";
 
 /* ------------------------------------------------------------------ *
@@ -394,6 +395,33 @@ function SliderRow({
   );
 }
 
+/** A label/value line for data the UI only reads (external engine). */
+function ReadOnlyRow({
+  label,
+  value,
+  mono = true,
+}: {
+  label: string;
+  value: React.ReactNode;
+  mono?: boolean;
+}) {
+  return (
+    <div className="flex flex-col gap-1 rounded-lg border border-border/60 px-4 py-2.5 @min-[280px]:flex-row @min-[280px]:items-baseline @min-[280px]:justify-between @min-[280px]:gap-4">
+      <span className="text-[11px] font-normal uppercase tracking-wider text-muted-foreground">
+        {label}
+      </span>
+      <span
+        className={cn(
+          "min-w-0 break-words text-sm text-foreground",
+          mono && "metric text-xs",
+        )}
+      >
+        {value}
+      </span>
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------------ *
  * Panel
  * ------------------------------------------------------------------ */
@@ -404,6 +432,9 @@ export function ConfigPanel() {
   const setParams = useStudio((s) => s.setParams);
   const systemPrompt = useStudio((s) => s.systemPrompt);
   const setSystemPrompt = useStudio((s) => s.setSystemPrompt);
+  const engine = useEngineInfo();
+  /** External engine: process, model and cache belong to whoever started it. */
+  const external = engine.external;
 
   const [draft, setDraft] = useState<EngineConfig | null>(null);
   const [busy, setBusy] = useState<EngineAction | "apply" | null>(null);
@@ -436,6 +467,7 @@ export function ConfigPanel() {
 
   /* Fallback source when the stats poll has not produced a config yet. */
   useEffect(() => {
+    if (external) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -450,7 +482,7 @@ export function ConfigPanel() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [external]);
 
   const dirty = useMemo(() => {
     if (!draft || !serverJson) return false;
@@ -526,68 +558,117 @@ export function ConfigPanel() {
       <ScrollArea className="min-h-0 flex-1">
         <div className="flex flex-col gap-8 p-4 sm:p-6">
           {/* ------------------------------------------------ Engine */}
-          <Section
-            title="Engine"
-            action={
-              <Badge
-                variant="outline"
-                className={cn(
-                  "gap-2",
-                  running
-                    ? "border-success/40 bg-success/10 text-success"
-                    : "border-border/60 text-muted-foreground",
-                )}
-              >
-                <span
+          {external ? (
+            <Section
+              title="Engine"
+              action={
+                <Badge
+                  variant="outline"
                   className={cn(
-                    "size-1.5 rounded-full",
-                    running ? "bg-success" : "bg-muted-foreground/50",
+                    "gap-2",
+                    engine.online
+                      ? "border-success/40 bg-success/10 text-success"
+                      : "border-border/60 text-muted-foreground",
                   )}
+                >
+                  <span
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      engine.online ? "bg-success" : "bg-muted-foreground/50",
+                    )}
+                  />
+                  {engine.online ? "Running" : "Stopped"}
+                </Badge>
+              }
+            >
+              <div className="grid grid-cols-1 gap-2 @min-[420px]:grid-cols-2">
+                <ReadOnlyRow label="Model" value={engine.modelId ?? "—"} />
+                <ReadOnlyRow
+                  label="Max context"
+                  value={
+                    engine.maxContext != null
+                      ? `${engine.maxContext.toLocaleString("en-US")} tokens`
+                      : "—"
+                  }
                 />
-                {running ? "Running" : "Stopped"}
-              </Badge>
-            }
-          >
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-              <span className="text-[11px] uppercase tracking-wider text-muted-foreground">
-                pid{" "}
-                <span className="metric ml-1 text-xs text-foreground">
-                  {proc?.pid ?? "—"}
+                <ReadOnlyRow label="KV format" value={engine.kvFormat ?? "—"} />
+                {stats?.engine?.mtp !== undefined ? (
+                  <ReadOnlyRow label="MTP drafting" value={engine.mtp ? "on" : "off"} mono={false} />
+                ) : null}
+                <ReadOnlyRow label="Engine address" value={engine.engineBase ?? "—"} />
+                {proc && proc.uptime_s > 0 ? (
+                  <ReadOnlyRow label="Uptime" value={formatUptime(proc.uptime_s)} />
+                ) : null}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                This engine is started outside the Studio UI, so the proxy only forwards requests to it
+                {engine.enginePort ? ` on port ${engine.enginePort}` : ""}. Load, unload and reload happen
+                where it is launched; nothing on this page starts or stops it.
+              </p>
+            </Section>
+          ) : (
+            <Section
+              title="Engine"
+              action={
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    "gap-2",
+                    running
+                      ? "border-success/40 bg-success/10 text-success"
+                      : "border-border/60 text-muted-foreground",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "size-1.5 rounded-full",
+                      running ? "bg-success" : "bg-muted-foreground/50",
+                    )}
+                  />
+                  {running ? "Running" : "Stopped"}
+                </Badge>
+              }
+            >
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                <span className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                  pid{" "}
+                  <span className="metric ml-1 text-xs text-foreground">
+                    {proc?.pid ?? "—"}
+                  </span>
                 </span>
-              </span>
-              <span className="text-[11px] uppercase tracking-wider text-muted-foreground">
-                uptime{" "}
-                <span className="metric ml-1 text-xs text-foreground">
-                  {formatUptime(proc?.uptime_s ?? 0)}
+                <span className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                  uptime{" "}
+                  <span className="metric ml-1 text-xs text-foreground">
+                    {formatUptime(proc?.uptime_s ?? 0)}
+                  </span>
                 </span>
-              </span>
-            </div>
+              </div>
 
-            <div className="flex flex-wrap gap-2">
-              <Button
-                onClick={() => void runEngineAction("start")}
-                disabled={busy !== null}
-                className="h-8"
-              >
-                {busy === "start" ? "Loading…" : "Load"}
-              </Button>
-              <Button
-                variant="destructive"
-                onClick={() => void runEngineAction("stop")}
-                disabled={busy !== null}
-                className="h-8"
-              >
-                {busy === "stop" ? "Unloading…" : "Unload"}
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => void runEngineAction("reload")}
-                disabled={busy !== null}
-                className="h-8"
-              >
-                {busy === "reload" ? "Reloading…" : "Reload"}
-              </Button>
-            </div>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  onClick={() => void runEngineAction("start")}
+                  disabled={busy !== null}
+                  className="h-8"
+                >
+                  {busy === "start" ? "Loading…" : "Load"}
+                </Button>
+                <Button
+                  variant="destructive"
+                  onClick={() => void runEngineAction("stop")}
+                  disabled={busy !== null}
+                  className="h-8"
+                >
+                  {busy === "stop" ? "Unloading…" : "Unload"}
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => void runEngineAction("reload")}
+                  disabled={busy !== null}
+                  className="h-8"
+                >
+                  {busy === "reload" ? "Reloading…" : "Reload"}
+                </Button>
+              </div>
 
             {engineFeedback ? (
               <p
@@ -600,9 +681,12 @@ export function ConfigPanel() {
               </p>
             ) : null}
           </Section>
+          )}
 
           <Separator className="bg-border/60" />
 
+          {!external && (
+            <>
           {/* ------------------------------------- Model & cache */}
           <Section title="Model & cache">
             {!draft ? (
@@ -809,6 +893,8 @@ export function ConfigPanel() {
               </p>
             ) : null}
           </Section>
+            </>
+          )}
 
           <Separator className="bg-border/60" />
 

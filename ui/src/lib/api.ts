@@ -1,9 +1,17 @@
 import type { Params, Stats } from "./types";
 
+export interface StreamTimings {
+  prefill_ms?: number;
+  decode_ms?: number;
+  dflash2_drafted?: number;
+  dflash2_accepted?: number;
+}
+
 export interface StreamHandlers {
   onReasoning?: (chunk: string) => void;
   onContent?: (chunk: string) => void;
   onUsage?: (u: { prompt_tokens?: number; completion_tokens?: number; cached_tokens?: number }) => void;
+  onTimings?: (t: StreamTimings) => void;
   onDone?: (finishReason: string) => void;
   onError?: (err: string) => void;
 }
@@ -35,6 +43,10 @@ export async function streamChat(
       signal,
     });
   } catch (e) {
+    if ((e as Error).name === "AbortError") {
+      h.onDone?.("aborted");
+      return;
+    }
     h.onError?.(String(e));
     return;
   }
@@ -66,12 +78,14 @@ export async function streamChat(
           if (ch?.delta?.content) h.onContent?.(ch.delta.content);
           if (ch?.finish_reason) finish = ch.finish_reason;
           if (j.usage) h.onUsage?.(j.usage);
+          if (j.timings) h.onTimings?.(j.timings);
         } catch {
           /* partial json across chunks is rare; ignore */
         }
       }
     }
   } catch (e) {
+    // A stop is not an error: end the turn so the message settles instead of hanging on "streaming".
     if ((e as Error).name !== "AbortError") h.onError?.(String(e));
   } finally {
     reader.releaseLock();

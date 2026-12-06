@@ -13,3 +13,4 @@ paced_*.json
 parity_*.txt
 server-test.err
 ._*
+ui/dist/

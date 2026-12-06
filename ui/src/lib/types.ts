@@ -24,6 +24,31 @@ export interface EngineKv {
   dflash2_drafts: number;
   dflash2_accepted: number;
   dflash2_rounds: number;
+  /* Fields the Qwen4 server adds on top of the Inkling status (absent = unsupported). */
+  status?: string;
+  model?: string;
+  busy?: boolean;
+  mtp?: boolean;
+  requests?: number;
+  total_prompt_tokens?: number;
+  total_completion_tokens?: number;
+  last_request?: string;
+  basin_enabled?: boolean;
+  basin_blocks_built?: number;
+}
+
+/** One entry of `GET /v1/models`. */
+export interface ModelCard {
+  id: string;
+  object?: string;
+  created?: number;
+  owned_by?: string;
+  max_model_len?: number;
+}
+
+export interface ModelList {
+  object?: string;
+  data: ModelCard[];
 }
 
 export interface GpuStats {
@@ -66,8 +91,17 @@ export interface Stats {
   ts: number;
   kv_hit_rate: number;
   counters: { requests: number; prompt_tokens: number; completion_tokens: number };
-  engine_proc?: { running: boolean; pid: number | null; uptime_s: number };
-  config?: EngineConfig;
+  engine_proc?: { running: boolean; pid: number | null; uptime_s: number; external?: boolean };
+  /** The proxy's stored engine config. `null` in external mode: it describes no live process. */
+  config?: EngineConfig | null;
+  /** True when the engine is started outside the proxy (STRATA_EXTERNAL_ENGINE=1). */
+  external?: boolean;
+  /** "proxy" when the proxy manages the engine, "external" when someone else does. */
+  config_source?: "proxy" | "external";
+  engine_port?: number;
+  engine_base?: string;
+  /** The engine's own /v1/models answer; only fetched in external mode. */
+  models?: ModelList | null;
   derived: {
     moe_gpu_pct: number;
     df2_accept_pct: number;
@@ -94,6 +128,8 @@ export interface ChatMessage {
   createdAt: number;
   timings?: { prefill_ms: number; decode_ms: number; tps: number; drafted: number; accepted: number; cached: number };
   streaming?: boolean;
+  /** The reader pressed Stop; the answer is partial (or empty). */
+  stopped?: boolean;
   error?: string;
 }
 
