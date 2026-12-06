@@ -11,10 +11,10 @@ again when the PC is safe, at most 3 starts in 30 minutes).
 The engine binary stays a single untouched file; all configuration is passed as
 CLI flags by this manager, so main.rs LOC stays minimal. Stdlib only.
 """
+import ctypes
 import hashlib
 import json
 import os
-import re
 import struct
 import subprocess
 import threading
@@ -108,7 +108,9 @@ _proc_started = 0
 _want_running = not EXTERNAL
 _snap = {"engine": None, "models": None, "gpu": None, "cpu": None, "fan": None, "engine_up": False, "ts": 0}
 _counters = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
-_therm = {"cpu_c": None, "ts": 0.0}          # last CPU temperature sample (Windows counter, Kelvin - 273.15)
+_win_lock = threading.RLock()        # serializes the one PDH query and the one NVML handle
+_pdh = {"open": False, "ok": False}  # lazily opened PDH query: thermal zones + processor counters
+_nvml = {"open": False, "ok": False}  # lazily opened NVML handle: GPU temperature
 _models_cache = {"key": None, "ts": 0.0, "result": None}
 _models_error = None             # the last model_dirs scan error (managed mode)
 _external_models_error = None    # the live engine's /v1/models error (external mode)
@@ -480,9 +482,12 @@ def engine_start(manual=True, wait=True, record=True):
         now = time.time()
         try:
             log = open(LOG_PATH, "ab")
-            log_from = log.tell()
-            proc = subprocess.Popen(build_args(_cfg), stdout=log, stderr=log, env=engine_env(_cfg),
-                                    creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            try:
+                log_from = log.tell()
+                proc = subprocess.Popen(build_args(_cfg), stdout=log, stderr=log, env=engine_env(_cfg),
+                                        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            finally:
+                log.close()          # the child keeps its own handle: one descriptor per start, not one per proxy life
         except Exception as e:
             # A failed launch still counts as a start attempt: three of them pause the auto restart.
             if record:
@@ -574,28 +579,149 @@ def _kelvin_c(v):
     return round(c, 1) if -40.0 <= c <= 150.0 else None
 
 
-def _cpu():
-    """CPU utilization, and the CPU temperature off the same PowerShell call (it feeds the guard)."""
-    global _therm
+PDH_FMT = 0x200 | 0x1000 | 0x8000    # PDH_FMT_DOUBLE | PDH_FMT_NOSCALE | PDH_FMT_NOCAP100
+
+
+def _pdh_open():
+    """Open the one PDH query (thermal zones + processor counters). False off Windows or on failure."""
+    with _win_lock:
+        if _pdh["open"]:
+            return _pdh["ok"]
+        _pdh["open"], _pdh["ok"] = True, False
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes.wintypes as wt
+
+            class Fmt(ctypes.Structure):      # PDH_FMT_COUNTERVALUE: CStatus, then the double of the union
+                _fields_ = [("CStatus", wt.DWORD), ("longValue", wt.LONG), ("doubleValue", ctypes.c_double)]
+
+            class Item(ctypes.Structure):     # PDH_FMT_COUNTERVALUE_ITEM_W
+                _fields_ = [("szName", wt.LPWSTR), ("fmtValue", Fmt)]
+
+            pdh = ctypes.WinDLL("pdh")
+            q = wt.HANDLE()
+            h = {"pdh": pdh, "q": q, "tz": None, "util": None, "perf": None,
+                 "Fmt": Fmt, "Item": Item, "DWORD": wt.DWORD}
+            if pdh.PdhOpenQueryW(None, None, ctypes.byref(q)) != 0:
+                return False
+            # Each counter is optional: one that cannot be added only leaves its reading unknown.
+            ok = False
+            for key, path in (("tz", r"\Thermal Zone Information(*)\Temperature"),
+                              ("util", r"\Processor(_Total)\% Processor Time"),
+                              ("perf", r"\Processor Information(_Total)\% Processor Performance")):
+                counter = wt.HANDLE()
+                if pdh.PdhAddEnglishCounterW(q, path, 0, ctypes.byref(counter)) == 0:
+                    h[key] = counter
+                    ok = True
+            _pdh.update(h, ok=ok)
+        except Exception:
+            _pdh["ok"] = False
+        return _pdh["ok"]
+
+
+def _pdh_collect():
     try:
-        ps = ("(Get-Counter '\\Processor(_Total)\\% Processor Time','\\Processor Information(_Total)\\% Processor Performance' "
-              "-SampleInterval 1 -MaxSamples 1 -ErrorAction SilentlyContinue).CounterSamples | ForEach-Object { $_.CookedValue }; "
-              "(Get-Counter '\\Thermal Zone Information(*)\\Temperature' -ErrorAction SilentlyContinue).CounterSamples | "
-              "Where-Object { $_.InstanceName -like '*thrm*' } | ForEach-Object { 'cpu_c ' + $_.CookedValue }")
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                             capture_output=True, text=True, timeout=15).stdout
-        vals, cpu_c = [], None
-        for line in out.splitlines():
-            line = line.strip()
-            if line.lower().startswith("cpu_c "):
-                cpu_c = _kelvin_c(line.split(None, 1)[1]) if len(line.split(None, 1)) > 1 else None
-            elif re.match(r"^\d+(\.\d+)?$", line):
-                vals.append(float(line))
-        with _lock:
-            _therm = {"cpu_c": cpu_c, "ts": time.time()}
-        return {"util": round(vals[0], 1) if vals else None, "perf_pct": round(vals[1], 1) if len(vals) > 1 else None}
+        return _pdh["pdh"].PdhCollectQueryData(_pdh["q"]) == 0
+    except Exception:
+        return False
+
+
+def _pdh_zones():
+    """[(zone name, Kelvin)] from the thermal counter. Called with _win_lock held."""
+    if _pdh.get("tz") is None:
+        return []
+    try:
+        size, n = _pdh["DWORD"](8192), _pdh["DWORD"](0)
+        buf = ctypes.create_string_buffer(size.value)
+        r = _pdh["pdh"].PdhGetFormattedCounterArrayW(_pdh["tz"], PDH_FMT, ctypes.byref(size), ctypes.byref(n),
+                                                     ctypes.cast(buf, ctypes.POINTER(_pdh["Item"])))
+        if r:
+            return []
+        items = ctypes.cast(buf, ctypes.POINTER(_pdh["Item"]))
+        return [(items[i].szName, items[i].fmtValue.doubleValue) for i in range(n.value)]
+    except Exception:
+        return []
+
+
+def _pdh_double(handle):
+    """One formatted double counter (called with _win_lock held); None until two collections exist."""
+    if handle is None:
+        return None
+    try:
+        v = _pdh["Fmt"]()
+        r = _pdh["pdh"].PdhGetFormattedCounterValue(handle, PDH_FMT, None, ctypes.byref(v))
+        if r == 0 and v.CStatus in (0, 1):    # PDH_CSTATUS_VALID_DATA / PDH_CSTATUS_NEW_DATA
+            return round(float(v.doubleValue), 1)
+    except Exception:
+        pass
+    return None
+
+
+def pdh_cpu_temp(zones):
+    r"""CPU temperature: the zone whose name contains THRM (this PC: \_TZ.THRM; \_TZ.TZ01 is not the CPU)."""
+    for name, kelvin in zones:
+        if "thrm" in str(name or "").lower():
+            return _kelvin_c(kelvin)
+    return None
+
+
+def pdh_sample():
+    """One collection of the PDH query: CPU temperature and utilization, in-process (~1.5 ms).
+
+    Returns {"cpu_c", "util", "perf_pct"} or None when PDH is unavailable. No process is started.
+    """
+    if not _pdh_open():
+        return None
+    with _win_lock:
+        if not _pdh_collect():
+            return None
+        return {"cpu_c": pdh_cpu_temp(_pdh_zones()),
+                "util": _pdh_double(_pdh.get("util")),
+                "perf_pct": _pdh_double(_pdh.get("perf"))}
+
+
+def _nvml_open():
+    """Open the one NVML handle (GPU temperature). False off Windows or when the driver is absent."""
+    with _win_lock:
+        if _nvml["open"]:
+            return _nvml["ok"]
+        _nvml["open"], _nvml["ok"] = True, False
+        if os.name != "nt":
+            return False
+        try:
+            nv = ctypes.WinDLL("nvml.dll")    # also at C:\Windows\System32\nvml.dll
+            nv.nvmlInit_v2()
+            h = ctypes.c_void_p()
+            nv.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            if nv.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(h)) != 0:
+                return False
+            nv.nvmlDeviceGetTemperature.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
+            _nvml.update(nv=nv, h=h, ok=True)
+        except Exception:
+            _nvml["ok"] = False
+        return _nvml["ok"]
+
+
+def nvml_gpu_temp():
+    """GPU temperature in C from NVML, in-process. None when NVML is unavailable."""
+    if not _nvml_open():
+        return None
+    try:
+        t = ctypes.c_uint()
+        with _win_lock:
+            r = _nvml["nv"].nvmlDeviceGetTemperature(_nvml["h"], 0, ctypes.byref(t))
+        return int(t.value) if r == 0 else None
     except Exception:
         return None
+
+
+def _cpu():
+    """CPU utilization from the one PDH query (no PowerShell process). None when PDH is unavailable."""
+    s = pdh_sample()
+    if s is None:
+        return None
+    return {"util": s["util"], "perf_pct": s["perf_pct"]}
 
 
 def _fan():
@@ -607,22 +733,11 @@ def _fan():
         return None
 
 
-def _cpu_temp_c():
-    """Last CPU temperature from the counter sampler; None when the sample is older than 10 s."""
-    with _lock:
-        v, ts = _therm["cpu_c"], _therm["ts"]
-    if ts and time.time() - ts <= 10.0:
-        return v
-    return None
-
-
 def _ac_online():
     """AC line status through GetSystemPowerStatus. True / False / None (unknown). Not Windows: None."""
     if os.name != "nt":
         return None
     try:
-        import ctypes
-
         class PowerStatus(ctypes.Structure):
             _fields_ = [("ACLineStatus", ctypes.c_ubyte), ("BatteryFlag", ctypes.c_ubyte),
                         ("BatteryLifePercent", ctypes.c_ubyte), ("SystemStatusFlag", ctypes.c_ubyte),
@@ -650,6 +765,7 @@ def guard_new():
         "cpu_unknown_since": None, "gpu_unknown_since": None,
         "cool_since": None, "absent_since": None, "run_since": None,
         "stop_reason": None, "stop_pending": False,
+        "cpu_source": "none", "gpu_source": "none",
         "starts": [], "paused": False,
     }
 
@@ -768,11 +884,18 @@ def guard_step(st, sample, now, running):
     return "start"
 
 
+def guard_sample():
+    """One guard sample from the in-process sensors: PDH (CPU), NVML (GPU), GetSystemPowerStatus (AC)."""
+    cpu = pdh_sample() or {}
+    return {"cpu_c": cpu.get("cpu_c"), "gpu_c": nvml_gpu_temp(), "ac_online": _ac_online()}
+
+
 def guard_view(st):
-    """The `guard` object of /api/stats (exactly the six contract keys)."""
+    """The `guard` object of /api/stats. `*_source` says where the reading came from: in-process PDH / NVML."""
     return {"cpu_c": st["cpu_c"], "gpu_c": st["gpu_c"], "ac_online": st["ac_online"],
             "ac_blips": st["ac_blips"], "auto_restart": "paused" if st["paused"] else "on",
-            "stop_reason": dict(st["stop_reason"]) if st["stop_reason"] else None}
+            "stop_reason": dict(st["stop_reason"]) if st["stop_reason"] else None,
+            "cpu_source": st.get("cpu_source", "none"), "gpu_source": st.get("gpu_source", "none")}
 
 
 def family_from_models(models):
@@ -797,9 +920,10 @@ def _guard_loop():
             active = running or _guard["stop_reason"] is not None or _guard["stop_pending"]
         if not active:
             continue
-        g = _gpu()
-        sample = {"gpu_c": (g or {}).get("temp_c"), "cpu_c": _cpu_temp_c(), "ac_online": _ac_online()}
+        sample = guard_sample()
         with _lock:
+            _guard["cpu_source"] = "pdh" if sample["cpu_c"] is not None else "none"
+            _guard["gpu_source"] = "nvml" if sample["gpu_c"] is not None else "none"
             action = guard_step(_guard, sample, time.time(), running)
         try:
             if action == "stop":
