@@ -118,6 +118,8 @@ export function SamplingControls({
   const params = useStudio((s) => s.params);
   const setParams = useStudio((s) => s.setParams);
 
+  const [maxTokensDraft, setMaxTokensDraft] = useState<string | null>(null);
+
   const named = isNamedPreset(params.preset) ? (params.preset as NamedPreset) : null;
   const base = baseValuesFor(params);
   const advancedHint =
@@ -204,12 +206,22 @@ export function SamplingControls({
             type="number"
             min={64}
             max={131072}
-            step={64}
-            value={params.max_tokens}
+            step={1}
+            value={maxTokensDraft ?? params.max_tokens}
             aria-label="Longest answer, in tokens"
-            onChange={(e) => {
-              const n = Number(e.target.value);
-              if (Number.isFinite(n)) setParams({ max_tokens: Math.max(64, Math.min(131072, Math.round(n))) });
+            onChange={(e) => setMaxTokensDraft(e.target.value)}
+            onBlur={(e) => {
+              const value = e.currentTarget.valueAsNumber;
+              if (maxTokensDraft !== null && Number.isFinite(value)) {
+                setParams({ max_tokens: Math.max(64, Math.min(131072, Math.round(value))) });
+              }
+              setMaxTokensDraft(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.currentTarget.blur();
+              }
             }}
             className="metric h-7 w-full rounded-lg border border-transparent bg-field px-2.5 text-[13px] focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none"
           />

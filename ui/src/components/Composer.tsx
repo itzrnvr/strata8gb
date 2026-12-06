@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ArrowUp, Brain, Settings2, Square, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useStudio } from "@/lib/store";
@@ -22,10 +22,10 @@ function SettingsPanel({ onClose }: { onClose: () => void }) {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
-    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("click", onDoc);
     document.addEventListener("keydown", onKey);
     return () => {
-      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("click", onDoc);
       document.removeEventListener("keydown", onKey);
     };
   }, [onClose]);
@@ -36,7 +36,7 @@ function SettingsPanel({ onClose }: { onClose: () => void }) {
       id="sampling-dialog"
       role="dialog"
       aria-label="Sampling settings"
-      className="absolute right-0 bottom-full z-50 mb-2 w-[min(22rem,calc(100vw-1.5rem))] overflow-hidden rounded-2xl bg-popover shadow-popover ring-1 ring-border"
+      className="absolute bottom-full left-2 z-50 mb-2 w-[min(22rem,calc(100vw-1.5rem))] overflow-hidden rounded-2xl bg-popover shadow-popover ring-1 ring-border"
     >
       <div className="flex max-h-[min(72dvh,34rem)] flex-col">
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3.5 py-2.5">
@@ -86,6 +86,7 @@ export function Composer({
   const engine = useEngineInfo();
   const ref = useRef<HTMLTextAreaElement>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
 
   const effort = params.enable_thinking ? params.reasoning_effort : "none";
   const openRail = useStudio((s) => s.openRail);
@@ -225,7 +226,7 @@ export function Composer({
             )}
           </div>
 
-          {settingsOpen ? <SettingsPanel onClose={() => setSettingsOpen(false)} /> : null}
+          {settingsOpen ? <SettingsPanel onClose={closeSettings} /> : null}
         </div>
 
 

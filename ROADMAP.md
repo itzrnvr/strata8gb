@@ -31,7 +31,7 @@ stop it, and it comes back in the same window.
 Branch `wt/issue109-claude-ui`. Chat surface, rails, Config and Bench restyled on the kit in
 `itzrnvr/designs@6ea2207` (tokens vendored verbatim), with Dark (default) / Light / System modes. `npm run build` and
 `oxlint` clean, 10/10 unit tests, screenshots at 390 / 768 / 1280 / 1440 px in both modes, no horizontal overflow.
-PR #112 uses one chat header and keeps metrics docked down to 768 CSS pixels. Chat replays prior reasoning and reads the engine-reported final token rate. The Qwen4 MTP indicator reads the engine’s MTP flag. Browser checks used simulated streaming. Issue #111 follows the redesign.
+PR #112 uses one chat header and keeps metrics docked down to 768 CSS pixels. Chat replays prior reasoning and reads the engine-reported final token rate. The Qwen4 MTP indicator reads the engine’s MTP flag. Browser checks used simulated streaming. Issue #111 follows the redesign. The sampling panel opens above its button, output length can be typed in place, and the design rules prohibit sparkle icons.
 
 Decode on 6 Dec: 61 tok/s on the first request after a start, 65 tok/s greedy and 50 tok/s sampled at a 3.6K-token
 prompt. The owner's own requests that day (11.1K-token prompts, sampled, answers of 41 to 52 tokens) ran at 32 to 36
