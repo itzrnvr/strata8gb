@@ -62,6 +62,9 @@ struct Shared {
     completion_tokens: AtomicU64,
     last_pos: AtomicU64, // tokens in the last conversation (prompt + reply)
     last: std::sync::Mutex<String>, // last request's timing line
+    /// The assistant turns this process produced with thinking on, a non-empty reasoning and no tool call (issue
+    /// #115, section A): the request builders refuse a turn of theirs whose reasoning is dropped, by its key.
+    remembered: std::sync::Mutex<api::Remembered>,
 }
 
 fn now_unix() -> u64 {
@@ -171,7 +174,8 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         Err(e) => return respond_api_error(s, "400 Bad Request", 400, "invalid_request_error", &e, anthropic),
     };
     if job == Job::CountTokens {
-        let prompt = match api::anthropic_prompt(&req, effort_default) {
+        // `count_tokens` parses a body the way `/v1/messages` does, so it runs the reasoning rule too (issue #115)
+        let prompt = match api::anthropic_prompt(&req, effort_default, &sh.remembered.lock().unwrap()) {
             Ok(p) => p,
             Err(e) => return respond_api_error(s, "400 Bad Request", e.status, &e.kind, &e.message, true),
         };
@@ -187,7 +191,15 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
             _ => return respond_err(s, "400 Bad Request", "missing 'prompt'"),
         }
     } else {
-        let built = if job == Job::Chat { api::openai_request(&req, effort_default) } else { api::anthropic_request(&req, effort_default) };
+        let built = {
+            // issue #115, decision 3: the builders run the reasoning check, with the turns this server remembers
+            let remembered = sh.remembered.lock().unwrap();
+            if job == Job::Chat {
+                api::openai_request(&req, effort_default, &remembered)
+            } else {
+                api::anthropic_request(&req, effort_default, &remembered)
+            }
+        };
         let spec = match built {
             Ok(r) => r,
             Err(e) => return respond_api_error(s, "400 Bad Request", e.status, &e.kind, &e.message, anthropic),
@@ -529,6 +541,8 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
         completion_tokens: AtomicU64::new(0),
         last_pos: AtomicU64::new(0),
         last: std::sync::Mutex::new(String::new()),
+        // issue #115, decision 4: at most 4096 remembered turns, the oldest leaving first
+        remembered: std::sync::Mutex::new(api::Remembered::new(4096)),
     });
     let (tx, rx) = mpsc::channel::<(TcpStream, Vec<u8>, Job)>();
     let key = api_key.to_string();
