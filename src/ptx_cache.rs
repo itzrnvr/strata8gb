@@ -2,7 +2,9 @@
 //! Nothing here reads the environment or touches CUDA: the callers pass the folders in, so the choice is unit-tested
 //! on any OS (issue #81: the temp folder was emptied on the PC on 6 Dec, and every start compiled for about 62 s again).
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub const DIR_NAME: &str = "strata8gb_ptx_cache";
@@ -44,8 +46,8 @@ pub fn old_dir(dir: &Path, temp: &Path) -> Option<PathBuf> {
     (old != dir).then_some(old)
 }
 
-/// A cached PTX is whole when it ends in a NUL and is longer than 16 bytes (the engine's first check): a file cut
-/// short is compiled again instead of loaded.
+/// A cached PTX is whole when it ends in a NUL and is longer than 16 bytes: NVRTC's PTX ends in a NUL
+/// (`nvrtcGetPTXSize` counts it), so a file cut short is compiled again instead of loaded.
 pub fn whole(bytes: &[u8]) -> bool {
     bytes.len() > 16 && bytes.last() == Some(&0)
 }
@@ -61,7 +63,7 @@ pub struct Found {
     pub bytes: Vec<u8>,
     /// read in the old folder (under the temp folder), the place before 7 Dec 2026
     pub from_old: bool,
-    /// the old file could not be copied into the cache folder: the caller is told, and a run goes on with the bytes
+    /// the old file could not be copied into the cache folder: a run goes on with the bytes, --warm-ptx fails on it
     pub write_err: Option<String>,
 }
 
@@ -74,6 +76,35 @@ pub fn load(path: &Path, old: Option<&Path>) -> Option<Found> {
     let bytes = read(old?)?;
     let write_err = fs::write(path, &bytes).err().map(|e| e.to_string());
     Some(Found { bytes, from_old: true, write_err })
+}
+
+/// The files of a source folder that ask the CUDA API for a compiled PTX (a call of `compile_or_load_ptx` on the
+/// API value), and how many times each. `warm_ptx` in main.rs holds every ask: its unit test pins this count, so an
+/// ask that appears is not missed.
+pub fn compile_asks(src_dir: &Path) -> io::Result<BTreeMap<String, usize>> {
+    let mut asks = BTreeMap::new();
+    for entry in fs::read_dir(src_dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "rs") {
+            let text = fs::read_to_string(&path).map_err(|e| io::Error::new(e.kind(), format!("{}: {}", path.display(), e)))?;
+            let n = text.lines().filter(|l| asks_ptx(l)).count();
+            if n > 0 {
+                asks.insert(path.file_name().unwrap_or_default().to_string_lossy().into_owned(), n);
+            }
+        }
+    }
+    Ok(asks)
+}
+
+/// The line calls the PTX compile through the API value.
+fn asks_ptx(line: &str) -> bool {
+    const CALL: &str = "compile_or_load_ptx(";
+    line.match_indices(CALL).any(|(i, _)| i > 0 && line.as_bytes()[i - 1] == b'.')
+}
+
+/// The line of `--warm-ptx` for one source: five fields, then the path.
+pub fn warm_line(name: &str, arch: &str, bytes: usize, seconds: f32, path: &Path) -> String {
+    format!("[strata8gb] ptx: {} {} {} {:.1} {}", name, arch, bytes, seconds, path.display())
 }
 
 #[cfg(test)]
@@ -220,5 +251,31 @@ mod tests {
         assert!(f.from_old && f.bytes == PTX, "a run goes on with what the old folder has");
         assert!(f.write_err.is_some(), "and it is said: the file is not in the cache folder");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_warm_lists_every_ask_for_a_ptx() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let asks = compile_asks(&src).unwrap_or_else(|e| panic!("{}: {}", src.display(), e));
+        // main.rs: CudaKernels::compile (strata8gb_all) and the loop of warm_ptx; qwen4.rs: Model::enable_resident
+        // (qwen4_resident)
+        let want: BTreeMap<String, usize> = [("main.rs".to_string(), 2), ("qwen4.rs".to_string(), 1)].into_iter().collect();
+        assert_eq!(asks, want, "a PTX compile call was added, moved or removed: list its source in warm_ptx (main.rs), then this count");
+    }
+
+    #[test]
+    fn the_line_of_the_warm_is_name_arch_bytes_seconds_path() {
+        // a cache hit (about 0.0 s) and a compile, as the manager's scripts read them
+        let hit = Path::new(r"C:\L\strata8gb_ptx_cache\qwen4_resident_compute_86_d93fdb08b29024eb.ptx");
+        assert_eq!(
+            warm_line("qwen4_resident", "compute_86", 5_304_212, 0.0004, hit),
+            r"[strata8gb] ptx: qwen4_resident compute_86 5304212 0.0 C:\L\strata8gb_ptx_cache\qwen4_resident_compute_86_d93fdb08b29024eb.ptx"
+        );
+        let compiled = warm_line("strata8gb_all", "compute_86", 5_304_212, 15.26, Path::new("/c/a b.ptx"));
+        assert_eq!(compiled, "[strata8gb] ptx: strata8gb_all compute_86 5304212 15.3 /c/a b.ptx");
+        // five fields before the path, and the path whole, spaces or not
+        let (head, tail) = compiled.split_once("/c/").unwrap();
+        assert_eq!(head, "[strata8gb] ptx: strata8gb_all compute_86 5304212 15.3 ");
+        assert_eq!(tail, "a b.ptx");
     }
 }

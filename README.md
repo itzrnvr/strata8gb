@@ -18,6 +18,7 @@ cargo build --release
 strata8gb.exe --use-df2 --use-zha --zha-pool 320 --vram-reserve-mib 96 --prefill-batch 256 --no-think --max-new 64 --tokens-file <ids.csv> --profile
 strata8gb.exe --serve --port 8091 [options]        # OpenAI-compatible SSE server + /v1/kv endpoints
 strata8gb.exe --self-test-cpu / --self-test-cuda   # full test suite (all must pass)
+strata8gb.exe --warm-ptx                           # compile the CUDA kernels into the PTX cache, then exit (no model, no GPU memory)
 ```
 
 KV formats: `fp16 fp8 q8_0 k8v4 q4_0`. BasinKV-style host/NVMe KV offload: `--use-basin` (WHT-INT4 host slabs,

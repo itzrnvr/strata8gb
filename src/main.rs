@@ -323,6 +323,21 @@ mod cu {
     pub const CUBLAS_COMPUTE_32F: c_int = 68;
     pub const CUBLAS_GEMM_DEFAULT_TENSOR_OP: c_int = 99;
 
+    /// A compiled PTX and its cache file, as `CudaApi::compile_or_load_ptx` leaves them.
+    pub struct Ptx {
+        pub bytes: Vec<u8>,
+        /// the cache file the bytes came from, or were written to
+        pub path: PathBuf,
+        /// the cache file was not written: a run goes on with the bytes, --warm-ptx fails on it
+        pub write_err: Option<String>,
+    }
+
+    /// The arch a PTX is compiled for and cached under (`compute_86` on this PC): one spelling for a run and for
+    /// --warm-ptx, which must write the file a run then reads.
+    pub fn arch_name(sm_major: i32, sm_minor: i32) -> String {
+        format!("compute_{}{}", sm_major, sm_minor)
+    }
+
     pub struct CudaApi {
         _nvcuda: *mut c_void,
         _nvrtc: *mut c_void,
@@ -552,7 +567,8 @@ mod cu {
             }
         }
 
-        pub fn compile_or_load_ptx(&self, src: &str, arch: &str, name: &str) -> Result<Vec<u8>, String> {
+        /// The PTX of a (source, arch), compiled by NVRTC or read from the cache folder, with its cache file.
+        pub fn compile_or_load_ptx(&self, src: &str, arch: &str, name: &str) -> Result<Ptx, String> {
             let temp = std::env::temp_dir();
             let cache_dir = ptx_cache::cache_dir(std::env::var("LOCALAPPDATA").ok().as_deref(), &temp);
             let _ = fs::create_dir_all(&cache_dir);
@@ -563,7 +579,7 @@ mod cu {
                 if let Some(e) = &f.write_err {
                     ptx_not_cached(&cache_path, e, "a file of the old cache folder (the temp folder) serves until that folder is emptied");
                 }
-                return Ok(f.bytes);
+                return Ok(Ptx { bytes: f.bytes, path: cache_path, write_err: f.write_err });
             }
 
             let c_src = CString::new(src).map_err(|e| e.to_string())?;
@@ -592,10 +608,25 @@ mod cu {
                 (self.nvrtc_ptx)(prog, ptx.as_mut_ptr() as *mut c_char);
                 (self.nvrtc_destroy)(&mut prog);
                 // the cache is a saving: a run goes on without it, and says so (about 62 s a start on this PC)
-                if let Err(e) = fs::write(&cache_path, &ptx) {
-                    ptx_not_cached(&cache_path, &e.to_string(), "the compiled PTX is not cached, so every start compiles it again");
+                let write_err = fs::write(&cache_path, &ptx).err().map(|e| e.to_string());
+                if let Some(e) = &write_err {
+                    ptx_not_cached(&cache_path, e, "the compiled PTX is not cached, so every start compiles it again");
                 }
-                Ok(ptx)
+                Ok(Ptx { bytes: ptx, path: cache_path, write_err })
+            }
+        }
+
+        /// The arch of a card as `arch_name` spells it: cuInit and the two attribute reads `CuContextState::new`
+        /// takes, and no context, so no GPU memory is allocated. --warm-ptx asks it while a server holds the card.
+        pub fn device_arch(&self, ordinal: i32) -> Result<String, String> {
+            unsafe {
+                self.ck((self.cu_init)(0), "cuInit")?;
+                let mut dev: CuDevice = 0;
+                self.ck((self.cu_device_get)(&mut dev, ordinal), "cuDeviceGet")?;
+                let (mut sm_major, mut sm_minor) = (0, 0);
+                self.ck((self.cu_device_get_attr)(&mut sm_major, 75, dev), "sm_major")?;
+                self.ck((self.cu_device_get_attr)(&mut sm_minor, 76, dev), "sm_minor")?;
+                Ok(arch_name(sm_major, sm_minor))
             }
         }
     }
@@ -13507,11 +13538,16 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
     unsafe impl Sync for CudaKernels {}
 
     impl CudaKernels {
+        /// `strata8gb_all` as one source. `CudaKernels::compile` and `--warm-ptx` both take it from here: the cache
+        /// file is named by a hash of this text, so one spelling of the join serves both.
+        pub fn inkling_ptx_source() -> String {
+            format!("{}\n{}\n{}\n{}", CUDA_KERNEL_COMMON, CUDA_KERNEL_MMVQ, CUDA_KERNEL_INKLING, CUDA_KERNEL_ZHA_DF2)
+        }
+
         pub fn compile(cu: &CuContextState) -> Result<Self, String> {
-            let src = format!("{}\n{}\n{}", CUDA_KERNEL_COMMON, CUDA_KERNEL_MMVQ, CUDA_KERNEL_INKLING);
-            let full_src = format!("{}\n{}", src, CUDA_KERNEL_ZHA_DF2);
-            let arch = format!("compute_{}{}", cu.sm_major, cu.sm_minor);
-            let ptx = cu.api.compile_or_load_ptx(&full_src, &arch, "strata8gb_all")?;
+            let full_src = Self::inkling_ptx_source();
+            let arch = crate::cu::arch_name(cu.sm_major, cu.sm_minor);
+            let ptx = cu.api.compile_or_load_ptx(&full_src, &arch, "strata8gb_all")?.bytes;
             let mut module = ptr::null_mut();
             unsafe {
                 cu.api.ck((cu.api.cu_module_load_data)(&mut module, ptx.as_ptr() as *const c_void), "cuModuleLoadData")?;
@@ -13822,6 +13858,34 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
 }
 
 // === PART 3 PLACEHOLDER: ENGINE + ZHA + DFLASH2 + CLI/HTTP ===
+
+/// --warm-ptx: the PTX of every source a run compiles, in the cache, then the program ends with code 0 (issue #81:
+/// the first start of a new binary lost about 62 s of a 3-minute window to NVRTC, and a test killed at 60 s never
+/// got past it). No context is made and no model file is opened, so it runs while another copy of the engine holds
+/// the GPU. One line a source, on stdout as the self-tests' results are: `[strata8gb] ptx: <name> <arch> <bytes>
+/// <seconds> <path>`; about 0.0 s means the cache had it.
+fn warm_ptx() -> Result<(), String> {
+    let api = Arc::new(cu::CudaApi::load()?);
+    let arch = api.device_arch(0)?;
+    // every compile site: `CudaKernels::compile` (both model paths) and `Model::enable_resident` (Qwen4 with --fast,
+    // its default; compiled in any case, one more file in the cache costs nothing). A new site goes in here: the
+    // unit test of `ptx_cache::compile_asks` fails until it does.
+    let sources = [
+        ("strata8gb_all", cuda_src::CudaKernels::inkling_ptx_source()),
+        ("qwen4_resident", qwen4::resident_ptx_source()),
+    ];
+    for (name, src) in sources {
+        let t0 = Instant::now();
+        let p = api.compile_or_load_ptx(&src, &arch, name)?;
+        println!("{}", ptx_cache::warm_line(name, &arch, p.bytes.len(), t0.elapsed().as_secs_f32(), &p.path));
+        // the switch's one job is the cache file: what is not in it after this is a failure, not a warm cache
+        if ptx_cache::read(&p.path).as_deref() != Some(p.bytes.as_slice()) {
+            let why = p.write_err.as_deref().map(|e| format!(": {}", e)).unwrap_or_default();
+            return Err(format!("the PTX of {} is not in the cache file {}{}", name, p.path.display(), why));
+        }
+    }
+    Ok(())
+}
 
 fn self_test_cpu(model_path: &Path, df2_path: Option<&Path>, zha_path: Option<&Path>) -> Result<(), String> {
     println!("=== strata8gb CPU Self-Test ===");
@@ -28026,6 +28090,7 @@ mod server {
         pub show_tokens: bool,
         pub self_test_cpu: bool,
         pub self_test_cuda: bool,
+        pub warm_ptx: bool,
         pub smoke: bool,
         pub help: bool,
     }
@@ -28097,7 +28162,8 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
              \x20 --api-key <SECRET>          Bearer token required for non-OPTIONS routes\n\
              \x20 --profile                   Print per-phase per-token timing breakdown\n\
              \x20 --self-test-cpu             Run CPU GGUF/quant/tokenizer tests\n\
-             \x20 --self-test-cuda            Run CUDA/ZHA/MoE/DFlash2 kernel tests"
+             \x20 --self-test-cuda            Run CUDA/ZHA/MoE/DFlash2 kernel tests\n\
+             \x20 --warm-ptx                  Compile the CUDA kernels into the PTX cache and exit (no model, no GPU memory: beside a running server)"
         );
     }
 
@@ -28125,6 +28191,7 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
             show_tokens: false,
             self_test_cpu: false,
             self_test_cuda: false,
+            warm_ptx: false,
             smoke: false,
             help: false,
         };
@@ -28143,6 +28210,7 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
                 "--parity-dump" => cfg.run_opts.parity_dump = true,
                 "--self-test-cpu" => cfg.self_test_cpu = true,
                 "--self-test-cuda" => cfg.self_test_cuda = true,
+                "--warm-ptx" => cfg.warm_ptx = true,
                 "--smoke" => {
                     cfg.smoke = true;
                     if cfg.run_opts.max_context == 4096 {
@@ -29241,6 +29309,13 @@ fn main() {
     };
     if cfg.help {
         server::print_usage();
+        return;
+    }
+    if cfg.warm_ptx {
+        if let Err(e) = warm_ptx() {
+            eprintln!("PTX WARM FAILED: {}", e);
+            std::process::exit(1);
+        }
         return;
     }
     if cfg.self_test_cpu {

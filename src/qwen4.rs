@@ -2731,6 +2731,7 @@ struct MtpStep {
 }
 
 /// strata8gb --qwen4 <model.gguf> [--prompt TEXT] [--raw] [-n N] [--temp T] [--threads N] [--top 5]
+/// --warm-ptx compiles the CUDA kernels into the PTX cache and exits before any model file is opened (issue #81).
 pub fn cli(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
     let mut prompt = String::from("Write one short paragraph about the ocean.");
@@ -2757,6 +2758,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut chunk = 512usize;
     let mut prompt_cache: Option<String> = None;
     let mut pc_prefix = 0usize; // save the state after this many prompt tokens (0: the whole prompt)
+    let mut warm = false;
     // --serve: OpenAI-compatible HTTP server (src/qwen4_serve.rs) with the full --ctx allocated up front
     let (mut serve, mut host, mut port, mut api_key) = (false, "127.0.0.1".to_string(), 8092u16, String::new());
     let mut i = 0;
@@ -2788,6 +2790,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 mtp_drafts_set(n);
             }
             "--serve" => serve = true,
+            "--warm-ptx" => warm = true,
             "--host" => host = val()?,
             "--port" => port = val()?.parse().map_err(|_| "bad --port")?,
             "--api-key" => api_key = val()?,
@@ -2816,6 +2819,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    // --warm-ptx (issue #81): the kernels of the cache, then the end of the program, before any model file is opened
+    if warm { return crate::warm_ptx(); }
     // QWEN4_MTP_DRAFTS overrides --mtp-drafts, so one binary can be swept (issue #120); 1 to 7 as the flag
     if let Some(v) = envv("QWEN4_MTP_DRAFTS") {
         let n: usize = v.trim().parse().map_err(|_| format!("QWEN4_MTP_DRAFTS {}: use 1 to {}", v, SNAP_ROWS_MAX))?;
@@ -8811,6 +8816,12 @@ extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __
 }
 "#;
 
+/// `qwen4_resident` as one source. `enable_resident` and `--warm-ptx` both take it from here: the cache file is
+/// named by a hash of this text, so one spelling of the join serves both.
+pub fn resident_ptx_source() -> String {
+    format!("{}\n{}\n{}", crate::cuda_src::CUDA_KERNEL_COMMON, crate::cuda_src::CUDA_KERNEL_MMVQ, Q4_CU)
+}
+
 struct Fns {
     hc_norm: usize, hc_act: usize, hc_mixout: usize, hc_mixout_q8: usize, hc_post: usize,
     gdn_conv: usize, gdn_l2: usize, gdn_rec: usize,
@@ -8961,9 +8972,9 @@ impl<'a> Model<'a> {
     pub fn enable_resident(&mut self, max_ctx: usize, tb: usize, kv_host: bool) -> Result<(), String> {
         let g = self.gpu.as_ref().ok_or("--fast needs the GPU")?;
         let cu = &g.cu;
-        let src = format!("{}\n{}\n{}", crate::cuda_src::CUDA_KERNEL_COMMON, crate::cuda_src::CUDA_KERNEL_MMVQ, Q4_CU);
-        let arch = format!("compute_{}{}", cu.sm_major, cu.sm_minor);
-        let ptx = cu.api.compile_or_load_ptx(&src, &arch, "qwen4_resident")?;
+        let src = resident_ptx_source();
+        let arch = crate::cu::arch_name(cu.sm_major, cu.sm_minor);
+        let ptx = cu.api.compile_or_load_ptx(&src, &arch, "qwen4_resident")?.bytes;
         let mut module: crate::cu::CuModule = std::ptr::null_mut();
         unsafe { cu.api.ck((cu.api.cu_module_load_data)(&mut module, ptx.as_ptr() as *const c_void), "qwen4 module")? };
         {
