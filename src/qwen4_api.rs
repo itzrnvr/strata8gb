@@ -4059,15 +4059,25 @@ mod tests {
         set_field(&mut with_tools[1], "reasoning_content", s("The user asks about Paris."));
         let with_tools = obj(vec![("messages", Val::Arr(with_tools)), ("tools", tools_fixture())]);
         assert!(openai_request(&with_tools, "high", &remembered).is_ok());
+        // the server's own answer, as `openai_message` sends it, sent back unchanged: accepted; with the reasoning
+        // fields stripped (what Studio sends today): refused
+        let answer = openai_message("The user asks about Paris.", "Paris is sunny.", &[]);
+        let mut turn = vec![chat_user("What is the weather in Paris?"), answer, chat_user("And tomorrow?")];
+        assert!(openai_request(&chat_body(turn.clone()), "high", &remembered).is_ok());
+        turn[1] = obj(vec![("role", s("assistant")), ("content", s("Paris is sunny."))]);
+        assert_eq!(openai_request(&chat_body(turn), "high", &remembered).unwrap_err().message, missing);
     }
 
     #[test]
     fn the_messages_api_remembers_a_text_turn_and_names_the_request_index() {
-        // the Messages API: one user turn, then the assistant's text answer sent back without its thinking block
+        // the Messages API: one user turn, then the assistant's answer, as the server itself sends it
         let first = anthropic_request(&parse(r#"{"messages":[{"role":"user","content":"Hello"}]}"#), "high", &no_turns()).unwrap();
         let remembered = remembered_after(&first.messages, "Hi! How can I help?", 8);
         let assistant = |blocks: Vec<Val>| obj(vec![("role", s("assistant")), ("content", Val::Arr(blocks))]);
-        let text_answer = vec![obj(vec![("type", s("text")), ("text", s("Hi! How can I help?"))])];
+        let answer = anthropic_content(true, "The user greets me.", "Hi! How can I help?", &[]);
+        let blocks = answer.as_arr().unwrap();
+        assert_eq!(blocks.len(), 2, "a thinking block, then the text block");
+        let text_answer = blocks[1..].to_vec();
         let body = |blocks: Vec<Val>| {
             obj(vec![(
                 "messages",
@@ -4079,13 +4089,11 @@ mod tests {
             )])
         };
         let missing = "messages.1.content: the thinking block is missing. This assistant turn was produced with thinking on, so pass back the assistant's complete content, the thinking block included.";
-        // dropped: refused, and `count_tokens` refuses the same body the same way
+        // the thinking block dropped: refused, and `count_tokens` refuses the same body the same way
         assert_eq!(anthropic_request(&body(text_answer.clone()), "high", &remembered).unwrap_err().message, missing);
         assert_eq!(anthropic_prompt(&body(text_answer.clone()), "high", &remembered).unwrap_err().message, missing);
-        // a thinking block with text passes
-        let mut kept = vec![messages_thinking("The user greets me.")];
-        kept.extend(text_answer.clone());
-        let req = anthropic_request(&body(kept), "high", &remembered).unwrap();
+        // the answer sent back unchanged passes, and its thinking block reaches the shared list as the reasoning
+        let req = anthropic_request(&body(blocks.to_vec()), "high", &remembered).unwrap();
         assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("The user greets me."));
         // an empty thinking block is not the reasoning
         let mut empty = vec![messages_thinking("")];
