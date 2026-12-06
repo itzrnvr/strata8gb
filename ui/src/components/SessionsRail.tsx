@@ -80,7 +80,7 @@ export function SessionsRail({ onNavigate }: { onNavigate?: () => void }) {
           <Plus className="size-4" /> New session
         </Button>
         <div className="flex items-baseline justify-between px-0.5">
-          <span className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Sessions</span>
+          <span className="text-[11px] font-medium tracking-wider text-muted-foreground uppercase">Recent</span>
           <span className="metric text-[10.5px] text-muted-foreground/70">{sessions.length}</span>
         </div>
       </div>
