@@ -379,6 +379,10 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         if dr > 0 { format!("; MTP {}/{} drafts accepted", acc, dr) } else { String::new() }
     );
     eprintln!("[qwen4-serve] {}", line);
+    if scan.calls() > 0 {
+        // a live round sees at a glance whether the model's answer became tool calls or stayed text
+        eprintln!("[qwen4-serve] request {}: {} tool call(s), finishing {:?}", n, scan.calls(), finish);
+    }
     *sh.last.lock().unwrap() = line;
     let usage = obj(vec![
         ("prompt_tokens", Val::Num(np as f64)),
