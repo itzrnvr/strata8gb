@@ -581,6 +581,3714 @@
   "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nGo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=ping>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\npong\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
  },
  {
+  "name": "random-00",
+  "messages": [
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning": [
+     "x"
+    ],
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Paris",
+        "n": 3,
+        "ok": false,
+        "opt": {
+         "a": 1
+        }
+       }
+      }
+     },
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": {
+        "city": "Paris",
+        "n": 1,
+        "ok": true,
+        "opt": {
+         "a": 2
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "c1"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "preserve_thinking": false
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=ok>\nfalse\n</parameter>\n<parameter=opt>\n{\"a\": 1}\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=ping>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n1\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=opt>\n{\"a\": 2}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-01",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "ok"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "c0"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think>ok<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>user\nleadtail<|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-02",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Zürich & <co>"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning": [
+     "x"
+    ],
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": {
+        "city": "Paris",
+        "n": 0,
+        "ok": true,
+        "opt": {
+         "a": 2
+        }
+       }
+      }
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "off",
+   "preserve_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nZürich & <co><|im_end|>\n<|im_start|>assistant\n<think>x</think><tool_call>\n<function=ping>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n0\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=opt>\n{\"a\": 2}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "random-03",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "random-04",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "nope"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-05",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": ""
+   },
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>system\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-06",
+  "messages": [
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "c0"
+   },
+   {
+    "role": "assistant",
+    "content": "ok",
+    "reasoning_content": 7
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": {
+        "city": "Zürich & <co>",
+        "n": 1,
+        "ok": true,
+        "opt": {
+         "a": 0
+        }
+       }
+      }
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "low"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>assistant\n<think>7</think>ok<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=ping>\n<parameter=city>\nZürich & <co>\n</parameter>\n<parameter=n>\n1\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=opt>\n{\"a\": 0}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-07",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Zürich & <co>",
+        "n": 4,
+        "ok": true,
+        "opt": {
+         "a": 1
+        }
+       }
+      }
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nZürich & <co>\n</parameter>\n<parameter=n>\n4\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=opt>\n{\"a\": 1}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-08",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": {
+        "city": "Zürich & <co>",
+        "n": 2,
+        "ok": false,
+        "opt": {
+         "a": 0
+        }
+       }
+      }
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "xhigh",
+   "enable_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=ping>\n<parameter=city>\nZürich & <co>\n</parameter>\n<parameter=n>\n2\n</parameter>\n<parameter=ok>\nfalse\n</parameter>\n<parameter=opt>\n{\"a\": 0}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-09",
+  "messages": [
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "xhigh"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-10",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "c1"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "reasoning_content": "r"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": {
+        "city": "Paris",
+        "n": 1,
+        "ok": false,
+        "opt": {
+         "a": 1
+        }
+       }
+      }
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "enable_thinking": false
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>assistant\n<think>r</think><|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=ping>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n1\n</parameter>\n<parameter=ok>\nfalse\n</parameter>\n<parameter=opt>\n{\"a\": 1}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "random-11",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Paris",
+        "n": 0,
+        "ok": true,
+        "opt": {
+         "a": 2
+        }
+       }
+      }
+     },
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": {
+        "city": "Zürich & <co>",
+        "n": 1,
+        "ok": false,
+        "opt": {
+         "a": 2
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "ok",
+    "reasoning_content": "r <x> & 'q'"
+   },
+   {
+    "role": "system",
+    "content": 42
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "grüße",
+     "description": "Ünïcode 中文 😀 & <x>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "xhigh"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"\\u00dcn\\u00efcode \\u4e2d\\u6587 \\ud83d\\ude00 \\u0026 \\u003cx\\u003e\", \"name\": \"gr\\u00fc\\u00dfe\", \"parameters\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n0\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=opt>\n{\"a\": 2}\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=ping>\n<parameter=city>\nZürich & <co>\n</parameter>\n<parameter=n>\n1\n</parameter>\n<parameter=ok>\nfalse\n</parameter>\n<parameter=opt>\n{\"a\": 2}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>r <x> & 'q'</think>ok<|im_end|>\n<|im_start|>system\n42<|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-12",
+  "messages": [
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high",
+   "enable_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-13",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "c0"
+   },
+   {
+    "role": "user",
+    "content": ""
+   },
+   {
+    "role": "developer",
+    "content": {
+     "a": 1
+    }
+   },
+   {
+    "role": "user",
+    "content": "Zürich & <co>"
+   },
+   {
+    "role": "developer",
+    "content": {
+     "a": 1
+    }
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "low"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>system\n{\"a\": 1}<|im_end|>\n<|im_start|>user\nZürich & <co><|im_end|>\n<|im_start|>system\n{\"a\": 1}<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-14",
+  "messages": [
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "c0"
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-15",
+  "messages": [
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "c0"
+   },
+   {
+    "role": "user",
+    "content": true
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "grüße",
+     "description": "Ünïcode 中文 😀 & <x>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "low",
+   "preserve_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"\\u00dcn\\u00efcode \\u4e2d\\u6587 \\ud83d\\ude00 \\u0026 \\u003cx\\u003e\", \"name\": \"gr\\u00fc\\u00dfe\", \"parameters\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>user\ntrue<|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-16",
+  "messages": [
+   {
+    "role": "developer",
+    "content": 42
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "grüße",
+     "description": "Ünïcode 中文 😀 & <x>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "xhigh"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"\\u00dcn\\u00efcode \\u4e2d\\u6587 \\ud83d\\ude00 \\u0026 \\u003cx\\u003e\", \"name\": \"gr\\u00fc\\u00dfe\", \"parameters\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\n42<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-17",
+  "messages": [
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": true
+   },
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "nope"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "grüße",
+     "description": "Ünïcode 中文 😀 & <x>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "enable_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"\\u00dcn\\u00efcode \\u4e2d\\u6587 \\ud83d\\ude00 \\u0026 \\u003cx\\u003e\", \"name\": \"gr\\u00fc\\u00dfe\", \"parameters\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>user\ntrue<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>user\nleadtail<|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-18",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "ok",
+    "reasoning_content": "r",
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Zürich & <co>",
+        "n": 1,
+        "ok": false,
+        "opt": {
+         "a": 1
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "nope"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think>r</think>ok<tool_call>\n<function=get_weather>\n<parameter=city>\nZürich & <co>\n</parameter>\n<parameter=n>\n1\n</parameter>\n<parameter=ok>\nfalse\n</parameter>\n<parameter=opt>\n{\"a\": 1}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-19",
+  "messages": [
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "c1"
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>system\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-20",
+  "messages": [
+   {
+    "role": "user",
+    "content": true
+   },
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "nope"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\ntrue<|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-21",
+  "messages": [
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "c1"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "random-22",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": ""
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "preserve_thinking": false
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-23",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "assistant",
+    "content": "ok",
+    "reasoning": "rr"
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "xhigh"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>assistant\n<think>rr</think>ok<|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-24",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "user",
+    "content": "Hello\nworld"
+   },
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "c1"
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "nope"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "enable_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>user\nHello\nworld<|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-25",
+  "messages": [
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "c0"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "preserve_thinking": false
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-26",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning": null
+   },
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "nope"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "grüße",
+     "description": "Ünïcode 中文 😀 & <x>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "low"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"\\u00dcn\\u00efcode \\u4e2d\\u6587 \\ud83d\\ude00 \\u0026 \\u003cx\\u003e\", \"name\": \"gr\\u00fc\\u00dfe\", \"parameters\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-27",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "enable_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-28",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "grüße",
+     "description": "Ünïcode 中文 😀 & <x>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "preserve_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"\\u00dcn\\u00efcode \\u4e2d\\u6587 \\ud83d\\ude00 \\u0026 \\u003cx\\u003e\", \"name\": \"gr\\u00fc\\u00dfe\", \"parameters\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nleadtail<|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-29",
+  "messages": [
+   {
+    "role": "user",
+    "content": ""
+   },
+   {
+    "role": "assistant",
+    "content": ""
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-30",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-31",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": null,
+    "reasoning_content": "r"
+   },
+   {
+    "role": "tool",
+    "content": "res"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "low",
+   "enable_thinking": false
+  },
+  "error": "Conflicting thinking settings: enable_thinking=false with reasoning_effort=low."
+ },
+ {
+  "name": "random-32",
+  "messages": [
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "c0"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "xhigh",
+   "enable_thinking": true,
+   "preserve_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>system\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-33",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Hello\nworld"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nHello\nworld<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "random-34",
+  "messages": [
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "system",
+    "content": {
+     "a": 1
+    }
+   },
+   {
+    "role": "user",
+    "content": 42
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": 7
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "xhigh",
+   "enable_thinking": false
+  },
+  "error": "Conflicting thinking settings: enable_thinking=false with reasoning_effort=xhigh."
+ },
+ {
+  "name": "random-35",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": {
+        "city": "Paris",
+        "n": 1,
+        "ok": true,
+        "opt": {
+         "a": 0
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": 42
+   },
+   {
+    "role": "system",
+    "content": {
+     "a": 1
+    }
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "c1"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "enable_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=ping>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n1\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=opt>\n{\"a\": 0}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\n42<|im_end|>\n<|im_start|>system\n{\"a\": 1}<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-36",
+  "messages": [
+   {
+    "role": "user",
+    "content": 42
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n42<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-37",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "reasoning_content": 7
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "preserve_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>system\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>7</think><|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-38",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "role": "assistant",
+    "content": ""
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "preserve_thinking": false
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-39",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r <x> & 'q'"
+   },
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "c1"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "off",
+   "enable_thinking": false
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>assistant\n<think>r <x> & 'q'</think><|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "random-40",
+  "messages": [
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": 7
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>system\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>assistant\n<think>7</think><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-41",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "low"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>user\nleadtail<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-42",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "c1"
+   },
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "c1"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "off"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "random-43",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": 7
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "ok"
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "grüße",
+     "description": "Ünïcode 中文 😀 & <x>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high",
+   "preserve_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"\\u00dcn\\u00efcode \\u4e2d\\u6587 \\ud83d\\ude00 \\u0026 \\u003cx\\u003e\", \"name\": \"gr\\u00fc\\u00dfe\", \"parameters\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think>7</think><|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>assistant\n<think></think>ok<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>user\nleadtail<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-44",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Zürich & <co>",
+        "n": 4,
+        "ok": true,
+        "opt": {
+         "a": 1
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": true
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nZürich & <co>\n</parameter>\n<parameter=n>\n4\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=opt>\n{\"a\": 1}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\ntrue<|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-45",
+  "messages": [
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "c0"
+   },
+   {
+    "role": "user",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "c1"
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>user\nleadtail<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-46",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "Hello\nworld"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "grüße",
+     "description": "Ünïcode 中文 😀 & <x>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"\\u00dcn\\u00efcode \\u4e2d\\u6587 \\ud83d\\ude00 \\u0026 \\u003cx\\u003e\", \"name\": \"gr\\u00fc\\u00dfe\", \"parameters\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>user\nHello\nworld<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-47",
+  "messages": [
+   {
+    "role": "developer",
+    "content": "Hello\nworld"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "low"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nHello\nworld<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-48",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "ok"
+   },
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "c0"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning": [
+     "x"
+    ],
+    "tool_calls": [
+     {
+      "id": "c0",
+      "type": "function",
+      "function": {
+       "name": "ping",
+       "arguments": {
+        "city": "Paris",
+        "n": 4,
+        "ok": false,
+        "opt": {
+         "a": 1
+        }
+       }
+      }
+     },
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Paris",
+        "n": 3,
+        "ok": true,
+        "opt": {
+         "a": 1
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "c0"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "preserve_thinking": false
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>assistant\n<think></think>ok<|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>assistant\n<think>x</think><tool_call>\n<function=ping>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n4\n</parameter>\n<parameter=ok>\nfalse\n</parameter>\n<parameter=opt>\n{\"a\": 1}\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=ok>\ntrue\n</parameter>\n<parameter=opt>\n{\"a\": 1}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-49",
+  "messages": [
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "developer",
+    "content": "Hi"
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "low",
+   "enable_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>system\nHi<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-50",
+  "messages": [
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "r <x> & 'q'"
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "ok"
+   },
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "c1"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "preserve_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think>r <x> & 'q'</think><|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>assistant\n<think></think>ok<|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-51",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "assistant",
+    "content": ""
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-52",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "res"
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "nope"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-53",
+  "messages": [
+   {
+    "role": "system",
+    "content": 42
+   },
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "c1"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {},
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\n42<|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-54",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "ok",
+    "reasoning_content": "r"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "low"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>system\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>r</think>ok<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-55",
+  "messages": [
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "res",
+    "tool_call_id": "nope"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "xhigh"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nab<|im_end|>\n<|im_start|>tool\nres\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-56",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "developer",
+    "content": "Zürich & <co>"
+   },
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "c0"
+   },
+   {
+    "role": "tool",
+    "content": [
+     {
+      "type": "text",
+      "text": "part"
+     }
+    ],
+    "tool_call_id": "c1"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "grüße",
+     "description": "Ünïcode 中文 😀 & <x>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "a": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"description\": \"\\u00dcn\\u00efcode \\u4e2d\\u6587 \\ud83d\\ude00 \\u0026 \\u003cx\\u003e\", \"name\": \"gr\\u00fc\\u00dfe\", \"parameters\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>system\nZürich & <co><|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>tool\npart\n<|im_end|>\n<|im_start|>user\nleadtail<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-57",
+  "messages": [
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look "
+     },
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "data": "x"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": 7
+   },
+   {
+    "role": "developer",
+    "content": [
+     {
+      "type": "text",
+      "text": "lead"
+     },
+     "tail"
+    ]
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "enable_thinking": false
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nLook <|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>assistant\n<think>7</think><|im_end|>\n<|im_start|>system\nleadtail<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "random-58",
+  "messages": [
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "c0"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "a"
+     },
+     {
+      "type": "text",
+      "text": "b"
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": 7
+   },
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "c1"
+   }
+  ],
+  "tools": null,
+  "add_generation_prompt": true,
+  "settings": {
+   "preserve_thinking": true
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>assistant\n<think>7</think><|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "random-59",
+  "messages": [
+   {
+    "role": "tool",
+    "content": null,
+    "tool_call_id": "c0"
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}"
+   },
+   {
+    "role": "tool",
+    "content": "{\"ok\": true}",
+    "tool_call_id": "nope"
+   },
+   {
+    "role": "user",
+    "content": {
+     "a": 1
+    }
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather of a city (today & <tomorrow>).",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "metric": {
+        "type": "boolean"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "string"
+         }
+        }
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "ping",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "add_generation_prompt": true,
+  "settings": {
+   "reasoning_effort": "high"
+  },
+  "prompt": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"function\": {\"description\": \"Weather of a city (today \\u0026 \\u003ctomorrow\\u003e).\", \"name\": \"get_weather\", \"parameters\": {\"properties\": {\"city\": {\"description\": \"City name\", \"type\": \"string\"}, \"days\": {\"type\": \"integer\"}, \"metric\": {\"type\": \"boolean\"}, \"opts\": {\"properties\": {\"a\": {\"type\": \"string\"}}, \"type\": \"object\"}}, \"required\": [\"city\"], \"type\": \"object\"}}, \"type\": \"function\"}\n{\"function\": {\"name\": \"ping\", \"parameters\": {\"properties\": {}, \"type\": \"object\"}}, \"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n\n<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>tool\n{\"ok\": true}\n<|im_end|>\n<|im_start|>user\n{\"a\": 1}<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
   "name": "conflict-on",
   "messages": [
    {

@@ -492,7 +492,11 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                 || req.headers.get("authorization").map(|v| v.as_str()) == Some(&format!("Bearer {}", key))
                 || req.headers.get("x-api-key").map(|v| v.as_str()) == Some(key.as_str());
             if !auth_ok {
-                respond_api_error(&mut s, "401 Unauthorized", 401, "authentication_error", "invalid or missing API key", want_anthropic);
+                if want_anthropic {
+                    respond_api_error(&mut s, "401 Unauthorized", 401, "authentication_error", "invalid x-api-key", true);
+                } else {
+                    respond_err(&mut s, "401 Unauthorized", "invalid or missing bearer token");
+                }
                 continue;
             }
             match (req.method.as_str(), req.path.as_str()) {

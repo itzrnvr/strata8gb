@@ -114,10 +114,80 @@ errors = [
         "tools": None, "add_generation_prompt": True}, {}),
 ]
 
+# Random cases: the template is the authority, so 60 deterministic conversations cover the combinations the hand-written
+# cases do not (reasoning arrays, image parts, -not- a string content, calls whose ids do not resolve, preserve_thinking,
+# no tools). A random case that the template rejects is kept as an error case: the Rust code must raise the same message.
+import random  # noqa: E402
+
+rng = random.Random(20261206)
+TOOL_POOL = [
+    WEATHER,
+    BARE,
+    {"type": "function", "function": {"name": "grüße", "description": "Ünïcode 中文 😀 & <x>", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}},
+]
+
+
+def rand_content(rng):
+    k = rng.randrange(5)
+    if k == 0:
+        return rng.choice(["Hi", "Hello\nworld", "Zürich & <co>", ""])
+    if k == 1:
+        return [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    if k == 2:
+        return [{"type": "text", "text": "Look "}, {"type": "image", "source": {"type": "base64", "data": "x"}}]
+    if k == 3:
+        return [{"type": "text", "text": "lead"}, "tail"]
+    return rng.choice([42, True, {"a": 1}])
+
+
+def rand_messages(rng):
+    msgs = []
+    for _ in range(rng.randrange(1, 6)):
+        role = rng.choice(["user", "user", "assistant", "assistant", "system", "developer", "tool", "tool"])
+        if role in ("system", "developer", "user"):
+            msgs.append({"role": role, "content": rand_content(rng)})
+        elif role == "assistant":
+            m = {"role": "assistant", "content": rng.choice(["", "ok", None])}
+            r = rng.random()
+            if r < 0.4:
+                m["reasoning_content"] = rng.choice(["r", "r <x> & 'q'", ["t1", {"type": "summary", "text": "s2"}], 7])
+            elif r < 0.5:
+                m["reasoning"] = rng.choice(["rr", ["x"], None])
+            if rng.random() < 0.5:
+                calls = []
+                for c in range(rng.randrange(1, 3)):
+                    calls.append({"id": "c%d" % c, "type": "function", "function": {
+                        "name": rng.choice(["ping", "get_weather"]),
+                        "arguments": {"city": rng.choice(["Paris", "Zürich & <co>"]), "n": rng.randrange(5),
+                                      "ok": rng.choice([True, False]), "opt": {"a": rng.randrange(3)}}}})
+                m["tool_calls"] = calls
+            msgs.append(m)
+        else:
+            m = {"role": "tool", "content": rng.choice(["res", '{"ok": true}', [{"type": "text", "text": "part"}], None])}
+            if rng.random() < 0.9:
+                m["tool_call_id"] = rng.choice(["c0", "c1", "nope"])
+            msgs.append(m)
+    return msgs
+
+
+for i in range(60):
+    tools = rng.choice([None, None, [BARE], [WEATHER], [WEATHER, BARE], TOOL_POOL])
+    settings = {}
+    if rng.random() < 0.6:
+        settings["reasoning_effort"] = rng.choice(["xhigh", "high", "low", "off"])
+    if rng.random() < 0.3:
+        settings["enable_thinking"] = rng.choice([True, False])
+    if rng.random() < 0.3:
+        settings["preserve_thinking"] = rng.choice([True, False])
+    cases.append(("random-%02d" % i, {"messages": rand_messages(rng), "tools": tools, "add_generation_prompt": True}, settings))
+
 out = []
 for name, args, kwargs in cases:
     item = {"name": name, "messages": args["messages"], "tools": args["tools"], "add_generation_prompt": args["add_generation_prompt"], "settings": kwargs}
-    item["prompt"] = template.render(**args, **kwargs)
+    try:
+        item["prompt"] = template.render(**args, **kwargs)
+    except Exception as e:  # a random case may hit one of the template's errors: keep its message
+        item["error"] = str(e)
     out.append(item)
 for name, args, kwargs in errors:
     item = {"name": name, "messages": args["messages"], "tools": args["tools"], "add_generation_prompt": args["add_generation_prompt"], "settings": kwargs}

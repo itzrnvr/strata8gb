@@ -12,7 +12,7 @@
 - The thinking block's `signature` is the literal `strata8gb` (decision 7): this server cannot sign.
 
 ## Measured vs inferred
-- Measured here: `cargo check --target x86_64-pc-windows-msvc` clean (also `--tests`), 39 unit tests green, and all 22 goldens byte-identical (the manager's 17 plus 5 for non-ASCII tojson, non-string content, reasoning blocks, a call without the function wrapper, an unsupported content part).
+- Measured here: `cargo check --target x86_64-pc-windows-msvc` clean (also `--tests`), 39 unit tests green, and all 82 goldens byte-identical: the manager's 17, 5 hand-written for the paths clients hit (non-ASCII tojson, non-string content, reasoning blocks, a call without the function wrapper, an unsupported content part) and 60 randomised conversations rendered by Jinja (`gen_golden.py`, fixed seed).
 - Checked line by line against the template: tool-result ordering, preserve_thinking, effort errors, tojson escaping, the generation prompt.
 - Inferred, not run: every HTTP path (no engine on this Mac) and the model's real output.
 

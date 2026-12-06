@@ -2052,8 +2052,8 @@ mod tests {
             }
             seen += 1;
         }
-        assert_eq!(seen, 22);
-        assert_eq!(errors, 6);
+        assert_eq!(seen, 82, "22 hand-written cases and 60 random ones");
+        assert_eq!(errors, 8);
     }
 
     #[test]
