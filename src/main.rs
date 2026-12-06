@@ -85,6 +85,9 @@ mod win {
         pub fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> c_int;
         pub fn CloseHandle(hObject: *mut c_void) -> c_int;
         pub fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> c_int;
+        pub fn VirtualLock(lpAddress: *const c_void, dwSize: usize) -> c_int;
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn SetProcessWorkingSetSize(hProcess: *mut c_void, dwMinimumWorkingSetSize: usize, dwMaximumWorkingSetSize: usize) -> c_int;
         pub fn GetLastError() -> u32;
     }
 
@@ -132,6 +135,39 @@ mod win {
                 32u64 << 30
             }
         }
+    }
+
+    /// Lock address ranges in RAM until the process ends (VirtualLock): whole ranges in the given order while they
+    /// fit in `budget` bytes, stopping at the first one the system refuses. Returns (bytes locked, ranges locked,
+    /// refused, the system's error code). Locked pages stay in the working set. The file cache drops its pages first
+    /// whenever memory is tight, and the model's expert weights must not be dropped: a decode step reads its
+    /// experts from host RAM. Locked pages are charged against the process working set, so its minimum goes up first
+    /// (with the default 1 MB minimum every lock beyond 64 KB fails with error 1453, working set quota).
+    pub fn lock_in_ram(spans: &[(usize, usize)], budget: usize) -> (usize, usize, bool, u32) {
+        let want = spans.iter().map(|x| x.1).sum::<usize>().min(budget);
+        for extra in [8u64, 6, 4, 3, 2, 1] {
+            let mn = want + (1u64 << 30) as usize;
+            let mx = want + (extra << 30) as usize;
+            if unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), mn, mx) } != 0 {
+                break;
+            }
+        }
+        let (mut done, mut n, mut refused, mut err) = (0usize, 0usize, false, 0u32);
+        for &(a, len) in spans {
+            if done + len > budget {
+                break;
+            }
+            let a0 = a & !4095;
+            let bytes = ((a + len + 4095) & !4095) - a0;
+            if unsafe { VirtualLock(a0 as *const c_void, bytes) } == 0 {
+                refused = true;
+                err = unsafe { GetLastError() };
+                break;
+            }
+            done += len;
+            n += 1;
+        }
+        (done, n, refused, err)
     }
 
     pub struct MmapFile {

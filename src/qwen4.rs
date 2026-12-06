@@ -1408,6 +1408,26 @@ impl<'a> Model<'a> {
                 }
             }
         }
+        // Keep them there. The prefault only maps the pages; under memory pressure the file cache drops them again
+        // and a decode step reads its experts from the SSD (measured on the 32 GB PC: 1 to 2.7 GB/s, 20 tok/s
+        // instead of 43). Locked pages stay. Whole tensors in layer order while they fit in the budget.
+        if cpu_on && envv("QWEN4_NO_PREFAULT").is_none() && envv("QWEN4_NO_LOCK").is_none() {
+            let tl = Instant::now();
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            for l in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)) {
+                for mt in [&l.gate_exps, &l.up_exps, &l.down_exps] {
+                    spans.push((mt.data.as_ptr() as usize, mt.data.len()));
+                }
+            }
+            let tot: usize = spans.iter().map(|x| x.1).sum();
+            let keep = envv("QWEN4_LOCK_FREE_GB").and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
+            let budget = ((crate::win::total_ram_bytes() as f64 / 1e9 - keep).max(0.0) * 1e9) as usize;
+            let (done, nt, refused, err) = crate::win::lock_in_ram(&spans, budget);
+            eprintln!("[qwen4] locked {:.1} GB of routed experts in RAM: {} of {} tensors (budget {:.1} GB){}, in {:.1}s",
+                done as f64 / 1e9, nt, spans.len(), budget as f64 / 1e9,
+                if refused { format!(", stopped where the system refused (error {})", err) } else if done < tot { ", the rest does not fit the budget".to_string() } else { String::new() },
+                tl.elapsed().as_secs_f64());
+        }
         {
             let (mut fr, mut tot) = (0usize, 0usize);
             unsafe { (g.cu.api.cu_mem_get_info)(&mut fr, &mut tot) };
@@ -8472,9 +8492,41 @@ impl GdnConvState {
     }
 }
 
+/// cells the page-locked K/V stores hold before they first grow: QWEN4_KV_FIRST_CELLS, else 65536; QWEN4_KV_GROW=0
+/// page-locks the whole context at once, as before
+fn kv_first_cells() -> usize {
+    if envv("QWEN4_KV_GROW").as_deref() == Some("0") {
+        return usize::MAX;
+    }
+    match envv("QWEN4_KV_FIRST_CELLS").and_then(|v| v.parse::<usize>().ok()) {
+        Some(n) => n.max(256),
+        None => 65536,
+    }
+}
+
+/// The K (or V) of one attention layer. In VRAM: one allocation. For a long context: page-locked host memory that
+/// the kernels read over PCIe, sized for a context that starts small and is replaced by a store twice the size when
+/// the context outgrows it (Model::kv_grow). Server mode used to page-lock the whole --ctx up front, 5.98 GB for
+/// 500K cells, which a 3.6K conversation never uses and the expert weights need (measured on the 32 GB PC: with
+/// those weights dropped from the file cache, decode read 1 to 2.7 GB/s from the SSD and ran at 20 tok/s instead of
+/// 43). The kernels get one base pointer per store; it is read on the launch thread between kernels and replaced
+/// only there, after a sync.
+enum KvStore {
+    Vram(GpuAlloc),
+    Host { ptr: std::sync::atomic::AtomicU64, bytes: std::sync::atomic::AtomicUsize, pinned: Mutex<usize> },
+}
+impl KvStore {
+    fn ptr(&self) -> u64 {
+        match self {
+            KvStore::Vram(g) => g.ptr,
+            KvStore::Host { ptr, .. } => ptr.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
 enum GMix {
     Gdn { conv: GpuAlloc, dt: GpuAlloc, a: GpuAlloc, norm: GpuAlloc, st: GdnConvState, s: GpuAlloc },
-    Attn { qn: GpuAlloc, kn: GpuAlloc, kc: GpuAlloc, vc: GpuAlloc, iqn: GpuAlloc, ikn: GpuAlloc, rk: GpuAlloc, pk: GpuAlloc, kvc: Option<Kvc> },
+    Attn { qn: GpuAlloc, kn: GpuAlloc, kc: KvStore, vc: KvStore, iqn: GpuAlloc, ikn: GpuAlloc, rk: GpuAlloc, pk: GpuAlloc, kvc: Option<Kvc> },
 }
 
 /// VRAM block cache over host-resident K/V (see q4_kvc_*): `c` slots of one pool block (4 cells) each
@@ -8502,6 +8554,7 @@ struct GLayer {
 pub struct Resident {
     kv_host: bool,
     kv_over: [std::sync::atomic::AtomicU64; 2], // prefill: this layer's K/V staged in VRAM (0 = none)
+    kv_cells: std::sync::atomic::AtomicUsize,      // cells the page-locked K/V stores hold now (0: K/V in VRAM)
     f: Fns,
     layers: Vec<GLayer>,
     head_norm: GpuAlloc,
@@ -8600,7 +8653,9 @@ impl<'a> Model<'a> {
         let mut layers = Vec::new();
         let mut kv_bytes = 0usize;
         let mut host_bytes = 0usize;
+        let mut full_host_bytes = 0usize;        // the K/V of the whole context, for the log
         let mut host_kv: Vec<(usize, usize)> = Vec::new();
+        let mut kv_first = 0usize;                // cells the page-locked K/V stores hold at first (0: K/V in VRAM)
         let use_mtp = self.mtp.is_some();
         let all: Vec<&Layer> = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).collect();
         for (il, l) in all.iter().enumerate() {
@@ -8623,15 +8678,20 @@ impl<'a> Model<'a> {
                     let _ = cells;
                     let (kc, vc) = if kv_host {
                         // K/V in pinned host RAM, read by the kernels over PCIe (QSA touches ~2K cells a token)
-                        let (hk, dk) = cu.alloc_pinned(kcells)?;
-                        let (hv, dv) = cu.alloc_pinned(vcells)?;
-                        host_kv.push((hk as usize, hv as usize));
-                        host_bytes += kcells + vcells;
-                        // device-mapped pinned pointers; never freed before exit (cuMemFree on them would just fail)
-                        (GpuAlloc { api: std::sync::Arc::clone(&cu.api), ptr: dk, bytes: kcells }, GpuAlloc { api: std::sync::Arc::clone(&cu.api), ptr: dv, bytes: vcells })
+                        // page-locked for kv_first_cells() cells now, replaced by larger stores as the context grows
+                        // (Model::kv_grow); the full store of a 500K --ctx is 5.98 GB of host RAM the expert pages need
+                        let first = kv_first_cells().min(max_ctx);
+                        full_host_bytes += kcells + vcells;
+                        let (kb, vb) = (kcells / max_ctx * first, vcells / max_ctx * first);
+                        let (hk, dk) = cu.alloc_pinned(kb)?;
+                        let (hv, dv) = cu.alloc_pinned(vb)?;
+                        host_bytes += kb + vb;
+                        kv_first = first;
+                        (KvStore::Host { ptr: std::sync::atomic::AtomicU64::new(dk), bytes: std::sync::atomic::AtomicUsize::new(kb), pinned: Mutex::new(hk as usize) },
+                         KvStore::Host { ptr: std::sync::atomic::AtomicU64::new(dv), bytes: std::sync::atomic::AtomicUsize::new(vb), pinned: Mutex::new(hv as usize) })
                     } else {
                         kv_bytes += kcells + vcells;
-                        (z(kcells)?, z(vcells)?)
+                        (KvStore::Vram(z(kcells)?), KvStore::Vram(z(vcells)?))
                     };
                     kv_bytes += rkb + pkb;
                     let kvc = if kv_host && envv("QWEN4_KVC").map(|v| v != "0").unwrap_or(true) {
@@ -8677,7 +8737,7 @@ impl<'a> Model<'a> {
             xg: z(t * hp.n_used * q8b(ne))?,
             hm: z(t * hcd * 4)?, me: z(t * ne * 4)?, mx: z(if use_mtp { t * HC * 2 * ne * 4 } else { 16 })?, mxq: z(if use_mtp { t * HC * q8b(2 * ne) } else { 16 })?,
             m_norms: match self.mtp.as_ref() { Some(m) => Some((up(&m.enorm)?, up(&m.hnorm)?, up(&m.head.norm)?)), None => None },
-            kv_host, kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+            kv_host, kv_cells: std::sync::atomic::AtomicUsize::new(kv_first), kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
@@ -8708,8 +8768,9 @@ impl<'a> Model<'a> {
             h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32), d_res: dres as u64, h_ple: SPtr(hple as *mut f32), d_ple: dple as u64,
         };
         let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0"][f as usize];
-        eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells, K {} / V {} ({:.2} GB VRAM for KV + indexer, {:.2} GB K/V in pinned host RAM)",
-            max_ctx, fname(self.kv_fmt.0), fname(self.kv_fmt.1), kv_bytes as f64 / 1e9, host_bytes as f64 / 1e9);
+        eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells, K {} / V {} ({:.2} GB VRAM for KV + indexer, {:.2} GB K/V page-locked in host RAM{})",
+            max_ctx, fname(self.kv_fmt.0), fname(self.kv_fmt.1), kv_bytes as f64 / 1e9, host_bytes as f64 / 1e9,
+            if kv_first > 0 && kv_first < max_ctx { format!(" for {} cells now, growing to {:.2} GB with the context", kv_first, full_host_bytes as f64 / 1e9) } else { String::new() });
         let _ = host_kv;
         {
             let (mut fr, mut tot) = (0usize, 0usize);
@@ -9458,14 +9519,61 @@ impl<'a> Model<'a> {
         self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
     }
 
+    /// Give the page-locked K/V stores room for `cells` cells (see KvStore): every store is replaced by one twice
+    /// the size, at most max_ctx cells, its content copied over. K/V in VRAM never grows.
+    fn kv_grow(&self, cells: usize) -> Result<(), String> {
+        let r = self.res_gpu.as_ref().unwrap();
+        let cur = r.kv_cells.load(std::sync::atomic::Ordering::Relaxed);
+        if !r.kv_host || cells <= cur {
+            return Ok(());
+        }
+        let mut new = cur.max(1);
+        while new < cells {
+            new = new.saturating_mul(2);
+        }
+        new = new.min(r.max_ctx);
+        if new <= cur {
+            return Ok(());
+        }
+        let g = self.gpu.as_ref().unwrap();
+        g.cu.sync()?;                           // nothing in flight reads or writes the old stores
+        let t0 = Instant::now();
+        let mut bytes = 0usize;
+        for gl in &r.layers {
+            if let GMix::Attn { kc, vc, .. } = &gl.mix {
+                for s in [kc, vc] {
+                    if let KvStore::Host { ptr, bytes: b, pinned } = s {
+                        let ob = b.load(std::sync::atomic::Ordering::Relaxed);
+                        let per = ob / cur.max(1);
+                        let nb = per * new;
+                        let (h, d) = g.cu.alloc_pinned(nb)?;
+                        let old = *pinned.lock().unwrap();
+                        unsafe { std::ptr::copy_nonoverlapping(old as *const u8, h as *mut u8, ob) };
+                        ptr.store(d, std::sync::atomic::Ordering::Relaxed);
+                        b.store(nb, std::sync::atomic::Ordering::Relaxed);
+                        *pinned.lock().unwrap() = h as usize;
+                        g.cu.free_pinned(old as *mut c_void);
+                        bytes += nb;
+                    }
+                }
+            }
+        }
+        r.kv_cells.store(new, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[qwen4] host K/V stores grown to {} cells: {:.2} GB page-locked now, in {:.2} s", new, bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+        Ok(())
+    }
+
     fn r_attn(&self, r: &Resident, l: &Layer, gl: &GLayer, pos0: usize, t: usize) -> Result<(), String> {
         let hp = &self.hp;
+        if r.kv_host {
+            self.kv_grow(pos0 + t + 64)?;       // before this call reads and writes K/V that far
+        }
         let ow = match &l.mixer { Mixer::Attn { o, .. } => o, _ => unreachable!() };
         let (qn, kn, kc0, vc0, iqn, ikn, rk, pk, kvc) = match &gl.mix { GMix::Attn { qn, kn, kc, vc, iqn, ikn, rk, pk, kvc } => (qn, kn, kc, vc, iqn, ikn, rk, pk, kvc), _ => unreachable!() };
         // prefill with host K/V: the layer's K/V staged in VRAM (no block cache needed)
         struct P { ptr: u64 }
         let ov = r.kv_over[0].load(std::sync::atomic::Ordering::Relaxed);
-        let (kc, vc, kvc) = if ov != 0 { (P { ptr: ov }, P { ptr: r.kv_over[1].load(std::sync::atomic::Ordering::Relaxed) }, &None) } else { (P { ptr: kc0.ptr }, P { ptr: vc0.ptr }, kvc) };
+        let (kc, vc, kvc) = if ov != 0 { (P { ptr: ov }, P { ptr: r.kv_over[1].load(std::sync::atomic::Ordering::Relaxed) }, &None) } else { (P { ptr: kc0.ptr() }, P { ptr: vc0.ptr() }, kvc) };
         if pos0 + t > r.max_ctx {
             return Err(format!("context {} exceeds --ctx {}", pos0 + t, r.max_ctx));
         }
@@ -10549,8 +10657,8 @@ impl<'a> Model<'a> {
                     v.push((s.ptr, s.bytes));
                 }
                 GMix::Attn { kc, vc, rk, pk, .. } => {
-                    v.push((kc.ptr, pos * krow));
-                    v.push((vc.ptr, pos * vrow));
+                    v.push((kc.ptr(), pos * krow));
+                    v.push((vc.ptr(), pos * vrow));
                     v.push((rk.ptr, rk.bytes));
                     v.push((pk.ptr, ((pos / hp.kpool.max(1) + 1) * hp.idx_dim * 2).min(pk.bytes)));
                 }
@@ -10745,6 +10853,7 @@ impl<'a> Model<'a> {
         let hbf = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
         let (krow, vrow) = (hp.n_head_kv * hbf(self.kv_fmt.0), hp.n_head_kv * hbf(self.kv_fmt.1));
         let cells_end = st.pos + toks.len();
+        self.kv_grow(cells_end + 64)?;           // before the host K/V is staged and written
         let stage_kv = r.kv_host && envv("QWEN4_NO_KVSTAGE").is_none() && {
             let need = cells_end * (krow + vrow) + 4096;
             cbytes.saturating_sub(2 * lay_bytes + 16 * 256 + 8192) >= need + 4096 * per_tok
@@ -10986,7 +11095,7 @@ impl<'a> Model<'a> {
                     let staged = stage_kv && !hp.recr[il];
                     if staged {
                         if let GMix::Attn { kc, vc, .. } = &gl.mix {
-                            for (dst, src, bytes) in [(kst, kc.ptr, pos_base * krow), (vst, vc.ptr, pos_base * vrow)] {
+                            for (dst, src, bytes) in [(kst, kc.ptr(), pos_base * krow), (vst, vc.ptr(), pos_base * vrow)] {
                                 if bytes > 0 {
                                     let (mut a0, mut a1, mut a2) = (dst, src, (bytes / 16) as i64);
                                     self.rl(r.f.copy_u4, (512, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
@@ -11046,7 +11155,7 @@ impl<'a> Model<'a> {
                         r.kv_over[0].store(0, std::sync::atomic::Ordering::Relaxed);
                         r.kv_over[1].store(0, std::sync::atomic::Ordering::Relaxed);
                         if let GMix::Attn { kc, vc, .. } = &gl.mix {
-                            for (dst, src, bytes) in [(kc.ptr + (pos_base * krow) as u64, kst + (pos_base * krow) as u64, n * krow), (vc.ptr + (pos_base * vrow) as u64, vst + (pos_base * vrow) as u64, n * vrow)] {
+                            for (dst, src, bytes) in [(kc.ptr() + (pos_base * krow) as u64, kst + (pos_base * krow) as u64, n * krow), (vc.ptr() + (pos_base * vrow) as u64, vst + (pos_base * vrow) as u64, n * vrow)] {
                                 let (mut a0, mut a1, mut a2) = (dst, src, (bytes / 16) as i64);
                                 self.rl(r.f.copy_u4, (512, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
                             }
