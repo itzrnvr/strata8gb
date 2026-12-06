@@ -1719,16 +1719,16 @@ fn arguments_text(v: Option<&Val>) -> String {
 /// tool call the id, the name and the arguments. Reasoning fields, and every other field, are never mixed in, so a turn
 /// keeps its digest when a client drops or adds reasoning.
 pub fn message_digest(h: u64, m: &Val) -> u64 {
-    let mut h = digest_field(h, "r", m.get("role").and_then(|r| r.as_str()).unwrap_or(""));
-    h = digest_field(h, "t", message_text(m).trim());
+    let mut h = digest_field(h, "role", m.get("role").and_then(|r| r.as_str()).unwrap_or(""));
+    h = digest_field(h, "text", message_text(m).trim());
     if let Some(id) = m.get("tool_call_id").and_then(|v| v.as_str()) {
-        h = digest_field(h, "i", id);
+        h = digest_field(h, "tool_call_id", id);
     }
     if let Some(calls) = m.get("tool_calls").and_then(|c| c.as_arr()) {
         for call in calls {
-            h = digest_field(h, "c", call.get("id").and_then(|v| v.as_str()).unwrap_or(""));
-            h = digest_field(h, "n", call_field(call, "name").and_then(|v| v.as_str()).unwrap_or(""));
-            h = digest_field(h, "a", &arguments_text(call_field(call, "arguments")));
+            h = digest_field(h, "call", call.get("id").and_then(|v| v.as_str()).unwrap_or(""));
+            h = digest_field(h, "name", call_field(call, "name").and_then(|v| v.as_str()).unwrap_or(""));
+            h = digest_field(h, "args", &arguments_text(call_field(call, "arguments")));
         }
     }
     h
@@ -1743,7 +1743,7 @@ pub fn digest_of(messages: &[Val]) -> u64 {
 /// nothing) and its own text, trimmed. The server stores the key after it answers, and the client's next request
 /// recomputes it from the same history, so the two agree while the server keeps no session.
 pub fn turn_key(before: u64, content: &str) -> u64 {
-    digest_field(before, "k", content.trim())
+    digest_field(before, "key", content.trim())
 }
 
 /// The key of the message at `i` when it is a text turn: the digest of the messages before it and its own text.
