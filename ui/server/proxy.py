@@ -412,23 +412,75 @@ def engine_running():
     return _proc is not None and _proc.poll() is None
 
 
+def missing_input(c):
+    """(what, path) of the first file this config needs that is not there; None when all exist.
+
+    Checked before any spawn: on the PC the module default binary exists, so a unit test (or a
+    wrong config) must be refused instead of starting the real engine.
+    """
+    if not os.path.isfile(EXE):
+        return "engine binary", EXE
+    if family_of(c) == "qwen4":
+        model = str(qwen4_config(c).get("model") or "")
+    else:
+        model = str((c or {}).get("model") or "")
+    if not os.path.isfile(model):
+        return "model file", model
+    return None
+
+
+def log_last_line(since=0):
+    """The last non-empty line engine.log got after the byte offset `since`, or ""."""
+    try:
+        with open(LOG_PATH, "rb") as f:
+            f.seek(0, 2)
+            end = f.tell()
+            start = max(int(since), end - 8192)
+            if end <= start:
+                return ""
+            f.seek(start)
+            text = f.read().decode("utf-8", "replace")
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return lines[-1][:400] if lines else ""
+    except Exception:
+        return ""
+
+
+def exit_error(code, elapsed, last_line=""):
+    """The start result's error when the engine died: exit code, time alive, and its last log line."""
+    msg = (f"engine exited with code {code} after {elapsed:.1f} s" if code is not None
+           else f"engine was stopped after {elapsed:.1f} s")
+    if last_line:
+        msg += f": {last_line}"
+    else:
+        msg += " (see engine.log)"
+    return msg
+
+
 def engine_start(manual=True, wait=True, record=True):
     """Start the configured engine.
 
     `manual=False` is a guard restart (it does not block on health). `record=False` keeps a start
     out of the guard's 3-in-30-minutes history: only guard restarts and requested starts count.
+    A missing binary or model is refused before anything is spawned or recorded.
     """
     global _proc, _proc_started, _want_running
     if EXTERNAL:
         return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
     with _lock:
-        _want_running = True
         if engine_running():
+            _want_running = True
             return {"ok": True, "already": True, "pid": _proc.pid}
+        missing = missing_input(_cfg)
+        if missing is not None:
+            # Nothing is spawned, _proc stays unchanged and the guard's start cap is not touched.
+            return {"ok": False, "error": f"{missing[0]} is missing: {missing[1]}"}
+        _want_running = True
         family = family_of(_cfg)
         now = time.time()
         try:
             log = open(LOG_PATH, "ab")
+            log_from = log.tell()
             proc = subprocess.Popen(build_args(_cfg), stdout=log, stderr=log, env=engine_env(_cfg),
                                     creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         except Exception as e:
@@ -455,7 +507,9 @@ def engine_start(manual=True, wait=True, record=True):
             return {"ok": True, "pid": pid, "family": family, "ready": True}
         except Exception:
             if _proc is None or _proc.poll() is not None:
-                return {"ok": False, "error": "engine exited early; see engine.log", "pid": pid}
+                code = _proc.poll() if _proc is not None else None
+                return {"ok": False, "pid": pid, "exit_code": code,
+                        "error": exit_error(code, time.time() - now, log_last_line(log_from))}
     return {"ok": False, "pid": pid,
             "error": f"engine did not answer /v1/kv/status in {int(deadline - now)}s; "
                      f"pid {pid} is still running, see engine.log"}
@@ -753,7 +807,9 @@ def _guard_loop():
                     with _lock:
                         _guard["stop_pending"] = False   # the kill failed: ask again next second
             elif action == "start":
-                engine_start(manual=False, wait=False)
+                if not engine_start(manual=False, wait=False).get("ok"):
+                    with _lock:
+                        _guard["absent_since"] = time.time()   # a refusal re-arms the 15 s wait
         except Exception:
             pass
 
