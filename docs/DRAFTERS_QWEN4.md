@@ -219,8 +219,10 @@ What the Qwen4 path lacks:
 
 1. The taps: the hidden states of those five layers for the accepted rows.
 2. A pack of the RadixArk file (`tools/dflash2_pack.py`), or a loader for its safetensors or GGUF.
-3. A rollback for 2 to 8 rows that costs no VRAM. Issue 120 keeps a snapshot a row (131.73 MB recurrent and 0.59 MB
-   PLE); PolyStrata's `commit(n_keep)` applies the recurrent update to the accepted rows only.
+3. A rollback for 2 to 8 rows that costs no VRAM. Issue 120 keeps a snapshot a row: 65.9 MB recurrent and 0.30 MB PLE
+   (`snap_row_bytes`; its load line reports the total for its rows, 131.73 MB for two), taken from the expert cache's
+   budget, about 35 slots of 1.90 MB a row: 1,929 slots at one draft, 1,894 at two, about 1,720 at seven. PolyStrata's
+   `commit(n_keep)` applies the recurrent update to the accepted rows only.
 4. The drafter's memory outside the expert store's budget, and its ring holding its 2,048-token window at long context
    instead of one cell a context cell.
 5. The three parts of 4.3 on the Qwen4 decode path.

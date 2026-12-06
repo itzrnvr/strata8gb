@@ -173,6 +173,13 @@ their sources. Nothing was measured on the PC with these drafters.
   budget, a multi-row check path that keeps the caches, and the CPU experts of several rows computed in the background.
 - Next: the cost of 3, 5 and 8 rows on the Qwen4 path (one window, with the build of issue 120), then the three parts on
   the Qwen4 path, then DFlash2 on it (`docs/DRAFTERS_QWEN4.md`, sections 5 and 6).
+- **The owner's direction (6 Dec, about 23:10 IST):** first the cost of one extra check position on the Qwen4 path down
+  to 2 to 3 ms, then a block drafter with 8 positions a pass as the DFlash paper does, measured on every kind of work,
+  prose included, and on more than decode; every measurement from now on at temperature 0.5 to 0.6 with sampling on
+  (`AGENTS.md`). In work: four read-only analyses (the per-position cost of the Qwen4 check path, the doorbell and the
+  commit of the references, the expert store's hit rate, the DFlash2 code against the RadixArk file), then the briefs for
+  the engine workers. The window `q_win_r.ps1` (3, 2 and 8 positions a pass) waits for a CPU under 72 C: the PC idled
+  at 73 to 76 C at 23:05.
 
 ### Merged on 6 Dec, evening: the API for real clients as DeepSeek's (issue 106, PR 107, master `bafbc6c`)
 
