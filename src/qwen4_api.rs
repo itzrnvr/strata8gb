@@ -8,7 +8,7 @@
 //! Layout:
 //! 1. values: Python's `str()` for the template's error messages, and Jinja's `tojson`.
 //! 2. the template: `resolve_effort`, `resolve_preserve_thinking`, `render_template` (+ normalisation of what clients
-//!    send), byte for byte against the template.
+//!    send), byte for byte against the template. 2b: the thinking controls both request formats share (issue #106).
 //! 3. the output side: `Scanner` turns the decoded pieces of a generation into reasoning, content, finished tool calls
 //!    and a stop; `parse_tool_call` reads the template's XML form with a JSON fallback.
 //! 4. the OpenAI chat format: request -> one message list, and the message/stream builders.

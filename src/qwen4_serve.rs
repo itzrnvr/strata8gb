@@ -2,7 +2,9 @@
 //! OpenAI-compatible endpoints: GET /health (also /v1/kv/status), GET /v1/models, POST /v1/chat/completions (SSE when
 //! "stream": true) and POST /v1/completions (raw prompt). Since issue #103 also the Anthropic Messages API:
 //! POST /v1/messages (SSE when "stream": true), POST /v1/messages/count_tokens, an Anthropic-shaped GET /v1/models when
-//! the request carries `anthropic-version`, and `x-api-key` next to the bearer token.
+//! the request carries `anthropic-version`, and `x-api-key` next to the bearer token. Since issue #106 the thinking
+//! controls, the usage objects and the stream frames of both APIs follow DeepSeek's documented format; the request and
+//! response shapes and the defaults are described in `docs/qwen4-api-format.md`.
 //! One model, one request at a time: a listener thread answers health/model queries at once and hands chat requests
 //! to the thread that owns the model. Each request starts from a fresh state (no prefix reuse across requests).
 //! The logic of both APIs (the template, the scanner, the request/response shapes) lives in `src/qwen4_api.rs`.
