@@ -196,6 +196,43 @@ their sources. Nothing was measured on the PC with these drafters.
   gives the snapshot rows back to the expert store (6 rows at 8 positions, about 210 slots, 11 %). For one sequence
   llama.cpp measured it flat in speed (-0.1 % and +0.5 %); its gain there is memory.
 
+### 7 Dec 2026, 01:45: the first decode with 3 and 8 rows, on the hybrid path (`wt/q4-hybrid8`, binary `strata8gb-hyb8.exe`)
+
+Window `strata8gb-q4/q_win_h.ps1`, parts A (152 s with the restart) and B (55 s), the engine back in 9 s each time. 4K
+prompt, 256 tokens, temperature 0.6. Slots: 1,929 at 2 rows, 1,894 at 3, 1,720 at 8 (the snapshot rows take 209). The
+first start of the binary spent 103.8 s in its load because it compiled its kernels (the PTX cache in `%TEMP%` had been
+emptied); every later start loaded in 5.4 to 5.9 s.
+
+| One check step | 2 rows | 3 rows | 8 rows |
+| --- | ---: | ---: | ---: |
+| verify ms a step | 29.4 | 36.4 | 73.0 |
+| missing experts a step | 189 | 246 | 726 |
+| CPU time for them | 12.8 | 16.1 | 39.8 |
+| the wait for the routing result | 7.7 | 10.6 | 20.9 |
+| attention | 2.5 | 3.1 | 6.8 |
+| all the rest | 6.4 | 6.6 | 5.5 |
+| draft and rollback a step | 2.0 | 3.6 | 10.3 |
+| hit rate of the store | 70.2 % | 74.4 % | 71.4 % |
+| tokens kept a step (the MTP chain) | 1.67 | 1.88 | 1.98 |
+| tok/s | 52.4 | 46.2 | 23.6 |
+| **the old path at 8 rows** (`QWEN4_HYB_ROWS=2`, 64 tokens) | | | **409.1 ms, 4.48 tok/s** |
+
+- **The change makes an 8-row step 5.6 times shorter: 409.1 ms to 73.0 ms.** On the old path the log shows what it was:
+  `0 hits, 43557 misses` and `0 expert evaluations on the CPU`. The 2-row control equals master (29.4 against 28.7 to
+  31.2 on 6 Dec).
+- **One extra row costs 7.0 ms from 2 rows to 3 and 7.3 ms from 3 to 8**: 96 more missing experts a row (4.75 ms of CPU
+  time at 54.8 us a miss), 2.05 ms more waiting for the GPU's dense work, 0.75 ms more attention. The rest does not grow.
+- **The CPU expert path runs at the RAM limit**: 726 misses are 1.38 GB a step, read in 39.8 ms, 34.7 GB/s (26 GB/s at 2
+  rows, 29 at 3). A kernel cannot make the miss time of a step shorter: only fewer bytes can.
+- **The owner's 2 to 3 ms a row needs about 130 to 190 misses a step at 8 rows instead of 726**: a hit rate of 93 to 95 %
+  for the union of 8 rows against 71 % today. The routing trace and `strata8gb-q4/analysis/store_sim.py` are next.
+- **The MTP chain is not the drafter for 8 rows**: by position 64 %, 43 %, 29 %, 0 % (82/129, 35/82, 10/34, 0/10): 1.98
+  tokens a step at 8 rows against 1.67 at 2. DFlash2 is the drafter for that width (`docs/DRAFTERS_QWEN4.md`).
+- With those costs an 8-row DFlash2 pass (about 73 ms of verify and 3 ms of drafter) would run at 31 tok/s on prose, 38 on
+  chat, 60 on code and 69 on math (illustrative: published acceptance of 1.8 to 5.3 tokens a step).
+- A second agent reviewed the change before it ran and found no defect (`docs/handoffs/issue81-hybrid8.md`); `cargo test`
+  on the PC: 116 passed.
+
 ### Merged on 6 Dec, evening: the API for real clients as DeepSeek's (issue 106, PR 107, master `bafbc6c`)
 
 The owner: "check deepseek v4.1 api docs for openai an anthropic client, and their req res system and format and just copy
