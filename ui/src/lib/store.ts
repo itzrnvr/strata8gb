@@ -60,6 +60,18 @@ interface StudioState {
   setSystemPrompt: (s: string) => void;
 }
 
+/** First message -> session title: one line, no markdown noise, ~40 characters at a word edge. */
+export function titleFrom(text: string): string {
+  const clean = text
+    .replace(/[`*_#>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (clean.length <= 40) return clean;
+  const cut = clean.slice(0, 40);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > 24 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
 function freshSession(): Session {
   const now = Date.now();
   return { id: uid(), title: "New session", messages: [], createdAt: now, updatedAt: now };
@@ -90,6 +102,12 @@ export const useStudio = create<StudioState>()(
         togglePanel: (k) => set((st) => ({ panels: { ...st.panels, [k]: !st.panels[k] } })),
 
         newSession: () => {
+          // An untouched session is already a blank page: select it instead of stacking "New session" rows.
+          const cur = get().sessions.find((s) => s.id === get().activeId);
+          if (cur && cur.messages.length === 0) {
+            set({ phase: "idle", liveTps: 0, tpsHistory: [] });
+            return cur.id;
+          }
           const s = freshSession();
           set((st) => ({ sessions: [s, ...st.sessions], activeId: s.id, phase: "idle", liveTps: 0, tpsHistory: [] }));
           return s.id;
@@ -97,9 +115,12 @@ export const useStudio = create<StudioState>()(
         selectSession: (id) => set({ activeId: id, phase: "idle", liveTps: 0, tpsHistory: [] }),
         deleteSession: (id) =>
           set((st) => {
-            const sessions = st.sessions.filter((s) => s.id !== id);
-            const activeId = st.activeId === id ? (sessions[0]?.id ?? get().newSession()) : st.activeId;
-            return { sessions, activeId };
+            const left = st.sessions.filter((s) => s.id !== id);
+            if (left.length === 0) {
+              const s = freshSession();
+              return { sessions: [s], activeId: s.id };
+            }
+            return { sessions: left, activeId: st.activeId === id ? left[0].id : st.activeId };
           }),
         renameSession: (id, title) =>
           set((st) => ({ sessions: st.sessions.map((s) => (s.id === id ? { ...s, title } : s)) })),
@@ -112,7 +133,7 @@ export const useStudio = create<StudioState>()(
                     ...s,
                     messages: [...s.messages, m],
                     updatedAt: Date.now(),
-                    title: s.messages.length === 0 && m.role === "user" ? m.content.slice(0, 42) : s.title,
+                    title: s.messages.length === 0 && m.role === "user" ? titleFrom(m.content) : s.title,
                   }
                 : s,
             ),
