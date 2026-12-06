@@ -15,6 +15,7 @@
 //! 5. the Anthropic Messages API: request -> the same message list, and the response/stream event builders.
 
 use crate::json::{self, Val};
+use std::collections::{HashMap, VecDeque};
 
 // =====================================================================================================================
 // 1. Values: Python's `str()` for error messages, Jinja's `tojson`
@@ -1648,14 +1649,146 @@ fn template_settings(body: &Val, default_effort: &str) -> Result<(String, bool),
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// 2b. The reasoning a tool loop must pass back (issue #110, section A)
+// 2b. The reasoning of every earlier assistant turn (issue #110, then issue #115, section A): the digest of a turn,
+//     the key of a text turn, the turns this server remembers, and the one check both APIs run
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// The chat API's 400 when a turn drops a marked call's reasoning (issue #110, rule A.2).
+/// The chat API's 400 when a turn drops the reasoning it was produced with (issue #115, section B).
 const CHAT_REASONING_MISSING: &str = "reasoning_content is missing. This assistant turn was produced with thinking on, so its reasoning must be passed back: send the message as the response gave it, reasoning_content included.";
 
-/// The Messages API's 400 when a turn drops a marked `tool_use`'s thinking block (issue #110, rule A.2).
+/// The Messages API's 400 when a turn drops the thinking block it was produced with (issue #115, section B).
 const MESSAGES_THINKING_MISSING: &str = "the thinking block is missing. This assistant turn was produced with thinking on, so pass back the assistant's complete content, the thinking block included.";
+
+/// A step of FNV-1a over some bytes: every digest below is this applied to a message's fields, in order.
+fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// One tagged field of a digest: the tag, then the byte length (little-endian), then the bytes. The length keeps two
+/// neighbouring fields from reading alike (`("a", "bc")` and `("ab", "c")` differ).
+fn digest_field(h: u64, tag: &str, text: &str) -> u64 {
+    let h = fnv1a(h, tag.as_bytes());
+    let h = fnv1a(h, &(text.len() as u64).to_le_bytes());
+    fnv1a(h, text.as_bytes())
+}
+
+/// The text a message carries: a string `content`, or the text parts of an array `content` joined (an image part adds
+/// nothing, as in the prompt). Reasoning is never part of it.
+fn message_text(m: &Val) -> String {
+    match m.get("content") {
+        Some(Val::Str(text)) => text.clone(),
+        Some(Val::Arr(items)) => {
+            let mut out = String::new();
+            for item in items {
+                match item {
+                    Val::Str(text) => out.push_str(text),
+                    Val::Obj(_) => {
+                        if item.get("type").and_then(|t| t.as_str()) == Some("text") {
+                            out.push_str(&text_field(item));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// A tool call's `name` or `arguments`, in the shape the template reads (`function.name`) or the flat one
+/// `render_tool_calls` also accepts.
+fn call_field<'a>(call: &'a Val, key: &str) -> Option<&'a Val> {
+    call.get("function").and_then(|f| f.get(key)).or_else(|| call.get(key))
+}
+
+/// A tool call's arguments as a digest reads them: the string as given, or the text of the parsed object.
+fn arguments_text(v: Option<&Val>) -> String {
+    match v {
+        Some(Val::Str(text)) => text.clone(),
+        Some(other) => tojson(other),
+        None => String::new(),
+    }
+}
+
+/// The running digest after one message (issue #115, section A): its role, its text, its `tool_call_id`, and for each
+/// tool call the id, the name and the arguments. Reasoning fields, and every other field, are never mixed in, so a turn
+/// keeps its digest when a client drops or adds reasoning.
+pub fn message_digest(h: u64, m: &Val) -> u64 {
+    let mut h = digest_field(h, "r", m.get("role").and_then(|r| r.as_str()).unwrap_or(""));
+    h = digest_field(h, "t", message_text(m).trim());
+    if let Some(id) = m.get("tool_call_id").and_then(|v| v.as_str()) {
+        h = digest_field(h, "i", id);
+    }
+    if let Some(calls) = m.get("tool_calls").and_then(|c| c.as_arr()) {
+        for call in calls {
+            h = digest_field(h, "c", call.get("id").and_then(|v| v.as_str()).unwrap_or(""));
+            h = digest_field(h, "n", call_field(call, "name").and_then(|v| v.as_str()).unwrap_or(""));
+            h = digest_field(h, "a", &arguments_text(call_field(call, "arguments")));
+        }
+    }
+    h
+}
+
+/// The digest of a message list from the start: what a turn's key is computed from.
+pub fn digest_of(messages: &[Val]) -> u64 {
+    messages.iter().fold(0u64, |h, m| message_digest(h, m))
+}
+
+/// The key of a text turn (issue #115, section A): the running digest of everything before it (`0` when there is
+/// nothing) and its own text, trimmed. The server stores the key after it answers, and the client's next request
+/// recomputes it from the same history, so the two agree while the server keeps no session.
+pub fn turn_key(before: u64, content: &str) -> u64 {
+    digest_field(before, "k", content.trim())
+}
+
+/// The key of the message at `i` when it is a text turn: the digest of the messages before it and its own text.
+pub fn turn_key_at(messages: &[Val], i: usize) -> u64 {
+    let before = digest_of(&messages[..i.min(messages.len())]);
+    turn_key(before, &messages.get(i).map(message_text).unwrap_or_default())
+}
+
+/// The assistant turns of this server process that were produced with thinking on, a non-empty reasoning and no tool
+/// call (issue #115, section A), by the key of section A. A turn that reasoned nothing is never stored, so it is never
+/// refused; a key that is not stored (a restarted server, an evicted entry, a history the client changed) means "not
+/// remembered", which passes.
+pub struct Remembered {
+    keys: HashMap<u64, ()>,
+    order: VecDeque<u64>,
+    cap: usize,
+}
+
+impl Remembered {
+    /// A table of at most `cap` keys; the oldest leaves first.
+    pub fn new(cap: usize) -> Remembered {
+        Remembered { keys: HashMap::new(), order: VecDeque::new(), cap }
+    }
+
+    /// Remember one turn. A key already stored keeps its place, and a full table drops its oldest key.
+    pub fn insert(&mut self, key: u64) {
+        if self.cap == 0 || self.keys.contains_key(&key) {
+            return;
+        }
+        while self.order.len() >= self.cap {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.keys.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(key);
+        self.keys.insert(key, ());
+    }
+
+    pub fn contains(&self, key: u64) -> bool {
+        self.keys.contains_key(&key)
+    }
+}
 
 /// The reasoning a chat assistant turn carries back: `reasoning_content` (DeepSeek's field, and the one this server
 /// sends) or the `reasoning` alias the message carries next to it, so a client that keeps either is not refused.
@@ -3705,6 +3838,155 @@ mod tests {
         // a text-only assistant turn holds no tool_use block
         let body = messages_loop_body(vec![obj(vec![("type", s("text")), ("text", s("hi"))])], &marked, true);
         assert!(anthropic_request(&body, "high").is_ok());
+    }
+
+    // ---------- 5c. issue #115: the digest of a turn and the turns the server remembers ----------
+
+    fn chat_user(text: &str) -> Val {
+        obj(vec![("role", s("user")), ("content", s(text))])
+    }
+
+    fn chat_call(id: &str, name: &str, arguments: &str) -> Val {
+        obj(vec![
+            ("id", s(id)),
+            ("type", s("function")),
+            ("function", obj(vec![("name", s(name)), ("arguments", parse(arguments))])),
+        ])
+    }
+
+    #[test]
+    fn a_digest_ignores_reasoning_and_unknown_fields() {
+        let base = obj(vec![("role", s("assistant")), ("content", s("Paris is sunny."))]);
+        let with_reasoning = obj(vec![
+            ("role", s("assistant")),
+            ("content", s("Paris is sunny.")),
+            ("reasoning_content", s("the user asks about Paris")),
+            ("reasoning", s("the user asks about Paris")),
+            ("reasoning_redacted", Val::Bool(true)),
+            ("some_unknown_field", Val::Num(1.0)),
+        ]);
+        assert_eq!(message_digest(7, &base), message_digest(7, &with_reasoning));
+        // the base of the chain is part of the digest
+        assert_ne!(message_digest(7, &base), message_digest(9, &base));
+        // the text is trimmed, so a client that pads it still matches
+        let padded = obj(vec![("role", s("assistant")), ("content", s("  Paris is sunny.\n"))]);
+        assert_eq!(message_digest(7, &base), message_digest(7, &padded));
+        // the role and the text are read
+        assert_ne!(message_digest(7, &base), message_digest(7, &chat_user("Paris is sunny.")));
+        assert_ne!(message_digest(7, &base), message_digest(7, &chat_user("Paris is rainy.")));
+        // an array content digests as its text parts joined (an image part adds nothing)
+        let parts = obj(vec![
+            ("role", s("assistant")),
+            (
+                "content",
+                Val::Arr(vec![
+                    obj(vec![("type", s("text")), ("text", s("Paris is"))]),
+                    obj(vec![("type", s("image"))]),
+                    obj(vec![("type", s("text")), ("text", s(" sunny."))]),
+                ]),
+            ),
+        ]);
+        assert_eq!(message_digest(7, &base), message_digest(7, &parts));
+    }
+
+    #[test]
+    fn a_digest_carries_tool_calls_and_their_results() {
+        let base = obj(vec![
+            ("role", s("assistant")),
+            ("content", Val::Null),
+            ("tool_calls", Val::Arr(vec![chat_call("call_1", "get_weather", r#"{"city":"Paris"}"#)])),
+        ]);
+        // the reasoning of the turn is never part of it
+        let mut reasoned = base.clone();
+        set_field(&mut reasoned, "reasoning_content", s("I need the weather"));
+        assert_eq!(message_digest(0, &base), message_digest(0, &reasoned));
+        // the id, the name and the arguments each change the digest
+        let mut other = base.clone();
+        set_field(&mut other, "tool_calls", Val::Arr(vec![chat_call("call_2", "get_weather", r#"{"city":"Paris"}"#)]));
+        assert_ne!(message_digest(0, &base), message_digest(0, &other));
+        let mut other = base.clone();
+        set_field(&mut other, "tool_calls", Val::Arr(vec![chat_call("call_1", "get_moon", r#"{"city":"Paris"}"#)]));
+        assert_ne!(message_digest(0, &base), message_digest(0, &other));
+        let mut other = base.clone();
+        set_field(&mut other, "tool_calls", Val::Arr(vec![chat_call("call_1", "get_weather", r#"{"city":"Rome"}"#)]));
+        assert_ne!(message_digest(0, &base), message_digest(0, &other));
+        // a second call, and a different shape of the same call (the flat form)
+        let mut two = base.clone();
+        set_field(
+            &mut two,
+            "tool_calls",
+            Val::Arr(vec![
+                chat_call("call_1", "get_weather", r#"{"city":"Paris"}"#),
+                chat_call("call_2", "get_moon", r#"{"city":"Paris"}"#),
+            ]),
+        );
+        assert_ne!(message_digest(0, &base), message_digest(0, &two));
+        // a tool result names its call
+        let result = obj(vec![("role", s("tool")), ("tool_call_id", s("call_1")), ("content", s("21 C"))]);
+        let mut other = result.clone();
+        set_field(&mut other, "tool_call_id", s("call_2"));
+        assert_ne!(message_digest(0, &result), message_digest(0, &other));
+    }
+
+    #[test]
+    fn a_turn_key_is_the_same_in_the_request_and_the_next_one() {
+        // request 1: what the builder hands to the model, and the answer it produced
+        let messages = normalize_messages(&[chat_user("What is the weather in Paris?")]).unwrap();
+        let key = turn_key(digest_of(&messages), "Paris is sunny.");
+        // request 2: the client appends the assistant answer (with its reasoning) and asks again
+        let mut next = messages.clone();
+        next.push(obj(vec![
+            ("role", s("assistant")),
+            ("content", s("Paris is sunny.")),
+            ("reasoning_content", s("The user asks about Paris.")),
+        ]));
+        next.push(chat_user("Thanks."));
+        assert_eq!(turn_key_at(&next, 1), key, "the same history computes the same key");
+        // the reasoning is not part of the key: dropping or keeping it changes nothing
+        let mut without = next.clone();
+        without[1] = obj(vec![("role", s("assistant")), ("content", s("Paris is sunny."))]);
+        assert_eq!(turn_key_at(&without, 1), key);
+        // neither is whitespace around the text
+        let mut padded = next.clone();
+        set_field(&mut padded[1], "content", s("\nParis is sunny.\n"));
+        assert_eq!(turn_key_at(&padded, 1), key);
+        // a changed earlier turn, or a changed answer, is another turn
+        let mut changed = next.clone();
+        changed[0] = chat_user("What is the weather in Rome?");
+        assert_ne!(turn_key_at(&changed, 1), key);
+        let mut other = next.clone();
+        set_field(&mut other[1], "content", s("Rome is sunny."));
+        assert_ne!(turn_key_at(&other, 1), key);
+        // turn_key_at is the running digest at every index, which is how the check computes it in one pass
+        let mut before = 0u64;
+        for (i, m) in next.iter().enumerate() {
+            assert_eq!(turn_key_at(&next, i), turn_key(before, &message_text(m)));
+            before = message_digest(before, m);
+        }
+    }
+
+    #[test]
+    fn remembered_keeps_the_newest_keys_up_to_its_cap() {
+        let mut r = Remembered::new(3);
+        assert!(!r.contains(1));
+        r.insert(1);
+        r.insert(2);
+        assert!(r.contains(1) && r.contains(2));
+        r.insert(3);
+        assert!(r.contains(1), "the table is not full yet");
+        // one over the cap: the oldest leaves
+        r.insert(4);
+        assert!(!r.contains(1));
+        assert!(r.contains(2) && r.contains(3) && r.contains(4));
+        // inserting a key twice keeps its place, so it is not the next to leave
+        r.insert(2);
+        r.insert(5);
+        assert!(!r.contains(2), "2 was the oldest once 1 had left");
+        assert!(r.contains(3) && r.contains(4) && r.contains(5));
+        // a table of no entries remembers nothing
+        let mut none = Remembered::new(0);
+        none.insert(1);
+        assert!(!none.contains(1));
     }
 
     #[test]
