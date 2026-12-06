@@ -180,6 +180,21 @@ their sources. Nothing was measured on the PC with these drafters.
   commit of the references, the expert store's hit rate, the DFlash2 code against the RadixArk file), then the briefs for
   the engine workers. The window `q_win_r.ps1` (3, 2 and 8 positions a pass) waits for a CPU under 72 C: the PC idled
   at 73 to 76 C at 23:05.
+- **What a check step costs, from the logs of 6 Dec** (`wind.*`, `winc.*`, `wine.*`, `winm.d1`; extracted without the GPU).
+  One position: 21.5 ms = CPU experts from RAM 6.4 ms (77 misses) + the wait for the routing result 5.5 ms + attention
+  1.8 ms + everything else 7.8 ms. Two positions: 29.3 ms = 12.5 ms (173 misses) + 7.6 ms + 2.5 ms + 6.7 ms. The second
+  position brought 96 misses, 6.1 ms of CPU expert time, 2.1 ms of waiting and 0.6 ms of attention. One miss costs 54 to
+  103 us (about 72 us in most). The hit rate moves about half a point for one per cent of the slots (1,761 slots 70 %,
+  1,929 slots 74.5 %, one position).
+- **Two things the logs cannot say.** The profile's `gdn` line is never filled (no `prof_add` for slot 1 in
+  `src/qwen4.rs`): "gdn 0.0 ms" is not a measurement, and the GDN share of a step is unknown. And the hit rate against the
+  slot count has two points only, both for one position: a routing trace and a simulator are the next measurement.
+- **With 3 or more positions the engine takes another MoE path** (`hybrid = t <= 2`, `src/qwen4.rs` on
+  `wt/issue120-mtp-drafts` at 10394): each missing expert is copied into VRAM one by one, with a sync a layer, and the
+  CPU computes none. That is the first change of the check-cost work (`wt/q4-hybrid8`).
+- **The rollback by replay** (PolyStrata's `commit(n_keep)`, `q36_engine.cu:3099`; llama.cpp PR 31669) is the second: it
+  gives the snapshot rows back to the expert store (6 rows at 8 positions, about 210 slots, 11 %). For one sequence
+  llama.cpp measured it flat in speed (-0.1 % and +0.5 %); its gain there is memory.
 
 ### Merged on 6 Dec, evening: the API for real clients as DeepSeek's (issue 106, PR 107, master `bafbc6c`)
 
