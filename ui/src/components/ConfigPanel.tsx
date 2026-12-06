@@ -485,6 +485,11 @@ export function ConfigPanel() {
                 ) : null}
               </div>
 
+              {engineOp && engineOp.kind === "apply" && engineOp.error && busy ? (
+                <p className="text-[11.5px] leading-snug text-warning">
+                  The proxy said: {engineOp.error} Still waiting for the engine…
+                </p>
+              ) : null}
               {engineOp && engineOp.kind === "apply" && engineOp.done && engineOp.error ? (
                 <p className="text-[11.5px] leading-snug text-destructive">Apply failed: {engineOp.error}</p>
               ) : null}
