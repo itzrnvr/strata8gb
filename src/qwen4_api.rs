@@ -848,9 +848,13 @@ pub enum Finish {
     StopSequence,
 }
 
-/// `hit_length`: the generation ran out of `max_new`. Tool calls that were cut that way are dropped (decision 6).
+/// `hit_length`: the generation ran out of `max_new`. A call the scanner ended on wins over that, so a call recovered
+/// from an open think block at the cut is `tool_calls` (issue #106, section F); a call cut that way is dropped
+/// (decision 6) and never reaches this function.
 pub fn finish_of(stop: Stop, hit_length: bool, calls: usize) -> Finish {
-    if hit_length {
+    if stop == Stop::ToolCall {
+        Finish::ToolCalls
+    } else if hit_length {
         Finish::Length
     } else if stop == Stop::StopSequence {
         Finish::StopSequence
@@ -906,7 +910,6 @@ enum Stage {
 pub struct Scanner {
     stage: Stage,
     buf: String,
-    thinking: bool,
     trim_nl: bool,
     stops: Vec<String>,
     schemas: Vec<Val>,
@@ -916,6 +919,9 @@ pub struct Scanner {
     calls: usize,
     stop: Stop,
     stop_seq: Option<String>,
+    /// The reasoning that went out, kept so a tool call it holds can be recovered at the end (issue #106, section F).
+    reasoning: String,
+    saw_call: bool,
 }
 
 impl Scanner {
@@ -926,7 +932,6 @@ impl Scanner {
         Scanner {
             stage: if thinking { Stage::Think } else { Stage::Text },
             buf: String::new(),
-            thinking,
             trim_nl: false,
             stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(),
             schemas: schemas.to_vec(),
@@ -936,6 +941,8 @@ impl Scanner {
             calls: 0,
             stop: Stop::None,
             stop_seq: None,
+            reasoning: String::new(),
+            saw_call: false,
         }
     }
 
@@ -955,6 +962,16 @@ impl Scanner {
         self.calls
     }
 
+    /// The think block is still open: the token being generated is a reasoning token (issue #106, decision 4).
+    pub fn in_reasoning(&self) -> bool {
+        self.stage == Stage::Think
+    }
+
+    /// The generation wrote `<tool_call>` inside its reasoning (issue #106, section F).
+    pub fn saw_call_in_reasoning(&self) -> bool {
+        self.saw_call
+    }
+
     pub fn push(&mut self, piece: &str) -> Vec<Event> {
         let mut ev = Vec::new();
         if self.stage == Stage::Done {
@@ -965,7 +982,28 @@ impl Scanner {
         ev
     }
 
-    /// The generation is over (EOS or `max_new`): flush what is left. A tool call that never closed is dropped.
+    /// Emits a reasoning delta and records it: the whole reasoning is kept, so a call it holds can be recovered at the
+    /// end (issue #106, section F), and a `<tool_call>` split across deltas is still found.
+    fn emit_reasoning(&mut self, text: String, ev: &mut Vec<Event>) {
+        if text.is_empty() {
+            return;
+        }
+        let window = text.len() + 16; // the needle is 11 ASCII bytes: its start cannot be further back than that
+        self.reasoning.push_str(&text);
+        if !self.saw_call {
+            let mut start = self.reasoning.len().saturating_sub(window);
+            while start < self.reasoning.len() && !self.reasoning.is_char_boundary(start) {
+                start += 1;
+            }
+            if self.reasoning[start..].contains("<tool_call>") {
+                self.saw_call = true;
+            }
+        }
+        ev.push(Event::Reasoning(text));
+    }
+
+    /// The generation is over (EOS or `max_new`): flush what is left. A tool call that never closed is dropped, except
+    /// inside an open think block, where a complete one is emitted as a call (issue #106, section F).
     pub fn finish(&mut self) -> Vec<Event> {
         let mut ev = Vec::new();
         if self.stage == Stage::Done {
@@ -973,8 +1011,18 @@ impl Scanner {
         }
         match self.stage {
             Stage::Think => {
-                if !self.buf.is_empty() {
-                    ev.push(Event::Reasoning(self.take_all()));
+                let text = self.take_all();
+                self.emit_reasoning(text, &mut ev);
+                // section F: the generation ended while the think block was open (cut by max_new, or the model stopped
+                // without the close tag). The reasoning text stays as it is; a complete call it holds is a call.
+                let found = if self.parse_calls { parse_complete_calls(&self.reasoning, &self.schemas) } else { Vec::new() };
+                if !found.is_empty() {
+                    for (name, arguments) in found {
+                        self.calls += 1;
+                        let id = tool_call_id(&self.id_prefix, &self.request_id, self.calls);
+                        ev.push(Event::ToolCall(ToolCall { id, name, arguments }));
+                    }
+                    self.finish_stop(Stop::ToolCall, None, &mut ev);
                 }
             }
             Stage::Text => {
@@ -1038,13 +1086,13 @@ impl Scanner {
         loop {
             match self.stage {
                 Stage::Think => {
-                    let tag = self.buf.find("</think>");
+                    let tag = self.buf.find(THINK_CLOSE);
                     let stop = self.earliest_stop();
                     if let Some((si, seq)) = stop {
                         if tag.map(|ti| si <= ti).unwrap_or(true) {
                             if si > 0 {
                                 let text = self.take(si);
-                                ev.push(Event::Reasoning(text));
+                                self.emit_reasoning(text, ev);
                             }
                             self.buf.clear();
                             self.finish_stop(Stop::StopSequence, Some(seq), ev);
@@ -1054,20 +1102,20 @@ impl Scanner {
                     if let Some(ti) = tag {
                         if ti > 0 {
                             let text = self.take(ti);
-                            ev.push(Event::Reasoning(text));
+                            self.emit_reasoning(text, ev);
                         }
-                        self.take("</think>".len());
+                        self.take(THINK_CLOSE.len());
                         self.stage = Stage::Text;
                         self.trim_nl = true;
                         continue;
                     }
-                    let mut needles: Vec<&str> = vec!["</think>"];
+                    let mut needles: Vec<&str> = vec![THINK_CLOSE];
                     needles.extend(self.stops.iter().map(|s| s.as_str()));
                     let keep = holdback(&self.buf, &needles);
                     let n = self.buf.len() - keep;
                     if n > 0 {
                         let text = self.take(n);
-                        ev.push(Event::Reasoning(text));
+                        self.emit_reasoning(text, ev);
                     }
                     return;
                 }
@@ -1228,6 +1276,21 @@ fn parse_tool_call(inner: &str, schemas: &[Val]) -> Result<(String, Val), String
         cursor = next;
     }
     Ok((name, Val::Obj(arguments)))
+}
+
+/// Every complete `<tool_call>...</tool_call>` in `text` that parses, in order (issue #106, section F).
+fn parse_complete_calls(text: &str, schemas: &[Val]) -> Vec<(String, Val)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<tool_call>") {
+        let body = &rest[start + "<tool_call>".len()..];
+        let Some(end) = body.find("</tool_call>") else { break };
+        if let Ok(call) = parse_tool_call(&body[..end], schemas) {
+            out.push(call);
+        }
+        rest = &body[end + "</tool_call>".len()..];
+    }
+    out
 }
 
 fn parse_json_call(v: &Val, _schemas: &[Val]) -> Result<(String, Val), String> {
@@ -1815,6 +1878,19 @@ fn n(v: usize) -> Val {
     Val::Num(v as f64)
 }
 
+/// The `system_fingerprint` every OpenAI response carries (issue #106, decision 5): one constant, so a client can tell
+/// this server's configuration apart from another's.
+pub const SYSTEM_FINGERPRINT: &str = "fp_strata8gb_qwen4";
+
+/// What a stream chunk's `usage` field is (issue #106, decision 3): not sent, `null` (with
+/// `stream_options.include_usage` on a chunk that is not the last), or the usage object (the last chunk).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UsageField {
+    Absent,
+    Null,
+    Value(Val),
+}
+
 /// A streaming delta that carries reasoning: both field names (decision 9).
 pub fn openai_reasoning_delta(text: &str) -> Val {
     obj(vec![("reasoning_content", s(text)), ("reasoning", s(text))])
@@ -1824,21 +1900,31 @@ pub fn openai_content_delta(text: &str) -> Val {
     obj(vec![("content", s(text))])
 }
 
+/// The first delta of a stream: the role, with the empty content DeepSeek's example opens with.
 pub fn openai_role_delta() -> Val {
-    obj(vec![("role", s("assistant"))])
+    obj(vec![("role", s("assistant")), ("content", s(""))])
 }
 
-/// One finished tool call as a streaming delta: the whole arguments string in one piece (legal for OpenAI clients).
-pub fn openai_tool_delta(call: &ToolCall, index: usize) -> Val {
-    obj(vec![(
+/// One finished tool call as the two stream deltas DeepSeek sends (issue #106, section C): the first carries the
+/// index, id, type and name with empty arguments, the second the arguments.
+pub fn openai_tool_deltas(call: &ToolCall, index: usize) -> [Val; 2] {
+    let first = obj(vec![(
         "tool_calls",
         Val::Arr(vec![obj(vec![
             ("index", n(index)),
             ("id", s(&call.id)),
             ("type", s("function")),
-            ("function", obj(vec![("name", s(&call.name)), ("arguments", s(&call.arguments_json()))])),
+            ("function", obj(vec![("name", s(&call.name)), ("arguments", s(""))])),
         ])]),
-    )])
+    )]);
+    let second = obj(vec![(
+        "tool_calls",
+        Val::Arr(vec![obj(vec![
+            ("index", n(index)),
+            ("function", obj(vec![("arguments", s(&call.arguments_json()))])),
+        ])]),
+    )]);
+    [first, second]
 }
 
 pub fn openai_tool_calls(calls: &[ToolCall]) -> Val {
@@ -1874,25 +1960,33 @@ pub fn openai_message(reasoning: &str, content: &str, calls: &[ToolCall]) -> Val
     obj(fields)
 }
 
-/// One `chat.completion.chunk` choice; `finish` is None while the stream runs.
-pub fn openai_chunk(id: &str, created: u64, model: &str, delta: Val, finish: Option<&str>) -> Val {
-    obj(vec![
+/// One `chat.completion.chunk` frame (issue #106, section C); `finish` is None while the stream runs.
+pub fn openai_chunk(id: &str, created: u64, model: &str, delta: Val, finish: Option<&str>, usage: &UsageField) -> Val {
+    let mut fields = vec![
         ("id", s(id)),
         ("object", s("chat.completion.chunk")),
         ("created", Val::Num(created as f64)),
         ("model", s(model)),
+        ("system_fingerprint", s(SYSTEM_FINGERPRINT)),
         (
             "choices",
             Val::Arr(vec![obj(vec![
                 ("index", n(0)),
                 ("delta", delta),
+                ("logprobs", Val::Null),
                 ("finish_reason", finish.map(s).unwrap_or(Val::Null)),
             ])]),
         ),
-    ])
+    ];
+    match usage {
+        UsageField::Absent => {}
+        UsageField::Null => fields.push(("usage", Val::Null)),
+        UsageField::Value(v) => fields.push(("usage", v.clone())),
+    }
+    obj(fields)
 }
 
-/// A whole chat completion.
+/// A whole chat completion (issue #106, section C).
 pub fn openai_completion(id: &str, created: u64, model: &str, message: Val, finish: &str, usage: Val, timings: Val) -> Val {
     obj(vec![
         ("id", s(id)),
@@ -1904,12 +1998,64 @@ pub fn openai_completion(id: &str, created: u64, model: &str, message: Val, fini
             Val::Arr(vec![obj(vec![
                 ("index", n(0)),
                 ("message", message),
+                ("logprobs", Val::Null),
                 ("finish_reason", s(finish)),
             ])]),
         ),
         ("usage", usage),
+        ("system_fingerprint", s(SYSTEM_FINGERPRINT)),
         ("timings", timings),
     ])
+}
+
+/// The OpenAI usage object (issue #106, section C): DeepSeek's cache fields (this server caches nothing, so every
+/// prompt token is a miss), `cached_tokens` at the top level for Studio, and the reasoning token count.
+pub fn openai_usage(prompt_tokens: usize, completion_tokens: usize, reasoning_tokens: usize) -> Val {
+    obj(vec![
+        ("prompt_tokens", n(prompt_tokens)),
+        ("completion_tokens", n(completion_tokens)),
+        ("total_tokens", n(prompt_tokens + completion_tokens)),
+        (
+            "prompt_tokens_details",
+            obj(vec![
+                ("cached_tokens", n(0)),
+                ("prompt_cache_hit_tokens", n(0)),
+                ("prompt_cache_miss_tokens", n(prompt_tokens)),
+            ]),
+        ),
+        ("prompt_cache_hit_tokens", n(0)),
+        ("prompt_cache_miss_tokens", n(prompt_tokens)),
+        ("cached_tokens", n(0)),
+        ("completion_tokens_details", obj(vec![("reasoning_tokens", n(reasoning_tokens))])),
+    ])
+}
+
+/// The timing fields this server has always added to its OpenAI usage objects, in their order.
+pub fn add_usage_timings(usage: &mut Val, prefill_seconds: f64, decode_seconds: f64, decode_tokens_per_second: f64, prefill_tokens_per_second: f64) {
+    if let Val::Obj(fields) = usage {
+        fields.push(("prefill_seconds".to_string(), Val::Num(prefill_seconds)));
+        fields.push(("decode_seconds".to_string(), Val::Num(decode_seconds)));
+        fields.push(("decode_tokens_per_second".to_string(), Val::Num(decode_tokens_per_second)));
+        fields.push(("prefill_tokens_per_second".to_string(), Val::Num(prefill_tokens_per_second)));
+    }
+}
+
+/// One OpenAI-shaped SSE frame: `data: <json>` and a blank line.
+pub fn openai_frame(v: &Val) -> String {
+    let mut out = String::from("data: ");
+    json::write_compact(v, false, &mut out);
+    out.push_str("\n\n");
+    out
+}
+
+/// One Anthropic-shaped SSE frame: `event: <type>`, `data: <json>` and a blank line.
+pub fn anthropic_frame(v: &Val) -> String {
+    let mut out = String::from("event: ");
+    out.push_str(anthropic_event_name(v));
+    out.push_str("\ndata: ");
+    json::write_compact(v, false, &mut out);
+    out.push_str("\n\n");
+    out
 }
 
 /// Anthropic's `content` array (decision 7): a `thinking` block when thinking was on and reasoning came, then a `text`
@@ -1937,14 +2083,30 @@ pub fn anthropic_content(thinking: bool, reasoning: &str, content: &str, calls: 
     Val::Arr(blocks)
 }
 
+/// The Anthropic usage object (issue #106, section D): the cache fields are 0 (this server caches nothing),
+/// `output_tokens_details.thinking_tokens` is present when thinking was enabled, and the tier is `standard`.
+pub fn anthropic_usage(input_tokens: usize, output_tokens: usize, thinking_tokens: Option<usize>) -> Val {
+    let mut fields = vec![
+        ("input_tokens", n(input_tokens)),
+        ("cache_creation_input_tokens", n(0)),
+        ("cache_read_input_tokens", n(0)),
+        ("output_tokens", n(output_tokens)),
+    ];
+    if let Some(r) = thinking_tokens {
+        fields.push(("output_tokens_details", obj(vec![("thinking_tokens", n(r))])));
+    }
+    fields.push(("service_tier", s("standard")));
+    obj(fields)
+}
+
+/// A whole Anthropic message (issue #106, section D).
 pub fn anthropic_message(
     id: &str,
     model: &str,
     content: Val,
     stop_reason: &str,
     stop_sequence: Option<&str>,
-    input_tokens: usize,
-    output_tokens: usize,
+    usage: Val,
 ) -> Val {
     obj(vec![
         ("id", s(id)),
@@ -1954,11 +2116,12 @@ pub fn anthropic_message(
         ("content", content),
         ("stop_reason", s(stop_reason)),
         ("stop_sequence", stop_sequence.map(s).unwrap_or(Val::Null)),
-        ("usage", obj(vec![("input_tokens", n(input_tokens)), ("output_tokens", n(output_tokens))])),
+        ("usage", usage),
     ])
 }
 
-pub fn anthropic_message_start(id: &str, model: &str, input_tokens: usize) -> Val {
+/// `message_start`: the message with no content, no stop reason and the usage at 0 output tokens.
+pub fn anthropic_message_start(id: &str, model: &str, usage: Val) -> Val {
     obj(vec![
         ("type", s("message_start")),
         (
@@ -1971,10 +2134,20 @@ pub fn anthropic_message_start(id: &str, model: &str, input_tokens: usize) -> Va
                 ("content", Val::Arr(vec![])),
                 ("stop_reason", Val::Null),
                 ("stop_sequence", Val::Null),
-                ("usage", obj(vec![("input_tokens", n(input_tokens)), ("output_tokens", n(0))])),
+                ("usage", usage),
             ]),
         ),
     ])
+}
+
+/// The `ping` event (issue #106, section D: one right after `message_start`).
+pub fn anthropic_ping() -> Val {
+    obj(vec![("type", s("ping"))])
+}
+
+/// The events that open an Anthropic stream, in order: `message_start`, then one `ping`.
+pub fn anthropic_stream_head(id: &str, model: &str, usage: Val) -> Vec<Val> {
+    vec![anthropic_message_start(id, model, usage), anthropic_ping()]
 }
 
 pub fn anthropic_block_start(index: usize, block: Val) -> Val {
@@ -1989,7 +2162,8 @@ pub fn anthropic_block_stop(index: usize) -> Val {
     obj(vec![("type", s("content_block_stop")), ("index", n(index))])
 }
 
-pub fn anthropic_message_delta(stop_reason: &str, stop_sequence: Option<&str>, output_tokens: usize) -> Val {
+/// `message_delta`: the stop reason, and the whole usage object of the message with the final output count.
+pub fn anthropic_message_delta(stop_reason: &str, stop_sequence: Option<&str>, usage: Val) -> Val {
     obj(vec![
         ("type", s("message_delta")),
         (
@@ -1999,7 +2173,7 @@ pub fn anthropic_message_delta(stop_reason: &str, stop_sequence: Option<&str>, o
                 ("stop_sequence", stop_sequence.map(s).unwrap_or(Val::Null)),
             ]),
         ),
-        ("usage", obj(vec![("output_tokens", n(output_tokens))])),
+        ("usage", usage),
     ])
 }
 
@@ -2114,10 +2288,10 @@ impl AnthropicStream {
         out
     }
 
-    pub fn finish(&mut self, stop_reason: &str, stop_sequence: Option<&str>, output_tokens: usize) -> Vec<Val> {
+    pub fn finish(&mut self, stop_reason: &str, stop_sequence: Option<&str>, usage: Val) -> Vec<Val> {
         let mut out = Vec::new();
         self.close(&mut out);
-        out.push(anthropic_message_delta(stop_reason, stop_sequence, output_tokens));
+        out.push(anthropic_message_delta(stop_reason, stop_sequence, usage));
         out.push(anthropic_message_stop());
         out
     }
@@ -2765,10 +2939,15 @@ mod tests {
         assert_eq!(compact(plain.get("content").unwrap()), r#""hello""#);
         assert!(plain.get("tool_calls").is_none());
         assert!(plain.get("reasoning").is_none());
-        let chunk = openai_chunk("id", 7, "m", openai_tool_delta(&call, 0), None);
+        // section C: a tool call is two chunks, the name with empty arguments then the arguments
+        let deltas = openai_tool_deltas(&call, 0);
         assert_eq!(
-            compact(&chunk),
-            r#"{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"ping","arguments":"{\"n\":1}"}}]},"finish_reason":null}]}"#
+            compact(&openai_chunk("id", 7, "m", deltas[0].clone(), None, &UsageField::Absent)),
+            r#"{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_strata8gb_qwen4","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"ping","arguments":""}}]},"logprobs":null,"finish_reason":null}]}"#
+        );
+        assert_eq!(
+            compact(&openai_chunk("id", 7, "m", deltas[1].clone(), None, &UsageField::Null)),
+            r#"{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_strata8gb_qwen4","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"n\":1}"}}]},"logprobs":null,"finish_reason":null}],"usage":null}"#
         );
     }
 
@@ -3023,29 +3202,47 @@ mod tests {
             compact(&blocks),
             r#"[{"type":"thinking","thinking":"thinking","signature":"strata8gb"},{"type":"tool_use","id":"toolu_1","name":"ping","input":{"n":1}}]"#
         );
-        let msg = anthropic_message("msg_1", "qwen4", blocks, "tool_use", None, 12, 3);
+        let usage = anthropic_usage(12, 3, Some(2));
+        let msg = anthropic_message("msg_1", "qwen4", blocks, "tool_use", None, usage);
         assert_eq!(compact(msg.get("stop_reason").unwrap()), r#""tool_use""#);
-        assert_eq!(compact(msg.get("usage").unwrap()), r#"{"input_tokens":12,"output_tokens":3}"#);
+        // section D: the whole usage object, with `thinking_tokens` when thinking was on
+        assert_eq!(
+            compact(msg.get("usage").unwrap()),
+            r#"{"input_tokens":12,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3,"output_tokens_details":{"thinking_tokens":2},"service_tier":"standard"}"#
+        );
         let text = anthropic_content(false, "ignored", "hello", &[]);
         assert_eq!(compact(&text), r#"[{"type":"text","text":"hello"}]"#);
-        let stop = anthropic_message("msg_2", "qwen4", anthropic_content(false, "", "hi", &[]), "stop_sequence", Some("\n\n"), 1, 1);
+        let stop = anthropic_message(
+            "msg_2",
+            "qwen4",
+            anthropic_content(false, "", "hi", &[]),
+            "stop_sequence",
+            Some("\n\n"),
+            anthropic_usage(1, 1, None),
+        );
         assert_eq!(compact(stop.get("stop_sequence").unwrap()), r#""\n\n""#);
+        assert_eq!(
+            compact(stop.get("usage").unwrap()),
+            r#"{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1,"service_tier":"standard"}"#
+        );
     }
 
     #[test]
     fn anthropic_stream_events_are_in_order() {
         let call = ToolCall { id: "toolu_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
         let mut st = AnthropicStream::new();
-        let mut events = Vec::new();
+        let mut events = anthropic_stream_head("msg_1", "m", anthropic_usage(5, 0, Some(0)));
         events.extend(st.reasoning("think"));
         events.extend(st.reasoning(" more"));
         events.extend(st.content("hello"));
         events.extend(st.tool_call(&call));
-        events.extend(st.finish("tool_use", None, 9));
+        events.extend(st.finish("tool_use", None, anthropic_usage(5, 9, Some(3))));
         let names: Vec<&str> = events.iter().map(anthropic_event_name).collect();
         assert_eq!(
             names,
             vec![
+                "message_start",
+                "ping",
                 "content_block_start",
                 "content_block_delta",
                 "content_block_delta",
@@ -3061,19 +3258,23 @@ mod tests {
                 "message_stop"
             ]
         );
-        let thinking = &events[3];
+        let thinking = &events[5];
         assert_eq!(compact(thinking.get("delta").unwrap()), r#"{"type":"signature_delta","signature":"strata8gb"}"#);
-        let text_start = &events[5];
+        let text_start = &events[7];
         assert_eq!(compact(text_start.get("content_block").unwrap()), r#"{"type":"text","text":""}"#);
-        let tool_start = &events[8];
+        let tool_start = &events[10];
         assert_eq!(
             compact(tool_start.get("content_block").unwrap()),
             r#"{"type":"tool_use","id":"toolu_1","name":"ping","input":{}}"#
         );
-        assert_eq!(compact(events[9].get("delta").unwrap()), r#"{"type":"input_json_delta","partial_json":"{\"n\":1}"}"#);
-        assert_eq!(compact(&events[11]), r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":9}}"#);
-        assert_eq!(compact(&events[12]), r#"{"type":"message_stop"}"#);
-        assert_eq!(compact(&anthropic_message_start("msg_1", "m", 5)).contains("message_start"), true);
+        assert_eq!(compact(events[11].get("delta").unwrap()), r#"{"type":"input_json_delta","partial_json":"{\"n\":1}"}"#);
+        assert_eq!(
+            compact(&events[13]),
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":9,"output_tokens_details":{"thinking_tokens":3},"service_tier":"standard"}}"#
+        );
+        assert_eq!(compact(&events[14]), r#"{"type":"message_stop"}"#);
+        assert_eq!(compact(&events[0]).contains(r#""type":"message_start""#), true);
+        assert_eq!(compact(&events[1]), r#"{"type":"ping"}"#);
     }
 
     #[test]
@@ -3108,7 +3309,7 @@ mod tests {
         events.extend(sc.finish());
         let calls = calls_of(&events);
         let blocks = anthropic_content(false, "", "", &calls);
-        let resp = anthropic_message("msg_qwen4_1", "qwen4-35b-a3b", blocks, "tool_use", None, 10, 5);
+        let resp = anthropic_message("msg_qwen4_1", "qwen4-35b-a3b", blocks, "tool_use", None, anthropic_usage(10, 5, None));
         let follow_up = parse(&format!(
             r#"{{"max_tokens":64,"messages":[{{"role":"user","content":"Weather?"}},{{"role":"assistant","content":{}}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{}","content":"21 C"}}]}}]}}"#,
             compact(resp.get("content").unwrap()),
@@ -3134,5 +3335,198 @@ mod tests {
         let list = anthropic_model_list("qwen4-35b-a3b", "2026-01-01T00:00:00Z");
         assert_eq!(compact(list.get("first_id").unwrap()), r#""qwen4-35b-a3b""#);
         assert_eq!(compact(&list).contains(r#""type":"model""#), true);
+    }
+
+    // ---------- 6. issue #106: the response, stream and scanner rules ----------
+
+    #[test]
+    fn openai_usage_is_deepseeks_shape() {
+        let mut usage = openai_usage(7, 11, 4);
+        assert_eq!(
+            compact(&usage),
+            r#"{"prompt_tokens":7,"completion_tokens":11,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7,"cached_tokens":0,"completion_tokens_details":{"reasoning_tokens":4}}"#
+        );
+        add_usage_timings(&mut usage, 0.5, 1.25, 8.75, 4.0);
+        assert_eq!(
+            compact(&usage),
+            r#"{"prompt_tokens":7,"completion_tokens":11,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7,"cached_tokens":0,"completion_tokens_details":{"reasoning_tokens":4},"prefill_seconds":0.5,"decode_seconds":1.25,"decode_tokens_per_second":8.75,"prefill_tokens_per_second":4}"#
+        );
+    }
+
+    #[test]
+    fn openai_completion_is_deepseeks_shape() {
+        let call = ToolCall { id: "call_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
+        let message = openai_message("I think", "", std::slice::from_ref(&call));
+        let timings = obj(vec![("prefill_ms", n(500)), ("decode_ms", n(1250)), ("dflash2_drafted", n(0)), ("dflash2_accepted", n(0))]);
+        let v = openai_completion("chatcmpl-qwen4-1", 7, "qwen4-35b-a3b", message, "tool_calls", openai_usage(7, 11, 4), timings);
+        assert_eq!(
+            compact(&v),
+            r#"{"id":"chatcmpl-qwen4-1","object":"chat.completion","created":7,"model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":null,"reasoning_content":"I think","reasoning":"I think","tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping","arguments":"{\"n\":1}"}}]},"logprobs":null,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":11,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":7,"cached_tokens":0,"completion_tokens_details":{"reasoning_tokens":4}},"system_fingerprint":"fp_strata8gb_qwen4","timings":{"prefill_ms":500,"decode_ms":1250,"dflash2_drafted":0,"dflash2_accepted":0}}"#
+        );
+        // content is a string when the answer has one
+        let plain = openai_completion("id", 1, "m", openai_message("", "Hello", &[]), "stop", openai_usage(1, 1, 0), obj(vec![]));
+        assert_eq!(compact(plain.get("choices").unwrap()), r#"[{"index":0,"message":{"role":"assistant","content":"Hello"},"logprobs":null,"finish_reason":"stop"}]"#);
+        assert_eq!(compact(plain.get("system_fingerprint").unwrap()), r#""fp_strata8gb_qwen4""#);
+    }
+
+    #[test]
+    fn openai_stream_frames_are_deepseeks() {
+        // the frame sequence of one streamed answer, in the order src/qwen4_serve.rs writes it
+        let call = ToolCall { id: "call_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
+        let mk = |delta: Val, finish: Option<&str>, usage: &UsageField| {
+            openai_frame(&openai_chunk("chatcmpl-qwen4-1", 7, "qwen4-35b-a3b", delta, finish, usage))
+        };
+        let mid = UsageField::Null;
+        let mut frames = Vec::new();
+        frames.push(mk(openai_role_delta(), None, &mid));
+        frames.push(mk(openai_reasoning_delta("I think"), None, &mid));
+        frames.push(mk(openai_content_delta("Hi"), None, &mid));
+        for d in openai_tool_deltas(&call, 0) {
+            frames.push(mk(d, None, &mid));
+        }
+        let mut last = openai_chunk(
+            "chatcmpl-qwen4-1",
+            7,
+            "qwen4-35b-a3b",
+            openai_content_delta(""),
+            Some("tool_calls"),
+            &UsageField::Value(openai_usage(7, 11, 4)),
+        );
+        if let Val::Obj(fields) = &mut last {
+            fields.push(("timings".into(), obj(vec![("prefill_ms", n(500))])));
+        }
+        frames.push(openai_frame(&last));
+        frames.push("data: [DONE]\n\n".to_string());
+        assert_eq!(
+            frames.join(""),
+            concat!(
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n",
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"I think\",\"reasoning\":\"I think\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n",
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n",
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"\"}}]},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n",
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"n\\\":1}\"}}]},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\n",
+                "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"logprobs\":null,\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":11,\"total_tokens\":18,\"prompt_tokens_details\":{\"cached_tokens\":0,\"prompt_cache_hit_tokens\":0,\"prompt_cache_miss_tokens\":7},\"prompt_cache_hit_tokens\":0,\"prompt_cache_miss_tokens\":7,\"cached_tokens\":0,\"completion_tokens_details\":{\"reasoning_tokens\":4}},\"timings\":{\"prefill_ms\":500}}\n\n",
+                "data: [DONE]\n\n",
+            )
+        );
+        // without stream_options.include_usage the other chunks carry no usage field at all
+        assert_eq!(
+            mk(openai_role_delta(), None, &UsageField::Absent),
+            "data: {\"id\":\"chatcmpl-qwen4-1\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"qwen4-35b-a3b\",\"system_fingerprint\":\"fp_strata8gb_qwen4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"logprobs\":null,\"finish_reason\":null}]}\n\n"
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_is_deepseeks_event_sequence() {
+        let call = ToolCall { id: "toolu_1".into(), name: "ping".into(), arguments: parse(r#"{"n":1}"#) };
+        let mut st = AnthropicStream::new();
+        let mut events = anthropic_stream_head("msg_qwen4_1", "qwen4-35b-a3b", anthropic_usage(5, 0, Some(0)));
+        events.extend(st.reasoning("I think"));
+        events.extend(st.content("Hi"));
+        events.extend(st.tool_call(&call));
+        events.extend(st.finish("tool_use", None, anthropic_usage(5, 9, Some(3))));
+        let frames: Vec<String> = events.iter().map(anthropic_frame).collect();
+        let expected: Vec<&str> = vec![
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_qwen4_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"qwen4-35b-a3b\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0,\"output_tokens_details\":{\"thinking_tokens\":0},\"service_tier\":\"standard\"}}}\n\n",
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"I think\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"strata8gb\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"ping\",\"input\":{}}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"n\\\":1}\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":9,\"output_tokens_details\":{\"thinking_tokens\":3},\"service_tier\":\"standard\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ];
+        assert_eq!(frames.len(), expected.len());
+        for (i, (got, want)) in frames.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(got, want, "frame {}", i);
+        }
+        // a thinking-free message has no output_tokens_details
+        let usage = anthropic_usage(2, 3, None);
+        assert_eq!(compact(&usage), r#"{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3,"service_tier":"standard"}"#);
+    }
+
+    #[test]
+    fn reasoning_tokens_are_counted_while_the_think_block_is_open() {
+        let mut sc = scanner(true, &[], &[]);
+        let mut reasoning_tokens = 0;
+        for piece in ["I", " think", " hard", THINK_CLOSE, "\n\nHi"] {
+            if sc.in_reasoning() {
+                reasoning_tokens += 1;
+            }
+            sc.push(piece);
+        }
+        // the four pieces up to and including the one that carries the close tag: the block was still open when each
+        // was generated
+        assert_eq!(reasoning_tokens, 4);
+        assert!(!sc.in_reasoning(), "the answer has begun");
+        assert!(!sc.saw_call_in_reasoning());
+        let mut off = scanner(false, &[], &[]);
+        assert!(!off.in_reasoning(), "thinking off starts in the answer");
+    }
+
+    #[test]
+    fn scanner_recovers_a_call_from_an_open_think_block() {
+        // issue #106, section F: the generation ends inside the think block and the reasoning holds a complete call
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}}}}}"#,
+        )];
+        let mut sc = Scanner::new(true, &[], &tools, "call_", "chatcmpl-qwen4-7", true);
+        let reasoning = "I will call it.\n<tool_call>\n<function=ping>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call>";
+        let mut events = sc.push(reasoning);
+        assert!(sc.in_reasoning());
+        assert!(sc.saw_call_in_reasoning());
+        assert_eq!(calls_of(&events).len(), 0, "nothing is a call until the generation ends");
+        events.extend(sc.finish());
+        assert_eq!(text_of(&events, true), reasoning, "the reasoning text is left as it is");
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "ping");
+        assert_eq!(calls[0].id, tool_call_id("call_", "chatcmpl-qwen4-7", 1));
+        assert_eq!(compact(&calls[0].arguments), r#"{"n":2}"#);
+        assert_eq!(sc.stop(), Stop::ToolCall);
+        assert_eq!(sc.calls(), 1);
+        // cut by max_new and still a call: the finish reason is tool_calls, not length
+        assert_eq!(finish_of(sc.stop(), true, sc.calls()), Finish::ToolCalls);
+        assert_eq!(openai_finish_reason(finish_of(sc.stop(), true, sc.calls())), "tool_calls");
+        assert_eq!(anthropic_stop_reason(finish_of(sc.stop(), true, sc.calls())), "tool_use");
+    }
+
+    #[test]
+    fn scanner_reports_a_call_it_cannot_emit() {
+        // a `<tool_call>` in the reasoning that never closes: reported (one log line), nothing emitted
+        let mut sc = Scanner::new(true, &[], &[], "call_", "chatcmpl-qwen4-7", true);
+        let mut events = Vec::new();
+        for piece in ["thinking ", "<tool_", "call>\n<function=ping>", "\n</function>"] {
+            events.extend(sc.push(piece));
+        }
+        assert!(sc.saw_call_in_reasoning(), "the tag was split across pieces");
+        events.extend(sc.finish());
+        assert_eq!(calls_of(&events).len(), 0);
+        assert_eq!(sc.calls(), 0);
+        assert_eq!(sc.stop(), Stop::None, "the generation just ended");
+        // a call cut inside the reasoning is not a call either
+        let mut cut = Scanner::new(true, &[], &[], "call_", "chatcmpl-qwen4-7", true);
+        cut.push("thinking <tool_call>\n<function=ping>\n<parameter=n>\n1");
+        let events = cut.finish();
+        assert_eq!(calls_of(&events).len(), 0);
+        // and a raw /v1/completions generation never turns reasoning text into calls
+        let mut raw = Scanner::new(false, &[], &[], "call_", "x", false);
+        raw.push("<tool_call>\n<function=ping>\n</function>\n</tool_call>");
+        assert_eq!(calls_of(&raw.finish()).len(), 0);
+    }
+
+    #[test]
+    fn scanner_does_not_report_a_call_in_the_answer() {
+        // a call after the close tag is content, parsed as usual, and not "inside the reasoning"
+        let mut sc = Scanner::new(true, &[], &[], "call_", "chatcmpl-qwen4-7", true);
+        let events = sc.push("thinking\n</think>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>");
+        assert_eq!(calls_of(&events).len(), 1);
+        assert!(!sc.saw_call_in_reasoning());
     }
 }
