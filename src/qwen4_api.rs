@@ -1686,8 +1686,8 @@ fn check_chat_reasoning(messages: &[Val]) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Rule A.2 of the Messages API, on the request's own `messages` (its blocks, before the conversion to the shared
-/// list): an assistant turn whose content holds a `tool_use` block the server marked (`toolu_r…`) must hold a
+/// Rule A.2 of the Messages API, on the request's own `messages` list (its blocks, not the shared list built from
+/// them): an assistant turn whose content holds a `tool_use` block the server marked (`toolu_r…`) must hold a
 /// `thinking` block with text, or a `redacted_thinking` block. The index is the one in the request's list.
 fn check_messages_reasoning(messages: &[Val]) -> Result<(), ApiError> {
     for (i, m) in messages.iter().enumerate() {
@@ -1847,7 +1847,7 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
     let effort = anthropic_effort(body, default_effort)?;
     let preserve_thinking = resolve_preserve_thinking(body.get("preserve_thinking")).map_err(template_error)?;
     let thinking = effort != "off";
-    // issue #110, rule A.2: the same rule as the chat side, on the request's own blocks (the conversion below keeps
+    // issue #110, rule A.2: the same rule as the chat side, on the request's own blocks (the conversion above keeps
     // only a thinking block's text, so a dropped one is invisible afterwards)
     if thinking && !tools.is_empty() {
         check_messages_reasoning(list)?;
@@ -3618,6 +3618,46 @@ mod tests {
             ));
         }
         obj(fields)
+    }
+
+    #[test]
+    fn a_reasoned_tool_round_trip_keeps_the_marker_and_passes_the_check() {
+        // the server's own response sent back unchanged: the marker and the reasoning travel together, so no 400
+        let tools = vec![parse(
+            r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}"#,
+        )];
+        let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        // chat completions
+        let mut sc = Scanner::new(true, &[], &tools, "call_", "chatcmpl-qwen4-1", true);
+        let mut events = sc.push(&format!("I need the weather.\n{}\n{}", THINK_CLOSE, call));
+        events.extend(sc.finish());
+        let calls = calls_of(&events);
+        assert!(id_requires_reasoning(&calls[0].id), "the turn reasoned");
+        let msg = openai_message("I need the weather", "", &calls);
+        assert_eq!(msg.get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
+        let follow_up = obj(vec![
+            ("tools", Val::Arr(tools.clone())),
+            (
+                "messages",
+                Val::Arr(vec![
+                    obj(vec![("role", s("user")), ("content", s("Weather?"))]),
+                    msg,
+                    obj(vec![("role", s("tool")), ("tool_call_id", s(&calls[0].id)), ("content", s("21 C"))]),
+                ]),
+            ),
+        ]);
+        let req = openai_request(&follow_up, "high").unwrap();
+        let prompt = render_request(&req).unwrap();
+        assert!(prompt.contains(&format!("<|im_start|>assistant\n{}{}", THINK_OPEN, "I need the weather")), "{}", prompt);
+        // the Messages API: the thinking block is passed back before the tool_use block
+        let mut sc = Scanner::new(true, &[], &tools, "toolu_", "msg_qwen4_1", true);
+        let mut events = sc.push(&format!("I need the weather.\n{}\n{}", THINK_CLOSE, call));
+        events.extend(sc.finish());
+        let calls = calls_of(&events);
+        let blocks = anthropic_content(true, "I need the weather", "", &calls);
+        let body = messages_loop_body(blocks.as_arr().unwrap().to_vec(), &calls[0].id, true);
+        let req = anthropic_request(&body, "high").unwrap();
+        assert_eq!(req.messages[1].get("reasoning_content").and_then(|v| v.as_str()), Some("I need the weather"));
     }
 
     #[test]
