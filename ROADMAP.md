@@ -152,6 +152,28 @@ snapshot a window row instead of a replay, `--mtp-drafts N` and `QWEN4_MTP_DRAFT
 (`ppt-worker`, `wt/issue121-prefill-parts`): `QWEN4_PPT`, a per-part timing of a prefill. The manager's round: a sweep of 1 to
 4 drafts on the 4K prompt, and a 16K and a 4K prefill with the timing on.
 
+### Drafter research of 6 Dec, night: DFlash2, DFly2, DMTP (the choice is the owner's)
+
+The owner asked which drafter gives the most speed on every kind of work. `docs/DRAFTERS_QWEN4.md` holds the tables and
+their sources. Nothing was measured on the PC with these drafters.
+
+- **Tokens kept a check on this model at temperature 1.0**: the official DFlash2 file (`RadixArk/Qwen4-35B-A3B-Dflash2`)
+  2.79 on chat, 4.52 on code, 5.02 to 5.54 on math; the community DFly2 files 0.5 to 1.3 lower on every one of six tasks;
+  the DMTP file 4.62 on GSM8K and 3.82 on HumanEval (other testers); the native MTP with 3 steps 2.44 on chat (a
+  768-token sample).
+- **DFlash2 is the pick for this model and DFly2 is not** (it reads only the 10 attention layers; one maker moved to
+  DFlash-2). **DMTP is a later addition**: below DFlash2 on the four public sets both report, and its runtime is still
+  being validated.
+- **A drafter pays on this engine only when a further check row is cheap.** A row costs about 8.5 ms today, so an 8-row
+  pass would take about 84 ms and DFlash2 would lose on chat and be about level on code. It needs about 3.5 ms a row.
+  Rows 3 to 8 were never measured.
+- **The Inkling path of this repo already has a DFlash2 drafter** (`--draft-model`, `--max-draft` 1 to 7, `--draft-conf`,
+  the adaptive width in `src/main.rs`). On this PC on 1 Dec it went from 35.7 against 36.9 tok/s to 45.6 and 47.2 with
+  three parts (`session-analysis/V3_SPEED_LOG.md`, sections 9 to 11): the drafter's memory out of the expert store's
+  budget, a multi-row check path that keeps the caches, and the CPU experts of several rows computed in the background.
+- Next: the cost of 3, 5 and 8 rows on the Qwen4 path (one window, with the build of issue 120), then the three parts on
+  the Qwen4 path, then DFlash2 on it (`docs/DRAFTERS_QWEN4.md`, sections 5 and 6).
+
 ### Merged on 6 Dec, evening: the API for real clients as DeepSeek's (issue 106, PR 107, master `bafbc6c`)
 
 The owner: "check deepseek v4.1 api docs for openai an anthropic client, and their req res system and format and just copy
