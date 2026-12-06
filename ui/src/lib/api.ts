@@ -1,4 +1,5 @@
-import type { Params, Stats } from "./types";
+import type { ModelsResponse, Params, ProxyConfig, Stats } from "./types";
+import { modelsFromResponse, normalizeProxyConfig } from "./models";
 
 export interface StreamTimings {
   prefill_ms?: number;
@@ -16,16 +17,28 @@ export interface StreamHandlers {
   onError?: (err: string) => void;
 }
 
-function paramBody(p: Params) {
-  return {
+/**
+ * The request fields of engine issue #96. Every value is sent on every request; `mtp`
+ * only when the reader picked on or off, because "model default" means "do not say".
+ * A seed of -1 means "random": a fresh seed is picked here and sent, never -1.
+ */
+export function paramBody(p: Params) {
+  const body: Record<string, unknown> = {
     temperature: p.temperature,
-    top_k: p.top_k,
     top_p: p.top_p,
+    top_k: p.top_k,
+    min_p: p.min_p,
+    repeat_penalty: p.repeat_penalty,
+    presence_penalty: p.presence_penalty,
+    frequency_penalty: p.frequency_penalty,
     max_tokens: p.max_tokens,
-    seed: p.seed,
+    seed: p.seed >= 0 ? Math.floor(p.seed) : Math.floor(Math.random() * 2147483647),
     reasoning_effort: p.reasoning_effort,
     enable_thinking: p.enable_thinking,
   };
+  if (p.mtp === "on") body.mtp = true;
+  if (p.mtp === "off") body.mtp = false;
+  return body;
 }
 
 export async function streamChat(
@@ -140,4 +153,100 @@ export async function getHealth(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * The proxy's model manager (issue #97)
+ * ------------------------------------------------------------------ */
+
+/** Plain text of an HTTP error body, without HTML noise. */
+function httpError(status: number, raw: string): string {
+  let detail = raw.trim();
+  try {
+    const j = JSON.parse(raw) as { error?: unknown; detail?: unknown };
+    const text = typeof j.error === "string" ? j.error : typeof j.detail === "string" ? j.detail : "";
+    if (text) detail = text;
+  } catch {
+    /* not JSON */
+  }
+  if (/^<(?:!doctype|html)/i.test(detail)) detail = "";
+  return `HTTP ${status}${detail ? `: ${detail.replace(/\s+/g, " ").slice(0, 200)}` : ""}`;
+}
+
+/** A POST that returns JSON; a non-2xx answer becomes an Error the caller can show. */
+export async function postJson<T>(url: string, body?: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const raw = await res.text();
+  let parsed: unknown = null;
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!res.ok) throw new Error(httpError(res.status, raw));
+  return parsed as T;
+}
+
+export type ModelsFetch =
+  | { ok: true; data: ModelsResponse }
+  | { ok: false; unsupported: boolean; error: string | null };
+
+/** `GET /api/models`. An older proxy without the endpoint answers 404: the list is read-only. */
+export async function getModels(): Promise<ModelsFetch> {
+  let res: Response;
+  try {
+    res = await fetch("/api/models", { cache: "no-store" });
+  } catch (e) {
+    return { ok: false, unsupported: false, error: String(e) };
+  }
+  if (res.status === 404 || res.status === 405) return { ok: false, unsupported: true, error: null };
+  const raw = await res.text();
+  if (!res.ok) return { ok: false, unsupported: false, error: httpError(res.status, raw) };
+  try {
+    return { ok: true, data: modelsFromResponse(JSON.parse(raw)) };
+  } catch {
+    return { ok: false, unsupported: true, error: null };
+  }
+}
+
+/** `GET /api/config`, normalized. Null when the proxy is unreachable or has no config. */
+export async function getConfig(): Promise<ProxyConfig | null> {
+  try {
+    const res = await fetch("/api/config", { cache: "no-store" });
+    if (!res.ok) return null;
+    const j = (await res.json()) as { config?: unknown };
+    return j?.config ? normalizeProxyConfig(j.config) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface ConfigResponse {
+  ok?: boolean;
+  error?: string;
+  config?: unknown;
+  engine?: { ok?: boolean; error?: string; pid?: number; already?: boolean };
+}
+
+/** `POST /api/config`: a partial config, optionally with `restart: true`. */
+export function postConfig(body: Record<string, unknown>): Promise<ConfigResponse> {
+  return postJson<ConfigResponse>("/api/config", body);
+}
+
+export interface EngineResponse {
+  ok?: boolean;
+  error?: string;
+  pid?: number;
+  already?: boolean;
+}
+
+/** `POST /api/engine/start|stop|reload`. */
+export function engineAction(action: "start" | "stop" | "reload"): Promise<EngineResponse> {
+  return postJson<EngineResponse>(`/api/engine/${action}`);
 }
