@@ -1808,11 +1808,10 @@ fn reasoning_present(m: &Val) -> bool {
 /// reasoned nothing is never marked and never remembered, so it always passes. `index_of[i]` is the index of unified
 /// message `i` in the request's own `messages`; `messages_api` picks the wording of the 400.
 pub fn check_reasoning(messages: &[Val], index_of: &[usize], remembered: &Remembered, messages_api: bool) -> Result<(), ApiError> {
-    let empty: &[Val] = &[];
     let mut before = 0u64;
     for (i, m) in messages.iter().enumerate() {
         if m.get("role").and_then(|r| r.as_str()) == Some("assistant") {
-            let calls = m.get("tool_calls").and_then(|c| c.as_arr()).unwrap_or(empty);
+            let calls = m.get("tool_calls").and_then(|c| c.as_arr()).unwrap_or(&[]);
             let marked = calls
                 .iter()
                 .any(|c| c.get("id").and_then(|id| id.as_str()).map(id_requires_reasoning).unwrap_or(false));
@@ -4125,8 +4124,17 @@ mod tests {
         let remembered = remembered_after(&first.messages, "You are welcome.", 8);
         let mut turns = first_body.get("messages").and_then(|m| m.as_arr()).unwrap().to_vec();
         turns.push(obj(vec![("role", s("assistant")), ("content", s("You are welcome."))]));
-        let e = anthropic_request(&obj(vec![("messages", Val::Arr(turns))]), "high", &remembered).unwrap_err();
+        let e = anthropic_request(&obj(vec![("messages", Val::Arr(turns.clone()))]), "high", &remembered).unwrap_err();
         assert!(e.message.starts_with("messages.3.content: "), "the request's index 3, not the unified 4: {}", e.message);
+        // the `system` field shifts every unified index by one and is not numbered by the request: still index 3
+        let mut with_system = first_body.clone();
+        set_field(&mut with_system, "system", s("Be terse."));
+        let first = anthropic_request(&with_system, "high", &no_turns()).unwrap();
+        assert_eq!(first.messages.len(), 5);
+        let remembered = remembered_after(&first.messages, "You are welcome.", 8);
+        let body = obj(vec![("system", s("Be terse.")), ("messages", Val::Arr(turns))]);
+        let e = anthropic_request(&body, "high", &remembered).unwrap_err();
+        assert!(e.message.starts_with("messages.3.content: "), "{}", e.message);
     }
 
     #[test]
