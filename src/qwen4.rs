@@ -1239,6 +1239,9 @@ struct GdnState {
     s: Vec<f32>,    // [v_heads][v_lane][k] = S[k][v_lane]
 }
 
+/// Snapshot rows a verify window may keep: `--mtp-drafts` takes 1 to 7 and a step keeps one state a draft (issue #120).
+const SNAP_ROWS_MAX: usize = 7;
+
 pub struct State {
     res: Vec<f32>, // [HC][n_embd]
     gdn: Vec<Option<GdnState>>,
@@ -1247,6 +1250,9 @@ pub struct State {
     pub tokens: Vec<i32>,
     pub pos: usize,
     pub mtp_pos: usize,
+    /// Rows of the verify window whose recurrent state the kernels keep (issue #120): one snapshot a row, so a step
+    /// that drafts `snap_rows` tokens can go back to the state after any of them. 1 is the one-draft path.
+    pub snap_rows: usize,
 }
 
 impl State {
@@ -1268,6 +1274,7 @@ impl State {
             tokens: Vec::new(),
             pos: 0,
             mtp_pos: 0,
+            snap_rows: 1,
         }
     }
 }
@@ -3849,8 +3856,9 @@ extern "C" __global__ void q4_silu_q8(const float* __restrict__ gu, int ff, Q81B
 }
 
 // GDN conv (kernel 4) + silu, and the L2 norm of q/k heads, one block per 128-channel head group
+// snap: nsnap slots of the conv state, slot c written after row c (a verify window keeps one state a row)
 extern "C" __global__ void q4_gdn_conv_l2(const float* __restrict__ qkvz, int nq, float* __restrict__ st, const float* __restrict__ w,
-                                          float* __restrict__ co, int ch, int T, int nl2, float eps, float* __restrict__ snap) {
+                                          float* __restrict__ co, int ch, int T, int nl2, float eps, float* __restrict__ snap, int nsnap) {
     __shared__ float part[32];
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     bool l2 = (int)blockIdx.x < nl2;
@@ -3863,7 +3871,7 @@ extern "C" __global__ void q4_gdn_conv_l2(const float* __restrict__ qkvz, int nq
         if (l2) { float ss = block_sum(a * a, part); a *= rsqrtf(ss + eps); }
         co[(size_t)c * ch + i] = a;
         s0 = s1; s1 = s2; s2 = x;
-        if (c == 0 && snap != nullptr) { snap[i] = s0; snap[ch + i] = s1; snap[2 * ch + i] = s2; }
+        if (snap != nullptr && c < nsnap) { snap[(size_t)c * (3 * ch) + i] = s0; snap[(size_t)c * (3 * ch) + ch + i] = s1; snap[(size_t)c * (3 * ch) + 2 * ch + i] = s2; }
     }
     st[i] = s0; st[ch + i] = s1; st[2 * ch + i] = s2;
 }
@@ -3950,7 +3958,7 @@ __device__ __forceinline__ void q4_gdn_rec2_body(const float* __restrict__ co, c
                                       const float* __restrict__ A, const float* __restrict__ norm,
                                       float* __restrict__ S, float* __restrict__ o,
                                       int T, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8,
-                                      float* __restrict__ snap,
+                                      float* __restrict__ snap, int nsnap,
                                       const float* __restrict__ conv_state, const float* __restrict__ conv_weight,
                                       float* __restrict__ conv_next) {
     __shared__ float qs[128], ks[128], red[4][128], part[8];
@@ -4021,7 +4029,7 @@ __device__ __forceinline__ void q4_gdn_rec2_body(const float* __restrict__ co, c
         for (int ii = 0; ii < 32; ++ii) {
             float x = sr[ii] + ks[i0 + ii] * delta;
             sr[ii] = x;
-            if (c == 0 && snap != nullptr) snap[(size_t)h * d * d + (size_t)(i0 + ii) * d + j] = x;
+            if (snap != nullptr && c < nsnap) snap[(size_t)(c * nv + h) * d * d + (size_t)(i0 + ii) * d + j] = x;
             out += x * qs[i0 + ii];
         }
         __syncthreads();
@@ -4052,8 +4060,8 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
                                       const float* __restrict__ A, const float* __restrict__ norm,
                                       float* __restrict__ S, float* __restrict__ o,
                                       int T, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8,
-                                      float* __restrict__ snap) {
-    q4_gdn_rec2_body<false>(co, qkvz, nq, ba, nba, dt, A, norm, S, o, T, nk, nv, d, ch, eps, oq8, snap, nullptr, nullptr, nullptr);
+                                      float* __restrict__ snap, int nsnap) {
+    q4_gdn_rec2_body<false>(co, qkvz, nq, ba, nba, dt, A, norm, S, o, T, nk, nv, d, ch, eps, oq8, snap, nsnap, nullptr, nullptr, nullptr);
 }
 
 extern "C" __global__ void __launch_bounds__(512) q4_gdn_conv_rec(const float* __restrict__ qkvz, int nq,
@@ -4061,7 +4069,7 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_conv_rec(const float* _
         const float* __restrict__ dt, const float* __restrict__ A, const float* __restrict__ norm,
         float* __restrict__ S, float* __restrict__ o, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8) {
     const float* ba = qkvz + nq - 2 * nv;
-    q4_gdn_rec2_body<true>(nullptr, qkvz, nq, ba, nq, dt, A, norm, S, o, 1, nk, nv, d, ch, eps, oq8, nullptr, conv_state, conv_weight, conv_next);
+    q4_gdn_rec2_body<true>(nullptr, qkvz, nq, ba, nq, dt, A, norm, S, o, 1, nk, nv, d, ch, eps, oq8, nullptr, 0, conv_state, conv_weight, conv_next);
 }
 
 // GDN recurrence for prefill: CTA = (head, 32 value columns), one warp; lane j owns state column j (128 rows) in
@@ -8627,10 +8635,11 @@ extern "C" __global__ void q4_ple_gate(const float* __restrict__ key, const floa
 }
 
 // PLE: gated value, grouped norm, dilated depthwise causal conv (kernel K, dilation dil) + silu, into the residual
+// snap: nsnap slots of the history, slot c written after row c (a verify window keeps one state a row)
 extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __restrict__ value,
                                         const float* __restrict__ pg, const float* __restrict__ pmv,
                                         const float* __restrict__ ncv, const float* __restrict__ w,
-                                        float* __restrict__ hist, int ne, int hc, int K, int dil, int T, float eps, float* __restrict__ snap) {
+                                        float* __restrict__ hist, int ne, int hc, int K, int dil, int T, float eps, float* __restrict__ snap, int nsnap) {
     int chn = blockIdx.x * blockDim.x + threadIdx.x, hcd = ne * hc;
     if (chn >= hcd) return;
     int h = chn / ne, i = chn % ne, H = (K - 1) * dil;
@@ -8647,7 +8656,7 @@ extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __
         res[(size_t)c * hcd + chn] += gated + acc * q4_sigmoid(acc);
         for (int f = 0; f + 1 < H; ++f) hist[(size_t)f * hcd + chn] = hist[(size_t)(f + 1) * hcd + chn];
         hist[(size_t)(H - 1) * hcd + chn] = nrm;
-        if (c == 0 && snap != nullptr) for (int f = 0; f < H; ++f) snap[(size_t)f * hcd + chn] = hist[(size_t)f * hcd + chn];
+        if (snap != nullptr && c < nsnap) for (int f = 0; f < H; ++f) snap[((size_t)c * H + f) * hcd + chn] = hist[(size_t)f * hcd + chn];
     }
 }
 "#;
@@ -8728,7 +8737,7 @@ struct Kvc {
 }
 
 struct GLayer {
-    snap_st: GpuAlloc, // GDN conv state after the first token of a verify pass (MTP rollback)
+    snap_st: GpuAlloc, // GDN conv state, one slot a row of a verify window (MTP rollback; issue #120)
     snap_s: GpuAlloc,  // GDN recurrent state, same
     hc_attn_norm: GpuAlloc,
     hc_ffn_norm: GpuAlloc,
@@ -8760,6 +8769,8 @@ pub struct Resident {
     ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
     pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
     iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc, apart: GpuAlloc,
+    /// snapshot rows the recurrent kernels write on this call: `State::snap_rows` when the pass keeps them, 0 when not
+    snap_n: std::sync::atomic::AtomicUsize,
     res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, isel: GpuAlloc, pfsel: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
     qkvz: GpuAlloc, ba: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
@@ -8785,6 +8796,16 @@ fn q8b(n: usize) -> usize {
 }
 
 impl<'a> Model<'a> {
+    /// Device bytes of one snapshot row (issue #120): the conv and recurrence state of every recurrent layer, and the
+    /// PLE history once. A verify window that drafts D tokens keeps D rows.
+    fn snap_row_bytes(&self) -> (usize, usize) {
+        let hp = &self.hp;
+        let ch = hp.ssm_state * (2 * hp.ssm_groups + hp.ssm_vheads);
+        let n = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).filter(|l| matches!(l.mixer, Mixer::Gdn { .. })).count();
+        (n * (3 * ch * 4 + hp.ssm_vheads * hp.ssm_state * hp.ssm_state * 4),
+         hp.ple_conv.saturating_sub(1) * hp.ple_ngram * HC * hp.n_embd * 4)
+    }
+
     pub fn enable_resident(&mut self, max_ctx: usize, tb: usize, kv_host: bool) -> Result<(), String> {
         let g = self.gpu.as_ref().ok_or("--fast needs the GPU")?;
         let cu = &g.cu;
@@ -8843,6 +8864,8 @@ impl<'a> Model<'a> {
         let mut host_kv: Vec<(usize, usize)> = Vec::new();
         let mut kv_first = 0usize;                // cells the page-locked K/V stores hold at first (0: K/V in VRAM)
         let use_mtp = self.mtp.is_some();
+        // snapshot slots: one a row of a verify window (issue #120; the setting sizes this in the next commit)
+        let snap_n = 1usize;
         let all: Vec<&Layer> = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).collect();
         for (il, l) in all.iter().enumerate() {
             let mix = match &l.mixer {
@@ -8898,7 +8921,7 @@ impl<'a> Model<'a> {
             };
             let _ = il;
             let gdn = matches!(l.mixer, Mixer::Gdn { .. });
-            let (snap_st, snap_s) = if use_mtp && gdn { (z(3 * ch * 4)?, z(hp.ssm_vheads * d * d * 4)?) } else { (z(16)?, z(16)?) };
+            let (snap_st, snap_s) = if use_mtp && gdn { (z(snap_n * 3 * ch * 4)?, z(snap_n * hp.ssm_vheads * d * d * 4)?) } else { (z(16)?, z(16)?) };
             layers.push(GLayer { snap_st, snap_s, hc_attn_norm: up(&l.hc_attn.norm)?, hc_ffn_norm: up(&l.hc_ffn.norm)?, gsh: up(&l.gate_inp_sh)?, mix });
         }
         let t = tb.max(8);
@@ -8909,7 +8932,7 @@ impl<'a> Model<'a> {
                 let nh = p.hash.head_count();
                 let hist = (hp.ple_conv - 1) * hp.ple_ngram;
                 Some((z(t * nh * hp.ple_dim * 4)?, z(t * hcd * 4)?, z(t * ne * 4)?, z(t * HC * 4)?, z(t * 4)?,
-                      up(&p.norm_key)?, up(&p.norm_query)?, up(&p.norm_conv)?, up(&p.conv)?, z(hist * hcd * 4)?, z(hist * hcd * 4)?))
+                      up(&p.norm_key)?, up(&p.norm_query)?, up(&p.norm_conv)?, up(&p.conv)?, z(hist * hcd * 4)?, z(snap_n * hist * hcd * 4)?))
             }
             None => None,
         };
@@ -8927,6 +8950,7 @@ impl<'a> Model<'a> {
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
+            snap_n: std::sync::atomic::AtomicUsize::new(0),
             isc: z(((64usize << 20) / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?, pfsel: z(2 * (PF_TOP * 4 + 8) * 4 + 64)?,
@@ -9443,22 +9467,43 @@ impl<'a> Model<'a> {
 
     /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back.
     pub fn rollback1(&self, st: &mut State) -> Result<(), String> {
+        self.rollback_to(st, 0, 1)
+    }
+
+    /// Undo `r` tokens of a verify window of `State::snap_rows` drafts: the recurrent state of the window's row
+    /// `snap_rows - r` (the last row the window keeps) back into the live state, and `r` positions off the state.
+    /// One snapshot a row means no replay through the model; `rollback1` is the one-row case (issue #120).
+    pub fn rollback_rows(&self, st: &mut State, r: usize) -> Result<(), String> {
+        if r == 0 {
+            return Ok(());
+        }
+        let k = st.snap_rows.clamp(1, SNAP_ROWS_MAX);
+        if r > k {
+            return Err(format!("rollback {} rows of a {}-row verify window", r, k));
+        }
+        self.rollback_to(st, k - r, r)
+    }
+
+    /// Copy snapshot `slot` back into the live recurrent state and take `drop` rows off the position and the tokens.
+    fn rollback_to(&self, st: &mut State, slot: usize, drop: usize) -> Result<(), String> {
         let r = self.res_gpu.as_ref().unwrap();
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
         let d = hp.ssm_state;
         let ch = d * (2 * hp.ssm_groups + hp.ssm_vheads);
+        let (st_row, s_row) = (3 * ch * 4, hp.ssm_vheads * d * d * 4);
         for il in 0..hp.n_layer {
             if let GMix::Gdn { st: cs, s, .. } = &r.layers[il].mix {
-                g.cu.dtod_async(cs.current().ptr, r.layers[il].snap_st.ptr, 3 * ch * 4, g.cu.st_main)?;
-                g.cu.dtod_async(s.ptr, r.layers[il].snap_s.ptr, hp.ssm_vheads * d * d * 4, g.cu.st_main)?;
+                g.cu.dtod_async(cs.current().ptr, r.layers[il].snap_st.ptr + (slot * st_row) as u64, st_row, g.cu.st_main)?;
+                g.cu.dtod_async(s.ptr, r.layers[il].snap_s.ptr + (slot * s_row) as u64, s_row, g.cu.st_main)?;
             }
         }
         if let Some((_, _, _, _, _, _, _, _, _, hist, hsnap)) = r.ple.as_ref() {
-            g.cu.dtod_async(hist.ptr, hsnap.ptr, hist.bytes.min(hsnap.bytes), g.cu.st_main)?;
+            let row = hist.bytes.min(hsnap.bytes); // one history row-set: `hist` itself
+            g.cu.dtod_async(hist.ptr, hsnap.ptr + (slot * row) as u64, row, g.cu.st_main)?;
         }
-        st.pos -= 1;
-        st.tokens.pop();
+        st.pos -= drop;
+        st.tokens.truncate(st.tokens.len().saturating_sub(drop));
         Ok(())
     }
 
@@ -9608,18 +9653,20 @@ impl<'a> Model<'a> {
                 return;
             }
         }
-        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn) =
-            (r.qkvz.ptr, nq as i32, active.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps, if snap { gl.snap_st.ptr } else { 0u64 });
+        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn, mut nsnap) =
+            (r.qkvz.ptr, nq as i32, active.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps,
+             if snap { gl.snap_st.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) as i32 } else { 0 });
         if t > 8 && !snap && envv("QWEN4_CONV_SEQ").is_none() {
             self.rl(r.f.gdn_conv_par, ((ch / d) as u32, t as u32, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps)]);
             self.rl(r.f.gdn_conv_state, (((ch + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut ich), cp(&mut it)]);
         } else {
-            self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn)]);
+            self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn), cp(&mut nsnap)]);
         }
         let ba_off = (nq - 2 * nv) as u64 * 4;
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
             (r.co.ptr, r.qkvz.ptr, nq as i32, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr);
-        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr, if snap { gl.snap_s.ptr } else { 0u64 });
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr,
+            if snap { gl.snap_s.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) as i32 } else { 0 });
         if t > 2 && !snap && d == 128 && envv("QWEN4_GDN2").is_none() {
             // prefill: warp-per-32-columns recurrence (state in registers, no per-token barriers), then the norm
             let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_, mut c6_) = (r.co.ptr, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, s.ptr, r.o.ptr);
@@ -9709,7 +9756,7 @@ impl<'a> Model<'a> {
             self.rl(r.f.gdn_onorm, ((t * nv) as u32, 1, 1), 128, &mut [cp(&mut n0_), cp(&mut n1_), cp(&mut n2_), cp(&mut n3_), cp(&mut n4_), cp(&mut n5_), cp(&mut n6_), cp(&mut n7_)]);
         } else {
         self.rl(r.f.gdn_rec2, (nv as u32, 1, 1), 4 * d as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
-            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7)]);
+            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8)]);
         }
         self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
     }
@@ -12015,9 +12062,10 @@ impl<'a> Model<'a> {
         self.rl(r.f.ple_gate, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9)]);
         let hcd = HC * ne;
         let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (r.res.ptr, value.ptr, pg.ptr, pmv.ptr, ncw.ptr, convw.ptr, hist.ptr);
-        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps, if snap { hsnap.ptr } else { 0u64 });
+        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps,
+            if snap { hsnap.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) as i32 } else { 0 });
         self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
-            cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6)]);
+            cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7)]);
         Ok(())
     }
 
@@ -12026,7 +12074,8 @@ impl<'a> Model<'a> {
         self.step_fast2(st, toks, want_logits, false, false)
     }
 
-    /// all_logits: logits for every token (t x vocab); snap: keep the recurrent state after the first token (MTP verify)
+    /// all_logits: logits for every token (t x vocab); snap: keep the recurrent state after each of the first
+    /// `State::snap_rows` tokens (MTP verify: one snapshot a draft, so a rejected draft can be undone without a replay)
     pub fn step_fast2(&self, st: &mut State, toks: &[i32], want_logits: bool, all_logits: bool, snap: bool) -> Result<Option<Vec<f32>>, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
@@ -12035,6 +12084,8 @@ impl<'a> Model<'a> {
         let hcd = HC * ne;
         let t = toks.len();
         assert!(t >= 1 && t <= r.tb);
+        // the recurrent kernels read this while the layers run (a field of Resident: no signature changes, issue #120)
+        r.snap_n.store(if snap { st.snap_rows.clamp(1, SNAP_ROWS_MAX) } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         st.tokens.extend_from_slice(toks);
         let ple_toks = &st.tokens[st.tokens.len().saturating_sub(t + 8)..];
         let mut ple_reply = if t <= 2 {
