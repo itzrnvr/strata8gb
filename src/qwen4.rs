@@ -2848,7 +2848,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         } else { 0.0 };
         // the MTP share: the block's K/V, its 96-slot expert cache and the verify window's snapshots. A step that drafts
         // D tokens keeps one recurrent state a draft, and the one-draft path already held one of those rows (0.5 GB).
-        let mtp_take = if use_mtp { 0.5 + (mtp_drafts_n().saturating_sub(1) * (model.snap_row_bytes().0 + model.snap_row_bytes().1)) as f64 / 1e9 } else { 0.0 };
+        let mtp_take = if use_mtp {
+            let (row, ple) = model.snap_row_bytes();
+            0.5 + (mtp_drafts_n().saturating_sub(1) * (row + ple)) as f64 / 1e9
+        } else { 0.0 };
         let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + extra_conv + mtp_take;
         cache_gb = (4.17 - extra).max(1.0); // ~30 MB margin: an over-full card fails launches (error 2) or pages
         if extra > 0.0 {
