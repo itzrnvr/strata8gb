@@ -106,7 +106,8 @@ _cfg = dict(DEFAULT_CONFIG)
 _proc = None
 _proc_started = 0
 _want_running = not EXTERNAL
-_snap = {"engine": None, "models": None, "gpu": None, "cpu": None, "fan": None, "engine_up": False, "ts": 0}
+_snap = {"engine": None, "models": None, "gpu": None, "gpu_card_source": "none", "cpu": None, "fan": None,
+         "engine_up": False, "ts": 0}
 _counters = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
 _win_lock = threading.RLock()        # serializes the one PDH query and the one NVML handle
 _pdh = {"open": False, "ok": False}  # lazily opened PDH query: thermal zones + processor counters
@@ -556,7 +557,8 @@ def _get(url, timeout=3):
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
-def _gpu():
+def _gpu_nvidia_smi():
+    """The gpu card from one nvidia-smi process: only the fallback when the NVML setup failed."""
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.free,temperature.gpu,power.draw",
@@ -567,6 +569,30 @@ def _gpu():
                 "temp_c": float(t), "power_w": float(p)}
     except Exception:
         return None
+
+
+def gpu_card_from_nvml(raw):
+    """The gpu card from raw NVML numbers (percent, bytes, C, milliwatts); units match the old card.
+
+    29085 mW -> 29.09 W, 7577 MiB -> 7577 (the old nvidia-smi card printed MiB and W).
+    """
+    return {"util": float(raw["util_gpu"]),
+            "mem_used_mib": round(raw["mem_used_bytes"] / 1048576),
+            "mem_free_mib": round(raw["mem_free_bytes"] / 1048576),
+            "temp_c": float(raw["temp_c"]),
+            "power_w": round(raw["power_mw"] / 1000.0, 2)}
+
+
+def _gpu():
+    """GPU card numbers: in-process NVML, and nvidia-smi only when the NVML setup itself failed.
+
+    Once NVML is up a failed read leaves the card null: nvidia-smi never runs beside a working NVML.
+    """
+    if _nvml_open():
+        card = nvml_gpu_card()
+        return card, ("nvml" if card is not None else "none")
+    card = _gpu_nvidia_smi()
+    return (card, "nvidia-smi") if card is not None else (None, "none")
 
 
 def _kelvin_c(v):
@@ -690,6 +716,14 @@ def _nvml_open():
         if os.name != "nt":
             return False
         try:
+            class Util(ctypes.Structure):     # nvmlUtilization_t: percent
+                _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+            class Mem2(ctypes.Structure):     # nvmlMemory_v2_t (CUDA 12.8): version, total, reserved, free, used
+                _fields_ = [("version", ctypes.c_uint), ("total", ctypes.c_ulonglong),
+                            ("reserved", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong),
+                            ("used", ctypes.c_ulonglong)]
+
             nv = ctypes.WinDLL("nvml.dll")    # also at C:\Windows\System32\nvml.dll
             nv.nvmlInit_v2()
             h = ctypes.c_void_p()
@@ -697,7 +731,10 @@ def _nvml_open():
             if nv.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(h)) != 0:
                 return False
             nv.nvmlDeviceGetTemperature.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
-            _nvml.update(nv=nv, h=h, ok=True)
+            nv.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(Util)]
+            nv.nvmlDeviceGetMemoryInfo_v2.argtypes = [ctypes.c_void_p, ctypes.POINTER(Mem2)]
+            nv.nvmlDeviceGetPowerUsage.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+            _nvml.update(nv=nv, h=h, UTIL=Util, MEM2=Mem2, ok=True)
         except Exception:
             _nvml["ok"] = False
         return _nvml["ok"]
@@ -714,6 +751,36 @@ def nvml_gpu_temp():
         return int(t.value) if r == 0 else None
     except Exception:
         return None
+
+
+def nvml_gpu_card():
+    """The /api/stats gpu card from NVML, in-process (~0.1 ms). None when unavailable or a read fails.
+
+    Uses the versioned `nvmlDeviceGetMemoryInfo_v2` only: the old unversioned call reports used and
+    free swapped on this PC (440 MiB where 7577 MiB are in use).
+    """
+    if not _nvml_open():
+        return None
+    nv, h = _nvml["nv"], _nvml["h"]
+    try:
+        with _win_lock:
+            u = _nvml["UTIL"]()
+            if nv.nvmlDeviceGetUtilizationRates(h, ctypes.byref(u)) != 0:
+                return None
+            m = _nvml["MEM2"]()
+            m.version = ctypes.sizeof(_nvml["MEM2"]) | (2 << 24)   # NVML_STRUCT_VERSION(Memory, 2)
+            if nv.nvmlDeviceGetMemoryInfo_v2(h, ctypes.byref(m)) != 0:
+                return None
+            t = ctypes.c_uint()
+            if nv.nvmlDeviceGetTemperature(h, 0, ctypes.byref(t)) != 0:
+                return None
+            p = ctypes.c_uint()
+            if nv.nvmlDeviceGetPowerUsage(h, ctypes.byref(p)) != 0:
+                return None
+    except Exception:
+        return None
+    return gpu_card_from_nvml({"util_gpu": u.gpu, "mem_used_bytes": m.used, "mem_free_bytes": m.free,
+                               "temp_c": t.value, "power_mw": p.value})
 
 
 def _cpu():
@@ -958,9 +1025,11 @@ def _sampler():
             except Exception as e:
                 models = None
                 _external_models_error = f"engine /v1/models: {e}"
-        gpu, cpu, fan = _gpu(), _cpu(), _fan()
+        gpu, gpu_src = _gpu()
+        cpu, fan = _cpu(), _fan()
         with _lock:
-            _snap.update(engine=eng, models=models, gpu=gpu, cpu=cpu, fan=fan, engine_up=up, ts=time.time())
+            _snap.update(engine=eng, models=models, gpu=gpu, gpu_card_source=gpu_src, cpu=cpu, fan=fan,
+                         engine_up=up, ts=time.time())
         time.sleep(1.5)
 
 
@@ -1016,6 +1085,7 @@ def _stats():
     s["engine_base"] = ENGINE
     s["config_source"] = "external" if EXTERNAL else "proxy"
     s["guard"] = guard
+    s["gpu_card_source"] = s.get("gpu_card_source") or "none"
     if EXTERNAL:
         s["config"] = None
         s["engine_proc"] = {"running": running, "pid": None,
