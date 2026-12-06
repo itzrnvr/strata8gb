@@ -203,6 +203,15 @@ Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED 
   (on 6 Dec a chained sweep of about 8 minutes was stopped by the owner after one arm; issues 73 and 74 say the same:
   runs over 2 minutes are the owner's to allow). After a restart of the Studio proxy, `POST /api/engine/reload`: the proxy
   does not own the running engine until then (`engine_proc.managed` must read true).
+- **What the owner wants measured, and how (owner, 6 Dec 2026, night).** After the drafter research
+  (`docs/DRAFTERS_QWEN4.md`) the owner set the order: first the cost of one extra check position on the Qwen4 path down
+  to 2 to 3 ms (8.5 ms on 6 Dec), then a block drafter with 8 positions a pass as the DFlash paper does, measured on
+  every kind of work, prose included, and on more than decode (the prompt read and the whole request too). **Sampling
+  for every measurement from now on: temperature 0.5 to 0.6 with sampling on (not greedy, not 1.0)**, the model card's
+  top_p 0.95 and top_k 20. A number taken at 1.0 or at 0.7 is history: do not compare it with a new one.
+- **A window needs a CPU under 72 C first, and the PC can idle above it.** On 6 Dec from 23:05 the CPU idled at 73 to
+  76 C with `omp.exe` and `SearchIndexer` each on one core (not ours to stop). A window script waits for the temperature
+  (up to 45 min, a read every 15 s) and stops nothing before it has it.
 - **One script per round**: `scripts/test_round.ps1 -Branch wt/issue<N>-<slug>` does Tier 0, Tier 1, the 512-token
   decode and the temperature checks, and it stops the live Studio engine first (it shares the GPU).
 - **Nothing is measured from an uncommitted file** (3 Dec: a fix was built but never committed; master did not compile
