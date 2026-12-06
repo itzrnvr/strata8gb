@@ -152,6 +152,16 @@ rates. With one draft the engine keeps 1.77 tokens a pass and runs at 58.0 tok/s
 compute for missed experts is 4.6 ms a step with one row and 7 to 14 ms with two; attention is 7 to 8 %. The host waits
 for the missed experts: the Qwen4 decode path has no background job for them (`QWEN4_PREFETCH` is for prefill).
 
+From the logs of the same day (4K prompt, 256 tokens; `ROADMAP.md` has the table): one position a step is 21.5 ms = 6.4 ms
+of CPU expert time (77 misses) + 5.5 ms waiting for the routing result + 1.8 ms of attention + 7.8 ms of everything else.
+Two positions: 29.3 ms = 12.5 ms (173 misses) + 7.6 + 2.5 + 6.7. One miss costs 54 to 103 us, about 72 us in most. The
+second position brought 96 misses. So 3 ms a position means at most about 40 new misses a position.
+
+Two limits of these numbers. The profile's `gdn` line is never filled, so the GDN share of a step is not known (it sits in
+"everything else"). And with 3 or more positions the engine takes another MoE path that copies each missing expert into
+VRAM one by one and uses no CPU expert (`hybrid = t <= 2`, `src/qwen4.rs` on `wt/issue120-mtp-drafts` at 10394): an
+8-row pass has never run on the hybrid path.
+
 ### 4.2 The arithmetic (illustrative: rows 3 to 8 were never measured)
 
 Pass time = 21.5 ms + 8.5 ms x (rows - 1) + about 3 ms for the drafter (an assumption).
