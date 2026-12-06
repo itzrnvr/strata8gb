@@ -9,6 +9,10 @@ Run from the repo root:
 The proxy runs on a Windows PC; everything below runs on any OS. The Windows-only helpers
 (nvidia-smi, the thermal-zone counter, GetSystemPowerStatus) answer None off Windows, which is
 why the guard rules are written as the pure function `guard_step` and tested here directly.
+
+No test may start a real program. Every test that reaches `engine_start` sets `proxy.EXE` (and
+the model) to paths in its own temp directory, and the tests that need a launch to happen mock
+`subprocess.Popen`: on the PC the module default binary exists, so an unmocked call would run it.
 """
 import hashlib
 import importlib.util
@@ -17,6 +21,7 @@ import os
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -153,21 +158,141 @@ class CommandLineTests(unittest.TestCase):
 
 class EngineStartRecordTests(unittest.TestCase):
     def test_a_crash_retry_is_not_counted_in_the_start_cap(self):
-        old = (proxy.LOG_PATH, proxy._cfg, list(proxy._guard["starts"]), proxy._want_running)
+        old = (proxy.EXE, proxy.LOG_PATH, proxy._cfg, proxy._proc, proxy._want_running,
+               list(proxy._guard["starts"]))
         try:
             with tempfile.TemporaryDirectory() as d:
+                proxy.EXE = os.path.join(d, "no-such-engine.exe")     # never a real program
                 proxy.LOG_PATH = os.path.join(d, "engine.log")
                 cfg = proxy.default_config()
                 cfg["engine"] = "qwen4"
                 cfg["qwen4"] = dict(cfg["qwen4"], model=os.path.join(d, "x.gguf"))
                 proxy._cfg = cfg
+                proxy._proc, proxy._want_running = None, False
                 proxy._guard["starts"] = []
-                self.assertIs(proxy.engine_start(manual=False, wait=False, record=False)["ok"], False)
-                self.assertEqual(proxy._guard["starts"], [])          # a crash retry never consumes the cap
-                self.assertIs(proxy.engine_start(manual=False, wait=False)["ok"], False)
-                self.assertEqual(len(proxy._guard["starts"]), 1)      # a guard restart does
+                # Pretend the paths exist so the launch is attempted; Popen is a mock, so nothing runs.
+                with mock.patch.object(proxy, "missing_input", return_value=None), \
+                        mock.patch.object(proxy.subprocess, "Popen", side_effect=OSError("no launch")):
+                    self.assertIs(proxy.engine_start(manual=False, wait=False, record=False)["ok"], False)
+                    self.assertEqual(proxy._guard["starts"], [])          # a crash retry never consumes the cap
+                    self.assertIs(proxy.engine_start(manual=False, wait=False)["ok"], False)
+                    self.assertEqual(len(proxy._guard["starts"]), 1)      # a guard restart does
+                self.assertIsNone(proxy._proc)                            # a failed launch sets no record
         finally:
-            proxy.LOG_PATH, proxy._cfg, proxy._guard["starts"], proxy._want_running = old
+            (proxy.EXE, proxy.LOG_PATH, proxy._cfg, proxy._proc, proxy._want_running,
+             starts) = old
+            proxy._guard["starts"] = starts
+
+
+class EngineStartPreflightTests(unittest.TestCase):
+    """The engine binary and the model must exist, or nothing is spawned and nothing is recorded.
+
+    Every path here is in the test's own temp directory, never the installed binary; the refusal
+    tests also patch Popen to an AssertionError, so a regression fails instead of launching.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.old = (proxy.EXE, proxy.LOG_PATH, proxy._cfg, proxy._proc, proxy._proc_started,
+                    proxy._want_running, proxy._guard["paused"], list(proxy._guard["starts"]))
+        self.exe = os.path.join(d, "engine.exe")
+        self.inkling = os.path.join(d, "inkling.gguf")
+        self.qwen = os.path.join(d, "qwen.gguf")
+        for path in (self.exe, self.inkling, self.qwen):
+            open(path, "wb").close()
+        proxy.EXE = self.exe
+        proxy.LOG_PATH = os.path.join(d, "engine.log")
+        cfg = proxy.default_config()
+        cfg["model"] = self.inkling
+        cfg["qwen4"] = dict(cfg["qwen4"], model=self.qwen)
+        proxy._cfg = cfg
+        proxy._proc, proxy._proc_started, proxy._want_running = None, 0, False
+        proxy._guard["paused"] = False
+        proxy._guard["starts"] = []
+
+    def tearDown(self):
+        (proxy.EXE, proxy.LOG_PATH, proxy._cfg, proxy._proc, proxy._proc_started,
+         proxy._want_running, proxy._guard["paused"], starts) = self.old
+        proxy._guard["starts"] = starts
+        self.tmp.cleanup()
+
+    def test_missing_binary_refuses_before_spawning(self):
+        os.remove(self.exe)
+        with mock.patch.object(proxy.subprocess, "Popen",
+                               side_effect=AssertionError("Popen must not be called")):
+            res = proxy.engine_start(wait=False)
+        self.assertIs(res["ok"], False)
+        self.assertEqual(res["error"], f"engine binary is missing: {self.exe}")
+        self.assertIsNone(proxy._proc)                                   # no process record
+        self.assertEqual(proxy._guard["starts"], [])                     # no start attempt
+
+    def test_missing_qwen4_model_refuses(self):
+        os.remove(self.qwen)
+        proxy._cfg["engine"] = "qwen4"
+        with mock.patch.object(proxy.subprocess, "Popen",
+                               side_effect=AssertionError("Popen must not be called")):
+            res = proxy.engine_start(wait=False)
+        self.assertIs(res["ok"], False)
+        self.assertEqual(res["error"], f"model file is missing: {self.qwen}")
+        self.assertEqual(proxy._guard["starts"], [])
+
+    def test_missing_inkling_model_refuses(self):
+        os.remove(self.inkling)
+        with mock.patch.object(proxy.subprocess, "Popen",
+                               side_effect=AssertionError("Popen must not be called")):
+            res = proxy.engine_start(wait=False)
+        self.assertIs(res["ok"], False)
+        self.assertIn("model file is missing", res["error"])
+        self.assertIn(self.inkling, res["error"])
+        self.assertEqual(proxy._guard["starts"], [])
+
+    def test_repeated_refusals_never_pause_or_start(self):
+        os.remove(self.exe)
+        for _ in range(4):
+            proxy.engine_start(manual=False, wait=False)
+        self.assertEqual(proxy._guard["starts"], [])
+        self.assertIs(proxy._guard["paused"], False)
+
+    def test_an_engine_that_exits_reports_the_code_and_the_last_log_line(self):
+        class FakeProc:
+            pid = 4242
+
+            def poll(self):
+                return 1
+
+        log_path = proxy.LOG_PATH
+        line = "Error: Unknown argument '--qwen4'. Pass --help for options."
+
+        def fake_popen(args, **kw):
+            with open(log_path, "ab") as f:
+                f.write((line + "\n").encode())
+            return FakeProc()
+
+        with mock.patch.object(proxy.subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(proxy.urllib.request, "urlopen", side_effect=OSError("refused")):
+            res = proxy.engine_start(wait=True)
+        self.assertIs(res["ok"], False)
+        self.assertEqual(res["exit_code"], 1)
+        self.assertIn("code 1", res["error"])
+        self.assertIn("after", res["error"])
+        self.assertIn(line, res["error"])
+
+    def test_log_last_line_reads_only_what_this_run_wrote(self):
+        with open(proxy.LOG_PATH, "wb") as f:
+            f.write(b"a line from an older run\n")
+        since = os.path.getsize(proxy.LOG_PATH)
+        self.assertEqual(proxy.log_last_line(since), "")
+        with open(proxy.LOG_PATH, "ab") as f:
+            f.write(b"first new line\nthe last line\n")
+        self.assertEqual(proxy.log_last_line(since), "the last line")
+
+    def test_exit_error_names_the_code_and_keeps_the_line(self):
+        self.assertEqual(proxy.exit_error(1, 1.23, "Error: Unknown argument '--qwen4'."),
+                         "engine exited with code 1 after 1.2 s: Error: Unknown argument '--qwen4'.")
+        self.assertIn("code 2", proxy.exit_error(2, 64.0))
+        self.assertIn("(see engine.log)", proxy.exit_error(2, 64.0))
+        self.assertIn("engine was stopped", proxy.exit_error(None, 2.0, "x"))
 
 
 # --------------------------------------------------------------------------- GGUF header
@@ -492,14 +617,21 @@ class ModelsTests(unittest.TestCase):
 
 class StatsTests(unittest.TestCase):
     def test_managed_stats_carry_the_new_keys(self):
-        s = proxy._stats()
-        self.assertEqual(s["engine_family"], "inkling")
-        self.assertEqual(set(s["guard"]), {"cpu_c", "gpu_c", "ac_online", "ac_blips", "auto_restart", "stop_reason"})
-        self.assertIn("models_error", s)
-        self.assertIs(s["engine_proc"]["managed"], False)    # nothing started here
-        self.assertIs(s["external"], False)
-        self.assertIn("config", s)
-        self.assertEqual(s["config"]["engine"], "inkling")
+        old = (proxy._proc, proxy._proc_started, proxy._cfg)
+        try:
+            proxy._proc, proxy._proc_started = None, 0        # independent of what other tests ran first
+            proxy._cfg = proxy.default_config()
+            s = proxy._stats()
+            self.assertEqual(s["engine_family"], "inkling")
+            self.assertEqual(set(s["guard"]),
+                             {"cpu_c", "gpu_c", "ac_online", "ac_blips", "auto_restart", "stop_reason"})
+            self.assertIn("models_error", s)
+            self.assertIs(s["engine_proc"]["managed"], False)  # nothing started here
+            self.assertIs(s["external"], False)
+            self.assertIn("config", s)
+            self.assertEqual(s["config"]["engine"], "inkling")
+        finally:
+            proxy._proc, proxy._proc_started, proxy._cfg = old
 
     def test_family_from_the_live_engine_models(self):
         self.assertEqual(proxy.family_from_models({"data": [{"id": "qwen4-35b-a3b"}]}), "qwen4")
