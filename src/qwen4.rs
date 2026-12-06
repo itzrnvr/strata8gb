@@ -21,6 +21,10 @@ use std::time::Instant;
 const HC: usize = 4;
 /// Device-side marker for the Q8R layout (see upload_q8r); never a host type here.
 const Q8R: GgmlType = GgmlType::Q8_1;
+/// Hybrid decode MoE (`r_moe_tab`, the hybrid branch of `r_moe`): the most rows a call may carry and the most
+/// (row, expert) pairs. The mask of CPU-computed pairs is one bit a pair, 64 bits: 8 rows of 8 experts.
+const HYB_ROWS: usize = 8;
+const HYB_PAIRS: usize = 64;
 
 /// HC weights in VRAM as Q8R (file values, half the bytes of F16) unless QWEN4_HC_F16 is set.
 static FPTC_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -58,9 +62,24 @@ fn envv(name: &str) -> Option<&'static str> {
     ENV.get_or_init(|| std::env::vars().filter(|(k, _)| k.starts_with("QWEN4_")).collect()).get(name).map(|s| s.as_str())
 }
 
-// coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core]
-static CPU_HIST: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
-static CPU_HISTN: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+/// Rows a call may carry on the hybrid paths: `HYB_ROWS`, less with `QWEN4_HYB_ROWS` (2 is the engine before the
+/// window widened: 3 to 8 rows take the synchronous staging path again).
+fn hyb_rows() -> usize { hyb_rows_of(envv("QWEN4_HYB_ROWS")) }
+fn hyb_rows_of(v: Option<&str>) -> usize { v.and_then(|v| v.parse().ok()).unwrap_or(HYB_ROWS).clamp(1, HYB_ROWS) }
+/// A call of `t` rows with `k` experts a row fits the hybrid paths: their pinned buffers and the 64-bit pair mask.
+fn hybrid_ok(t: usize, k: usize) -> bool { t <= hyb_rows() && t * k <= HYB_PAIRS }
+/// The fused combine reads the CPU-computed pairs from host memory itself (`QWEN4_UNFUSED`: imported, then `moe_combine2`).
+fn hybrid_fused(t: usize, k: usize) -> bool { hybrid_ok(t, k) && envv("QWEN4_UNFUSED").is_none() }
+/// Bit s is pair s (row s / k, expert s % k): the order of `ids`, `wts` and the rows of `hout`.
+fn pair_mask(cpu_pairs: &[usize]) -> u64 {
+    assert!(cpu_pairs.iter().all(|&s| s < HYB_PAIRS), "a CPU-computed pair past the 64-bit mask");
+    cpu_pairs.iter().fold(0u64, |m, &s| m | (1u64 << s))
+}
+
+// coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core, miss_memcpy, miss_dma]
+// CPU_HIST is by CPU-computed pairs a call: one bin a count, up to HYB_PAIRS, since the calls of 1 to 8 rows mix in a run
+static CPU_HIST: [std::sync::atomic::AtomicU64; HYB_PAIRS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; HYB_PAIRS + 1];
+static CPU_HISTN: [std::sync::atomic::AtomicU64; HYB_PAIRS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; HYB_PAIRS + 1];
 static PROF: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 const PROF_NAMES: [&str; 11] = ["hc_mix", "gdn", "attn", "moe", "moe_upload", "ple", "head", "gdn_recur", "attn_core", "miss_memcpy", "miss_dma"];
 static PLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -307,9 +326,9 @@ enum RingSt {
 pub struct CpuMoe {
     pool: crate::qwen4_cpu::SpinPool,
     scratch: Mutex<crate::qwen4_cpu::Scratch>,
-    hx: usize,   // pinned: activations of up to 2 tokens
-    hout: usize, // pinned: expert outputs of up to 16 pairs
-    hids: usize, // pinned: routing ids of up to 16 pairs
+    hx: usize,   // pinned: activations of up to HYB_ROWS tokens
+    hout: usize, // pinned: expert outputs of up to HYB_PAIRS pairs
+    hids: usize, // pinned: routing ids of up to HYB_PAIRS pairs
     dx: u64, dout: u64, dids: u64, // device addresses of the three mapped buffers
     tabk: std::sync::atomic::AtomicUsize, // q4_tab_set kernel (0 until the resident path set it)
     ring: usize, // pinned: RING expert slots
@@ -329,7 +348,7 @@ pub struct CpuMoe {
     ev_ids: usize,   // after the routing ids/activations download
     ev_evict: usize, // after the last table update that evicted a slot: promotion DMAs wait for it
     pending: Mutex<Vec<(usize, usize)>>, // (layer, expert) misses queued for promotion
-    mask: std::sync::atomic::AtomicU32,   // CPU-computed pairs of the current layer, for the fused combine
+    mask: std::sync::atomic::AtomicU64,   // CPU-computed pairs of the current layer, for the fused combine: a bit a pair
     warm: Mutex<Option<Warm>>,            // asynchronous warm start after a prefill
 }
 
@@ -516,9 +535,9 @@ impl CpuMoe {
     fn new(g: &Gpu, slot_bytes: usize, ne: usize) -> Result<Self, String> {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let nt = envv("QWEN4_CPU_THREADS").and_then(|v| v.parse().ok()).unwrap_or(8usize);
-        let (hx, dx) = g.cu.alloc_pinned(2 * ne * 4)?;
-        let (hout, dout) = g.cu.alloc_pinned(16 * ne * 4)?;
-        let (hids, dids) = g.cu.alloc_pinned(16 * 4)?;
+        let (hx, dx) = g.cu.alloc_pinned(HYB_ROWS * ne * 4)?;
+        let (hout, dout) = g.cu.alloc_pinned(HYB_PAIRS * ne * 4)?;
+        let (hids, dids) = g.cu.alloc_pinned(HYB_PAIRS * 4)?;
         let (ring, _) = g.cu.alloc_pinned(RING * slot_bytes)?;
         let dtab = GpuAlloc::zero(&g.cu, TAB_N * 8)?;
         let (htab, _) = g.cu.alloc_pinned(TAB_N * 8)?;
@@ -558,7 +577,7 @@ impl CpuMoe {
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
             cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
             miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
-            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU32::new(0), warm: Mutex::new(None),
+            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
         })
     }
 
@@ -3171,7 +3190,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         if let Some(cm) = model.gpu.as_ref().and_then(|g| g.cpu.as_ref()) {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("[qwen4] hybrid MoE: {} expert evaluations on the CPU, {} experts promoted to VRAM", cm.cpu_experts.load(Relaxed), cm.promoted.load(Relaxed));
-            for m in 1..16 {
+            for m in 1..=HYB_PAIRS {
                 let n = CPU_HISTN[m].load(Relaxed);
                 if n > 0 {
                     eprintln!("[qwen4]   {} experts/call: {} calls, {:.1} us/call", m, n, CPU_HIST[m].load(Relaxed) as f64 / 1e3 / n as f64);
@@ -3856,8 +3875,9 @@ extern "C" __global__ void q4_post_norm(float* __restrict__ res, const float* __
 
 // decode: MoE combine + residual add + next grouped RMSNorm in one kernel; pairs set in `mask` come from the
 // CPU (host-mapped `hout`), the rest from `ed`. One block per (token, stream), 2 elements a thread.
+// `mask` is a bit a pair, 64 bits: 8 rows of 8 experts (a 32-bit mask had no bit for pair 32 and up).
 extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_h(float* __restrict__ res, const float* __restrict__ ed,
-        const float* __restrict__ hout, unsigned mask, const float* __restrict__ wts, int k,
+        const float* __restrict__ hout, unsigned long long mask, const float* __restrict__ wts, int k,
         const float* __restrict__ dsh, const float* __restrict__ sg, const float* __restrict__ inj,
         const float* __restrict__ w, float* __restrict__ xn, int ne, int hc, float eps) {
     __shared__ float part[32];
@@ -4975,8 +4995,9 @@ extern "C" __global__ void q4_kvc_fill(const int* __restrict__ mlist, const int*
     }
 }
 
-// ---- fused decode MoE (t <= 2). Router: logits = W . x (F32 weights, exact) by every block; the last block to
-// finish (atomic ticket) does softmax / top-k (ties to the lower id) / renormalise and the shared-expert gate.
+// ---- fused decode MoE (t <= 8; only t == 2 reads a weight row once for both of its rows, the rest row by row).
+// Router: logits = W . x (F32 weights, exact) by every block; the last block to finish (atomic ticket) does
+// softmax / top-k (ties to the lower id) / renormalise and the shared-expert gate.
 // Every block also exports its slice of x, and the last block the ids, to host-mapped memory (hybrid MoE).
 extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* __restrict__ W, const float* __restrict__ x, int ne, int nx, int k, int t,
         float* __restrict__ logits, unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ wts,
@@ -8677,7 +8698,7 @@ extern "C" __global__ void q4_export(const int* __restrict__ ids, int np, const 
     if (i < np) hid[i] = ids[i];
     for (int j = i; j < nx; j += gridDim.x * blockDim.x) hx[j] = x[j];
 }
-extern "C" __global__ void q4_import_rows(const float* __restrict__ hout, float* __restrict__ ed, unsigned mask, int ne) {
+extern "C" __global__ void q4_import_rows(const float* __restrict__ hout, float* __restrict__ ed, unsigned long long mask, int ne) {
     int pr = blockIdx.y;
     if (!((mask >> pr) & 1u)) return;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < ne; i += gridDim.x * blockDim.x)
@@ -9902,10 +9923,10 @@ impl<'a> Model<'a> {
     }
 
     fn r_moe_post_norm(&self, r: &Resident, norm: u64, t: usize) {
-        if t <= 2 && envv("QWEN4_UNFUSED").is_none() {
+        if hybrid_fused(t, self.hp.n_used) {
             // CPU-computed pairs are read from host-mapped memory here: no import kernel, no separate combine
             let g = self.gpu.as_ref().unwrap();
-            let (hout, mask) = match g.cpu.as_ref() { Some(cm) => (cm.dout, cm.mask.swap(0, std::sync::atomic::Ordering::Relaxed)), None => (0u64, 0u32) };
+            let (hout, mask) = match g.cpu.as_ref() { Some(cm) => (cm.dout, cm.mask.swap(0, std::sync::atomic::Ordering::Relaxed)), None => (0u64, 0u64) };
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
                 (r.res.ptr, r.ed.ptr, if hout == 0 { r.ed.ptr } else { hout }, mask, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.inj.ptr, norm, r.xn.ptr);
             let (mut b0, mut b1, mut b2) = (self.hp.n_embd as i32, HC as i32, self.hp.eps);
@@ -10355,7 +10376,7 @@ impl<'a> Model<'a> {
     fn r_moe(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize) {
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
-        if t <= 2 && il < hp.n_layer && g.cpu.is_some() && envv("QWEN4_TAB").map(|v| v != "0").unwrap_or(true)
+        if hybrid_ok(t, hp.n_used) && il < hp.n_layer && g.cpu.is_some() && envv("QWEN4_TAB").map(|v| v != "0").unwrap_or(true)
             && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty))
             && l.gate_exps.ty == l.up_exps.ty {
             return self.r_moe_tab(r, il, l, gl, t);
@@ -10391,7 +10412,7 @@ impl<'a> Model<'a> {
         // the MTP layer (il == n_layer, its own expert cache) too: missed experts on the CPU instead of a synchronous
         // copy into VRAM (opt-in QWEN4_MTP_CPU=1: faster with promotion off, slower with it on, as the cache never fills)
         let mtp_cpu = il >= hp.n_layer && g.mtp_experts.is_some() && envv("QWEN4_MTP_CPU").as_deref() == Some("1");
-        let hybrid = t <= 2 && (il < hp.n_layer || mtp_cpu) && g.cpu.is_some() && envv("QWEN4_IDS1").is_none()
+        let hybrid = hybrid_ok(t, k) && (il < hp.n_layer || mtp_cpu) && g.cpu.is_some() && envv("QWEN4_IDS1").is_none()
             && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty));
         if hybrid {
             let cm = g.cpu.as_ref().unwrap();
@@ -10707,13 +10728,13 @@ impl<'a> Model<'a> {
                 let mut sc = cm.scratch.lock().unwrap();
                 let t0 = Instant::now();
                 crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
-                let m = list.len().min(15);
+                let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 CPU_HISTN[m].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            if pairs <= 32 && envv("QWEN4_ROWS_HTOD").is_none() {
+            if pairs <= HYB_PAIRS && envv("QWEN4_ROWS_HTOD").is_none() {
                 // read from mapped memory by a kernel: small H2D copies queue behind promotion DMAs on the copy engine
-                let mask: u32 = cpu_pairs.iter().fold(0u32, |m, &s| m | (1 << s));
+                let mask = pair_mask(&cpu_pairs);
                 let (mut i0, mut i1, mut i2, mut i3) = (cm.dout, r.ed.ptr, mask, ne as i32);
                 self.rl(r.f.import_rows, (2, pairs as u32, 1), 256, &mut [cp(&mut i0), cp(&mut i1), cp(&mut i2), cp(&mut i3)]);
             } else {
@@ -10845,12 +10866,12 @@ impl<'a> Model<'a> {
                 let mut sc = cm.scratch.lock().unwrap();
                 let t0 = Instant::now();
                 crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
-                let m = list.len().min(15);
+                let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 CPU_HISTN[m].fetch_add(1, Relaxed);
             }
-            let mask: u32 = cpu_pairs.iter().fold(0u32, |m, &s| m | (1 << s));
-            if t <= 2 && envv("QWEN4_UNFUSED").is_none() {
+            let mask = pair_mask(&cpu_pairs);
+            if hybrid_fused(t, k) {
                 cm.mask.store(mask, Relaxed); // read by the fused combine (r_moe_post_norm)
             } else {
                 let (mut i0, mut i1, mut i2, mut i3) = (cm.dout, r.ed.ptr, mask, ne as i32);
@@ -12823,5 +12844,97 @@ mod mtp_draft_tests {
         assert_eq!(mtp_pos_line(&[(5, 0)]), "0/5 (0%)");
         assert_eq!(mtp_pos_line(&[(5, 5), (0, 0), (9, 1)]), "5/5 (100%)", "a position that was never reached ends the line");
         assert_eq!(mtp_pos_line(&[]), "");
+    }
+}
+
+/// The hybrid MoE pieces that need no GPU and no model: the gate of a call (its rows and pairs against the pinned
+/// buffers and the 64-bit mask) and the mask of the CPU-computed pairs the fused combine reads.
+#[cfg(test)]
+mod hybrid_moe_tests {
+    use super::*;
+
+    #[test]
+    fn the_mask_is_sixty_four_bits_for_eight_rows_of_eight_experts() {
+        // the kernels take `unsigned long long mask` and shift it by the pair: more pairs need a wider argument
+        assert_eq!(std::mem::size_of::<u64>() * 8, HYB_PAIRS);
+        assert_eq!(HYB_PAIRS, HYB_ROWS * 8, "this model routes 8 experts a row");
+    }
+
+    #[test]
+    fn one_and_two_rows_take_the_hybrid_paths_as_before() {
+        let (rows, fused) = (hyb_rows(), envv("QWEN4_UNFUSED").is_none());
+        for k in [1usize, 8, 16, 32] {
+            for t in 1..=2 {
+                assert_eq!(hybrid_ok(t, k), t <= rows, "{t} rows of {k} experts");
+                assert_eq!(hybrid_fused(t, k), t <= rows && fused, "{t} rows of {k} experts");
+            }
+        }
+    }
+
+    #[test]
+    fn the_window_is_eight_rows_and_no_more() {
+        let rows = hyb_rows();
+        for t in 1..=HYB_ROWS {
+            assert_eq!(hybrid_ok(t, 8), t <= rows, "{t} rows of 8 experts");
+        }
+        // 9 rows and a prefill chunk: the synchronous staging path
+        assert!(!hybrid_ok(HYB_ROWS + 1, 8) && !hybrid_ok(512, 8));
+    }
+
+    #[test]
+    fn the_pairs_must_fit_the_mask() {
+        let rows = hyb_rows();
+        for k in [1usize, 4, 8, 12, 16, 32] {
+            for t in 1..=HYB_ROWS {
+                assert_eq!(hybrid_ok(t, k), t <= rows && t * k <= HYB_PAIRS, "{t} rows of {k} experts");
+            }
+        }
+        // a row that routes more than 8 experts: fewer rows fit the 64 pairs
+        if rows == HYB_ROWS {
+            assert!(hybrid_ok(4, 16) && !hybrid_ok(5, 16));
+        }
+    }
+
+    #[test]
+    fn the_switch_lowers_the_window_and_never_raises_it() {
+        assert_eq!(hyb_rows_of(None), HYB_ROWS);
+        assert_eq!(hyb_rows_of(Some("2")), 2, "the engine before the window widened");
+        assert_eq!(hyb_rows_of(Some("1")), 1, "no verify row on the hybrid paths");
+        assert_eq!(hyb_rows_of(Some("0")), 1, "below one is one row");
+        assert_eq!(hyb_rows_of(Some("99")), HYB_ROWS, "above the window is the window: the buffers hold no more");
+        assert_eq!(hyb_rows_of(Some("abc")), HYB_ROWS, "not a number is the window");
+        assert_eq!(hyb_rows_of(Some(" 2")), HYB_ROWS, "as the environment gives it: no trimming");
+    }
+
+    #[test]
+    fn the_mask_is_a_bit_a_pair() {
+        assert_eq!(pair_mask(&[]), 0);
+        assert_eq!(pair_mask(&[0]), 1);
+        assert_eq!(pair_mask(&[5, 1]), (1 << 1) | (1 << 5));
+        // pair 42 and up sit in the upper word, where a 32-bit mask had no bit
+        assert_eq!(pair_mask(&[42]), 1u64 << 42);
+        assert_eq!(pair_mask(&[63, 0, 31, 32]), (1u64 << 63) | 1 | (1 << 31) | (1u64 << 32));
+        assert_eq!(pair_mask(&[7, 7, 7]), 1 << 7, "a pair listed twice is one bit");
+        assert_eq!(pair_mask(&(0..HYB_PAIRS).collect::<Vec<_>>()), !0u64, "every pair");
+    }
+
+    #[test]
+    fn a_pair_is_row_times_k_plus_expert() {
+        // the combine kernel reads bit c * k + j for row c, expert j; the CPU writes pair s to hout row s from x row s / k
+        for k in [4usize, 8] {
+            for row in 0..HYB_ROWS {
+                for j in 0..k {
+                    let s = row * k + j;
+                    assert_eq!((s / k, s % k), (row, j));
+                    assert_eq!((pair_mask(&[s]) >> (row * k + j)) & 1, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "past the 64-bit mask")]
+    fn a_pair_past_the_mask_is_refused() {
+        let _ = pair_mask(&[HYB_PAIRS]);
     }
 }
