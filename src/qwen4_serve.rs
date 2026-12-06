@@ -198,30 +198,45 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         }
     };
     let mut max_new = req.get("max_completion_tokens").or_else(|| req.get("max_tokens")).and_then(|v| v.as_i64()).unwrap_or(1024).max(1) as usize;
-    let mut temp = req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
     let mut include_usage = false;
     let mut model_name = MODEL_ID.to_string();
-    // a chat or Messages request: section B's defaults and the model name the request asked for (decision 1);
+    // a chat or Messages request: section B's output limit and the model name the request asked for (decision 1);
     // `POST /v1/completions` keeps everything it has today
     if let Some(r) = &spec {
         max_new = r.max_tokens.max(1);
-        temp = r.temperature.map(|t| t as f32).unwrap_or_else(|| api::default_temperature(r.thinking));
         include_usage = r.include_usage;
         if let Some(m) = &r.model {
             model_name = m.clone();
         }
     }
-    let top_p = req.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32;
     let seed = req.get("seed").and_then(|v| v.as_i64()).unwrap_or(42) as u64;
-    // issue #96: the sampling controls of this request. Every default is the pre-change sampler, so a request that
-    // sets none of them gets the same tokens for the same seed.
-    let top_k = req.get("top_k").and_then(|v| v.as_i64()).unwrap_or(20).max(1) as usize;
-    let min_p = req.get("min_p").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-    let repeat_penalty = req.get("repeat_penalty").or_else(|| req.get("repetition_penalty")).and_then(|v| v.as_f64()).unwrap_or(1.0);
-    let repeat_penalty = if repeat_penalty > 0.0 && repeat_penalty.is_finite() { repeat_penalty as f32 } else { 1.0 };
-    let presence_penalty = req.get("presence_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-    let frequency_penalty = req.get("frequency_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-    let sp = crate::qwen4::Sampling { temp, top_k, top_p, min_p, repeat_penalty, presence_penalty, frequency_penalty };
+    // issue #110, decision 3: a chat or Messages request gets the resolved sampling - a value it sends as sent, and
+    // the Qwen4 model card's value for every value it leaves out. `POST /v1/completions` keeps the pre-#110 sampler
+    // (issue #96): every default there is the pre-change one, so a request that sets none gets the same tokens.
+    let sp = match &spec {
+        Some(r) => crate::qwen4::Sampling {
+            temp: r.sampling.temperature as f32,
+            top_k: r.sampling.top_k,
+            top_p: r.sampling.top_p as f32,
+            min_p: r.sampling.min_p as f32,
+            repeat_penalty: r.sampling.repeat_penalty as f32,
+            presence_penalty: r.sampling.presence_penalty as f32,
+            frequency_penalty: r.sampling.frequency_penalty as f32,
+        },
+        None => {
+            let repeat_penalty = req.get("repeat_penalty").or_else(|| req.get("repetition_penalty")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let repeat_penalty = if repeat_penalty > 0.0 && repeat_penalty.is_finite() { repeat_penalty as f32 } else { 1.0 };
+            crate::qwen4::Sampling {
+                temp: req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                top_k: req.get("top_k").and_then(|v| v.as_i64()).unwrap_or(20).max(1) as usize,
+                top_p: req.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32,
+                min_p: req.get("min_p").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                repeat_penalty,
+                presence_penalty: req.get("presence_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                frequency_penalty: req.get("frequency_penalty").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+            }
+        }
+    };
     // the server's --mtp is the default; a request's "mtp" overrides it for this request only
     let use_mtp = req.get("mtp").and_then(|v| v.as_bool()).unwrap_or(use_mtp);
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);

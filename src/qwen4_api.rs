@@ -358,13 +358,47 @@ pub fn default_max_tokens(thinking: bool) -> usize {
     }
 }
 
-/// `temperature` when a request leaves it out (issue #106, section B): 1.0 with thinking on (the model card's
-/// thinking sample), 0.0 with it off.
-pub fn default_temperature(thinking: bool) -> f32 {
+/// The sampling values of the Qwen4-35B-A3B model card ("Best Practices"), resolved for one request (issue #110,
+/// section B). `src/qwen4_serve.rs` builds `crate::qwen4::Sampling` from it for chat completions and Messages.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplingValues {
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: usize,
+    pub min_p: f64,
+    pub repeat_penalty: f64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
+}
+
+/// The model card's values for the mode (issue #110, section B): thinking on is its reasoning sample, thinking off its
+/// non-reasoning one. `frequency_penalty` is 0 in both, as it was; the card names no value for it.
+pub fn qwen_recommended_sampling(thinking: bool) -> SamplingValues {
     if thinking {
-        1.0
+        SamplingValues { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, repeat_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0 }
     } else {
-        0.0
+        SamplingValues { temperature: 0.7, top_p: 0.80, top_k: 20, min_p: 0.0, repeat_penalty: 1.0, presence_penalty: 1.5, frequency_penalty: 0.0 }
+    }
+}
+
+/// The sampling of one chat or Messages request (issue #110, decision 3): a value the request sends is used as sent,
+/// with today's guards (`top_k` at least 1, `repeat_penalty` above 0 and finite, `min_p` clamped to 0..1); a value it
+/// leaves out is the mode's recommended one. A value that is not a usable number falls back to the recommended one.
+pub fn resolve_sampling(body: &Val, thinking: bool) -> SamplingValues {
+    let d = qwen_recommended_sampling(thinking);
+    let number = |key: &str| body.get(key).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+    let repeat_penalty = match number("repeat_penalty").or_else(|| number("repetition_penalty")) {
+        Some(v) if v > 0.0 => v,
+        _ => d.repeat_penalty,
+    };
+    SamplingValues {
+        temperature: number("temperature").unwrap_or(d.temperature),
+        top_p: number("top_p").unwrap_or(d.top_p),
+        top_k: body.get("top_k").and_then(|v| v.as_i64()).map(|k| k.max(1) as usize).unwrap_or(d.top_k),
+        min_p: number("min_p").map(|v| v.clamp(0.0, 1.0)).unwrap_or(d.min_p),
+        repeat_penalty,
+        presence_penalty: number("presence_penalty").unwrap_or(d.presence_penalty),
+        frequency_penalty: number("frequency_penalty").unwrap_or(d.frequency_penalty),
     }
 }
 
@@ -1516,8 +1550,8 @@ pub fn anthropic_error_body(e: &ApiError) -> Val {
 
 /// One request, reduced to what both APIs share. `tools` is every tool the request offered (the scanner types the
 /// parameters with it); `pass_tools` is what the template sees (after `tool_choice`). `max_tokens` is resolved (the
-/// request's own, else section B's default), `temperature` only when the request sent one, `model` the name it asked
-/// for (issue #106, decision 1).
+/// request's own, else section B's default), `sampling` is resolved (the request's own values, else the model card's
+/// for the mode - issue #110, decision 3), `model` the name it asked for (issue #106, decision 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApiRequest {
     pub messages: Vec<Val>,
@@ -1531,7 +1565,7 @@ pub struct ApiRequest {
     pub include_usage: bool,
     pub thinking: bool,
     pub max_tokens: usize,
-    pub temperature: Option<f64>,
+    pub sampling: SamplingValues,
     pub model: Option<String>,
 }
 
@@ -1720,7 +1754,6 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
         .and_then(|o| o.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let temperature = body.get("temperature").and_then(|v| v.as_f64());
     let model = body.get("model").and_then(|v| v.as_str()).map(|m| m.to_string());
     Ok(ApiRequest {
         pass_tools: tools_for_choice(&tools, &choice),
@@ -1734,7 +1767,7 @@ pub fn openai_request(body: &Val, default_effort: &str) -> Result<ApiRequest, Ap
         stream,
         include_usage,
         max_tokens,
-        temperature,
+        sampling: resolve_sampling(body, thinking),
         model,
     })
 }
@@ -1832,7 +1865,7 @@ fn anthropic_parts(body: &Val, default_effort: &str) -> Result<ApiRequest, ApiEr
         stream,
         include_usage: false,
         max_tokens: default_max_tokens(thinking),
-        temperature: body.get("temperature").and_then(|v| v.as_f64()),
+        sampling: resolve_sampling(body, thinking),
         model: body.get("model").and_then(|v| v.as_str()).map(|m| m.to_string()),
     })
 }
@@ -3232,36 +3265,88 @@ mod tests {
 
     #[test]
     fn request_defaults_follow_thinking() {
-        // issue #106, section B: max_tokens 8192 off / 65536 on, temperature 1.0 on / 0.0 off
+        // issue #106, section B: max_tokens 8192 off / 65536 on; issue #110: the model card's sampling per mode
         assert_eq!(default_max_tokens(false), 8192);
         assert_eq!(default_max_tokens(true), 65536);
-        assert_eq!(default_temperature(false), 0.0);
-        assert_eq!(default_temperature(true), 1.0);
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
         let off = openai_request(&body, "off").unwrap();
         assert!(!off.thinking);
         assert_eq!(off.max_tokens, 8192);
-        assert_eq!(off.temperature, None, "the server applies default_temperature");
+        assert_eq!(off.sampling, qwen_recommended_sampling(false));
         assert_eq!(off.model, None);
         let on = openai_request(&body, "high").unwrap();
         assert!(on.thinking);
         assert_eq!(on.max_tokens, 65536);
+        assert_eq!(on.sampling, qwen_recommended_sampling(true));
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"temperature":0.3,"model":"qwen4-35b-a3b","max_completion_tokens":40}"#);
         let req = openai_request(&body, "high").unwrap();
-        assert_eq!(req.temperature, Some(0.3), "a temperature the request sends is used as sent");
+        assert_eq!(req.sampling.temperature, 0.3, "a temperature the request sends is used as sent");
         assert_eq!(req.model.as_deref(), Some("qwen4-35b-a3b"), "the model name the request named");
         assert_eq!(req.max_tokens, 40);
         let anthropic = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"enabled"},"model":"any-name"}"#);
         let req = anthropic_request(&anthropic, "off").unwrap();
         assert_eq!(req.max_tokens, 65536);
         assert_eq!(req.model.as_deref(), Some("any-name"));
-        assert_eq!(req.temperature, None);
+        assert_eq!(req.sampling, qwen_recommended_sampling(true));
         // `stream_options.include_usage` is read on the OpenAI side only
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"stream_options":{"include_usage":true}}"#);
         let req = openai_request(&body, "off").unwrap();
         assert!(req.stream && req.include_usage);
         let body = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"#);
         assert!(!openai_request(&body, "off").unwrap().include_usage);
+    }
+
+    #[test]
+    fn sampling_defaults_are_the_model_cards_table() {
+        // issue #110, section B: the Qwen4-35B-A3B card's "Best Practices", row by row
+        let on = qwen_recommended_sampling(true);
+        assert_eq!(on.temperature, 1.0);
+        assert_eq!(on.top_p, 0.95);
+        assert_eq!(on.top_k, 20);
+        assert_eq!(on.min_p, 0.0);
+        assert_eq!(on.repeat_penalty, 1.0);
+        assert_eq!(on.presence_penalty, 0.0);
+        assert_eq!(on.frequency_penalty, 0.0);
+        let off = qwen_recommended_sampling(false);
+        assert_eq!(off.temperature, 0.7);
+        assert_eq!(off.top_p, 0.80);
+        assert_eq!(off.top_k, 20);
+        assert_eq!(off.min_p, 0.0);
+        assert_eq!(off.repeat_penalty, 1.0);
+        assert_eq!(off.presence_penalty, 1.5);
+        assert_eq!(off.frequency_penalty, 0.0);
+        // a request that sends nothing gets the row of its mode
+        assert_eq!(resolve_sampling(&parse("{}"), true), on);
+        assert_eq!(resolve_sampling(&parse("{}"), false), off);
+        // a value the request sends is used as sent, in both modes
+        let sent = parse(
+            r#"{"temperature":0.2,"top_p":0.5,"top_k":7,"min_p":0.1,"repeat_penalty":1.1,"presence_penalty":0.3,"frequency_penalty":0.4}"#,
+        );
+        let want = SamplingValues {
+            temperature: 0.2,
+            top_p: 0.5,
+            top_k: 7,
+            min_p: 0.1,
+            repeat_penalty: 1.1,
+            presence_penalty: 0.3,
+            frequency_penalty: 0.4,
+        };
+        assert_eq!(resolve_sampling(&sent, true), want);
+        assert_eq!(resolve_sampling(&sent, false), want);
+        // `repeat_penalty` is this server's spelling and wins over OpenAI's `repetition_penalty`
+        assert_eq!(resolve_sampling(&parse(r#"{"repeat_penalty":1.2}"#), true).repeat_penalty, 1.2);
+        assert_eq!(resolve_sampling(&parse(r#"{"repetition_penalty":1.3}"#), true).repeat_penalty, 1.3);
+        assert_eq!(resolve_sampling(&parse(r#"{"repeat_penalty":1.2,"repetition_penalty":1.3}"#), true).repeat_penalty, 1.2);
+        // today's guards: top_k at least 1, repeat_penalty above 0 and finite, min_p clamped to 0..1
+        assert_eq!(resolve_sampling(&parse(r#"{"top_k":0}"#), true).top_k, 1);
+        assert_eq!(resolve_sampling(&parse(r#"{"top_k":-5}"#), true).top_k, 1);
+        assert_eq!(resolve_sampling(&parse(r#"{"repeat_penalty":0}"#), true).repeat_penalty, 1.0);
+        assert_eq!(resolve_sampling(&parse(r#"{"repeat_penalty":-2}"#), true).repeat_penalty, 1.0);
+        assert_eq!(resolve_sampling(&parse(r#"{"min_p":1.5}"#), true).min_p, 1.0);
+        assert_eq!(resolve_sampling(&parse(r#"{"min_p":-1}"#), true).min_p, 0.0);
+        // a value that is not a usable number was not sent: the mode's default stands
+        assert_eq!(resolve_sampling(&parse(r#"{"temperature":"hot","top_p":null,"min_p":true,"top_k":"many"}"#), true), on);
+        assert_eq!(resolve_sampling(&parse(r#"{"presence_penalty":"off"}"#), false), off);
     }
 
     #[test]
