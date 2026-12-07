@@ -30,8 +30,9 @@ Scalar path: `si = sum (ls-32)*p_k` in i32, `sum += y.d * d * si` (Q:130).
 Weight `64j + l` = `(qs[32j + l] & 0xF) * d * sc[2j] - dmin * mn[2j]`; weight `64j + 32 + l` the same with the high
 nibble, `sc[2j+1]`, `mn[2j+1]` (`l` in 0..32). Accumulation, AVX2: `db = y.d * f16(d)`, `dminb = -y.d * f16(dmin)`.
 Per group: `pl = vpmaddwd(vpmaddubsw(low nibbles (u8), y[64j..64j+32]), sc[2j])`, `ph` likewise with the high nibbles,
-`y[64j+32..64j+64]` and `sc[2j+1]`; `sumi += pl + ph` (8 x i32, exact). Min term: `prod[s] = mn[s] * (bsums[2s] + bsums[2s+1])`
-(`vphaddw` then `vpmaddwd`, Q:182); `accm = vfmadd(dminb, cvtepi32_ps(prod), accm)` (4 f32 lanes).
+`y[64j+32..64j+64]` and `sc[2j+1]`; `sumi += pl + ph` (8 x i32, exact). Min term: `vphaddw` gives the 8 pair sums
+`bsums[2s] + bsums[2s+1]`; `vpmaddwd` with the mins gives 4 lanes, `prod[s] = mn[2s] * (bsums[4s] + bsums[4s+1]) + mn[2s+1] *
+(bsums[4s+2] + bsums[4s+3])` (Q:182, Q:183); `accm = vfmadd(dminb, cvtepi32_ps(prod), accm)` (4 f32 lanes).
 `acc = vfmadd(db, cvtepi32_ps(sumi), acc)`. Result `hsum256(acc) + hsum128(accm)` (Q:209).
 
 **Q5_K.** As Q4_K, with the 5th bit `((qh[l] >> (2j + h)) & 1) << 4` OR-ed into the nibble of weight `64j + 32h + l`
