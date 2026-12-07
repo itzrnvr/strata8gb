@@ -82,7 +82,7 @@ pub fn selected() -> Option<Kernel> {
         match (raw.as_deref(), k) {
             (_, Some(k)) => eprintln!("[cpudot] QWEN4_CPU_DOT={:?} -> kernel {}", raw, k.name()),
             (Some(r), None) => eprintln!(
-                "[cpudot] QWEN4_CPU_DOT={:?} is unset, empty or not a kernel of this build ({:?}): the engine's kernel",
+                "[cpudot] QWEN4_CPU_DOT={:?} is empty or is not a kernel of this build ({:?}): the engine's kernel",
                 raw,
                 Kernel::ALL.iter().map(|k| k.name()).collect::<Vec<_>>()
             ),
@@ -1849,7 +1849,7 @@ mod tests {
     }
 
     /// On x86 these tests run the instructions: they are for the PC and are skipped by default there
-    /// (`cargo test -- --ignored cpudot` runs them).
+    /// (`cargo test --bin strata8gb -- --ignored qwen4_cpu_dot` runs them; the tests sit under that module).
     #[cfg(target_arch = "x86_64")]
     macro_rules! pc_only {
         ($($t:tt)*) => {
