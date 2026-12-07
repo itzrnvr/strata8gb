@@ -21,6 +21,10 @@ use std::time::Instant;
 const HC: usize = 4;
 /// Device-side marker for the Q8R layout (see upload_q8r); never a host type here.
 const Q8R: GgmlType = GgmlType::Q8_1;
+/// Hybrid decode MoE (`r_moe_tab`, the hybrid branch of `r_moe`): the most rows a call may carry and the most
+/// (row, expert) pairs. The mask of CPU-computed pairs is one bit a pair, 64 bits: 8 rows of 8 experts.
+const HYB_ROWS: usize = 8;
+const HYB_PAIRS: usize = 64;
 
 /// HC weights in VRAM as Q8R (file values, half the bytes of F16) unless QWEN4_HC_F16 is set.
 static FPTC_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -58,9 +62,24 @@ fn envv(name: &str) -> Option<&'static str> {
     ENV.get_or_init(|| std::env::vars().filter(|(k, _)| k.starts_with("QWEN4_")).collect()).get(name).map(|s| s.as_str())
 }
 
-// coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core]
-static CPU_HIST: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
-static CPU_HISTN: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+/// Rows a call may carry on the hybrid paths: `HYB_ROWS`, less with `QWEN4_HYB_ROWS` (2 is the engine before the
+/// window widened: 3 to 8 rows take the synchronous staging path again).
+fn hyb_rows() -> usize { hyb_rows_of(envv("QWEN4_HYB_ROWS")) }
+fn hyb_rows_of(v: Option<&str>) -> usize { v.and_then(|v| v.parse().ok()).unwrap_or(HYB_ROWS).clamp(1, HYB_ROWS) }
+/// A call of `t` rows with `k` experts a row fits the hybrid paths: their pinned buffers and the 64-bit pair mask.
+fn hybrid_ok(t: usize, k: usize) -> bool { t <= hyb_rows() && t * k <= HYB_PAIRS }
+/// The fused combine reads the CPU-computed pairs from host memory itself (`QWEN4_UNFUSED`: imported, then `moe_combine2`).
+fn hybrid_fused(t: usize, k: usize) -> bool { hybrid_ok(t, k) && envv("QWEN4_UNFUSED").is_none() }
+/// Bit s is pair s (row s / k, expert s % k): the order of `ids`, `wts` and the rows of `hout`.
+fn pair_mask(cpu_pairs: &[usize]) -> u64 {
+    assert!(cpu_pairs.iter().all(|&s| s < HYB_PAIRS), "a CPU-computed pair past the 64-bit mask");
+    cpu_pairs.iter().fold(0u64, |m, &s| m | (1u64 << s))
+}
+
+// coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core, miss_memcpy, miss_dma]
+// CPU_HIST is by CPU-computed pairs a call: one bin a count, up to HYB_PAIRS, since the calls of 1 to 8 rows mix in a run
+static CPU_HIST: [std::sync::atomic::AtomicU64; HYB_PAIRS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; HYB_PAIRS + 1];
+static CPU_HISTN: [std::sync::atomic::AtomicU64; HYB_PAIRS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; HYB_PAIRS + 1];
 static PROF: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 const PROF_NAMES: [&str; 11] = ["hc_mix", "gdn", "attn", "moe", "moe_upload", "ple", "head", "gdn_recur", "attn_core", "miss_memcpy", "miss_dma"];
 static PLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -307,9 +326,9 @@ enum RingSt {
 pub struct CpuMoe {
     pool: crate::qwen4_cpu::SpinPool,
     scratch: Mutex<crate::qwen4_cpu::Scratch>,
-    hx: usize,   // pinned: activations of up to 2 tokens
-    hout: usize, // pinned: expert outputs of up to 16 pairs
-    hids: usize, // pinned: routing ids of up to 16 pairs
+    hx: usize,   // pinned: activations of up to HYB_ROWS tokens
+    hout: usize, // pinned: expert outputs of up to HYB_PAIRS pairs
+    hids: usize, // pinned: routing ids of up to HYB_PAIRS pairs
     dx: u64, dout: u64, dids: u64, // device addresses of the three mapped buffers
     tabk: std::sync::atomic::AtomicUsize, // q4_tab_set kernel (0 until the resident path set it)
     ring: usize, // pinned: RING expert slots
@@ -329,7 +348,7 @@ pub struct CpuMoe {
     ev_ids: usize,   // after the routing ids/activations download
     ev_evict: usize, // after the last table update that evicted a slot: promotion DMAs wait for it
     pending: Mutex<Vec<(usize, usize)>>, // (layer, expert) misses queued for promotion
-    mask: std::sync::atomic::AtomicU32,   // CPU-computed pairs of the current layer, for the fused combine
+    mask: std::sync::atomic::AtomicU64,   // CPU-computed pairs of the current layer, for the fused combine: a bit a pair
     warm: Mutex<Option<Warm>>,            // asynchronous warm start after a prefill
 }
 
@@ -516,9 +535,9 @@ impl CpuMoe {
     fn new(g: &Gpu, slot_bytes: usize, ne: usize) -> Result<Self, String> {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let nt = envv("QWEN4_CPU_THREADS").and_then(|v| v.parse().ok()).unwrap_or(8usize);
-        let (hx, dx) = g.cu.alloc_pinned(2 * ne * 4)?;
-        let (hout, dout) = g.cu.alloc_pinned(16 * ne * 4)?;
-        let (hids, dids) = g.cu.alloc_pinned(16 * 4)?;
+        let (hx, dx) = g.cu.alloc_pinned(HYB_ROWS * ne * 4)?;
+        let (hout, dout) = g.cu.alloc_pinned(HYB_PAIRS * ne * 4)?;
+        let (hids, dids) = g.cu.alloc_pinned(HYB_PAIRS * 4)?;
         let (ring, _) = g.cu.alloc_pinned(RING * slot_bytes)?;
         let dtab = GpuAlloc::zero(&g.cu, TAB_N * 8)?;
         let (htab, _) = g.cu.alloc_pinned(TAB_N * 8)?;
@@ -558,7 +577,7 @@ impl CpuMoe {
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
             cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
             miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
-            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU32::new(0), warm: Mutex::new(None),
+            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
         })
     }
 
@@ -1239,6 +1258,32 @@ struct GdnState {
     s: Vec<f32>,    // [v_heads][v_lane][k] = S[k][v_lane]
 }
 
+/// Snapshot rows a verify window may keep: `--mtp-drafts` takes 1 to 7 and a step keeps one state a draft (issue #120).
+const SNAP_ROWS_MAX: usize = 7;
+
+/// Drafts a speculative step: `--mtp-drafts N` (1 to 7), `QWEN4_MTP_DRAFTS` overriding it so one binary can be swept.
+/// One process-wide setting: it sizes the snapshot buffers at load and both generation loops read it (issue #120).
+static MTP_DRAFTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+fn mtp_drafts_set(n: usize) {
+    MTP_DRAFTS.store(n.clamp(1, SNAP_ROWS_MAX), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The draft count of a step, 1 when nothing set it (the one-draft path this engine had).
+fn mtp_drafts_n() -> usize {
+    MTP_DRAFTS.load(std::sync::atomic::Ordering::Relaxed).clamp(1, SNAP_ROWS_MAX)
+}
+
+/// The early stop of a chained draft (`QWEN4_MTP_PMIN`, issue #120): a draft whose top-1 probability is under it ends
+/// the chain before it. 0 is off, the default; llama.cpp's `--spec-draft-p-min` is the same rule.
+fn mtp_pmin() -> f32 {
+    envv("QWEN4_MTP_PMIN").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(1.0)).unwrap_or(0.0)
+}
+
+/// `h_row0` of `mtp_forward` that takes the seed row of a chained draft from the block's own output buffer (one device
+/// row next to `r.hm`) instead of a trunk residual row (issue #120).
+const MTP_SEED_ROW: usize = usize::MAX;
+
 pub struct State {
     res: Vec<f32>, // [HC][n_embd]
     gdn: Vec<Option<GdnState>>,
@@ -1247,6 +1292,9 @@ pub struct State {
     pub tokens: Vec<i32>,
     pub pos: usize,
     pub mtp_pos: usize,
+    /// Rows of the verify window whose recurrent state the kernels keep (issue #120): one snapshot a row, so a step
+    /// that drafts `snap_rows` tokens can go back to the state after any of them. 1 is the one-draft path.
+    pub snap_rows: usize,
 }
 
 impl State {
@@ -1268,6 +1316,7 @@ impl State {
             tokens: Vec::new(),
             pos: 0,
             mtp_pos: 0,
+            snap_rows: 1,
         }
     }
 }
@@ -2606,6 +2655,81 @@ fn spec_accept(logits: &[f32], d: i32, sp: &Sampling, ctx: &[i32], cnt: &mut Opt
     (false, last as i32)
 }
 
+/// The top-1 probability of a draft logits row as the call returns it (issue #120's early stop): the softmax over the
+/// candidates the row holds — the whole vocabulary for a full row, the GPU's compact row's K best entries otherwise —
+/// at the temperature the logits come with (none: the draft is greedy). The draft's token is the row's best entry.
+fn top1_prob(row: &[f32]) -> f32 {
+    let lv: &[f32] = if row.len() == 1 + 2 * TOPK && row[0].to_bits() == TOPK_TAG { &row[1 + TOPK..] } else { row };
+    let mx = lv.iter().fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a });
+    if !mx.is_finite() {
+        return 0.0;
+    }
+    let sum: f32 = lv.iter().map(|&l| (l - mx).exp()).sum();
+    if sum > 0.0 { 1.0 / sum } else { 0.0 }
+}
+
+/// The acceptance walk of a verify window (issue #120): `rows` holds `drafts.len() + 1` logits rows of `w` values each,
+/// row i checks `drafts[i]` against the target, and `ctx` is the token list with the whole window appended — row i reads
+/// the prefix that ends at the row's own token, `ctx[..len - (k - i)]`, so the penalties see the tokens before it only.
+/// The first rejection ends the walk: it returns the drafts accepted and the target's token at that position (`None`
+/// when every draft was accepted and the target's next token is a sample from the last row).
+fn window_accept(rows: &[f32], w: usize, drafts: &[i32], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>, rng: &mut Rng) -> (usize, Option<i32>) {
+    let k = drafts.len();
+    debug_assert!(rows.len() >= k * w && w > 0, "row k, the token after the window, is the caller's");
+    for i in 0..k {
+        let end = ctx.len().saturating_sub(k - i);
+        let (ok, y) = spec_accept(&rows[i * w..(i + 1) * w], drafts[i], sp, &ctx[..end], cnt, rng);
+        if !ok {
+            return (i, Some(y));
+        }
+    }
+    (k, None)
+}
+
+/// The acceptance of each draft position of a chained-draft run, as the `MTP:` line prints it:
+/// `80/102 (78%), 15/38 (39%)` — accepted over tested, position by position (issue #120).
+fn mtp_pos_line(by_pos: &[(usize, usize)]) -> String {
+    let mut s = String::new();
+    for (i, &(tested, acc)) in by_pos.iter().enumerate() {
+        if tested == 0 {
+            break;
+        }
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&format!("{}/{} ({:.0}%)", acc, tested, 100.0 * acc as f64 / tested as f64));
+    }
+    s
+}
+
+/// Counters of the chained-draft step (issue #120): every draft position a window tested, the totals the server
+/// returns, and the wall time of the three parts of a step.
+struct MtpStats {
+    drafted: usize,
+    accepted: usize,
+    by_pos: Vec<(usize, usize)>, // (tested, accepted) per draft position
+    t_verify: f64,
+    t_draft: f64,
+    t_rollback: f64,
+    steps: usize,
+}
+
+impl MtpStats {
+    fn new(drafts: usize) -> MtpStats {
+        MtpStats { drafted: 0, accepted: 0, by_pos: vec![(0, 0); drafts.max(1)], t_verify: 0.0, t_draft: 0.0, t_rollback: 0.0, steps: 0 }
+    }
+}
+
+/// What one chained step committed (issue #120): the tokens to emit in order — the certain token and the drafts the
+/// window accepted — the next certain token (not yet through the model) and the next step's first draft.
+struct MtpStep {
+    emit: Vec<i32>,
+    next_x: i32,
+    next_d: i32,
+    /// the context had no room for the window: `emit` holds the certain token only and the run stops
+    stop: bool,
+}
+
 /// strata8gb --qwen4 <model.gguf> [--prompt TEXT] [--raw] [-n N] [--temp T] [--threads N] [--top 5]
 pub fn cli(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
@@ -2658,6 +2782,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--kv-vram" => kv_vram = true,
             "--no-mtp" => use_mtp = false,
             "--mtp" => use_mtp = true,
+            "--mtp-drafts" => {
+                let n: usize = val()?.parse().map_err(|_| "bad --mtp-drafts")?;
+                if n < 1 || n > SNAP_ROWS_MAX { return Err(format!("--mtp-drafts {}: use 1 to {}", n, SNAP_ROWS_MAX)); }
+                mtp_drafts_set(n);
+            }
             "--serve" => serve = true,
             "--host" => host = val()?,
             "--port" => port = val()?.parse().map_err(|_| "bad --port")?,
@@ -2686,6 +2815,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("unknown qwen4 argument {}", a)),
         }
         i += 1;
+    }
+    // QWEN4_MTP_DRAFTS overrides --mtp-drafts, so one binary can be swept (issue #120); 1 to 7 as the flag
+    if let Some(v) = envv("QWEN4_MTP_DRAFTS") {
+        let n: usize = v.trim().parse().map_err(|_| format!("QWEN4_MTP_DRAFTS {}: use 1 to {}", v, SNAP_ROWS_MAX))?;
+        if n < 1 || n > SNAP_ROWS_MAX { return Err(format!("QWEN4_MTP_DRAFTS {}: use 1 to {}", v, SNAP_ROWS_MAX)); }
+        mtp_drafts_set(n);
     }
     let path = model_path.ok_or("usage: strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]")?;
     let t0 = Instant::now();
@@ -2730,7 +2865,13 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             let layers = hp.n_layer - n_attn + usize::from(use_mtp);
             (layers * 3 * ch * 4) as f64 / 1e9
         } else { 0.0 };
-        let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + extra_conv + if use_mtp { 0.5 } else { 0.0 };
+        // the MTP share: the block's K/V, its 96-slot expert cache and the verify window's snapshots. A step that drafts
+        // D tokens keeps one recurrent state a draft, and the one-draft path already held one of those rows (0.5 GB).
+        let mtp_take = if use_mtp {
+            let (row, ple) = model.snap_row_bytes();
+            0.5 + (mtp_drafts_n().saturating_sub(1) * (row + ple)) as f64 / 1e9
+        } else { 0.0 };
+        let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + extra_conv + mtp_take;
         cache_gb = (4.17 - extra).max(1.0); // ~30 MB margin: an over-full card fails launches (error 2) or pages
         if extra > 0.0 {
             eprintln!("[qwen4] expert cache {:.2} GB (context {} / MTP take {:.2} GB of the 4.2 GB default)", cache_gb, max_ctx, extra);
@@ -2777,6 +2918,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let tp = Instant::now();
     let mut logits = None;
     let use_mtp = fast && use_mtp && model.mtp.is_some();
+    // the routing trace (QWEN4_TRACE) is this run, from the prompt's first chunk to the last decode step: a pass
+    // before the end of the prompt is a prompt chunk (`p`), a later one a decode step (`d`)
+    if let Some(tr) = crate::qwen4_trace::get() { tr.begin(ids.len()); }
     // prompt cache: restore a saved prefix of this prompt, prefill only the rest
     let mut pc_skip = 0usize;
     if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp) {
@@ -2872,7 +3016,22 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     // the command-line path keeps its sampler: top_k 20, top_p 0.95, the --temp given, no penalty
     let sp = Sampling::plain(temp, 20, 0.95);
     let mut cnt: Option<Counts> = None;
-    if use_mtp {
+    if use_mtp && model.mtp_drafts() >= 2 {
+        // issue #120: chained drafts. The loop is `mtp_chain_generate`, which the server calls too; the draft count and
+        // the early stop are settings of the process here (--mtp-drafts, QWEN4_MTP_DRAFTS, QWEN4_MTP_PMIN); the server
+        // also takes a lower count from a request's "spec": {"drafts": N}.
+        let mut sink = |id: i32| -> bool {
+            bytes.extend(tok.token_bytes(id));
+            let valid = match std::str::from_utf8(&bytes[printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
+            print!("{}", String::from_utf8_lossy(&bytes[printed..printed + valid]));
+            let _ = std::io::stdout().flush();
+            printed += valid;
+            n_done += 1;
+            true
+        };
+        model.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, &stop, mtp_pmin(), model.mtp_drafts(), &sp, &mut cnt, &mut rng, &mut sink)?;
+    }
+    if use_mtp && model.mtp_drafts() < 2 {
         let (mut drafted, mut accepted) = (0usize, 0usize);
         let (mut t_verify, mut t_draft) = (0f64, 0f64);
         let margin_gate = envv("QWEN4_MTP_MARGIN").and_then(|v| v.parse::<f32>().ok())
@@ -2993,6 +3152,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         prof_add(6, th);
         logits = if fast { model.step_fast(&mut st, &[id], true)?.unwrap() } else { model.step(&mut st, id, true)?.unwrap() };
     }
+    if let Some(tr) = crate::qwen4_trace::get() { tr.flush(); }
     println!();
     ssd_awake.store(false, std::sync::atomic::Ordering::Relaxed);
     let dt = td.elapsed().as_secs_f32();
@@ -3035,7 +3195,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         if let Some(cm) = model.gpu.as_ref().and_then(|g| g.cpu.as_ref()) {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("[qwen4] hybrid MoE: {} expert evaluations on the CPU, {} experts promoted to VRAM", cm.cpu_experts.load(Relaxed), cm.promoted.load(Relaxed));
-            for m in 1..16 {
+            for m in 1..=HYB_PAIRS {
                 let n = CPU_HISTN[m].load(Relaxed);
                 if n > 0 {
                     eprintln!("[qwen4]   {} experts/call: {} calls, {:.1} us/call", m, n, CPU_HIST[m].load(Relaxed) as f64 / 1e3 / n as f64);
@@ -3720,8 +3880,9 @@ extern "C" __global__ void q4_post_norm(float* __restrict__ res, const float* __
 
 // decode: MoE combine + residual add + next grouped RMSNorm in one kernel; pairs set in `mask` come from the
 // CPU (host-mapped `hout`), the rest from `ed`. One block per (token, stream), 2 elements a thread.
+// `mask` is a bit a pair, 64 bits: 8 rows of 8 experts (a 32-bit mask had no bit for pair 32 and up).
 extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_h(float* __restrict__ res, const float* __restrict__ ed,
-        const float* __restrict__ hout, unsigned mask, const float* __restrict__ wts, int k,
+        const float* __restrict__ hout, unsigned long long mask, const float* __restrict__ wts, int k,
         const float* __restrict__ dsh, const float* __restrict__ sg, const float* __restrict__ inj,
         const float* __restrict__ w, float* __restrict__ xn, int ne, int hc, float eps) {
     __shared__ float part[32];
@@ -3849,8 +4010,9 @@ extern "C" __global__ void q4_silu_q8(const float* __restrict__ gu, int ff, Q81B
 }
 
 // GDN conv (kernel 4) + silu, and the L2 norm of q/k heads, one block per 128-channel head group
+// snap: nsnap slots of the conv state, slot c written after row c (a verify window keeps one state a row)
 extern "C" __global__ void q4_gdn_conv_l2(const float* __restrict__ qkvz, int nq, float* __restrict__ st, const float* __restrict__ w,
-                                          float* __restrict__ co, int ch, int T, int nl2, float eps, float* __restrict__ snap) {
+                                          float* __restrict__ co, int ch, int T, int nl2, float eps, float* __restrict__ snap, int nsnap) {
     __shared__ float part[32];
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     bool l2 = (int)blockIdx.x < nl2;
@@ -3863,7 +4025,7 @@ extern "C" __global__ void q4_gdn_conv_l2(const float* __restrict__ qkvz, int nq
         if (l2) { float ss = block_sum(a * a, part); a *= rsqrtf(ss + eps); }
         co[(size_t)c * ch + i] = a;
         s0 = s1; s1 = s2; s2 = x;
-        if (c == 0 && snap != nullptr) { snap[i] = s0; snap[ch + i] = s1; snap[2 * ch + i] = s2; }
+        if (snap != nullptr && c < nsnap) { snap[(size_t)c * (3 * ch) + i] = s0; snap[(size_t)c * (3 * ch) + ch + i] = s1; snap[(size_t)c * (3 * ch) + 2 * ch + i] = s2; }
     }
     st[i] = s0; st[ch + i] = s1; st[2 * ch + i] = s2;
 }
@@ -3950,7 +4112,7 @@ __device__ __forceinline__ void q4_gdn_rec2_body(const float* __restrict__ co, c
                                       const float* __restrict__ A, const float* __restrict__ norm,
                                       float* __restrict__ S, float* __restrict__ o,
                                       int T, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8,
-                                      float* __restrict__ snap,
+                                      float* __restrict__ snap, int nsnap,
                                       const float* __restrict__ conv_state, const float* __restrict__ conv_weight,
                                       float* __restrict__ conv_next) {
     __shared__ float qs[128], ks[128], red[4][128], part[8];
@@ -4021,7 +4183,7 @@ __device__ __forceinline__ void q4_gdn_rec2_body(const float* __restrict__ co, c
         for (int ii = 0; ii < 32; ++ii) {
             float x = sr[ii] + ks[i0 + ii] * delta;
             sr[ii] = x;
-            if (c == 0 && snap != nullptr) snap[(size_t)h * d * d + (size_t)(i0 + ii) * d + j] = x;
+            if (snap != nullptr && c < nsnap) snap[(size_t)(c * nv + h) * d * d + (size_t)(i0 + ii) * d + j] = x;
             out += x * qs[i0 + ii];
         }
         __syncthreads();
@@ -4052,8 +4214,8 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
                                       const float* __restrict__ A, const float* __restrict__ norm,
                                       float* __restrict__ S, float* __restrict__ o,
                                       int T, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8,
-                                      float* __restrict__ snap) {
-    q4_gdn_rec2_body<false>(co, qkvz, nq, ba, nba, dt, A, norm, S, o, T, nk, nv, d, ch, eps, oq8, snap, nullptr, nullptr, nullptr);
+                                      float* __restrict__ snap, int nsnap) {
+    q4_gdn_rec2_body<false>(co, qkvz, nq, ba, nba, dt, A, norm, S, o, T, nk, nv, d, ch, eps, oq8, snap, nsnap, nullptr, nullptr, nullptr);
 }
 
 extern "C" __global__ void __launch_bounds__(512) q4_gdn_conv_rec(const float* __restrict__ qkvz, int nq,
@@ -4061,7 +4223,7 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_conv_rec(const float* _
         const float* __restrict__ dt, const float* __restrict__ A, const float* __restrict__ norm,
         float* __restrict__ S, float* __restrict__ o, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8) {
     const float* ba = qkvz + nq - 2 * nv;
-    q4_gdn_rec2_body<true>(nullptr, qkvz, nq, ba, nq, dt, A, norm, S, o, 1, nk, nv, d, ch, eps, oq8, nullptr, conv_state, conv_weight, conv_next);
+    q4_gdn_rec2_body<true>(nullptr, qkvz, nq, ba, nq, dt, A, norm, S, o, 1, nk, nv, d, ch, eps, oq8, nullptr, 0, conv_state, conv_weight, conv_next);
 }
 
 // GDN recurrence for prefill: CTA = (head, 32 value columns), one warp; lane j owns state column j (128 rows) in
@@ -4838,8 +5000,9 @@ extern "C" __global__ void q4_kvc_fill(const int* __restrict__ mlist, const int*
     }
 }
 
-// ---- fused decode MoE (t <= 2). Router: logits = W . x (F32 weights, exact) by every block; the last block to
-// finish (atomic ticket) does softmax / top-k (ties to the lower id) / renormalise and the shared-expert gate.
+// ---- fused decode MoE (t <= 8; only t == 2 reads a weight row once for both of its rows, the rest row by row).
+// Router: logits = W . x (F32 weights, exact) by every block; the last block to finish (atomic ticket) does
+// softmax / top-k (ties to the lower id) / renormalise and the shared-expert gate.
 // Every block also exports its slice of x, and the last block the ids, to host-mapped memory (hybrid MoE).
 extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* __restrict__ W, const float* __restrict__ x, int ne, int nx, int k, int t,
         float* __restrict__ logits, unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ wts,
@@ -8540,7 +8703,7 @@ extern "C" __global__ void q4_export(const int* __restrict__ ids, int np, const 
     if (i < np) hid[i] = ids[i];
     for (int j = i; j < nx; j += gridDim.x * blockDim.x) hx[j] = x[j];
 }
-extern "C" __global__ void q4_import_rows(const float* __restrict__ hout, float* __restrict__ ed, unsigned mask, int ne) {
+extern "C" __global__ void q4_import_rows(const float* __restrict__ hout, float* __restrict__ ed, unsigned long long mask, int ne) {
     int pr = blockIdx.y;
     if (!((mask >> pr) & 1u)) return;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < ne; i += gridDim.x * blockDim.x)
@@ -8627,10 +8790,11 @@ extern "C" __global__ void q4_ple_gate(const float* __restrict__ key, const floa
 }
 
 // PLE: gated value, grouped norm, dilated depthwise causal conv (kernel K, dilation dil) + silu, into the residual
+// snap: nsnap slots of the history, slot c written after row c (a verify window keeps one state a row)
 extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __restrict__ value,
                                         const float* __restrict__ pg, const float* __restrict__ pmv,
                                         const float* __restrict__ ncv, const float* __restrict__ w,
-                                        float* __restrict__ hist, int ne, int hc, int K, int dil, int T, float eps, float* __restrict__ snap) {
+                                        float* __restrict__ hist, int ne, int hc, int K, int dil, int T, float eps, float* __restrict__ snap, int nsnap) {
     int chn = blockIdx.x * blockDim.x + threadIdx.x, hcd = ne * hc;
     if (chn >= hcd) return;
     int h = chn / ne, i = chn % ne, H = (K - 1) * dil;
@@ -8647,7 +8811,7 @@ extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __
         res[(size_t)c * hcd + chn] += gated + acc * q4_sigmoid(acc);
         for (int f = 0; f + 1 < H; ++f) hist[(size_t)f * hcd + chn] = hist[(size_t)(f + 1) * hcd + chn];
         hist[(size_t)(H - 1) * hcd + chn] = nrm;
-        if (c == 0 && snap != nullptr) for (int f = 0; f < H; ++f) snap[(size_t)f * hcd + chn] = hist[(size_t)f * hcd + chn];
+        if (snap != nullptr && c < nsnap) for (int f = 0; f < H; ++f) snap[((size_t)c * H + f) * hcd + chn] = hist[(size_t)f * hcd + chn];
     }
 }
 "#;
@@ -8728,7 +8892,7 @@ struct Kvc {
 }
 
 struct GLayer {
-    snap_st: GpuAlloc, // GDN conv state after the first token of a verify pass (MTP rollback)
+    snap_st: GpuAlloc, // GDN conv state, one slot a row of a verify window (MTP rollback; issue #120)
     snap_s: GpuAlloc,  // GDN recurrent state, same
     hc_attn_norm: GpuAlloc,
     hc_ffn_norm: GpuAlloc,
@@ -8749,6 +8913,8 @@ pub struct Resident {
     hm: GpuAlloc, me: GpuAlloc, mx: GpuAlloc, mxq: GpuAlloc,
     perm_d: GpuAlloc, perm_h: usize, xg: GpuAlloc, // expert-sorted pairs: [perm | inv | geid | gstart | gcnt] ints // MTP: trunk residuals, embeddings, eh input
     m_norms: Option<(GpuAlloc, GpuAlloc, GpuAlloc)>,           // MTP enorm, hnorm, head norm
+    /// chained MTP drafts: the block's own head-normed output row, the seed of the next draft (issue #120)
+    mtp_seed: GpuAlloc,
     tb: usize,
     grp: GpuAlloc,
     h_grp: usize,
@@ -8760,6 +8926,8 @@ pub struct Resident {
     ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
     pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
     iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc, apart: GpuAlloc,
+    /// snapshot rows the recurrent kernels write on this call: `State::snap_rows` when the pass keeps them, 0 when not
+    snap_n: std::sync::atomic::AtomicUsize,
     res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, isel: GpuAlloc, pfsel: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
     qkvz: GpuAlloc, ba: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
@@ -8785,6 +8953,16 @@ fn q8b(n: usize) -> usize {
 }
 
 impl<'a> Model<'a> {
+    /// Device bytes of one snapshot row (issue #120): the conv and recurrence state of every recurrent layer, and the
+    /// PLE history once. A verify window that drafts D tokens keeps D rows.
+    fn snap_row_bytes(&self) -> (usize, usize) {
+        let hp = &self.hp;
+        let ch = hp.ssm_state * (2 * hp.ssm_groups + hp.ssm_vheads);
+        let n = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).filter(|l| matches!(l.mixer, Mixer::Gdn { .. })).count();
+        (n * (3 * ch * 4 + hp.ssm_vheads * hp.ssm_state * hp.ssm_state * 4),
+         hp.ple_conv.saturating_sub(1) * hp.ple_ngram * HC * hp.n_embd * 4)
+    }
+
     pub fn enable_resident(&mut self, max_ctx: usize, tb: usize, kv_host: bool) -> Result<(), String> {
         let g = self.gpu.as_ref().ok_or("--fast needs the GPU")?;
         let cu = &g.cu;
@@ -8843,6 +9021,14 @@ impl<'a> Model<'a> {
         let mut host_kv: Vec<(usize, usize)> = Vec::new();
         let mut kv_first = 0usize;                // cells the page-locked K/V stores hold at first (0: K/V in VRAM)
         let use_mtp = self.mtp.is_some();
+        // snapshot slots: one a row of a verify window (issue #120). 1 without MTP and on the one-draft path, which is
+        // the allocation this engine always had; a longer draft takes one row a draft.
+        let snap_n = if use_mtp { mtp_drafts_n() } else { 1 };
+        if snap_n >= 2 {
+            let (row, ple) = self.snap_row_bytes();
+            eprintln!("[qwen4] MTP: {} drafts a step; verify snapshots {} rows of {:.2} MB (recurrent) + {:.3} MB (PLE)",
+                snap_n, snap_n, snap_n as f64 * row as f64 / 1e6, snap_n as f64 * ple as f64 / 1e6);
+        }
         let all: Vec<&Layer> = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).collect();
         for (il, l) in all.iter().enumerate() {
             let mix = match &l.mixer {
@@ -8898,7 +9084,7 @@ impl<'a> Model<'a> {
             };
             let _ = il;
             let gdn = matches!(l.mixer, Mixer::Gdn { .. });
-            let (snap_st, snap_s) = if use_mtp && gdn { (z(3 * ch * 4)?, z(hp.ssm_vheads * d * d * 4)?) } else { (z(16)?, z(16)?) };
+            let (snap_st, snap_s) = if use_mtp && gdn { (z(snap_n * 3 * ch * 4)?, z(snap_n * hp.ssm_vheads * d * d * 4)?) } else { (z(16)?, z(16)?) };
             layers.push(GLayer { snap_st, snap_s, hc_attn_norm: up(&l.hc_attn.norm)?, hc_ffn_norm: up(&l.hc_ffn.norm)?, gsh: up(&l.gate_inp_sh)?, mix });
         }
         let t = tb.max(8);
@@ -8909,7 +9095,7 @@ impl<'a> Model<'a> {
                 let nh = p.hash.head_count();
                 let hist = (hp.ple_conv - 1) * hp.ple_ngram;
                 Some((z(t * nh * hp.ple_dim * 4)?, z(t * hcd * 4)?, z(t * ne * 4)?, z(t * HC * 4)?, z(t * 4)?,
-                      up(&p.norm_key)?, up(&p.norm_query)?, up(&p.norm_conv)?, up(&p.conv)?, z(hist * hcd * 4)?, z(hist * hcd * 4)?))
+                      up(&p.norm_key)?, up(&p.norm_query)?, up(&p.norm_conv)?, up(&p.conv)?, z(hist * hcd * 4)?, z(snap_n * hist * hcd * 4)?))
             }
             None => None,
         };
@@ -8923,10 +9109,12 @@ impl<'a> Model<'a> {
             xg: z(t * hp.n_used * q8b(ne))?,
             hm: z(t * hcd * 4)?, me: z(t * ne * 4)?, mx: z(if use_mtp { t * HC * 2 * ne * 4 } else { 16 })?, mxq: z(if use_mtp { t * HC * q8b(2 * ne) } else { 16 })?,
             m_norms: match self.mtp.as_ref() { Some(m) => Some((up(&m.enorm)?, up(&m.hnorm)?, up(&m.head.norm)?)), None => None },
+            mtp_seed: z(if use_mtp && snap_n >= 2 { hcd * 4 } else { 16 })?,
             kv_host, kv_cells: std::sync::atomic::AtomicUsize::new(kv_first), kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
+            snap_n: std::sync::atomic::AtomicUsize::new(0),
             isc: z(((64usize << 20) / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?, pfsel: z(2 * (PF_TOP * 4 + 8) * 4 + 64)?,
@@ -9236,9 +9424,26 @@ impl<'a> Model<'a> {
         true
     }
 
+    /// Drafts a speculative step: `--mtp-drafts N` with `QWEN4_MTP_DRAFTS` overriding it, 1 to 7, 1 by default (issue #120).
+    /// The ceiling of a request's `spec.drafts` on the server, which can only lower it.
+    pub fn mtp_drafts(&self) -> usize {
+        mtp_drafts_n()
+    }
+
+    /// Whether the MTP block is loaded: without it no step drafts, whatever `--mtp-drafts` says.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
     /// MTP head: for i in 0..t, inputs (trunk residual h at hm row `h_row0 + i`, embedding of next[i]) at MTP cell pos0+i.
     /// Returns the logits of the last row when `want`.
     pub fn mtp_forward(&self, st: &mut State, next: &[i32], h_row0: usize, pos0: usize, want: bool) -> Result<Option<Vec<f32>>, String> {
+        self.mtp_forward_seed(st, next, h_row0, pos0, want, false)
+    }
+
+    /// `mtp_forward` with the chained draft of issue #120: `h_row0 == MTP_SEED_ROW` takes the seed row from the block's
+    /// own output buffer, and `chain` keeps this call's head-normed output row there as the next draft's seed.
+    fn mtp_forward_seed(&self, st: &mut State, next: &[i32], h_row0: usize, pos0: usize, want: bool, chain: bool) -> Result<Option<Vec<f32>>, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let mt = self.mtp.as_ref().ok_or("model has no MTP layer")?;
         let g = self.gpu.as_ref().unwrap();
@@ -9246,6 +9451,10 @@ impl<'a> Model<'a> {
         let (ne, hcd, t) = (hp.n_embd, HC * hp.n_embd, next.len());
         let (en, hn, headn) = r.m_norms.as_ref().unwrap();
         let gl = &r.layers[hp.n_layer];
+        let chained = h_row0 == MTP_SEED_ROW || chain;
+        if chained && r.mtp_seed.bytes < hcd * 4 {
+            return Err("a chained MTP draft needs --mtp-drafts of 2 or more".into());
+        }
         if !self.r_decode_embed_raw(r, next, 1, r.me.ptr) {
             let hres = r.h_res.get();
             let mut emb = vec![0.0; ne];
@@ -9255,8 +9464,9 @@ impl<'a> Model<'a> {
             }
             g.cu.htod_async(r.me.ptr, unsafe { std::slice::from_raw_parts(hres as *const u8, t * ne * 4) }, g.cu.st_main)?;
         }
+        let hrows = if h_row0 == MTP_SEED_ROW { r.mtp_seed.ptr } else { r.hm.ptr + (h_row0 * hcd * 4) as u64 };
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
-            (r.me.ptr, r.hm.ptr + (h_row0 * hcd * 4) as u64, en.ptr, hn.ptr, r.mx.ptr, r.mxq.ptr, ne as i32, HC as i32, hp.eps);
+            (r.me.ptr, hrows, en.ptr, hn.ptr, r.mx.ptr, r.mxq.ptr, ne as i32, HC as i32, hp.eps);
         self.rl(r.f.mtp_in, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
         self.rmv(&mt.eh, r.mx.ptr, r.mxq.ptr, r.res.ptr, t * HC); // per stream: eh_proj([e ; h_s]) -> the MTP residual
         let l = &mt.layer;
@@ -9265,7 +9475,7 @@ impl<'a> Model<'a> {
         self.r_attn(r, l, gl, pos0, t)?;
         self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
         self.r_hc_mix(r, &l.hc_ffn, t);
-        self.r_moe(r, hp.n_layer, l, gl, t);
+        self.r_moe(r, hp.n_layer, l, gl, t, pos0);
         self.r_moe_post_norm(r, 0, t);
         st.mtp_pos = pos0 + t;
         if !want {
@@ -9273,6 +9483,11 @@ impl<'a> Model<'a> {
             return Ok(None);
         }
         self.r_norm(r, r.res.ptr + ((t - 1) * hcd * 4) as u64, headn.ptr, 1);
+        if chain {
+            // the seed of the next chained draft: this row after its head norm, which the next call's hnorm takes again
+            // (the reference's forward_mtp does the same with its seeds)
+            g.cu.dtod_async(r.mtp_seed.ptr, r.xn.ptr, hcd * 4, g.cu.st_main)?;
+        }
         self.r_hc_mix(r, &mt.head, 1);
         // drafts score the first 32768 ids (QWEN4_DRAFT_VOCAB, 0 = all): draft 3.2 -> 2.2 ms, same output
         let nv: usize = match envv("QWEN4_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(32768usize) { 0 => self.output.n_out, v => v };
@@ -9356,13 +9571,159 @@ impl<'a> Model<'a> {
         g.cu.sync()
     }
 
+    /// One speculative step with chained drafts (issue #120, the shape of the reference's `spec_step`): `x` is the
+    /// certain token at `st.pos`, `d1` the draft of the step before, and the block drafts d2..k one after another from
+    /// its own head-normed output row. The window [x, d1..dk] goes through the main model once, k + 1 rows; row i's
+    /// logits check draft i, the first rejection ends the acceptance, and the state returns to the row the window keeps
+    /// from its snapshots — no replay through the model. `budget` is how many tokens may still be generated.
+    fn mtp_step(&self, st: &mut State, x: i32, d1: i32, dmax: usize, budget: usize, p_min: f32, sp: &Sampling,
+                cnt: &mut Option<Counts>, rng: &mut Rng, stats: &mut MtpStats) -> Result<MtpStep, String> {
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let hp = &self.hp;
+        let hcd = HC * hp.n_embd;
+        let p0 = st.pos; // the main position of x: the window is x at p0, d1..dk at p0 + 1..=p0 + k
+        // k: the setting, the tokens still allowed (x is one of them) and the cells the context has room for
+        let k0 = dmax.min(budget.saturating_sub(1)).min(r.max_ctx.saturating_sub(p0 + 1)).min(SNAP_ROWS_MAX);
+        if k0 == 0 {
+            return Ok(MtpStep { emit: vec![x], next_x: x, next_d: d1, stop: true });
+        }
+        // drafts 2..: the block over the draft before, seeded by its own output at the row before, one cell further on
+        // (the first draft's call put x at cell p0 - 1, so draft 2 goes to p0 and the chain keeps counting)
+        let mut drafts = Vec::with_capacity(k0);
+        drafts.push(d1);
+        let td = Instant::now();
+        while drafts.len() < k0 {
+            let i = drafts.len();
+            let dl = self.mtp_forward_seed(st, &[drafts[i - 1]], MTP_SEED_ROW, p0 + i - 1, true, true)?.ok_or("a chained MTP draft gave no logits")?;
+            if p_min > 0.0 && top1_prob(&dl) < p_min {
+                break; // too uncertain a draft: the chain ends before it (llama.cpp's p_min)
+            }
+            drafts.push(cands(&dl, 1).0[0] as i32);
+        }
+        stats.t_draft += td.elapsed().as_secs_f64();
+        let k = drafts.len();
+        // the window through the main model once, every row's logits, the recurrent state kept a row
+        let tv = Instant::now();
+        let mut window = Vec::with_capacity(k + 1);
+        window.push(x);
+        window.extend_from_slice(&drafts);
+        st.snap_rows = k;
+        self.step_fast2(st, &window, false, false, true)?;
+        // the head projection reads r.mixed, whose buffer holds four rows: walk the window four rows at a time
+        let mut lg: Vec<f32> = Vec::new();
+        let mut w = 0usize;
+        let mut row0 = 0usize;
+        while row0 <= k {
+            let nl = (k + 1 - row0).min(4);
+            self.r_norm(r, r.res.ptr + (row0 * hcd * 4) as u64, r.head_norm.ptr, nl);
+            self.r_hc_mix(r, &self.head, nl);
+            let part = self.head_logits(r, nl)?.ok_or("the verify pass gave no logits")?;
+            if w == 0 {
+                w = part.len() / nl;
+            }
+            lg.extend_from_slice(&part);
+            row0 += nl;
+        }
+        stats.t_verify += tv.elapsed().as_secs_f64();
+        stats.steps += 1;
+        // acceptance position by position, the penalties' context ending at each row's own token
+        let (a, y) = window_accept(&lg, w, &drafts, sp, &st.tokens, cnt, rng);
+        stats.accepted += a;
+        stats.drafted += if a < k { a + 1 } else { k };
+        for i in 0..=a.min(k - 1) {
+            stats.by_pos[i].0 += 1;
+            if i < a {
+                stats.by_pos[i].1 += 1;
+            }
+        }
+        let next_x = match y {
+            Some(y) => y,
+            None => sample(&lg[k * w..(k + 1) * w], sp, &st.tokens, cnt, rng),
+        };
+        // a rejected draft is undone from the snapshot of the row the window keeps; every draft is sampled for nothing
+        let tr = Instant::now();
+        if a < k {
+            self.rollback_rows(st, k - a)?;
+        }
+        stats.t_rollback += tr.elapsed().as_secs_f64();
+        // the next step's first draft: the block over the accepted drafts and the next certain token, seeded by the
+        // window's own trunk residuals, which also gives the chain's next seed row
+        let td = Instant::now();
+        let mut tail = Vec::with_capacity(a + 1);
+        tail.extend_from_slice(&drafts[..a]);
+        tail.push(next_x);
+        let dl = self.mtp_forward_seed(st, &tail, 0, p0, true, true)?.ok_or("the next MTP draft gave no logits")?;
+        stats.t_draft += td.elapsed().as_secs_f64();
+        let mut emit = Vec::with_capacity(a + 1);
+        emit.push(x);
+        emit.extend_from_slice(&drafts[..a]);
+        Ok(MtpStep { emit, next_x, next_d: cands(&dl, 1).0[0] as i32, stop: false })
+    }
+
+    /// The generation loop of a chained draft (issue #120, `--mtp-drafts` 2 to 7), shared by the server and the command
+    /// line: `on_tok` gets every committed token in order and returns false to stop (client gone), `n_gen` caps the
+    /// count, `dmax` the drafts a step may chain (the process's `--mtp-drafts`, or a request's lower `spec.drafts` on
+    /// the server). Returns the tokens `on_tok` saw and the counters, and prints the `MTP:` line of the run.
+    fn mtp_chain_generate(&self, st: &mut State, logits: &[f32], last_len: usize, n_prompt: usize, n_gen: usize,
+                          stop: &[i32], p_min: f32, dmax: usize, sp: &Sampling, cnt: &mut Option<Counts>, rng: &mut Rng,
+                          on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, MtpStats), String> {
+        // a request can only lower the count: the snapshot rows of a step are allocated at load for the process value
+        // (`--mtp-drafts`), and a longer draft would write past them. The server refuses more; this holds for every caller.
+        let dmax = dmax.min(mtp_drafts_n());
+        let mut stats = MtpStats::new(dmax);
+        let mut x = sample(logits, sp, &st.tokens, cnt, rng);
+        // the first draft as the one-draft path makes it: the block over x, seeded by the trunk residual below it
+        let dl = self.mtp_forward_seed(st, &[x], last_len - 1, n_prompt - 1, true, true)?.ok_or("the first MTP draft gave no logits")?;
+        let mut d = cands(&dl, 1).0[0] as i32;
+        let mut n = 0usize;
+        while n < n_gen {
+            if stop.contains(&x) {
+                break;
+            }
+            if n + 1 >= n_gen {
+                // no room for a draft: this is the last token of the run
+                n += 1;
+                on_tok(x);
+                break;
+            }
+            let step = self.mtp_step(st, x, d, dmax, n_gen - n, p_min, sp, cnt, rng, &mut stats)?;
+            let mut done = false;
+            for &t in &step.emit {
+                if stop.contains(&t) {
+                    done = true;
+                    break;
+                }
+                n += 1;
+                if !on_tok(t) || n >= n_gen {
+                    done = true;
+                    break;
+                }
+            }
+            if done || step.stop {
+                break;
+            }
+            x = step.next_x;
+            d = step.next_d;
+        }
+        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step; drafts a step {}; by position: {}; rollback {:.1} ms/step{}",
+            stats.accepted, stats.drafted, 100.0 * stats.accepted as f64 / stats.drafted.max(1) as f64,
+            1e3 * stats.t_verify / stats.steps.max(1) as f64, 1e3 * stats.t_draft / stats.steps.max(1) as f64,
+            dmax, mtp_pos_line(&stats.by_pos), 1e3 * stats.t_rollback / stats.steps.max(1) as f64,
+            if p_min > 0.0 { format!("; early stop p_min {:.2}", p_min) } else { String::new() });
+        Ok((n, stats))
+    }
+
     /// One server request: fresh state, prefill `ids`, then up to `n_gen` tokens (MTP speculative decoding when
     /// `use_mtp`). `sp` carries the sampling controls of the request; the penalties read the context from `st.tokens`.
+    /// `drafts` is what a step of this request may chain: the process's `--mtp-drafts`, or the request's lower
+    /// `"spec": {"drafts": N}` (issue #120; from 2 on it is the chained loop, 1 the one-draft path).
     /// `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
     /// generated, prefill s, decode s, drafts accepted, drafts).
-    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, chunk: usize,
+    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, drafts: usize, chunk: usize,
                           stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
+        // the routing trace (QWEN4_TRACE) is this request, prompt chunks (`p`) and decode steps (`d`)
+        if let Some(tr) = crate::qwen4_trace::get() { tr.begin(ids.len()); }
         // a penalty reaches tokens the compact top-K row does not carry, and a top_k above TOPK needs more candidates
         // than it holds: this request gets the whole row (the guard clears the flag on every return path)
         let _full = FullRow::set(sp.penalises() || sp.top_k > TOPK);
@@ -9398,7 +9759,13 @@ impl<'a> Model<'a> {
         // the request's penalty counts; built on the first penalised token, so nothing is allocated at the defaults
         let mut cnt: Option<Counts> = None;
         let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
-        if use_mtp {
+        if use_mtp && drafts >= 2 {
+            // issue #120: chained drafts, the same method the command line calls; one step is `mtp_step`
+            let (nn, stt) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, mtp_pmin(), drafts, sp, &mut cnt, &mut rng, on_tok)?;
+            n = nn;
+            accepted = stt.accepted;
+            drafted = stt.drafted;
+        } else if use_mtp {
             let mut x = sample(&logits, sp, &st.tokens, &mut cnt, &mut rng);
             let dl = self.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
             let mut d = argmax(&dl);
@@ -9438,27 +9805,50 @@ impl<'a> Model<'a> {
                 logits = self.step_fast(&mut st, &[id], true)?.unwrap();
             }
         }
-        Ok((ids.len(), n, prefill_s, td.elapsed().as_secs_f32(), accepted, drafted))
+        let dt = td.elapsed().as_secs_f32();
+        if let Some(tr) = crate::qwen4_trace::get() { tr.flush(); } // the end of the request
+        Ok((ids.len(), n, prefill_s, dt, accepted, drafted))
     }
 
     /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back.
     pub fn rollback1(&self, st: &mut State) -> Result<(), String> {
+        self.rollback_to(st, 0, 1)
+    }
+
+    /// Undo `r` tokens of a verify window of `State::snap_rows` drafts: the recurrent state of the window's row
+    /// `snap_rows - r` (the last row the window keeps) back into the live state, and `r` positions off the state.
+    /// One snapshot a row means no replay through the model; `rollback1` is the one-row case (issue #120).
+    pub fn rollback_rows(&self, st: &mut State, r: usize) -> Result<(), String> {
+        if r == 0 {
+            return Ok(());
+        }
+        let k = st.snap_rows.clamp(1, SNAP_ROWS_MAX);
+        if r > k {
+            return Err(format!("rollback {} rows of a {}-row verify window", r, k));
+        }
+        self.rollback_to(st, k - r, r)
+    }
+
+    /// Copy snapshot `slot` back into the live recurrent state and take `drop` rows off the position and the tokens.
+    fn rollback_to(&self, st: &mut State, slot: usize, drop: usize) -> Result<(), String> {
         let r = self.res_gpu.as_ref().unwrap();
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
         let d = hp.ssm_state;
         let ch = d * (2 * hp.ssm_groups + hp.ssm_vheads);
+        let (st_row, s_row) = (3 * ch * 4, hp.ssm_vheads * d * d * 4);
         for il in 0..hp.n_layer {
             if let GMix::Gdn { st: cs, s, .. } = &r.layers[il].mix {
-                g.cu.dtod_async(cs.current().ptr, r.layers[il].snap_st.ptr, 3 * ch * 4, g.cu.st_main)?;
-                g.cu.dtod_async(s.ptr, r.layers[il].snap_s.ptr, hp.ssm_vheads * d * d * 4, g.cu.st_main)?;
+                g.cu.dtod_async(cs.current().ptr, r.layers[il].snap_st.ptr + (slot * st_row) as u64, st_row, g.cu.st_main)?;
+                g.cu.dtod_async(s.ptr, r.layers[il].snap_s.ptr + (slot * s_row) as u64, s_row, g.cu.st_main)?;
             }
         }
         if let Some((_, _, _, _, _, _, _, _, _, hist, hsnap)) = r.ple.as_ref() {
-            g.cu.dtod_async(hist.ptr, hsnap.ptr, hist.bytes.min(hsnap.bytes), g.cu.st_main)?;
+            let row = hist.bytes.min(hsnap.bytes); // one history row-set: `hist` itself
+            g.cu.dtod_async(hist.ptr, hsnap.ptr + (slot * row) as u64, row, g.cu.st_main)?;
         }
-        st.pos -= 1;
-        st.tokens.pop();
+        st.pos -= drop;
+        st.tokens.truncate(st.tokens.len().saturating_sub(drop));
         Ok(())
     }
 
@@ -9553,10 +9943,10 @@ impl<'a> Model<'a> {
     }
 
     fn r_moe_post_norm(&self, r: &Resident, norm: u64, t: usize) {
-        if t <= 2 && envv("QWEN4_UNFUSED").is_none() {
+        if hybrid_fused(t, self.hp.n_used) {
             // CPU-computed pairs are read from host-mapped memory here: no import kernel, no separate combine
             let g = self.gpu.as_ref().unwrap();
-            let (hout, mask) = match g.cpu.as_ref() { Some(cm) => (cm.dout, cm.mask.swap(0, std::sync::atomic::Ordering::Relaxed)), None => (0u64, 0u32) };
+            let (hout, mask) = match g.cpu.as_ref() { Some(cm) => (cm.dout, cm.mask.swap(0, std::sync::atomic::Ordering::Relaxed)), None => (0u64, 0u64) };
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
                 (r.res.ptr, r.ed.ptr, if hout == 0 { r.ed.ptr } else { hout }, mask, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.inj.ptr, norm, r.xn.ptr);
             let (mut b0, mut b1, mut b2) = (self.hp.n_embd as i32, HC as i32, self.hp.eps);
@@ -9608,18 +9998,20 @@ impl<'a> Model<'a> {
                 return;
             }
         }
-        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn) =
-            (r.qkvz.ptr, nq as i32, active.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps, if snap { gl.snap_st.ptr } else { 0u64 });
+        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn, mut nsnap) =
+            (r.qkvz.ptr, nq as i32, active.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps,
+             if snap { gl.snap_st.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) as i32 } else { 0 });
         if t > 8 && !snap && envv("QWEN4_CONV_SEQ").is_none() {
             self.rl(r.f.gdn_conv_par, ((ch / d) as u32, t as u32, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps)]);
             self.rl(r.f.gdn_conv_state, (((ch + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut ich), cp(&mut it)]);
         } else {
-            self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn)]);
+            self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn), cp(&mut nsnap)]);
         }
         let ba_off = (nq - 2 * nv) as u64 * 4;
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
             (r.co.ptr, r.qkvz.ptr, nq as i32, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr);
-        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr, if snap { gl.snap_s.ptr } else { 0u64 });
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr,
+            if snap { gl.snap_s.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) as i32 } else { 0 });
         if t > 2 && !snap && d == 128 && envv("QWEN4_GDN2").is_none() {
             // prefill: warp-per-32-columns recurrence (state in registers, no per-token barriers), then the norm
             let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_, mut c6_) = (r.co.ptr, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, s.ptr, r.o.ptr);
@@ -9709,7 +10101,7 @@ impl<'a> Model<'a> {
             self.rl(r.f.gdn_onorm, ((t * nv) as u32, 1, 1), 128, &mut [cp(&mut n0_), cp(&mut n1_), cp(&mut n2_), cp(&mut n3_), cp(&mut n4_), cp(&mut n5_), cp(&mut n6_), cp(&mut n7_)]);
         } else {
         self.rl(r.f.gdn_rec2, (nv as u32, 1, 1), 4 * d as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
-            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7)]);
+            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8)]);
         }
         self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
     }
@@ -10001,13 +10393,16 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    fn r_moe(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize) {
+    /// The MoE of one layer for `t` rows: a decode step's window, or a chunk of the prompt. `pos` is the pass's
+    /// `State.pos`, the position of its first token: it tells a routing-trace line (`QWEN4_TRACE`, src/qwen4_trace.rs)
+    /// where the pass was, and whether it is a prompt chunk. `r_moe_tab` is this for the hybrid path of at most 2 rows.
+    fn r_moe(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, pos: usize) {
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
-        if t <= 2 && il < hp.n_layer && g.cpu.is_some() && envv("QWEN4_TAB").map(|v| v != "0").unwrap_or(true)
+        if hybrid_ok(t, hp.n_used) && il < hp.n_layer && g.cpu.is_some() && envv("QWEN4_TAB").map(|v| v != "0").unwrap_or(true)
             && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty))
             && l.gate_exps.ty == l.up_exps.ty {
-            return self.r_moe_tab(r, il, l, gl, t);
+            return self.r_moe_tab(r, il, l, gl, t, pos);
         }
         let (ne, ff, k) = (hp.n_embd, hp.n_ff_exp, hp.n_used);
         let pairs = t * k;
@@ -10040,7 +10435,7 @@ impl<'a> Model<'a> {
         // the MTP layer (il == n_layer, its own expert cache) too: missed experts on the CPU instead of a synchronous
         // copy into VRAM (opt-in QWEN4_MTP_CPU=1: faster with promotion off, slower with it on, as the cache never fills)
         let mtp_cpu = il >= hp.n_layer && g.mtp_experts.is_some() && envv("QWEN4_MTP_CPU").as_deref() == Some("1");
-        let hybrid = t <= 2 && (il < hp.n_layer || mtp_cpu) && g.cpu.is_some() && envv("QWEN4_IDS1").is_none()
+        let hybrid = hybrid_ok(t, k) && (il < hp.n_layer || mtp_cpu) && g.cpu.is_some() && envv("QWEN4_IDS1").is_none()
             && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty));
         if hybrid {
             let cm = g.cpu.as_ref().unwrap();
@@ -10053,6 +10448,11 @@ impl<'a> Model<'a> {
         }
         g.cu.sync().unwrap();
         let ids: Vec<usize> = (0..pairs).map(|i| unsafe { *(hid as *const i32).add(i) } as usize).collect();
+        // routing trace (QWEN4_TRACE, issue #81): a pass of a trunk layer keeps whether each pair's expert was in the
+        // store when this pass looked it up. The MTP layer has its own store and no window rows: not traced. A prompt
+        // chunk is as wide as --chunk, so the flags are a buffer of the pass's size, allocated only for a traced pass.
+        let tr = crate::qwen4_trace::get().filter(|tr| il < hp.n_layer && tr.traces());
+        let mut hit: Vec<bool> = tr.as_ref().map(|_| vec![true; pairs]).unwrap_or_default();
         if let Some((pl, list)) = pred_now.as_ref() {
             if *pl == il {
                 let hit = ids.iter().filter(|e| list.contains(e)).count();
@@ -10085,6 +10485,7 @@ impl<'a> Model<'a> {
             let mut missed: Vec<usize> = Vec::new();
             for (s, &e) in ids.iter().enumerate() {
                 let mut p = c.peek(il, e);
+                if tr.is_some() { hit[s] = p.is_some(); } // the store's answer, taken before QWEN4_FAKE_HIT
                 if p.is_none() && envv("QWEN4_FAKE_HIT").is_some() {
                     p = Some(c.base); // timing only: pretend everything is in VRAM (wrong weights)
                 }
@@ -10136,6 +10537,11 @@ impl<'a> Model<'a> {
                 dm.dev = p + (gm.data.len() + um.data.len()) as u64;
             }
             drop(c);
+            if tr.is_some() {
+                // a pair whose expert took a slot now was not in the store. The pairs are looked up one by one here, so
+                // a later row of this pass that routes to the same expert finds it: a hit, as the store answered it.
+                for &(ms, _) in &miss { hit[ms] = false; }
+            }
             let sz = |s: usize| ex[s].0.data.len() + ex[s].1.data.len() + ex[s].2.data.len();
             if let Some(ht) = g.host_tier.as_ref() {
                 // host tier: fill tier slots that are missing from the file (parallel pieces), then one DMA per expert
@@ -10279,6 +10685,7 @@ impl<'a> Model<'a> {
             i0 = i1;
             }
         }
+        if let Some(tr) = tr { tr.rows(pos, il, k, &ids, &hit[..pairs]); }
         prof_add(4, tu);
         // routed experts: one grouped launch each for gate, up and down (engine moe_ids_mmvq over the pair ids)
         let nx = hp.n_expert;
@@ -10356,13 +10763,13 @@ impl<'a> Model<'a> {
                 let mut sc = cm.scratch.lock().unwrap();
                 let t0 = Instant::now();
                 crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
-                let m = list.len().min(15);
+                let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 CPU_HISTN[m].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            if pairs <= 32 && envv("QWEN4_ROWS_HTOD").is_none() {
+            if pairs <= HYB_PAIRS && envv("QWEN4_ROWS_HTOD").is_none() {
                 // read from mapped memory by a kernel: small H2D copies queue behind promotion DMAs on the copy engine
-                let mask: u32 = cpu_pairs.iter().fold(0u32, |m, &s| m | (1 << s));
+                let mask = pair_mask(&cpu_pairs);
                 let (mut i0, mut i1, mut i2, mut i3) = (cm.dout, r.ed.ptr, mask, ne as i32);
                 self.rl(r.f.import_rows, (2, pairs as u32, 1), 256, &mut [cp(&mut i0), cp(&mut i1), cp(&mut i2), cp(&mut i3)]);
             } else {
@@ -10384,7 +10791,8 @@ impl<'a> Model<'a> {
     /// Hybrid decode MoE without a host round trip on the GPU path: the cached experts are found through the
     /// device slot table right after routing; the host learns the ids from an async copy, computes the
     /// uncached experts on the CPU while the GPU runs the cached ones, and uploads their rows before the combine.
-    fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize) {
+    /// `pos` is the pass's `State.pos`: where a routing-trace line says the pass was (`QWEN4_TRACE`).
+    fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, pos: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
@@ -10466,6 +10874,12 @@ impl<'a> Model<'a> {
         let tu = Instant::now();
         unsafe { api.ck((api.cu_event_sync)(cm.ev_ids as crate::cu::CuEvent), "ids wait").unwrap() };
         let ids: Vec<usize> = (0..pairs).map(|i| unsafe { *(hid as *const i32).add(i) } as usize).collect();
+        if let Some(tr) = crate::qwen4_trace::get().filter(|tr| tr.traces() && pairs <= crate::qwen4_trace::PAIRS_MAX) {
+            // the table this layer's kernels read is the store as they saw it: 1 = the pair ran from VRAM
+            let mut hit = [false; crate::qwen4_trace::PAIRS_MAX];
+            for s in 0..pairs { hit[s] = snap[ids[s]] != 0; }
+            tr.rows(pos, il, k, &ids, &hit[..pairs]);
+        }
         let mut cpu_pairs: Vec<usize> = Vec::new();
         let mut missed: Vec<usize> = Vec::new();
         {
@@ -10494,12 +10908,12 @@ impl<'a> Model<'a> {
                 let mut sc = cm.scratch.lock().unwrap();
                 let t0 = Instant::now();
                 crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
-                let m = list.len().min(15);
+                let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 CPU_HISTN[m].fetch_add(1, Relaxed);
             }
-            let mask: u32 = cpu_pairs.iter().fold(0u32, |m, &s| m | (1 << s));
-            if t <= 2 && envv("QWEN4_UNFUSED").is_none() {
+            let mask = pair_mask(&cpu_pairs);
+            if hybrid_fused(t, k) {
                 cm.mask.store(mask, Relaxed); // read by the fused combine (r_moe_post_norm)
             } else {
                 let (mut i0, mut i1, mut i2, mut i3) = (cm.dout, r.ed.ptr, mask, ne as i32);
@@ -12015,9 +12429,10 @@ impl<'a> Model<'a> {
         self.rl(r.f.ple_gate, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9)]);
         let hcd = HC * ne;
         let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (r.res.ptr, value.ptr, pg.ptr, pmv.ptr, ncw.ptr, convw.ptr, hist.ptr);
-        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps, if snap { hsnap.ptr } else { 0u64 });
+        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps,
+            if snap { hsnap.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) as i32 } else { 0 });
         self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
-            cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6)]);
+            cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7)]);
         Ok(())
     }
 
@@ -12026,7 +12441,8 @@ impl<'a> Model<'a> {
         self.step_fast2(st, toks, want_logits, false, false)
     }
 
-    /// all_logits: logits for every token (t x vocab); snap: keep the recurrent state after the first token (MTP verify)
+    /// all_logits: logits for every token (t x vocab); snap: keep the recurrent state after each of the first
+    /// `State::snap_rows` tokens (MTP verify: one snapshot a draft, so a rejected draft can be undone without a replay)
     pub fn step_fast2(&self, st: &mut State, toks: &[i32], want_logits: bool, all_logits: bool, snap: bool) -> Result<Option<Vec<f32>>, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
@@ -12035,6 +12451,8 @@ impl<'a> Model<'a> {
         let hcd = HC * ne;
         let t = toks.len();
         assert!(t >= 1 && t <= r.tb);
+        // the recurrent kernels read this while the layers run (a field of Resident: no signature changes, issue #120)
+        r.snap_n.store(if snap { st.snap_rows.clamp(1, SNAP_ROWS_MAX) } else { 0 }, std::sync::atomic::Ordering::Relaxed);
         st.tokens.extend_from_slice(toks);
         let ple_toks = &st.tokens[st.tokens.len().saturating_sub(t + 8)..];
         let mut ple_reply = if t <= 2 {
@@ -12086,7 +12504,7 @@ impl<'a> Model<'a> {
             self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
             self.r_hc_mix(r, &l.hc_ffn, t);
             let t0 = Instant::now();
-            self.r_moe(r, il, l, gl, t);
+            self.r_moe(r, il, l, gl, t, st.pos);
             prof_add(3, t0);
             let next = if il + 1 < hp.n_layer && Some(il + 1) != hp.ple_layer { r.layers[il + 1].hc_attn_norm.ptr } else { 0 };
             self.r_moe_post_norm(r, next, t);
@@ -12346,5 +12764,219 @@ fn spec_accept_old(logits: &[f32], d: i32, temp: f32, rng: &mut Rng) -> (bool, i
             }
             assert!((0..64).all(|i| c.at(i) == fresh[i]), "context of {} tokens", ctx.len());
         }
+    }
+}
+
+/// The chained-draft pieces of issue #120 that need no GPU and no model: the acceptance walk of a verify window, the
+/// context each position reads, the draft's top-1 probability and the per-position line.
+#[cfg(test)]
+mod mtp_draft_tests {
+    use super::*;
+
+    /// A full logits row of `w` entries, every one far below, with the given (token, logit) peaks.
+    fn row(w: usize, peaks: &[(usize, f32)]) -> Vec<f32> {
+        let mut v = vec![-50.0f32; w];
+        for &(t, l) in peaks {
+            v[t] = l;
+        }
+        v
+    }
+
+    /// A `Sampling` with the given temperature and one presence penalty (0 = none).
+    fn sp_presence(temp: f32, presence: f32) -> Sampling {
+        Sampling { temp, presence_penalty: presence, ..Sampling::default() }
+    }
+
+    #[test]
+    fn every_accepted_draft_moves_the_window_forward() {
+        // k = 3: window x = 10, d1 = 20, d2 = 30, d3 = 40, and every row's best token is the draft it checks
+        let drafts = [20i32, 30, 40];
+        let w = 50usize;
+        let mut lg = Vec::new();
+        for &d in &drafts {
+            lg.extend_from_slice(&row(w, &[(d as usize, 9.0), (7, 1.0)]));
+        }
+        lg.extend_from_slice(&row(w, &[(w - 1, 9.0), (7, 1.0)])); // row k: the token after the window
+        let ctx: Vec<i32> = vec![10, 20, 30, 40];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &Sampling::default(), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (3, None), "all three drafts are the target's greedy token");
+        assert!(cnt.is_none(), "a request without penalties allocates no counts");
+    }
+
+    #[test]
+    fn the_first_rejection_ends_the_window() {
+        let drafts = [20i32, 30, 40];
+        let w = 50usize;
+        let mut lg = Vec::new();
+        lg.extend_from_slice(&row(w, &[(20, 9.0)])); // row 0 accepts d1
+        lg.extend_from_slice(&row(w, &[(31, 9.0), (30, 1.0)])); // row 1: the target wants 31, d2 = 30
+        lg.extend_from_slice(&row(w, &[(40, 9.0)])); // rows 2 and 3 are never read
+        lg.extend_from_slice(&row(w, &[(41, 9.0)]));
+        let ctx: Vec<i32> = vec![10, 20, 30, 40];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &Sampling::default(), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (1, Some(31)), "d1 is accepted, d2 is not, and the target's own token is 31");
+    }
+
+    #[test]
+    fn each_position_reads_the_context_that_ends_at_its_own_token() {
+        // k = 1: row 0 reads ctx[..1] = [10], so token 20 (the draft) is not in its context and wins the argmax
+        let drafts = [20i32];
+        let w = 64usize;
+        let lg = row(w, &[(20, 5.0), (10, 4.0)]);
+        let ctx: Vec<i32> = vec![10, 20];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &sp_presence(0.0, 2.0), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (1, None), "the draft's own token is not in the context of the row that checks it");
+        assert!(cnt.is_some(), "a penalty builds the counts");
+        // k = 2: row 1 reads ctx[..2] = [10, 20], so there token 20 IS penalised and 30 wins the row
+        let drafts = [20i32, 30];
+        let mut lg = Vec::new();
+        lg.extend_from_slice(&row(w, &[(20, 9.0)])); // row 0: d1 = 20 accepted
+        lg.extend_from_slice(&row(w, &[(30, 4.5), (20, 5.0)])); // row 1: 20 wins unless its context penalises it
+        lg.extend_from_slice(&row(w, &[(63, 9.0)]));
+        let ctx: Vec<i32> = vec![10, 20, 30];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &sp_presence(0.0, 2.0), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (2, None), "row 1 sees d1 = 20 in its context and accepts d2 = 30");
+    }
+
+    #[test]
+    fn a_penalised_walk_leaves_the_counts_of_the_row_it_stopped_on() {
+        // the counts must end up where the walk stopped: the prefix that ends at the last row it read
+        let drafts = [3i32, 4];
+        let w = 16usize;
+        let mut lg = Vec::new();
+        lg.extend_from_slice(&row(w, &[(3, 9.0)])); // row 0 accepts d1 = 3
+        lg.extend_from_slice(&row(w, &[(7, 9.0), (4, 1.0)])); // row 1 rejects d2 = 4
+        lg.extend_from_slice(&row(w, &[(9, 9.0)]));
+        let mut s = Sampling::default();
+        s.frequency_penalty = 0.5;
+        let ctx: Vec<i32> = vec![1, 3, 4];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &s, &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (1, Some(7)));
+        let want = Counts::new(w, &[1, 3]);
+        assert_eq!(cnt.expect("a penalty built the counts").n, want.n);
+    }
+
+    #[test]
+    fn the_drafts_top_one_probability_is_its_softmax() {
+        let full = vec![2.0f32.ln(), 0.0];
+        let p = top1_prob(&full);
+        assert!((p - 2.0 / 3.0).abs() < 1e-6, "full row: {p}");
+        // the GPU's compact row: [tag, idx x TOPK, logit x TOPK], the same two candidates and 30 far below
+        let mut c = vec![f32::from_bits(TOPK_TAG)];
+        c.extend((0..TOPK).map(|i| f32::from_bits(i as u32)));
+        let mut lv = vec![2.0f32.ln(), 0.0];
+        lv.extend(std::iter::repeat(-1.0e9f32).take(TOPK - 2));
+        c.extend_from_slice(&lv);
+        let p2 = top1_prob(&c);
+        assert!((p2 - 2.0 / 3.0).abs() < 1e-6, "compact row: {p2}");
+        // a certain draft and a flat one
+        assert!(top1_prob(&[0.0, -100.0]) > 0.999);
+        assert!((top1_prob(&[0.0, 0.0]) - 0.5).abs() < 1e-6);
+        assert_eq!(top1_prob(&[]), 0.0);
+    }
+
+    #[test]
+    fn the_position_line_reads_as_the_issue_writes_it() {
+        assert_eq!(mtp_pos_line(&[(102, 80), (38, 15)]), "80/102 (78%), 15/38 (39%)");
+        assert_eq!(mtp_pos_line(&[(5, 0)]), "0/5 (0%)");
+        assert_eq!(mtp_pos_line(&[(5, 5), (0, 0), (9, 1)]), "5/5 (100%)", "a position that was never reached ends the line");
+        assert_eq!(mtp_pos_line(&[]), "");
+    }
+}
+
+/// The hybrid MoE pieces that need no GPU and no model: the gate of a call (its rows and pairs against the pinned
+/// buffers and the 64-bit mask) and the mask of the CPU-computed pairs the fused combine reads.
+#[cfg(test)]
+mod hybrid_moe_tests {
+    use super::*;
+
+    #[test]
+    fn the_mask_is_sixty_four_bits_for_eight_rows_of_eight_experts() {
+        // the kernels take `unsigned long long mask` and shift it by the pair: more pairs need a wider argument
+        assert_eq!(std::mem::size_of::<u64>() * 8, HYB_PAIRS);
+        assert_eq!(HYB_PAIRS, HYB_ROWS * 8, "this model routes 8 experts a row");
+    }
+
+    #[test]
+    fn one_and_two_rows_take_the_hybrid_paths_as_before() {
+        let (rows, fused) = (hyb_rows(), envv("QWEN4_UNFUSED").is_none());
+        for k in [1usize, 8, 16, 32] {
+            for t in 1..=2 {
+                assert_eq!(hybrid_ok(t, k), t <= rows, "{t} rows of {k} experts");
+                assert_eq!(hybrid_fused(t, k), t <= rows && fused, "{t} rows of {k} experts");
+            }
+        }
+    }
+
+    #[test]
+    fn the_window_is_eight_rows_and_no_more() {
+        let rows = hyb_rows();
+        for t in 1..=HYB_ROWS {
+            assert_eq!(hybrid_ok(t, 8), t <= rows, "{t} rows of 8 experts");
+        }
+        // 9 rows and a prefill chunk: the synchronous staging path
+        assert!(!hybrid_ok(HYB_ROWS + 1, 8) && !hybrid_ok(512, 8));
+    }
+
+    #[test]
+    fn the_pairs_must_fit_the_mask() {
+        let rows = hyb_rows();
+        for k in [1usize, 4, 8, 12, 16, 32] {
+            for t in 1..=HYB_ROWS {
+                assert_eq!(hybrid_ok(t, k), t <= rows && t * k <= HYB_PAIRS, "{t} rows of {k} experts");
+            }
+        }
+        // a row that routes more than 8 experts: fewer rows fit the 64 pairs
+        if rows == HYB_ROWS {
+            assert!(hybrid_ok(4, 16) && !hybrid_ok(5, 16));
+        }
+    }
+
+    #[test]
+    fn the_switch_lowers_the_window_and_never_raises_it() {
+        assert_eq!(hyb_rows_of(None), HYB_ROWS);
+        assert_eq!(hyb_rows_of(Some("2")), 2, "the engine before the window widened");
+        assert_eq!(hyb_rows_of(Some("1")), 1, "no verify row on the hybrid paths");
+        assert_eq!(hyb_rows_of(Some("0")), 1, "below one is one row");
+        assert_eq!(hyb_rows_of(Some("99")), HYB_ROWS, "above the window is the window: the buffers hold no more");
+        assert_eq!(hyb_rows_of(Some("abc")), HYB_ROWS, "not a number is the window");
+        assert_eq!(hyb_rows_of(Some(" 2")), HYB_ROWS, "as the environment gives it: no trimming");
+    }
+
+    #[test]
+    fn the_mask_is_a_bit_a_pair() {
+        assert_eq!(pair_mask(&[]), 0);
+        assert_eq!(pair_mask(&[0]), 1);
+        assert_eq!(pair_mask(&[5, 1]), (1 << 1) | (1 << 5));
+        // pair 42 and up sit in the upper word, where a 32-bit mask had no bit
+        assert_eq!(pair_mask(&[42]), 1u64 << 42);
+        assert_eq!(pair_mask(&[63, 0, 31, 32]), (1u64 << 63) | 1 | (1 << 31) | (1u64 << 32));
+        assert_eq!(pair_mask(&[7, 7, 7]), 1 << 7, "a pair listed twice is one bit");
+        assert_eq!(pair_mask(&(0..HYB_PAIRS).collect::<Vec<_>>()), !0u64, "every pair");
+    }
+
+    #[test]
+    fn a_pair_is_row_times_k_plus_expert() {
+        // the combine kernel reads bit c * k + j for row c, expert j; the CPU writes pair s to hout row s from x row s / k
+        for k in [4usize, 8] {
+            for row in 0..HYB_ROWS {
+                for j in 0..k {
+                    let s = row * k + j;
+                    assert_eq!((s / k, s % k), (row, j));
+                    assert_eq!((pair_mask(&[s]) >> (row * k + j)) & 1, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "past the 64-bit mask")]
+    fn a_pair_past_the_mask_is_refused() {
+        let _ = pair_mask(&[HYB_PAIRS]);
     }
 }
