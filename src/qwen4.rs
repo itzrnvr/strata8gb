@@ -107,7 +107,7 @@ fn gputime_on() -> bool {
 /// head, draft), host wall (wall, draft_wall), and counts. dense is before r_norm to before r_moe (d_gdn, d_attn:
 /// its recurrent and its attention layers); router to the exported routing (the router, and the dense kernels the
 /// GPU still had in front of it); exp_k to the queued expert launches (the experts the GPU holds); exp_w to the end
-/// of the MoE (the host's wait for the CPU's experts, the combine). The counters of row count 0 hold the draft calls.
+/// of the MoE (the host's wait for the CPU's experts, the combine). A draft call goes to the counters of its own row count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct GtSums {
     steps: u64, dense: u64, router: u64, exp_k: u64, exp_w: u64, span: u64, wall: u64, head: u64, draft: u64, draft_wall: u64,
@@ -193,17 +193,24 @@ fn gt_detail(s: &GtSums) -> String {
         gt_ms(h(s.head)), gt_ms(between), s.calls as f64 / n as f64, gt_ms(h(s.draft)), gt_ms(h(s.draft_wall)), gt_ms(h(s.probe)), s.not_ready)
 }
 
-/// One row count: the same means, for its own steps only.
+/// One row count: the same means for its own steps, and the draft calls of that many rows (a call alone where the
+/// row count has no step: the chained drafts are 1-row calls).
 fn gt_rows_line(rows: usize, s: &GtSums) -> String {
     let n = s.steps.max(1);
+    let pl = if rows == 1 { "" } else { "s" };
+    let call = gt_ms(gt_hundredths(s.draft, s.calls.max(1)));
+    if s.steps == 0 {
+        return format!("[qwen4] gputime, {} row{}: 0 steps, {} draft calls, {} ms a call", rows, pl, s.calls, call);
+    }
     let h = |us: u64| gt_hundredths(us, n);
     let (a, b, e, sp) = (h(s.dense), h(s.router), h(s.exp_k) + h(s.exp_w), h(s.span));
-    format!("[qwen4] gputime, {} row{}: {} steps, dense {} (recurrent {}, attention {}), router {}, experts {} (kernels {}, wait {}), step span {}, host wall {}, gap {} ms/step",
-        rows, if rows == 1 { "" } else { "s" }, s.steps, gt_ms(a), gt_ms(h(s.d_gdn)), gt_ms(h(s.d_attn)), gt_ms(b), gt_ms(e), gt_ms(h(s.exp_k)), gt_ms(h(s.exp_w)), gt_ms(sp), gt_ms(h(s.wall)), gt_ms(sp - a - b - e))
+    format!("[qwen4] gputime, {} row{}: {} steps, dense {} (recurrent {}, attention {}), router {}, experts {} (kernels {}, wait {}), step span {}, host wall {}, gap {}, draft {} ms/step ({:.2} calls a step, {} ms a call)",
+        rows, pl, s.steps, gt_ms(a), gt_ms(h(s.d_gdn)), gt_ms(h(s.d_attn)), gt_ms(b), gt_ms(e), gt_ms(h(s.exp_k)), gt_ms(h(s.exp_w)), gt_ms(sp), gt_ms(h(s.wall)), gt_ms(sp - a - b - e),
+        gt_ms(h(s.draft)), s.calls as f64 / n as f64, call)
 }
 
 /// The lines at the end of a generation: every step, then the steps of one row count. The counters are zero
-/// afterwards, so the server prints a request at a time.
+/// afterwards, so the server prints a request at a time; the decode flag goes with them.
 fn gt_report() {
     if !gputime_on() { return; }
     let b: Vec<GtSums> = GT_ACC.iter().map(|a| a.take()).collect();
@@ -211,13 +218,15 @@ fn gt_report() {
     for s in &b { all.plus(s); }
     if all.steps == 0 {
         if GT_EV.get().is_some_and(|s| s.ok) { eprintln!("[qwen4] gputime: no decode step was recorded"); }
+        gt_decode(false);
         return;
     }
     eprintln!("{}", gt_line(&all));
     eprintln!("{}", gt_detail(&all));
     for (rows, s) in b.iter().enumerate().skip(1) {
-        if s.steps > 0 { eprintln!("{}", gt_rows_line(rows, s)); }
+        if s.steps > 0 || s.calls > 0 { eprintln!("{}", gt_rows_line(rows, s)); }
     }
+    gt_decode(false);
 }
 
 // events of a layer, in this order
@@ -249,6 +258,24 @@ static GT_EV: OnceLock<GtEv> = OnceLock::new();
 static GT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // a step's layers are being recorded
 static GT_END: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // what head_logits records: 1 the step's end, 2 a draft's
 static GT_DEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // an event call failed: off from there
+static GT_DECODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // the prefill is over: steps that open now are decode
+
+/// Does a call of `t` rows count as a step? A decode window (the prefill is over) whose head follows. The rows alone
+/// do not tell it from the prefill's last chunk, which wants logits too and may have 8 rows or fewer.
+fn gt_counts(t: usize, head: bool, decode: bool) -> bool { decode && head && t <= HYB_ROWS }
+/// The prefill of a generation is over (on), or a generation starts (off: a step the last one left open is closed).
+fn gt_decode(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    GT_DECODE.store(on, Relaxed);
+    if !on { gt_abandon(); }
+}
+/// A draft call of `rows` rows took `us` of GPU timeline and `wall` of host: its row count's counters take it.
+fn gt_draft_add(acc: &[GtAcc; HYB_ROWS + 1], rows: usize, us: u64, wall: u64) {
+    let a = &acc[rows.clamp(1, HYB_ROWS)];
+    a.add(GT_CALLS, 1);
+    a.add(GT_DRAFT, us);
+    a.add(GT_DWALL, wall);
+}
 
 /// The step ends without a read: nothing counts, and no later call records into it.
 fn gt_abandon() {
@@ -304,7 +331,7 @@ fn gt_rec(cu: &CuContextState, ev: usize) {
 /// mtp_step). None while the switch is off, which leaves the engine as it was.
 fn gt_begin(cu: &CuContextState, hp: &Hp, t: usize, head: bool) -> Option<Instant> {
     use std::sync::atomic::Ordering::Relaxed;
-    if !gputime_on() || GT_DEAD.load(Relaxed) || t > HYB_ROWS || !head || !gt_events(cu, hp) { return None; }
+    if !gputime_on() || GT_DEAD.load(Relaxed) || !gt_counts(t, head, GT_DECODE.load(Relaxed)) || !gt_events(cu, hp) { return None; }
     GT_OPEN.store(true, Relaxed);
     GT_END.store(1, Relaxed);
     let t0 = Instant::now();
@@ -322,17 +349,15 @@ fn gt_draft_begin(cu: &CuContextState, hp: &Hp) -> Option<Instant> {
     gt_rec(cu, GT_EV.get().map(|s| s.step(GT_D0)).unwrap_or(0));
     Some(t0)
 }
-/// The draft call's sync has passed: its pair is read. The step's line takes it at `gt_report`.
-fn gt_draft_end(cu: &CuContextState, t0: Instant) {
+/// The draft call's sync has passed: its pair is read. The call goes to the counters of its own row count: the
+/// one-draft path drafts 2 rows after an accepted draft and 1 after a rejection.
+fn gt_draft_end(cu: &CuContextState, rows: usize, t0: Instant) {
     use std::sync::atomic::Ordering::Relaxed;
     if GT_END.swap(0, Relaxed) != 2 { return; }
     let wall = t0.elapsed().as_micros() as u64;
     let Some(s) = GT_EV.get().filter(|_| !GT_DEAD.load(Relaxed)) else { return };
     let Some(us) = gt_us(cu, s.step(GT_D0), s.step(GT_D1)) else { return };
-    let a = &GT_ACC[0];
-    a.add(GT_CALLS, 1);
-    a.add(GT_DRAFT, us);
-    a.add(GT_DWALL, wall);
+    gt_draft_add(&GT_ACC, rows, us, wall);
 }
 
 /// Microseconds between two events; `gt_elapsed` says what a failure means.
@@ -3204,6 +3229,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     // QWEN4_IGNORE_EOS: decode the full -n tokens (sustained decode measurements)
     let stop: Vec<i32> = if envv("QWEN4_IGNORE_EOS").is_some() { Vec::new() } else { [tok.eos_id, tok.eot_id, model.ple.as_ref().map(|_| 248044).unwrap_or(-1)].to_vec() };
     let mut st = State::new(&model);
+    gt_decode(false); // the prefill that follows is not decode
     let tp = Instant::now();
     let mut logits = None;
     let use_mtp = fast && use_mtp && model.mtp.is_some();
@@ -3255,6 +3281,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let pf = tp.elapsed().as_secs_f32();
     eprintln!("[qwen4] prefill {} tok in {:.2}s ({:.2} tok/s){}", ids.len(), pf, ids.len() as f32 / pf,
         if pc_skip > 0 && !pc_saved { format!(" ({} from the prompt cache)", pc_skip) } else { String::new() });
+    gt_decode(true); // from here the steps are decode: the last prefill chunk, 8 rows or fewer, was not
     if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp && pc_skip < ids.len() && !pc_saved && pc_prefix == 0) {
         model.prompt_cache_save(&st, pcp, logits.as_ref())?;
     }
@@ -9794,7 +9821,7 @@ impl<'a> Model<'a> {
         // drafts score the first 32768 ids (QWEN4_DRAFT_VOCAB, 0 = all): draft 3.2 -> 2.2 ms, same output
         let nv: usize = match envv("QWEN4_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(32768usize) { 0 => self.output.n_out, v => v };
         let out = self.head_logits_n(r, 1, nv);
-        if let Some(t0) = gt { gt_draft_end(&g.cu, t0); }
+        if let Some(t0) = gt { gt_draft_end(&g.cu, t, t0); }
         out
     }
 
@@ -10025,6 +10052,7 @@ impl<'a> Model<'a> {
         // a penalty reaches tokens the compact top-K row does not carry, and a top_k above TOPK needs more candidates
         // than it holds: this request gets the whole row (the guard clears the flag on every return path)
         let _full = FullRow::set(sp.penalises() || sp.top_k > TOPK);
+        gt_decode(false); // this request's prefill is not decode, and a step the last request left open is closed
         self.reset_state()?;
         let mut st = State::new(self);
         let use_mtp = use_mtp && self.mtp.is_some();
@@ -10051,6 +10079,7 @@ impl<'a> Model<'a> {
         }
         let mut logits = logits.ok_or("prefill gave no logits")?;
         let prefill_s = tp.elapsed().as_secs_f32();
+        gt_decode(true); // from here the steps are decode
         let td = Instant::now();
         let mut rng = Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1);
         let argmax = |v: &[f32]| cands(v, 1).0[0] as i32;
@@ -13298,8 +13327,43 @@ mod gputime_tests {
         // "a layer" divides by the layers read, so the sums carry their count: 30 recurrent and 10 attention a step
         let s = GtSums { calls: 3, draft_wall: 3_000, probe: 400, d_gdn: 12_000, d_attn: 3_700, n_gdn: 60, n_attn: 20, ..sums(2, 15_700, 11_000, 6_000, 10_060, 44_200, 46_000, 1_000, 2_400) };
         assert_eq!(gt_detail(&s), "[qwen4] gputime detail: 2 steps; experts = kernels 3.00 + wait 5.03 ms/step (the wait: the CPU's experts, then the combine, which also applies the next layer's attention norm); dense 7.85 (HC mixes, GDN or attention; the attention norm sits in the wait before it, except in the first layer and the PLE layer): 6.00 in the 30 recurrent layers (200 us a layer), 1.85 in the 10 attention layers (185 us a layer); head 0.50 (last layer to the logits), before and between the layers 0.22; draft 1.50 calls a step, 1.20 ms of GPU timeline, 1.50 ms of host; reading the events 0.20 ms/step; left out: 0 unread (layers of left-out steps; a step without its span or head counts as one)");
-        assert_eq!(gt_rows_line(2, &s), "[qwen4] gputime, 2 rows: 2 steps, dense 7.85 (recurrent 6.00, attention 1.85), router 5.50, experts 8.03 (kernels 3.00, wait 5.03), step span 22.10, host wall 23.00, gap 0.72 ms/step");
+        assert_eq!(gt_rows_line(2, &s), "[qwen4] gputime, 2 rows: 2 steps, dense 7.85 (recurrent 6.00, attention 1.85), router 5.50, experts 8.03 (kernels 3.00, wait 5.03), step span 22.10, host wall 23.00, gap 0.72, draft 1.20 ms/step (1.50 calls a step, 0.80 ms a call)");
         assert!(gt_rows_line(1, &sums(1, 10, 0, 0, 0, 10, 12, 0, 0)).starts_with("[qwen4] gputime, 1 row: 1 steps, dense 0.01 (recurrent 0.00, attention 0.00), router 0.00, experts 0.00 (kernels 0.00, wait 0.00)"));
+    }
+
+    #[test]
+    fn a_draft_call_counts_in_the_line_of_its_own_row_count() {
+        // the one-draft path drafts 2 rows after an accepted draft and 1 after a rejection: pooled, `draft` was a mix
+        // that followed the acceptance rate
+        let acc = [const { GtAcc::new() }; HYB_ROWS + 1];
+        gt_draft_add(&acc, 2, 1_000, 1_200);
+        gt_draft_add(&acc, 2, 1_400, 1_600);
+        gt_draft_add(&acc, 1, 800, 900);
+        assert_eq!(acc[2].take(), GtSums { calls: 2, draft: 2_400, draft_wall: 2_800, ..GtSums::default() }, "the two 2-row calls");
+        assert_eq!(acc[1].take(), GtSums { calls: 1, draft: 800, draft_wall: 900, ..GtSums::default() }, "the 1-row call, nowhere else");
+        for r in [0, 3, HYB_ROWS] { assert_eq!(acc[r].take(), GtSums::default(), "{r} rows: nothing"); }
+        // the row line says it: a draft a step for the steps of that row count, and a call alone where it has no step
+        let s = GtSums { steps: 4, calls: 2, draft: 2_400, draft_wall: 2_800, ..sums(4, 0, 0, 0, 0, 0, 0, 0, 2_400) };
+        assert!(gt_rows_line(2, &s).ends_with("gap 0.00, draft 0.60 ms/step (0.50 calls a step, 1.20 ms a call)"));
+        assert_eq!(gt_rows_line(1, &GtSums { calls: 3, draft: 9_000, draft_wall: 10_500, ..GtSums::default() }), "[qwen4] gputime, 1 row: 0 steps, 3 draft calls, 3.00 ms a call");
+    }
+
+    #[test]
+    fn a_step_before_the_prefill_is_over_is_not_counted() {
+        // the prefill's last chunk wants logits too and may have 8 rows or fewer (a prompt under 2048 tokens on the
+        // command line, under 256 in the server): only the flag set after the prefill tells it from decode
+        for t in 1..=HYB_ROWS {
+            assert!(!gt_counts(t, true, false), "{t} rows before the prefill is over");
+        }
+        assert!(gt_counts(1, true, true) && gt_counts(HYB_ROWS, true, true));
+        assert!(!gt_counts(HYB_ROWS + 1, true, true), "a prefill chunk");
+        assert!(!gt_counts(2, false, true), "a window whose head does not follow");
+        // the flag itself, as the two generation functions set it
+        let on = || GT_DECODE.load(std::sync::atomic::Ordering::Relaxed);
+        gt_decode(true);
+        assert!(on() && gt_counts(2, true, on()));
+        gt_decode(false);
+        assert!(!on() && !gt_counts(2, true, on()));
     }
 
     #[test]
