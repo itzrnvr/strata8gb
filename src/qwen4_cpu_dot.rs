@@ -1546,6 +1546,67 @@ mod tests {
     use super::*;
     use crate::qwen4_cpu::{dot, dot_a, dot_ref, quantize_q8k};
 
+    /// The folder of the two CPU modules, read when the test runs: `src` of the engine crate, or the folder this file
+    /// lies in when another crate includes it through a path (the tests on the Mac).
+    fn src_dir() -> std::path::PathBuf {
+        let me = std::path::PathBuf::from(file!());
+        match me.parent().filter(|_| me.is_absolute()) {
+            Some(dir) => dir.to_path_buf(),
+            None => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"),
+        }
+    }
+
+    /// The names of the functions of one file that start with `dot_`, in file order (a definition, a method, or
+    /// one that another word precedes: not a quoted or commented one).
+    fn names_starting_with_dot(text: &str) -> Vec<String> {
+        const HEAD: &str = "fn dot_";
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while let Some(p) = text[i..].find(HEAD) {
+            let at = i + p;
+            let name = at + 3;
+            let end = text[name..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map_or(text.len(), |e| name + e);
+            if at == 0 || bytes[at - 1].is_ascii_whitespace() {
+                out.push(text[name..end].to_string());
+            }
+            i = end.max(at + HEAD.len());
+        }
+        out
+    }
+
+    /// The dot functions are the known ones: seven in the engine's CPU module and `dot_tokens` here. A function of
+    /// either file whose name starts with `dot_` fails this test until it is written into the list below, so that a
+    /// new way to compute a dot product on the CPU path cannot arrive unnoticed (issue 81).
+    #[test]
+    fn the_dot_functions_are_the_known_ones() {
+        const KNOWN: [(&str, &str); 8] = [
+            ("qwen4_cpu.rs", "dot_ref"),
+            ("qwen4_cpu.rs", "dot_k45"),
+            ("qwen4_cpu.rs", "dot_q4k"),
+            ("qwen4_cpu.rs", "dot_q5k"),
+            ("qwen4_cpu.rs", "dot_iq4xs_abs"),
+            ("qwen4_cpu.rs", "dot_iq4xs"),
+            ("qwen4_cpu.rs", "dot_a"),
+            ("qwen4_cpu_dot.rs", "dot_tokens"),
+        ];
+        let dir = src_dir();
+        let mut found = Vec::new();
+        for file in ["qwen4_cpu.rs", "qwen4_cpu_dot.rs"] {
+            let path = dir.join(file);
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            found.extend(names_starting_with_dot(&text).into_iter().map(|name| (file, name)));
+        }
+        let found: Vec<(&str, &str)> = found.iter().map(|(file, name)| (*file, name.as_str())).collect();
+        assert_eq!(
+            found,
+            KNOWN.to_vec(),
+            "a function that starts with dot_ is not in the list of this test, or one is gone"
+        );
+    }
+
     fn rng(s: &mut u64) -> u32 {
         *s ^= *s << 13;
         *s ^= *s >> 7;
