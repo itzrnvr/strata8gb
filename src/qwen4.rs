@@ -408,6 +408,272 @@ fn gt_read(cu: &CuContextState, hp: &Hp, rows: usize, t0: Instant) {
     a.add(GT_NGDN, s.n_gdn); a.add(GT_NATTN, s.n_attn);
 }
 
+// ---- issue #121: a per-part timing of one prefill, behind QWEN4_PPT ----
+// QWEN4_PPT unset or 0: no sync, no timer, no line; 1: the totals over the whole prompt; 2: the totals and the same
+// numbers split by kind of layer (a recurrent layer against an attention layer). Counters of their own, a thread-local
+// reset when a prefill starts and printed once when it ends: the decode profile above (`prof_add`, PROF_NAMES, the
+// `[prof]` block) does not change. Every part is drained by a GPU sync on both sides, which ends the overlap between
+// the CPU and the GPU, so a run with the switch is slower than the same run without it: the block prints the wall
+// time of the prefill next to the parts, for that comparison.
+// Two paths are timed: the layer-major prefill (prefill_lm2) and a chunk of the chunked one (step_fast, a call with
+// 2 tokens or more). A call with fewer than 2 tokens is a decode step or the last chunk of a prompt: it is never
+// timed, so a decode step prints no block and adds no sync.
+
+/// The parts of the block, in the order it prints them (decision 3 of issue #121).
+const PPT_EMBED: usize = 0;
+const PPT_NORM_ATTN: usize = 1;
+const PPT_GDN: usize = 2;
+const PPT_ATTN: usize = 3;
+const PPT_NORM_FFN: usize = 4;
+const PPT_MOE: usize = 5;
+const PPT_MOE_MISS: usize = 6;
+const PPT_MOE_UP: usize = 7;
+const PPT_PLE: usize = 8;
+const PPT_MTP: usize = 9;
+const PPT_LOGITS: usize = 10;
+/// The loop's own work between the parts (computed, not timed: the loop minus the parts in it).
+const PPT_OTHER: usize = 11;
+const PPT_N: usize = 12;
+const PPT_NAMES: [&str; PPT_N] = ["embed", "norm_mix_attn", "gdn", "attn", "norm_mix_ffn", "moe",
+    "moe_miss_cpu", "moe_upload", "ple", "mtp_fill", "logits", "other"];
+/// The parts that belong to one layer: QWEN4_PPT=2 splits these by kind of layer, the rest sums once.
+const PPT_PER_LAYER: [bool; PPT_N] = [false, true, true, true, true, true, true, true, true, false, false, false];
+
+/// The counters of one prefill, in ms, summed over every tile and every layer of the prompt.
+#[derive(Clone, Copy)]
+struct Ppt {
+    level: u64,            // 0 = off
+    ms: [f64; PPT_N],      // the totals
+    rec: [f64; PPT_N],     // the same parts, recurrent layers only (level 2)
+    attn: [f64; PPT_N],    // the same parts, attention layers only (level 2)
+    on: [bool; PPT_N],     // a part this path does not time prints "-" instead of a number
+    nested: [bool; PPT_N], // a part measured inside another one (the chunked path's miss counters are inside moe)
+    names: [&'static str; PPT_N], // the name of each line; a path that fills a part with something else renames it
+    path: &'static str,    // which prefill this is
+    note: &'static str,    // one line about what this path can and cannot time ("" = none)
+    tok: usize,
+    layers: usize,
+    rec_layers: usize,
+    tiles: usize,          // super-chunks the prompt ran in (0 = not one figure per tile)
+    tile_tok: usize,
+    wall_ms: f64,
+    warm_ms: f64,          // the decode warm start inside the wall; -1 = not measured
+}
+
+impl Ppt {
+    fn off() -> Ppt {
+        Ppt { level: 0, ms: [0.0; PPT_N], rec: [0.0; PPT_N], attn: [0.0; PPT_N], on: [true; PPT_N], nested: [false; PPT_N],
+            names: PPT_NAMES, path: "", note: "", tok: 0, layers: 0, rec_layers: 0, tiles: 0, tile_tok: 0, wall_ms: 0.0, warm_ms: -1.0 }
+    }
+
+    /// One line: the name, the ms and the share of the wall time, in the style of the `[prof]` lines.
+    fn line(&self, name: &str, ms: f64, wall: f64, on: bool) {
+        if on {
+            eprintln!("[ppt] {:16} {:8.1} ms ({:5.1}%)", name, ms, 100.0 * ms / wall);
+        } else {
+            eprintln!("[ppt] {:16} {:>8}     (not timed on this path)", name, "-");
+        }
+    }
+
+    /// The whole block, once, at the end of the prefill. Every number is a share of the wall time.
+    fn print(&self) {
+        let wall = self.wall_ms.max(1e-6);
+        let (sum, gap) = ppt_sum_gap(self.wall_ms, &self.ms, &self.nested);
+        let what = if self.tiles > 1 {
+            format!("{} tok in {} super-chunks of <= {}", self.tok, self.tiles, self.tile_tok)
+        } else {
+            format!("{} tok", self.tok)
+        };
+        eprintln!("[ppt] ---- per-part timing of the {}: {}, {} layers ({} recurrent), QWEN4_PPT={} ----",
+            self.path, what, self.layers, self.rec_layers, self.level);
+        self.line("wall", self.wall_ms, wall, true);
+        self.line("sum of parts", sum, wall, true);
+        self.line("gap", gap, wall, true);
+        for i in 0..PPT_N {
+            self.line(self.names[i], self.ms[i], wall, self.on[i]);
+        }
+        if self.kind_split() {
+            for &is_rec in &[true, false] {
+                let arr = if is_rec { &self.rec } else { &self.attn };
+                let n = if is_rec { self.rec_layers } else { self.layers - self.rec_layers };
+                let sub: f64 = (0..PPT_N).filter(|&i| PPT_PER_LAYER[i]).map(|i| arr[i]).sum();
+                eprintln!("[ppt] ---- the {} layers only: {} of {} ----",
+                    if is_rec { "recurrent" } else { "attention" }, n, self.layers);
+                for i in (0..PPT_N).filter(|&i| PPT_PER_LAYER[i]) {
+                    self.line(self.names[i], arr[i], wall, self.on[i]);
+                }
+                self.line("subtotal", sub, wall, true);
+            }
+        }
+        let warm = if self.warm_ms >= 0.0 {
+            format!("; {:.1} ms of the gap is the decode warm start", self.warm_ms)
+        } else {
+            String::new()
+        };
+        if self.on[PPT_OTHER] {
+            eprintln!("[ppt] note: other = the loop's own work between the timed parts: the router matmul and the route launch, the device-to-device copies into the super-chunk storage, the host K/V cells staged into VRAM and written back, the slot tables, the requests to the expert-staging helper and its wait for a staging half to be free, and the kernel launches outside the parts; the sort runs inside moe, not here");
+            eprintln!("[ppt] note: around it, the copies and waits are lines of their own: embed holds the embedding upload, moe_upload the upload of a layer's experts and the wait for it, moe_miss_cpu the wait for the host gather of the experts, logits the read-back of the logits");
+            eprintln!("[ppt] note: gap = what is outside the timed loop: setup, the final GPU sync, the expert-cache reset and the decode warm start{}", warm);
+            eprintln!("[ppt] note: QWEN4_PPT drains every part with a GPU sync on both sides, which ends the CPU/GPU overlap: this wall is at or above the same prefill without the switch");
+        } else {
+            eprintln!("[ppt] note: gap = everything this path does not time{}", warm);
+            eprintln!("[ppt] note: QWEN4_PPT adds two GPU syncs around the call and nothing else on this path");
+        }
+        if !self.note.is_empty() {
+            eprintln!("[ppt] note: {}", self.note);
+        }
+    }
+
+    /// The two sections by kind of layer (level 2) are printed for the layer-major prefill only: it is the path that
+    /// fills the per-layer counters and the one that sets `tiles`. The chunked path never fills them, so its two
+    /// sections would hold nothing but zeros.
+    fn kind_split(&self) -> bool {
+        self.level >= 2 && self.tiles > 0 && (0..PPT_N).any(|i| PPT_PER_LAYER[i] && self.on[i])
+    }
+}
+
+thread_local! {
+    /// The prefill being timed on this thread (QWEN4_PPT): reset when it starts, printed once when it ends.
+    static PPT: std::cell::RefCell<Ppt> = std::cell::RefCell::new(Ppt::off());
+}
+
+/// QWEN4_PPT: unset or 0 = off, 1 = the totals over the whole prompt, 2 = the totals and the split by kind of layer.
+/// Anything else set (a typo) and "3" count as 2, so a wrong value still prints the numbers.
+fn ppt_level() -> u64 {
+    ppt_level_of(envv("QWEN4_PPT"))
+}
+
+/// The level for the text of QWEN4_PPT (`None`: the variable is not set). Text in, number out: nothing else is read,
+/// so the tests of `ppt_tests` need no environment variable.
+fn ppt_level_of(text: Option<&str>) -> u64 {
+    match text {
+        None => 0,
+        Some(v) => v.trim().parse::<u64>().map(|n| n.min(2)).unwrap_or(2),
+    }
+}
+
+/// The two computed lines of the block from its parts: the sum of the parts and the gap, the wall time minus that
+/// sum. `other` is a part like the others; a part that was measured inside another one (`nested`) is left out, so
+/// no time is counted twice.
+fn ppt_sum_gap(wall_ms: f64, ms: &[f64; PPT_N], nested: &[bool; PPT_N]) -> (f64, f64) {
+    let sum: f64 = (0..PPT_N).filter(|&i| !nested[i]).map(|i| ms[i]).sum();
+    (sum, wall_ms - sum)
+}
+
+/// The line `other` for one loop: its span minus the parts that were timed inside it (every part before `other`).
+fn ppt_other(ms: &[f64; PPT_N], loop_ms: f64) -> f64 {
+    let parts: f64 = ms[..PPT_OTHER].iter().sum();
+    loop_ms - parts
+}
+
+/// Start timing one prefill on this thread; returns the level, 0 meaning off: the caller then syncs nothing, starts
+/// no timer and prints no line.
+fn ppt_begin(path: &'static str, note: &'static str, tok: usize, layers: usize, rec_layers: usize) -> u64 {
+    let level = ppt_level();
+    if level == 0 {
+        return 0;
+    }
+    PPT.with(|c| *c.borrow_mut() = Ppt { level, path, note, tok, layers, rec_layers, ..Ppt::off() });
+    level
+}
+
+/// The super-chunks the prompt was split into (layer-major prefill only; the header line names them).
+fn ppt_tiles(nch: usize, tile_tok: usize) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.tiles = nch;
+            p.tile_tok = tile_tok;
+        }
+    });
+}
+
+/// Add one part of one layer: the caller synced the GPU before it started the timer and synced again after it, so the
+/// time is the part's own work. `rec` names the kind of layer the part belongs to (None: it belongs to no one layer),
+/// which is the split QWEN4_PPT=2 prints.
+fn ppt_add(i: usize, t: Instant, rec: Option<bool>) {
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level == 0 {
+            return;
+        }
+        p.ms[i] += ms;
+        match rec {
+            Some(true) => p.rec[i] += ms,
+            Some(false) => p.attn[i] += ms,
+            None => {}
+        }
+    });
+}
+
+/// The super-chunk loop ended: whatever it spent outside the parts is its own work, the line `other`.
+fn ppt_loop(t: Instant) {
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level == 0 {
+            return;
+        }
+        let other = ppt_other(&p.ms, ms);
+        p.ms[PPT_OTHER] += other;
+    });
+}
+
+/// Add a part that was read from a counter rather than timed (the chunked path reads what step_fast2 and r_moe count).
+fn ppt_add_ms(i: usize, ms: f64) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.ms[i] += ms;
+        }
+    });
+}
+
+/// The parts this path can time; the rest print "-". `nested` names parts that were measured inside another part, so
+/// they are printed but do not enter the sum of the parts.
+fn ppt_only(parts: &[usize], nested: &[usize]) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.on = [false; PPT_N];
+            for &i in parts {
+                p.on[i] = true;
+            }
+            for &i in nested {
+                p.nested[i] = true;
+            }
+        }
+    });
+}
+
+/// One line of the block prints under another name on this path. The chunked path fills `PPT_MOE_UP` with a counter
+/// of the decode profile, not with an upload, and the `[prof]` block has a `moe_upload` of its own (counter 4).
+fn ppt_rename(i: usize, name: &'static str) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.names[i] = name;
+        }
+    });
+}
+
+/// The prefill ended: its wall time since the first line, the decode warm start inside it, and the block.
+fn ppt_end(t: Instant, warm_ms: Option<f64>) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level == 0 {
+            return;
+        }
+        p.wall_ms = t.elapsed().as_secs_f64() * 1e3;
+        if let Some(w) = warm_ms {
+            p.warm_ms = w;
+        }
+        p.print();
+        *p = Ppt::off();
+    });
+}
+
 // ---------------------------------------------------------------- thread pool
 
 type JobRef = &'static (dyn Fn(usize) + Sync);
@@ -11785,6 +12051,11 @@ impl<'a> Model<'a> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
+        // QWEN4_PPT times this prefill and nothing else: every caller runs it on the prompt, before the first
+        // decode step, so nothing here is on the path of a decode step
+        let ppt = ppt_begin("layer-major prefill (prefill_lm2)",
+            "moe_miss_cpu / moe_upload = this prefill's own expert staging (the wait for the host gather of a layer's experts, and the H2D of them to VRAM); r_moe is not called on this path, so the decode profile's counters 9 and 10 stay 0",
+            toks.len(), hp.n_layer, hp.recr.iter().filter(|&&r| r).count()) > 0;
         let (ne, ff, k, nx) = (hp.n_embd, hp.n_ff_exp, hp.n_used, hp.n_expert);
         let hcd = HC * ne;
         if let Some(cm) = g.cpu.as_ref() {
@@ -11835,6 +12106,7 @@ impl<'a> Model<'a> {
         if envv("QWEN4_PROGRESS").is_some() {
             eprintln!("[qwen4] layer-major prefill: {} tokens in {} super-chunk(s) of <= {} (cap {})", toks.len(), nch, PRE_S, s_cap);
         }
+        ppt_tiles(nch, PRE_S);
         let mut off = 2 * lay_bytes;
         let mut carve = |n: usize| { let p = cbase + off as u64; off += (n + 255) / 256 * 256; p };
         let res_all = carve(PRE_S * hcd * 4);
@@ -11890,6 +12162,9 @@ impl<'a> Model<'a> {
         // routed-expert use of the last prompt tokens, per (layer, expert): the warm set for decode
         const WARM_W: usize = 1024;
         let hot = Mutex::new(vec![0u32; hp.n_layer * nx]);
+        // the super-chunk loop as a whole (its own work outside the parts is the line `other`); the final GPU sync is
+        // inside it, so the loop's last queued work is drained before the span ends
+        let t_loop = if ppt { Some(Instant::now()) } else { None };
         std::thread::scope(|sc| -> Result<(), String> {
             // helper: copy every expert of a requested layer into the staging half (layer % 2)
             let (req_tx, req_rx) = mpsc::channel::<usize>();
@@ -11971,6 +12246,7 @@ impl<'a> Model<'a> {
                 // embeddings -> res_all: one row a token built in parallel into the pinned buffer (compact, HC times fewer
                 // bytes), uploaded, then broadcast to the HC streams by a kernel
                 if pft { eprintln!("[pft] {:7.1} ms: embeddings start (super-chunk at {})", t_pf.elapsed().as_secs_f64() * 1e3, c_start); }
+                let tp_embed = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                 let hres = r.h_res.get() as usize;
                 let per = (r.tb * hcd / ne).max(1);   // tokens a compact batch holds
                 let mut c0 = 0;
@@ -12024,6 +12300,7 @@ impl<'a> Model<'a> {
                     g.cu.sync()?; // the staging buffer is reused next batch
                     c0 += len;
                 }
+                if let Some(t) = tp_embed { g.cu.sync()?; ppt_add(PPT_EMBED, t, None); }
                 let mut pending = 0usize; // layers requested from the helper and not yet DMA'd
                 let _ = pending;
                 let prog = envv("QWEN4_PROGRESS").is_some();
@@ -12042,12 +12319,18 @@ impl<'a> Model<'a> {
                     let b = il % 2;
                     let vb = cbase + (b * lay_bytes) as u64;
                     let submit_experts = || -> Result<(), String> {
+                        // moe_miss_cpu: the host gather of this layer's experts into the pinned staging was not done yet
+                        let tp = if ppt { Some(Instant::now()) } else { None };
                         let got = done_rx.recv().map_err(|e| e.to_string())?;
+                        if let Some(t) = tp { ppt_add(PPT_MOE_MISS, t, Some(hp.recr[il])); }
                         assert_eq!(got, il);
                         unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_swap, ev_used[b], 0), "buffer free")? };
                         let hb = hst + b * lay_bytes;
+                        // moe_upload: this layer's experts to VRAM
+                        let tp = if ppt { Some(Instant::now()) } else { None };
                         g.cu.htod_async(vb, unsafe { std::slice::from_raw_parts(hb as *const u8, lay_bytes) }, g.cu.st_swap)?;
                         unsafe { api.ck((api.cu_event_record)(ev_dma[b], g.cu.st_swap), "dma rec")? };
+                        if let Some(t) = tp { ppt_add(PPT_MOE_UP, t, Some(hp.recr[il])); }
                         // the staging half is free again once this DMA ran: ask for the next layer now (other half)
                         if il + 1 < hp.n_layer && !(early1 && il == 0) {
                             // the other staging half was read by the previous layer's DMA: wait for it before refilling
@@ -12079,6 +12362,7 @@ impl<'a> Model<'a> {
                         let len = (n - c0).min(sub);
                         let rs = res_all + (c0 * hcd * 4) as u64;
                         g.cu.dtod_async(r.res.ptr, rs, len * hcd * 4, g.cu.st_main)?;
+                        let tp_ple = if ppt && Some(il) == hp.ple_layer { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if Some(il) == hp.ple_layer {
                             let tpg = Instant::now();
                             if ple_rows.is_none() {
@@ -12094,6 +12378,8 @@ impl<'a> Model<'a> {
                             if prog { eprintln!("[qwen4] PLE gather layer {} tokens {}..{}: {:.1} ms", il, pos_base + c0, pos_base + c0 + len, tpg.elapsed().as_secs_f64() * 1e3); }
                             self.r_ple(r, e, len, false)?;
                         }
+                        if let Some(t) = tp_ple { g.cu.sync()?; ppt_add(PPT_PLE, t, Some(hp.recr[il])); }
+                        let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if self.xn_lazy(&l.hc_attn, len) {
                             self.r_norm_lazy(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
                             self.r_hc_mix_lazy(r, &l.hc_attn, gl.hc_attn_norm.ptr, len);
@@ -12101,7 +12387,14 @@ impl<'a> Model<'a> {
                             self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
                             self.r_hc_mix(r, &l.hc_attn, len);
                         }
+                        if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_ATTN, t, Some(hp.recr[il])); }
+                        let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if hp.recr[il] { self.r_gdn(r, l, gl, len, false); } else { self.r_attn(r, l, gl, pos_base + c0, len)?; }
+                        if let Some(t) = tp {
+                            g.cu.sync()?;
+                            if hp.recr[il] { ppt_add(PPT_GDN, t, Some(true)) } else { ppt_add(PPT_ATTN, t, Some(false)) }
+                        }
+                        let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if self.xn_lazy(&l.hc_ffn, len) {
                             self.r_post_norm_lazy(r, gl.hc_ffn_norm.ptr, len);
                             self.r_hc_mix_lazy(r, &l.hc_ffn, gl.hc_ffn_norm.ptr, len);
@@ -12109,6 +12402,7 @@ impl<'a> Model<'a> {
                             self.r_post_norm(r, gl.hc_ffn_norm.ptr, len);
                             self.r_hc_mix(r, &l.hc_ffn, len);
                         }
+                        if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_FFN, t, Some(hp.recr[il])); }
                         self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, len);
                         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
                             (r.logits.ptr, nx as i32, k as i32, ids_all + (c0 * k * 4) as u64, wts_all + (c0 * k * 4) as u64, gl.gsh.ptr, r.mixed.ptr, ne as i32, sg_all + (c0 * 4) as u64);
@@ -12146,10 +12440,14 @@ impl<'a> Model<'a> {
                     }
                     if !gpu_sort { g.cu.htod_async(r.d_slots.ptr, unsafe { std::slice::from_raw_parts(hs as *const u8, 3 * nx * 8) }, g.cu.st_main)?; }
                     let dsl = if gpu_sort { dslots2 + (il * 3 * nx * 8) as u64 } else { r.d_slots.ptr };
+                    // moe_upload: the wait of the main stream for this layer's experts to land in VRAM (the H2D above)
+                    let tu = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                     let tw0 = Instant::now();
                     unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, ev_dma[b], 0), "dma join")? };
                     if prog { g.cu.sync()?; tw_ += tw0.elapsed().as_secs_f64(); }
+                    if let Some(t) = tu { g.cu.sync()?; ppt_add(PPT_MOE_UP, t, Some(hp.recr[il])); }
                     // ---- phase B: MoE for the whole super-chunk on tensor cores, rows sorted by expert
+                    let tp_moe = if ppt { Some(Instant::now()) } else { None };
                     if moe_sorted {
                         let pairs = n * k;
                         let hid = r.h_ids.get() as *mut u8;
@@ -12408,14 +12706,18 @@ impl<'a> Model<'a> {
                     }
                     }
                     unsafe { api.ck((api.cu_event_record)(ev_used[b], g.cu.st_main), "used rec")? };
+                    if let Some(t) = tp_moe { g.cu.sync()?; ppt_add(PPT_MOE, t, Some(hp.recr[il])); }
                 }
                 st.pos += n;
+                let tp_head = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                 if want_logits && c_start + n == toks.len() {
                     let last = res_all + ((n - 1) * hcd * 4) as u64;
                     self.r_norm(r, last, r.head_norm.ptr, 1);
                     self.r_hc_mix(r, &self.head, 1);
                     logits = self.head_logits(r, 1)?;
                 }
+                if let Some(t) = tp_head { g.cu.sync()?; ppt_add(PPT_LOGITS, t, None); }
+                let tp_mtp = if ppt { Some(Instant::now()) } else { None };
                 if mtp {
                     let last_sc = c_start + n == toks.len();
                     let n_m = if last_sc { n - 1 } else { n };
@@ -12430,6 +12732,7 @@ impl<'a> Model<'a> {
                         g.cu.dtod_async(r.hm.ptr, res_all + ((n - 1) * hcd * 4) as u64, hcd * 4, g.cu.st_main)?;
                     }
                 }
+                if let Some(t) = tp_mtp { g.cu.sync()?; ppt_add(PPT_MTP, t, None); }
                 if prog {
                     g.cu.sync()?;
                     tb_ += tl.elapsed().as_secs_f64();
@@ -12444,6 +12747,7 @@ impl<'a> Model<'a> {
         })?;
         g.cu.sync()?;
         if pft { eprintln!("[pft] {:7.1} ms: GPU done", t_pf.elapsed().as_secs_f64() * 1e3); }
+        if let Some(t) = t_loop { ppt_loop(t); }
         // the expert cache memory was used as scratch: forget its contents
         let mut c = g.experts.as_ref().unwrap().lock().unwrap();
         if pft { eprintln!("[pft] {:7.1} ms: cache lock", t_pf.elapsed().as_secs_f64() * 1e3); }
@@ -12454,6 +12758,7 @@ impl<'a> Model<'a> {
         if let Some(cm) = g.cpu.as_ref() {
             cm.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        let tp_warm = if ppt { Some(Instant::now()) } else { None };
         if envv("QWEN4_NO_WARM").is_none() {
             // warm start: the experts the last prompt tokens used most go straight back into VRAM (decode would
             // otherwise start from an empty cache and run most experts on the CPU for its first ~100 tokens)
@@ -12470,7 +12775,9 @@ impl<'a> Model<'a> {
             drop(c);
             self.warm_experts(h, toks.len(), tw)?;
         }
+        let warm = match tp_warm { Some(t) => { g.cu.sync()?; Some(t.elapsed().as_secs_f64() * 1e3) }, None => None };
         if pft { eprintln!("[pft] {:7.1} ms: return", t_pf.elapsed().as_secs_f64() * 1e3); }
+        ppt_end(t_pf, warm);
         Ok(logits)
     }
 
@@ -12797,7 +13104,37 @@ impl<'a> Model<'a> {
 
     /// GPU-resident batch step (up to 8 tokens); same contract as step_batch.
     pub fn step_fast(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
-        self.step_fast2(st, toks, want_logits, false, false)
+        // issue #121: the chunked path (a prompt under 256 tokens, or QWEN4_NO_LM) times the wall of the call and the
+        // four counters step_fast2 and r_moe already fill. The parts inside step_fast2 are not timed: that function is
+        // another issue's region, so its parts print "-" and land in the gap.
+        // A decode step comes through this function with one token: QWEN4_PPT times no call with fewer than 2 tokens,
+        // so a decode step takes the plain path (no counter, no sync, no line) and leaves the timing state alone.
+        // The fourth counter, 10, is the profile's `miss_dma`: the host-to-device copies of the experts the cache
+        // lacks, as r_moe issues them. It is not the profile's `moe_upload` (counter 4), so it prints under its own name.
+        let ppt = toks.len() >= 2 && ppt_begin("chunked prefill (step_fast)",
+            "step_fast2 is not edited by issue #121: only the counters it and r_moe already fill are timed here; moe, ple, moe_miss_cpu and miss_dma are the rise of the decode profile's counters 3, 5, 9 and 10 over one call, and 9 and 10 sit inside moe (they are printed, not added to the sum); miss_dma is the profile's own counter 10 (the host-to-device copies of the experts the cache lacks), not the profile's moe_upload, which is counter 4; every '-' line and the gap are code inside step_fast2",
+            toks.len(), self.hp.n_layer, self.hp.recr.iter().filter(|&&r| r).count()) > 0;
+        if !ppt {
+            return self.step_fast2(st, toks, want_logits, false, false);
+        }
+        let g = self.gpu.as_ref().ok_or("--fast not enabled")?;
+        let read = || -> [u64; 11] { std::array::from_fn(|i| PROF[i].load(std::sync::atomic::Ordering::Relaxed)) };
+        g.cu.sync()?;
+        let before = read();
+        let t = Instant::now();
+        let out = self.step_fast2(st, toks, want_logits, false, false);
+        g.cu.sync()?;
+        let out = out?;
+        let after = read();
+        for (part, idx) in [(PPT_MOE, 3usize), (PPT_MOE_MISS, 9), (PPT_MOE_UP, 10), (PPT_PLE, 5)] {
+            ppt_add_ms(part, after[idx].saturating_sub(before[idx]) as f64 / 1e3);
+        }
+        ppt_only(&[PPT_MOE, PPT_MOE_MISS, PPT_MOE_UP, PPT_PLE], &[PPT_MOE_MISS, PPT_MOE_UP]);
+        // the fourth line shows counter 10 (`miss_dma`), not an upload: the layer-major path's `moe_upload` is a copy
+        // it issues and waits for itself, and the `[prof]` line `moe_upload` is counter 4
+        ppt_rename(PPT_MOE_UP, "miss_dma");
+        ppt_end(t, None);
+        Ok(out)
     }
 
     /// all_logits: logits for every token (t x vocab); snap: keep the recurrent state after each of the first
@@ -13459,5 +13796,88 @@ mod gputime_tests {
         assert!(!gputime_of(Some("0")));
         assert!(gputime_of(Some("1")));
         assert!(gputime_of(Some("on")), "as the engine's other switches: set is on");
+    }
+}
+
+/// The per-part timing of issue #121 on made-up numbers: no GPU, no model and no environment variable is needed.
+#[cfg(test)]
+mod ppt_tests {
+    use super::*;
+
+    #[test]
+    fn level_follows_the_text_of_the_variable() {
+        assert_eq!(ppt_level_of(None), 0, "not set: off");
+        assert_eq!(ppt_level_of(Some("0")), 0, "0: off");
+        assert_eq!(ppt_level_of(Some("1")), 1, "1: the totals over the whole prompt");
+        assert_eq!(ppt_level_of(Some("2")), 2, "2: the totals and the split by kind of layer");
+        assert_eq!(ppt_level_of(Some(" 1 ")), 1, "spaces around the number are allowed");
+        for text in ["3", "10", "two", "2x", ""] {
+            assert_eq!(ppt_level_of(Some(text)), 2, "{text:?}: anything else that is set counts as 2");
+        }
+    }
+
+    #[test]
+    fn sum_skips_a_part_measured_inside_another() {
+        // the chunked path: moe took 32 ms, and inside it moe_miss_cpu 6 ms and miss_dma 2 ms; ple took 5 ms
+        let mut ms = [0.0; PPT_N];
+        (ms[PPT_MOE], ms[PPT_MOE_MISS], ms[PPT_MOE_UP], ms[PPT_PLE]) = (32.0, 6.0, 2.0, 5.0);
+        let mut nested = [false; PPT_N];
+        (nested[PPT_MOE_MISS], nested[PPT_MOE_UP]) = (true, true);
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested).0, 37.0, "the two parts inside moe are not counted again");
+        nested = [false; PPT_N];
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested).0, 45.0, "no part inside another: every part counts");
+        // `other` is a part like the others
+        ms[PPT_OTHER] = 3.0;
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested).0, 48.0);
+    }
+
+    #[test]
+    fn gap_is_the_wall_minus_the_sum_of_the_parts() {
+        // the wall took 100 ms and the 12 parts 1 ms each
+        let (ms, nested) = ([1.0; PPT_N], [false; PPT_N]);
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested), (12.0, 88.0));
+        // a part left out of the sum stays in the wall, so the gap grows by its time
+        let mut nested = nested;
+        nested[PPT_MOE] = true;
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested), (11.0, 89.0));
+        // nothing timed: the whole wall is the gap
+        assert_eq!(ppt_sum_gap(100.0, &[0.0; PPT_N], &nested), (0.0, 100.0));
+        // the parts add up to more than the wall: the gap is negative, not clipped
+        assert_eq!(ppt_sum_gap(6.0, &ms, &[false; PPT_N]), (12.0, -6.0));
+    }
+
+    #[test]
+    fn other_is_what_the_loop_spent_outside_its_parts() {
+        // one loop of 100 ms with 2 ms in each of the 11 parts before `other`
+        let mut ms = [0.0; PPT_N];
+        ms[..PPT_OTHER].fill(2.0);
+        assert_eq!(ppt_other(&ms, 100.0), 78.0);
+        // what `other` already holds is not a part: the loop's span and the parts decide
+        ms[PPT_OTHER] = 500.0;
+        assert_eq!(ppt_other(&ms, 100.0), 78.0);
+        // two loops of 100 ms, added as ppt_loop does it: the parts of the first loop are 22 ms, of both 44 ms
+        let mut ms = [0.0; PPT_N];
+        for parts in [22.0, 44.0] {
+            ms[..PPT_OTHER].fill(parts / PPT_OTHER as f64);
+            ms[PPT_OTHER] += ppt_other(&ms, 100.0);
+        }
+        assert_eq!(ms[PPT_OTHER], 134.0, "78 ms after the first loop, 56 ms more after the second");
+    }
+
+    #[test]
+    fn sections_by_kind_of_layer_need_the_layer_major_path() {
+        // the chunked path at level 2: its four parts are on and it ran no super-chunk (it never calls ppt_tiles)
+        let mut p = Ppt { level: 2, ..Ppt::off() };
+        p.on = [false; PPT_N];
+        for i in [PPT_MOE, PPT_MOE_MISS, PPT_MOE_UP, PPT_PLE] {
+            p.on[i] = true;
+        }
+        assert!(!p.kind_split(), "this path fills no per-layer counters: its sections would hold zeros");
+        // the layer-major path: one super-chunk, the same four parts on
+        p.tiles = 1;
+        assert!(p.kind_split());
+        // level 1 prints the totals only
+        p.level = 1;
+        assert!(!p.kind_split());
     }
 }
