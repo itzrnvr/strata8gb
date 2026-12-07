@@ -78,6 +78,9 @@ fn prof_add(i: usize, t: Instant) {
 // `[prof]` block) does not change. Every part is drained by a GPU sync on both sides, which ends the overlap between
 // the CPU and the GPU, so a run with the switch is slower than the same run without it: the block prints the wall
 // time of the prefill next to the parts, for that comparison.
+// Two paths are timed: the layer-major prefill (prefill_lm2) and a chunk of the chunked one (step_fast, a call with
+// 2 tokens or more). A call with fewer than 2 tokens is a decode step or the last chunk of a prompt: it is never
+// timed, so a decode step prints no block and adds no sync.
 
 /// The parts of the block, in the order it prints them (decision 3 of issue #121).
 const PPT_EMBED: usize = 0;
@@ -108,6 +111,7 @@ struct Ppt {
     attn: [f64; PPT_N],    // the same parts, attention layers only (level 2)
     on: [bool; PPT_N],     // a part this path does not time prints "-" instead of a number
     nested: [bool; PPT_N], // a part measured inside another one (the chunked path's miss counters are inside moe)
+    names: [&'static str; PPT_N], // the name of each line; a path that fills a part with something else renames it
     path: &'static str,    // which prefill this is
     note: &'static str,    // one line about what this path can and cannot time ("" = none)
     tok: usize,
@@ -122,7 +126,7 @@ struct Ppt {
 impl Ppt {
     fn off() -> Ppt {
         Ppt { level: 0, ms: [0.0; PPT_N], rec: [0.0; PPT_N], attn: [0.0; PPT_N], on: [true; PPT_N], nested: [false; PPT_N],
-            path: "", note: "", tok: 0, layers: 0, rec_layers: 0, tiles: 0, tile_tok: 0, wall_ms: 0.0, warm_ms: -1.0 }
+            names: PPT_NAMES, path: "", note: "", tok: 0, layers: 0, rec_layers: 0, tiles: 0, tile_tok: 0, wall_ms: 0.0, warm_ms: -1.0 }
     }
 
     /// One line: the name, the ms and the share of the wall time, in the style of the `[prof]` lines.
@@ -137,8 +141,7 @@ impl Ppt {
     /// The whole block, once, at the end of the prefill. Every number is a share of the wall time.
     fn print(&self) {
         let wall = self.wall_ms.max(1e-6);
-        // every part, `other` included; a part measured inside another one does not count twice
-        let sum: f64 = (0..PPT_N).filter(|&i| !self.nested[i]).map(|i| self.ms[i]).sum();
+        let (sum, gap) = ppt_sum_gap(self.wall_ms, &self.ms, &self.nested);
         let what = if self.tiles > 1 {
             format!("{} tok in {} super-chunks of <= {}", self.tok, self.tiles, self.tile_tok)
         } else {
@@ -148,11 +151,11 @@ impl Ppt {
             self.path, what, self.layers, self.rec_layers, self.level);
         self.line("wall", self.wall_ms, wall, true);
         self.line("sum of parts", sum, wall, true);
-        self.line("gap", self.wall_ms - sum, wall, true);
+        self.line("gap", gap, wall, true);
         for i in 0..PPT_N {
-            self.line(PPT_NAMES[i], self.ms[i], wall, self.on[i]);
+            self.line(self.names[i], self.ms[i], wall, self.on[i]);
         }
-        if self.level >= 2 && (0..PPT_N).any(|i| PPT_PER_LAYER[i] && self.on[i]) {
+        if self.kind_split() {
             for &is_rec in &[true, false] {
                 let arr = if is_rec { &self.rec } else { &self.attn };
                 let n = if is_rec { self.rec_layers } else { self.layers - self.rec_layers };
@@ -160,7 +163,7 @@ impl Ppt {
                 eprintln!("[ppt] ---- the {} layers only: {} of {} ----",
                     if is_rec { "recurrent" } else { "attention" }, n, self.layers);
                 for i in (0..PPT_N).filter(|&i| PPT_PER_LAYER[i]) {
-                    self.line(PPT_NAMES[i], arr[i], wall, self.on[i]);
+                    self.line(self.names[i], arr[i], wall, self.on[i]);
                 }
                 self.line("subtotal", sub, wall, true);
             }
@@ -171,7 +174,8 @@ impl Ppt {
             String::new()
         };
         if self.on[PPT_OTHER] {
-            eprintln!("[ppt] note: other = the loop's own work between the parts: sorting, host<->device copies, waits on the expert staging");
+            eprintln!("[ppt] note: other = the loop's own work between the timed parts: the router matmul and the route launch, the device-to-device copies into the super-chunk storage, the host K/V cells staged into VRAM and written back, the slot tables, the requests to the expert-staging helper and its wait for a staging half to be free, and the kernel launches outside the parts; the sort runs inside moe, not here");
+            eprintln!("[ppt] note: around it, the copies and waits are lines of their own: embed holds the embedding upload, moe_upload the upload of a layer's experts and the wait for it, moe_miss_cpu the wait for the host gather of the experts, logits the read-back of the logits");
             eprintln!("[ppt] note: gap = what is outside the timed loop: setup, the final GPU sync, the expert-cache reset and the decode warm start{}", warm);
             eprintln!("[ppt] note: QWEN4_PPT drains every part with a GPU sync on both sides, which ends the CPU/GPU overlap: this wall is at or above the same prefill without the switch");
         } else {
@@ -181,6 +185,13 @@ impl Ppt {
         if !self.note.is_empty() {
             eprintln!("[ppt] note: {}", self.note);
         }
+    }
+
+    /// The two sections by kind of layer (level 2) are printed for the layer-major prefill only: it is the path that
+    /// fills the per-layer counters and the one that sets `tiles`. The chunked path never fills them, so its two
+    /// sections would hold nothing but zeros.
+    fn kind_split(&self) -> bool {
+        self.level >= 2 && self.tiles > 0 && (0..PPT_N).any(|i| PPT_PER_LAYER[i] && self.on[i])
     }
 }
 
@@ -192,10 +203,30 @@ thread_local! {
 /// QWEN4_PPT: unset or 0 = off, 1 = the totals over the whole prompt, 2 = the totals and the split by kind of layer.
 /// Anything else set (a typo) and "3" count as 2, so a wrong value still prints the numbers.
 fn ppt_level() -> u64 {
-    match envv("QWEN4_PPT") {
+    ppt_level_of(envv("QWEN4_PPT"))
+}
+
+/// The level for the text of QWEN4_PPT (`None`: the variable is not set). Text in, number out: nothing else is read,
+/// so the tests of `ppt_tests` need no environment variable.
+fn ppt_level_of(text: Option<&str>) -> u64 {
+    match text {
         None => 0,
         Some(v) => v.trim().parse::<u64>().map(|n| n.min(2)).unwrap_or(2),
     }
+}
+
+/// The two computed lines of the block from its parts: the sum of the parts and the gap, the wall time minus that
+/// sum. `other` is a part like the others; a part that was measured inside another one (`nested`) is left out, so
+/// no time is counted twice.
+fn ppt_sum_gap(wall_ms: f64, ms: &[f64; PPT_N], nested: &[bool; PPT_N]) -> (f64, f64) {
+    let sum: f64 = (0..PPT_N).filter(|&i| !nested[i]).map(|i| ms[i]).sum();
+    (sum, wall_ms - sum)
+}
+
+/// The line `other` for one loop: its span minus the parts that were timed inside it (every part before `other`).
+fn ppt_other(ms: &[f64; PPT_N], loop_ms: f64) -> f64 {
+    let parts: f64 = ms[..PPT_OTHER].iter().sum();
+    loop_ms - parts
 }
 
 /// Start timing one prefill on this thread; returns the level, 0 meaning off: the caller then syncs nothing, starts
@@ -247,8 +278,8 @@ fn ppt_loop(t: Instant) {
         if p.level == 0 {
             return;
         }
-        let parts: f64 = p.ms[..PPT_OTHER].iter().sum();
-        p.ms[PPT_OTHER] += ms - parts;
+        let other = ppt_other(&p.ms, ms);
+        p.ms[PPT_OTHER] += other;
     });
 }
 
@@ -275,6 +306,17 @@ fn ppt_only(parts: &[usize], nested: &[usize]) {
             for &i in nested {
                 p.nested[i] = true;
             }
+        }
+    });
+}
+
+/// One line of the block prints under another name on this path. The chunked path fills `PPT_MOE_UP` with a counter
+/// of the decode profile, not with an upload, and the `[prof]` block has a `moe_upload` of its own (counter 4).
+fn ppt_rename(i: usize, name: &'static str) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.names[i] = name;
         }
     });
 }
@@ -11236,6 +11278,8 @@ impl<'a> Model<'a> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
+        // QWEN4_PPT times this prefill and nothing else: every caller runs it on the prompt, before the first
+        // decode step, so nothing here is on the path of a decode step
         let ppt = ppt_begin("layer-major prefill (prefill_lm2)",
             "moe_miss_cpu / moe_upload = this prefill's own expert staging (the wait for the host gather of a layer's experts, and the H2D of them to VRAM); r_moe is not called on this path, so the decode profile's counters 9 and 10 stay 0",
             toks.len(), hp.n_layer, hp.recr.iter().filter(|&&r| r).count()) > 0;
@@ -12289,8 +12333,12 @@ impl<'a> Model<'a> {
         // issue #121: the chunked path (a prompt under 256 tokens, or QWEN4_NO_LM) times the wall of the call and the
         // four counters step_fast2 and r_moe already fill. The parts inside step_fast2 are not timed: that function is
         // another issue's region, so its parts print "-" and land in the gap.
-        let ppt = ppt_begin("chunked prefill (step_fast)",
-            "step_fast2 is not edited by issue #121: only the counters it and r_moe already fill are timed here; moe, ple, moe_miss_cpu and moe_upload are the rise of the decode profile's counters 3, 5, 9 and 10 over one call, and 9 and 10 sit inside moe (they are printed, not added to the sum); every '-' line and the gap are code inside step_fast2",
+        // A decode step comes through this function with one token: QWEN4_PPT times no call with fewer than 2 tokens,
+        // so a decode step takes the plain path (no counter, no sync, no line) and leaves the timing state alone.
+        // The fourth counter, 10, is the profile's `miss_dma`: the host-to-device copies of the experts the cache
+        // lacks, as r_moe issues them. It is not the profile's `moe_upload` (counter 4), so it prints under its own name.
+        let ppt = toks.len() >= 2 && ppt_begin("chunked prefill (step_fast)",
+            "step_fast2 is not edited by issue #121: only the counters it and r_moe already fill are timed here; moe, ple, moe_miss_cpu and miss_dma are the rise of the decode profile's counters 3, 5, 9 and 10 over one call, and 9 and 10 sit inside moe (they are printed, not added to the sum); miss_dma is the profile's own counter 10 (the host-to-device copies of the experts the cache lacks), not the profile's moe_upload, which is counter 4; every '-' line and the gap are code inside step_fast2",
             toks.len(), self.hp.n_layer, self.hp.recr.iter().filter(|&&r| r).count()) > 0;
         if !ppt {
             return self.step_fast2(st, toks, want_logits, false, false);
@@ -12308,6 +12356,9 @@ impl<'a> Model<'a> {
             ppt_add_ms(part, after[idx].saturating_sub(before[idx]) as f64 / 1e3);
         }
         ppt_only(&[PPT_MOE, PPT_MOE_MISS, PPT_MOE_UP, PPT_PLE], &[PPT_MOE_MISS, PPT_MOE_UP]);
+        // the fourth line shows counter 10 (`miss_dma`), not an upload: the layer-major path's `moe_upload` is a copy
+        // it issues and waits for itself, and the `[prof]` line `moe_upload` is counter 4
+        ppt_rename(PPT_MOE_UP, "miss_dma");
         ppt_end(t, None);
         Ok(out)
     }
@@ -12632,5 +12683,88 @@ fn spec_accept_old(logits: &[f32], d: i32, temp: f32, rng: &mut Rng) -> (bool, i
             }
             assert!((0..64).all(|i| c.at(i) == fresh[i]), "context of {} tokens", ctx.len());
         }
+    }
+}
+
+/// The per-part timing of issue #121 on made-up numbers: no GPU, no model and no environment variable is needed.
+#[cfg(test)]
+mod ppt_tests {
+    use super::*;
+
+    #[test]
+    fn level_follows_the_text_of_the_variable() {
+        assert_eq!(ppt_level_of(None), 0, "not set: off");
+        assert_eq!(ppt_level_of(Some("0")), 0, "0: off");
+        assert_eq!(ppt_level_of(Some("1")), 1, "1: the totals over the whole prompt");
+        assert_eq!(ppt_level_of(Some("2")), 2, "2: the totals and the split by kind of layer");
+        assert_eq!(ppt_level_of(Some(" 1 ")), 1, "spaces around the number are allowed");
+        for text in ["3", "10", "two", "2x", ""] {
+            assert_eq!(ppt_level_of(Some(text)), 2, "{text:?}: anything else that is set counts as 2");
+        }
+    }
+
+    #[test]
+    fn sum_skips_a_part_measured_inside_another() {
+        // the chunked path: moe took 32 ms, and inside it moe_miss_cpu 6 ms and miss_dma 2 ms; ple took 5 ms
+        let mut ms = [0.0; PPT_N];
+        (ms[PPT_MOE], ms[PPT_MOE_MISS], ms[PPT_MOE_UP], ms[PPT_PLE]) = (32.0, 6.0, 2.0, 5.0);
+        let mut nested = [false; PPT_N];
+        (nested[PPT_MOE_MISS], nested[PPT_MOE_UP]) = (true, true);
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested).0, 37.0, "the two parts inside moe are not counted again");
+        nested = [false; PPT_N];
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested).0, 45.0, "no part inside another: every part counts");
+        // `other` is a part like the others
+        ms[PPT_OTHER] = 3.0;
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested).0, 48.0);
+    }
+
+    #[test]
+    fn gap_is_the_wall_minus_the_sum_of_the_parts() {
+        // the wall took 100 ms and the 12 parts 1 ms each
+        let (ms, nested) = ([1.0; PPT_N], [false; PPT_N]);
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested), (12.0, 88.0));
+        // a part left out of the sum stays in the wall, so the gap grows by its time
+        let mut nested = nested;
+        nested[PPT_MOE] = true;
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested), (11.0, 89.0));
+        // nothing timed: the whole wall is the gap
+        assert_eq!(ppt_sum_gap(100.0, &[0.0; PPT_N], &nested), (0.0, 100.0));
+        // the parts add up to more than the wall: the gap is negative, not clipped
+        assert_eq!(ppt_sum_gap(6.0, &ms, &[false; PPT_N]), (12.0, -6.0));
+    }
+
+    #[test]
+    fn other_is_what_the_loop_spent_outside_its_parts() {
+        // one loop of 100 ms with 2 ms in each of the 11 parts before `other`
+        let mut ms = [0.0; PPT_N];
+        ms[..PPT_OTHER].fill(2.0);
+        assert_eq!(ppt_other(&ms, 100.0), 78.0);
+        // what `other` already holds is not a part: the loop's span and the parts decide
+        ms[PPT_OTHER] = 500.0;
+        assert_eq!(ppt_other(&ms, 100.0), 78.0);
+        // two loops of 100 ms, added as ppt_loop does it: the parts of the first loop are 22 ms, of both 44 ms
+        let mut ms = [0.0; PPT_N];
+        for parts in [22.0, 44.0] {
+            ms[..PPT_OTHER].fill(parts / PPT_OTHER as f64);
+            ms[PPT_OTHER] += ppt_other(&ms, 100.0);
+        }
+        assert_eq!(ms[PPT_OTHER], 134.0, "78 ms after the first loop, 56 ms more after the second");
+    }
+
+    #[test]
+    fn sections_by_kind_of_layer_need_the_layer_major_path() {
+        // the chunked path at level 2: its four parts are on and it ran no super-chunk (it never calls ppt_tiles)
+        let mut p = Ppt { level: 2, ..Ppt::off() };
+        p.on = [false; PPT_N];
+        for i in [PPT_MOE, PPT_MOE_MISS, PPT_MOE_UP, PPT_PLE] {
+            p.on[i] = true;
+        }
+        assert!(!p.kind_split(), "this path fills no per-layer counters: its sections would hold zeros");
+        // the layer-major path: one super-chunk, the same four parts on
+        p.tiles = 1;
+        assert!(p.kind_split());
+        // level 1 prints the totals only
+        p.level = 1;
+        assert!(!p.kind_split());
     }
 }
