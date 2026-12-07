@@ -93,9 +93,11 @@ fn prof_add(i: usize, t: Instant) {
 // ---------------------------------------------------------------- GPU time of a decode step (QWEN4_GPUTIME=1)
 // The profile above times the host; these are CUDA events on the main stream, so an interval is GPU timeline time
 // from one record to the next: the kernels queued in between, and idle wherever the stream waits for the host.
-// A layer has five events: before r_norm, before r_moe, after the router launch, after the expert launches and
-// after r_moe_post_norm. A step adds one before the embedding and one after the head's last kernel, a draft call
-// a pair. They are read once the step's own sync has passed: nothing here syncs. Off: no event, no line.
+// A layer has five events: at the start of its dense part, before r_moe, after the router launch, after the expert
+// launches and after r_moe_post_norm. The first is before r_norm only where that runs (the first layer and the PLE
+// layer): in the other 38 the previous layer's r_moe_post_norm already applied the attention-side norm, so that
+// norm is part of the previous layer's "wait". A step adds one before the embedding and one after the head's last
+// kernel, a draft call a pair. They are read once the step's own sync has passed: nothing here syncs. Off: no event, no line.
 
 fn gputime_of(v: Option<&str>) -> bool { v.is_some_and(|v| v != "0") }
 fn gputime_on() -> bool {
@@ -104,8 +106,10 @@ fn gputime_on() -> bool {
 }
 
 /// What the steps of one row count added up to, in microseconds: GPU timeline (dense, router, exp_k, exp_w, span,
-/// head, draft), host wall (wall, draft_wall), and counts. dense is before r_norm to before r_moe (d_gdn, d_attn:
-/// its recurrent and its attention layers); router to the exported routing (the router, and the dense kernels the
+/// head, draft), host wall (wall, draft_wall), and counts. dense is the layer's dense part up to r_moe: the HC
+/// mixes and GDN or attention (d_gdn, d_attn: its recurrent and its attention layers), with the attention-side
+/// norm only where r_norm runs (the first layer and the PLE layer; in the others it is in the previous layer's
+/// exp_w); router to the exported routing (the router, and the dense kernels the
 /// GPU still had in front of it); exp_k to the queued expert launches (the experts the GPU holds); exp_w to the end
 /// of the MoE (the host's wait for the CPU's experts, the combine). A draft call goes to the counters of its own row count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -231,7 +235,7 @@ fn gt_report() {
 
 // events of a layer, in this order
 const GT_EPL: usize = 5;
-const GT_L0: usize = 0; // before r_norm
+const GT_L0: usize = 0; // the layer's dense part starts (before r_norm where that runs)
 const GT_L1: usize = 1; // before r_moe
 const GT_L2: usize = 2; // after the router launch: the routing is exported
 const GT_LX: usize = 3; // after the expert launches
