@@ -115,11 +115,16 @@ impl Experts {
             // sane f16 block scales at the layout the dot kernels read: d (and dmin for K-quants)
             for j in 0..per_family {
                 let base = j * stride[f];
-                for (t, sz) in [(fams[f].tg, fams[f].gsz), (fams[f].tu, fams[f].usz), (fams[f].td, fams[f].dsz)] {
+                for (t, off, sz) in [
+                    (fams[f].tg, 0, fams[f].gsz),
+                    (fams[f].tu, fams[f].gsz, fams[f].usz),
+                    (fams[f].td, fams[f].gsz + fams[f].usz, fams[f].dsz),
+                ] {
                     for o in (0..sz).step_by(t.block_bytes()) {
-                        v[base + o..base + o + 2].copy_from_slice(&0x1800u16.to_le_bytes());
+                        let p = base + off + o;
+                        v[p..p + 2].copy_from_slice(&0x1800u16.to_le_bytes());
                         if matches!(t, GgmlType::Q4_K | GgmlType::Q5_K) {
-                            v[base + o + 2..base + o + 4].copy_from_slice(&0x1400u16.to_le_bytes());
+                            v[p + 2..p + 4].copy_from_slice(&0x1400u16.to_le_bytes());
                         }
                     }
                 }
@@ -510,7 +515,7 @@ mod tests {
         assert_eq!(&d[2..4], &0x1400u16.to_le_bytes());
         let (g1, u1, d1, _, _, _) = ex.parts(1);
         assert_eq!(&g1[144..146], &0x1800u16.to_le_bytes()); // expert 1: blocks 24-39 types
-        assert_eq!(&u1[144 * 512 + 2..144 * 512 + 4], &0x1400u16.to_le_bytes());
+        assert_eq!(&u1[8 * 144 + 2..8 * 144 + 4], &0x1400u16.to_le_bytes()); // row 1's first block
         assert_eq!(&d1[176..178], &0x1800u16.to_le_bytes()); // Q5_K block 176 bytes
         // payload bytes are random, not a constant filler
         let payload = &g[136 + 8..136 + 40];
