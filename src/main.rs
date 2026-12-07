@@ -608,7 +608,7 @@ mod cu {
                 (self.nvrtc_ptx)(prog, ptx.as_mut_ptr() as *mut c_char);
                 (self.nvrtc_destroy)(&mut prog);
                 // the cache is a saving: a run goes on without it, and says so (about 62 s a start on this PC)
-                let write_err = fs::write(&cache_path, &ptx).err().map(|e| e.to_string());
+                let write_err = ptx_cache::write_whole(&cache_path, &ptx).err().map(|e| e.to_string());
                 if let Some(e) = &write_err {
                     ptx_not_cached(&cache_path, e, "the compiled PTX is not cached, so every start compiles it again");
                 }
@@ -13863,28 +13863,49 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
 /// the first start of a new binary lost about 62 s of a 3-minute window to NVRTC, and a test killed at 60 s never
 /// got past it). No context is made and no model file is opened, so it runs while another copy of the engine holds
 /// the GPU. One line a source, on stdout as the self-tests' results are: `[strata8gb] ptx: <name> <arch> <bytes>
-/// <seconds> <path>`; about 0.0 s means the cache had it.
+/// <seconds> <path>`; about 0.0 s means the cache had it. A line prints only once its file reads back whole, and a
+/// source that fails does not stop the others: every failure is returned, or nothing.
 fn warm_ptx() -> Result<(), String> {
     let api = Arc::new(cu::CudaApi::load()?);
     let arch = api.device_arch(0)?;
     // every compile site: `CudaKernels::compile` (both model paths) and `Model::enable_resident` (Qwen4 with --fast,
-    // its default; compiled in any case, one more file in the cache costs nothing). A new site goes in here: the
-    // unit test of `ptx_cache::compile_asks` fails until it does.
+    // its default; compiled in any case, one more file in the cache costs nothing). A new site goes in here and
+    // into the count in the unit test of `ptx_cache::compile_asks`: the test fails from the day the site appears
+    // until both are done.
     let sources = [
         ("strata8gb_all", cuda_src::CudaKernels::inkling_ptx_source()),
         ("qwen4_resident", qwen4::resident_ptx_source()),
     ];
+    let mut failed = Vec::new();
     for (name, src) in sources {
         let t0 = Instant::now();
-        let p = api.compile_or_load_ptx(&src, &arch, name)?;
-        println!("{}", ptx_cache::warm_line(name, &arch, p.bytes.len(), t0.elapsed().as_secs_f32(), &p.path));
-        // the switch's one job is the cache file: what is not in it after this is a failure, not a warm cache
-        if ptx_cache::read(&p.path).as_deref() != Some(p.bytes.as_slice()) {
-            let why = p.write_err.as_deref().map(|e| format!(": {}", e)).unwrap_or_default();
-            return Err(format!("the PTX of {} is not in the cache file {}{}", name, p.path.display(), why));
+        let p = match api.compile_or_load_ptx(&src, &arch, name) {
+            Ok(p) => p,
+            Err(e) => {
+                failed.push(format!("{}: {}", name, e));
+                continue;
+            }
+        };
+        let seconds = t0.elapsed().as_secs_f32();
+        // the switch's one job is the cache file: the line comes from the read-back, and a failure is collected
+        match ptx_cache::warm_check(
+            name,
+            &arch,
+            seconds,
+            &p.path,
+            ptx_cache::read(&p.path).as_deref(),
+            &p.bytes,
+            p.write_err.as_deref(),
+        ) {
+            Ok(line) => println!("{}", line),
+            Err(e) => failed.push(e),
         }
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("\n"))
+    }
 }
 
 fn self_test_cpu(model_path: &Path, df2_path: Option<&Path>, zha_path: Option<&Path>) -> Result<(), String> {
@@ -29295,7 +29316,13 @@ fn main() {
     if args.get(1).map(|a| a == "--qwen4").unwrap_or(false) {
         // Qwen4-35B-A3B path (issue 81): strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]
         if let Err(e) = qwen4::cli(&args[2..]) {
-            eprintln!("Error: {}", e);
+            // --warm-ptx (which qwen4::cli runs and hands back): its failure has the line of the other form, the
+            // one a script reads. A bad command line that names the switch is said the same way: no warm-up ran.
+            if args[2..].iter().any(|a| a == "--warm-ptx") {
+                eprintln!("PTX WARM FAILED: {}", e);
+            } else {
+                eprintln!("Error: {}", e);
+            }
             std::process::exit(1);
         }
         return;
