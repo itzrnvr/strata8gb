@@ -1274,6 +1274,39 @@ fn mtp_drafts_n() -> usize {
     MTP_DRAFTS.load(std::sync::atomic::Ordering::Relaxed).clamp(1, SNAP_ROWS_MAX)
 }
 
+/// `QWEN4_COMMIT=1`: a verify window keeps the recurrent state before its first row only, and a rejected draft is undone
+/// by running the kept rows again from it (the reference's `commit`, `q36_engine.cu:3099`; llama.cpp's "GDN: use replay
+/// instead of rollback", PR 31669) instead of by one snapshot a row. Off until the card proves the parity.
+fn commit_on() -> bool { commit_on_of(envv("QWEN4_COMMIT")) }
+fn commit_on_of(v: Option<&str>) -> bool { v == Some("1") }
+
+/// Rows a verify window has at most: the certain token and `SNAP_ROWS_MAX` drafts.
+const WINDOW_ROWS_MAX: usize = SNAP_ROWS_MAX + 1;
+
+/// What the recurrent kernels keep of the state on a pass (the `snap` pointer and `nsnap` of their launches): 0 nothing;
+/// 1..=SNAP_ROWS_MAX, one snapshot a row of a verify window, slot c after row c (issue #120); `SNAP_PRE_PASS` with the
+/// commit: slot 0 alone, the state before the first row, written as the kernel starts.
+const SNAP_PRE_PASS: i32 = -1;
+fn snap_mode(snap: bool, commit: bool, rows: usize) -> i32 {
+    if !snap { 0 } else if commit { SNAP_PRE_PASS } else { rows.clamp(1, SNAP_ROWS_MAX) as i32 }
+}
+
+/// The rows a window of `rows` rows runs again when `keep` of them stay (the commit): none when all stay, since the live
+/// state is already the state after the last row; else rows 0..keep, from the state before the window. `(first, count)`.
+fn commit_replay(rows: usize, keep: usize) -> Option<(usize, usize)> {
+    debug_assert!((1..=rows).contains(&keep), "{keep} rows kept of a window of {rows}");
+    (keep < rows).then_some((0, keep))
+}
+
+/// Device bytes a commit window keeps for one row, all of it the pass computed anyway: the projection row
+/// [qkvz | beta alpha] (`nq` floats) of each of `n_gdn` recurrent layers, which is new VRAM, and the PLE's gated-value
+/// inputs (`value`, `pg`, `pmv` of the row), which stay in the pass's own buffers.
+fn commit_row_bytes(n_gdn: usize, nq: usize, n_embd: usize) -> (usize, usize) {
+    (n_gdn * nq * 4, (n_embd + HC + 1) * 4)
+}
+/// The new VRAM of the rows above, for every row a window can have: [layer][row][nq].
+fn keep_bytes(n_gdn: usize, nq: usize) -> usize { n_gdn * WINDOW_ROWS_MAX * nq * 4 }
+
 /// The early stop of a chained draft (`QWEN4_MTP_PMIN`, issue #120): a draft whose top-1 probability is under it ends
 /// the chain before it. 0 is off, the default; llama.cpp's `--spec-draft-p-min` is the same rule.
 fn mtp_pmin() -> f32 {
@@ -1292,8 +1325,9 @@ pub struct State {
     pub tokens: Vec<i32>,
     pub pos: usize,
     pub mtp_pos: usize,
-    /// Rows of the verify window whose recurrent state the kernels keep (issue #120): one snapshot a row, so a step
-    /// that drafts `snap_rows` tokens can go back to the state after any of them. 1 is the one-draft path.
+    /// Drafts of the verify window, which has `snap_rows + 1` rows: the kernels keep one snapshot a row of it, so a
+    /// step can go back to the state after any of them (issue #120), or with QWEN4_COMMIT the state before the window.
+    /// 1 is the one-draft path.
     pub snap_rows: usize,
 }
 
@@ -2703,7 +2737,7 @@ fn mtp_pos_line(by_pos: &[(usize, usize)]) -> String {
 }
 
 /// Counters of the chained-draft step (issue #120): every draft position a window tested, the totals the server
-/// returns, and the wall time of the three parts of a step.
+/// returns, and the wall time of the three parts of a step. With `QWEN4_COMMIT`: the commits that replayed rows.
 struct MtpStats {
     drafted: usize,
     accepted: usize,
@@ -2712,12 +2746,43 @@ struct MtpStats {
     t_draft: f64,
     t_rollback: f64,
     steps: usize,
+    commits: usize,    // steps whose commit ran the kept rows again (a draft was rejected)
+    commit_rows: usize, // the rows they ran
 }
 
 impl MtpStats {
     fn new(drafts: usize) -> MtpStats {
-        MtpStats { drafted: 0, accepted: 0, by_pos: vec![(0, 0); drafts.max(1)], t_verify: 0.0, t_draft: 0.0, t_rollback: 0.0, steps: 0 }
+        MtpStats { drafted: 0, accepted: 0, by_pos: vec![(0, 0); drafts.max(1)], t_verify: 0.0, t_draft: 0.0, t_rollback: 0.0, steps: 0, commits: 0, commit_rows: 0 }
     }
+}
+
+/// The part of the `MTP:` line that names the commits (`QWEN4_COMMIT` on only): `; commit replayed 12 steps (25 rows)`.
+fn mtp_commit_line(commit: bool, stats: &MtpStats) -> String {
+    if commit { format!("; commit replayed {} steps ({} rows)", stats.commits, stats.commit_rows) } else { String::new() }
+}
+
+/// `QWEN4_GEN_IDS` (a command-line run): every token the run generates is collected, and its end prints them with an
+/// FNV-1a over their bits. Two runs with the same count and hash generated the same tokens (a greedy parity check).
+static GEN_IDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+fn gen_ids_on() -> bool { envv("QWEN4_GEN_IDS").is_some() }
+fn gen_id(id: i32) {
+    if gen_ids_on() {
+        GEN_IDS.lock().unwrap().push(id);
+    }
+}
+fn ids_hash(ids: &[i32]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &id in ids {
+        for b in id.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+/// The line a run prints under `QWEN4_GEN_IDS`.
+fn gen_ids_line(ids: &[i32]) -> String {
+    format!("[qwen4] generated {} ids, hash {:016x}: {}", ids.len(), ids_hash(ids), ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "))
 }
 
 /// What one chained step committed (issue #120): the tokens to emit in order — the certain token and the drafts the
@@ -3017,6 +3082,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         // issue #120: chained drafts. The loop is `mtp_chain_generate`, which the server calls too; the draft count and
         // the early stop are settings of the process (--mtp-drafts, QWEN4_MTP_DRAFTS, QWEN4_MTP_PMIN).
         let mut sink = |id: i32| -> bool {
+            gen_id(id);
             bytes.extend(tok.token_bytes(id));
             let valid = match std::str::from_utf8(&bytes[printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
             print!("{}", String::from_utf8_lossy(&bytes[printed..printed + valid]));
@@ -3030,6 +3096,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     if use_mtp && model.mtp_drafts() < 2 {
         let (mut drafted, mut accepted) = (0usize, 0usize);
         let (mut t_verify, mut t_draft) = (0f64, 0f64);
+        let mut t_rb = 0f64; // the rejected drafts' rollback (QWEN4_COMMIT: the commit of the first row)
         let margin_gate = envv("QWEN4_MTP_MARGIN").and_then(|v| v.parse::<f32>().ok())
             .filter(|v| temp == 0.0 && v.is_finite() && *v > 0.0);
         let margin_stats = envv("QWEN4_MTP_MARGIN_STATS").as_deref() == Some("1");
@@ -3047,6 +3114,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         let dl = model.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
         let (mut d, mut margin) = pick_draft(&dl);
         let mut emit = |id: i32, bytes: &mut Vec<u8>, printed: &mut usize, n_done: &mut usize| {
+            gen_id(id);
             bytes.extend(tok.token_bytes(id));
             let valid = match std::str::from_utf8(&bytes[*printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
             print!("{}", String::from_utf8_lossy(&bytes[*printed..*printed + valid]));
@@ -3105,18 +3173,21 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 x = x2;
                 (d, margin) = pick_draft(&dl);
             } else {
-                let tm = Instant::now();
+                let tr = Instant::now();
                 model.rollback1(&mut st)?;
+                t_rb += tr.elapsed().as_secs_f64();
                 let p1 = st.pos - 1;
+                let tm = Instant::now();
                 let dl = model.mtp_forward(&mut st, &[y], 0, p1, true)?.unwrap();
                 t_draft += tm.elapsed().as_secs_f64();
                 x = y;
                 (d, margin) = pick_draft(&dl);
             }
         }
-        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step",
+        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step{}",
             accepted, drafted, 100.0 * accepted as f64 / drafted.max(1) as f64, 1e3 * t_verify / drafted.max(1) as f64,
-            1e3 * t_draft / (drafted + skipped).max(1) as f64);
+            1e3 * t_draft / (drafted + skipped).max(1) as f64,
+            if commit_on() { format!("; rollback {:.1} ms/step", 1e3 * t_rb / drafted.max(1) as f64) } else { String::new() });
         if skipped != 0 {
             eprintln!("[qwen4] MTP: skipped {} low-margin drafts; single-token verify {:.1} ms/step",
                 skipped, 1e3 * t_single / skipped as f64);
@@ -3131,6 +3202,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         if stop.contains(&id) {
             break;
         }
+        gen_id(id);
         bytes.extend(tok.token_bytes(id));
         let valid = match std::str::from_utf8(&bytes[printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
         print!("{}", String::from_utf8_lossy(&bytes[printed..printed + valid]));
@@ -3152,6 +3224,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     ssd_awake.store(false, std::sync::atomic::Ordering::Relaxed);
     let dt = td.elapsed().as_secs_f32();
     eprintln!("[qwen4] decode {} tok in {:.2}s ({:.2} tok/s)", n_done, dt, n_done as f32 / dt.max(1e-6));
+    if gen_ids_on() {
+        eprintln!("{}", gen_ids_line(&GEN_IDS.lock().unwrap()));
+    }
     if let Some(p) = model.ple.as_ref() {
         let n = PLE_N.load(std::sync::atomic::Ordering::Relaxed).max(1);
         let st = p.reader.lock().unwrap().stats();
@@ -4005,13 +4080,15 @@ extern "C" __global__ void q4_silu_q8(const float* __restrict__ gu, int ff, Q81B
 }
 
 // GDN conv (kernel 4) + silu, and the L2 norm of q/k heads, one block per 128-channel head group
-// snap: nsnap slots of the conv state, slot c written after row c (a verify window keeps one state a row)
+// snap: nsnap slots of the conv state, slot c written after row c (a verify window keeps one state a row); nsnap < 0
+// (QWEN4_COMMIT): slot 0 alone, the state before the first row, written as the kernel starts
 extern "C" __global__ void q4_gdn_conv_l2(const float* __restrict__ qkvz, int nq, float* __restrict__ st, const float* __restrict__ w,
                                           float* __restrict__ co, int ch, int T, int nl2, float eps, float* __restrict__ snap, int nsnap) {
     __shared__ float part[32];
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     bool l2 = (int)blockIdx.x < nl2;
     float s0 = st[i], s1 = st[ch + i], s2 = st[2 * ch + i];
+    if (snap != nullptr && nsnap < 0) { snap[i] = s0; snap[ch + i] = s1; snap[2 * ch + i] = s2; }
     float w0 = w[i * 4], w1 = w[i * 4 + 1], w2 = w[i * 4 + 2], w3 = w[i * 4 + 3];
     for (int c = 0; c < T; ++c) {
         float x = qkvz[(size_t)c * nq + i];
@@ -4119,6 +4196,10 @@ __device__ __forceinline__ void q4_gdn_rec2_body(const float* __restrict__ co, c
     float sr[32];
 #pragma unroll
     for (int ii = 0; ii < 32; ++ii) sr[ii] = Sh[(size_t)(i0 + ii) * d + j];
+    if (snap != nullptr && nsnap < 0) {   // a commit window (QWEN4_COMMIT): slot 0 is the state before the first row
+#pragma unroll
+        for (int ii = 0; ii < 32; ++ii) snap[(size_t)h * d * d + (size_t)(i0 + ii) * d + j] = sr[ii];
+    }
     for (int c = 0; c < T; ++c) {
         float v;
         if (FUSE_CONV) {
@@ -8785,7 +8866,8 @@ extern "C" __global__ void q4_ple_gate(const float* __restrict__ key, const floa
 }
 
 // PLE: gated value, grouped norm, dilated depthwise causal conv (kernel K, dilation dil) + silu, into the residual
-// snap: nsnap slots of the history, slot c written after row c (a verify window keeps one state a row)
+// snap: nsnap slots of the history, slot c written after row c (a verify window keeps one state a row); nsnap < 0
+// (QWEN4_COMMIT): slot 0 alone, the history before the first row, written as the kernel starts
 extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __restrict__ value,
                                         const float* __restrict__ pg, const float* __restrict__ pmv,
                                         const float* __restrict__ ncv, const float* __restrict__ w,
@@ -8793,6 +8875,7 @@ extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __
     int chn = blockIdx.x * blockDim.x + threadIdx.x, hcd = ne * hc;
     if (chn >= hcd) return;
     int h = chn / ne, i = chn % ne, H = (K - 1) * dil;
+    if (snap != nullptr && nsnap < 0) for (int f = 0; f < H; ++f) snap[(size_t)f * hcd + chn] = hist[(size_t)f * hcd + chn];
     for (int c = 0; c < T; ++c) {
         float g = pg[c * hc + h];
         float gated = value[(size_t)c * ne + i] * g;
@@ -8887,7 +8970,7 @@ struct Kvc {
 }
 
 struct GLayer {
-    snap_st: GpuAlloc, // GDN conv state, one slot a row of a verify window (MTP rollback; issue #120)
+    snap_st: GpuAlloc, // GDN conv state, one slot a row of a verify window (MTP rollback; issue #120); with QWEN4_COMMIT the state before the window
     snap_s: GpuAlloc,  // GDN recurrent state, same
     hc_attn_norm: GpuAlloc,
     hc_ffn_norm: GpuAlloc,
@@ -8921,8 +9004,11 @@ pub struct Resident {
     ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
     pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
     iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc, apart: GpuAlloc,
-    /// snapshot rows the recurrent kernels write on this call: `State::snap_rows` when the pass keeps them, 0 when not
-    snap_n: std::sync::atomic::AtomicUsize,
+    /// what the recurrent kernels keep of the state on this call (`snap_mode`): 0 when the pass keeps nothing
+    snap_n: std::sync::atomic::AtomicI32,
+    /// QWEN4_COMMIT: the projection rows [qkvz | beta alpha] the pass of a verify window read, of every recurrent layer
+    /// ([layer][row][keep_nq], up to WINDOW_ROWS_MAX rows): all the replay of the kept rows needs
+    keep: GpuAlloc, keep_nq: usize,
     res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, isel: GpuAlloc, pfsel: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
     qkvz: GpuAlloc, ba: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
@@ -8956,6 +9042,26 @@ impl<'a> Model<'a> {
         let n = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).filter(|l| matches!(l.mixer, Mixer::Gdn { .. })).count();
         (n * (3 * ch * 4 + hp.ssm_vheads * hp.ssm_state * hp.ssm_state * 4),
          hp.ple_conv.saturating_sub(1) * hp.ple_ngram * HC * hp.n_embd * 4)
+    }
+
+    /// The projection width [qkvz | beta alpha] of the trunk's recurrent layers (the widest: this model's share one).
+    fn gdn_nq(&self) -> usize {
+        self.layers.iter().filter_map(|l| match &l.mixer { Mixer::Gdn { qkvz, ba, .. } => Some(qkvz.n_out + ba.n_out), _ => None }).max().unwrap_or(0)
+    }
+
+    /// The new VRAM of the rows a verify window keeps for the replay of a commit (`keep_bytes`), with the projection
+    /// width and the number of recurrent layers they belong to.
+    fn keep_bytes(&self) -> (usize, usize, usize) {
+        let n_gdn = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Gdn { .. })).count();
+        let nq = self.gdn_nq();
+        (keep_bytes(n_gdn, nq), nq, n_gdn)
+    }
+
+    /// The projection rows of trunk layer `il` in `Resident::keep`, row 0 first: one set of `WINDOW_ROWS_MAX` rows a
+    /// recurrent layer before it, each `keep_nq` floats wide. The pass writes them and the replay reads them, both here.
+    fn keep_ptr(&self, r: &Resident, il: usize) -> u64 {
+        let gdn = self.hp.recr[..il.min(self.hp.recr.len())].iter().filter(|&&r| r).count();
+        r.keep.ptr + (gdn * WINDOW_ROWS_MAX * r.keep_nq * 4) as u64
     }
 
     pub fn enable_resident(&mut self, max_ctx: usize, tb: usize, kv_host: bool) -> Result<(), String> {
@@ -9023,6 +9129,18 @@ impl<'a> Model<'a> {
             let (row, ple) = self.snap_row_bytes();
             eprintln!("[qwen4] MTP: {} drafts a step; verify snapshots {} rows of {:.2} MB (recurrent) + {:.3} MB (PLE)",
                 snap_n, snap_n, snap_n as f64 * row as f64 / 1e6, snap_n as f64 * ple as f64 / 1e6);
+        }
+        // QWEN4_COMMIT: the window keeps the state before its first row, a rejected draft is undone by replaying the kept
+        // rows, and the rows the replay reads are the pass's own projection rows
+        let commit = use_mtp && commit_on();
+        let (keep_b, keep_nq, n_gdn) = if commit { self.keep_bytes() } else { (16, 0, 0) };
+        if commit_on() && !use_mtp {
+            eprintln!("[qwen4] QWEN4_COMMIT=1: read; idle, the model runs without the MTP layer and has no verify window");
+        }
+        if commit {
+            let (per, ple_in) = commit_row_bytes(n_gdn, keep_nq, hp.n_embd);
+            eprintln!("[qwen4] QWEN4_COMMIT: a verify window keeps the state before its first row; a rejected draft is undone by replaying the kept rows. Replay inputs: {} rows x {} layers x {} floats = {:.2} MB, and {:.2} KB a row of PLE inputs in the pass's own buffers",
+                WINDOW_ROWS_MAX, n_gdn, keep_nq, keep_b as f64 / 1e6, ple_in as f64 / 1e3);
         }
         let all: Vec<&Layer> = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).collect();
         for (il, l) in all.iter().enumerate() {
@@ -9109,7 +9227,8 @@ impl<'a> Model<'a> {
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
-            snap_n: std::sync::atomic::AtomicUsize::new(0),
+            snap_n: std::sync::atomic::AtomicI32::new(0),
+            keep: z(keep_b)?, keep_nq,
             isc: z(((64usize << 20) / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?, pfsel: z(2 * (PF_TOP * 4 + 8) * 4 + 64)?,
@@ -9563,8 +9682,9 @@ impl<'a> Model<'a> {
     /// One speculative step with chained drafts (issue #120, the shape of the reference's `spec_step`): `x` is the
     /// certain token at `st.pos`, `d1` the draft of the step before, and the block drafts d2..k one after another from
     /// its own head-normed output row. The window [x, d1..dk] goes through the main model once, k + 1 rows; row i's
-    /// logits check draft i, the first rejection ends the acceptance, and the state returns to the row the window keeps
-    /// from its snapshots — no replay through the model. `budget` is how many tokens may still be generated.
+    /// logits check draft i, the first rejection ends the acceptance, and the state returns to the row the window keeps:
+    /// from its snapshots, or with QWEN4_COMMIT by running the kept rows again (`commit_rows`). `budget` is how many
+    /// tokens may still be generated.
     fn mtp_step(&self, st: &mut State, x: i32, d1: i32, dmax: usize, budget: usize, p_min: f32, sp: &Sampling,
                 cnt: &mut Option<Counts>, rng: &mut Rng, stats: &mut MtpStats) -> Result<MtpStep, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
@@ -9629,10 +9749,13 @@ impl<'a> Model<'a> {
             Some(y) => y,
             None => sample(&lg[k * w..(k + 1) * w], sp, &st.tokens, cnt, rng),
         };
-        // a rejected draft is undone from the snapshot of the row the window keeps; every draft is sampled for nothing
+        // a rejected draft is undone: the snapshot of the row the window keeps, or with QWEN4_COMMIT the kept rows run
+        // again from the state before the window. Every draft after the rejection was sampled for nothing.
         let tr = Instant::now();
         if a < k {
             self.rollback_rows(st, k - a)?;
+            stats.commits += 1;
+            stats.commit_rows += a + 1;
         }
         stats.t_rollback += tr.elapsed().as_secs_f64();
         // the next step's first draft: the block over the accepted drafts and the next certain token, seeded by the
@@ -9691,11 +9814,11 @@ impl<'a> Model<'a> {
             x = step.next_x;
             d = step.next_d;
         }
-        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step; drafts a step {}; by position: {}; rollback {:.1} ms/step{}",
+        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step; drafts a step {}; by position: {}; rollback {:.1} ms/step{}{}",
             stats.accepted, stats.drafted, 100.0 * stats.accepted as f64 / stats.drafted.max(1) as f64,
             1e3 * stats.t_verify / stats.steps.max(1) as f64, 1e3 * stats.t_draft / stats.steps.max(1) as f64,
             dmax, mtp_pos_line(&stats.by_pos), 1e3 * stats.t_rollback / stats.steps.max(1) as f64,
-            if p_min > 0.0 { format!("; early stop p_min {:.2}", p_min) } else { String::new() });
+            if p_min > 0.0 { format!("; early stop p_min {:.2}", p_min) } else { String::new() }, mtp_commit_line(commit_on(), &stats));
         Ok((n, stats))
     }
 
@@ -9790,14 +9913,19 @@ impl<'a> Model<'a> {
         Ok((ids.len(), n, prefill_s, td.elapsed().as_secs_f32(), accepted, drafted))
     }
 
-    /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back.
+    /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back. With
+    /// QWEN4_COMMIT that is the commit of the window's first row (`commit_rows`).
     pub fn rollback1(&self, st: &mut State) -> Result<(), String> {
+        if commit_on() {
+            return self.commit_rows(st, 1, 2);
+        }
         self.rollback_to(st, 0, 1)
     }
 
     /// Undo `r` tokens of a verify window of `State::snap_rows` drafts: the recurrent state of the window's row
     /// `snap_rows - r` (the last row the window keeps) back into the live state, and `r` positions off the state.
-    /// One snapshot a row means no replay through the model; `rollback1` is the one-row case (issue #120).
+    /// One snapshot a row means no replay through the model; `rollback1` is the one-row case (issue #120). With
+    /// QWEN4_COMMIT the window kept its state before its first row: the k + 1 - r rows that stay are a commit.
     pub fn rollback_rows(&self, st: &mut State, r: usize) -> Result<(), String> {
         if r == 0 {
             return Ok(());
@@ -9806,7 +9934,43 @@ impl<'a> Model<'a> {
         if r > k {
             return Err(format!("rollback {} rows of a {}-row verify window", r, k));
         }
+        if commit_on() {
+            return self.commit_rows(st, k + 1 - r, k + 1);
+        }
         self.rollback_to(st, k - r, r)
+    }
+
+    /// The commit of a verify window (`QWEN4_COMMIT`, the reference's `commit(n_keep)`): the window ran `rows` rows on
+    /// the live state and kept the state before its first row in snapshot slot 0. `keep` rows stay. All of them: the
+    /// live state is already theirs. Fewer: slot 0 goes back into the live state and `rows - keep` positions off it,
+    /// then the conv and the recurrence run again over rows 0..keep of every recurrent layer, and the PLE history over
+    /// the same rows, from the rows the pass kept (`Resident::keep`, the PLE's own buffers): the pass's kernels on the
+    /// pass's inputs, so the state is the pass's own after row keep - 1, bit for bit. All of it is queued behind the
+    /// pass on the main stream, and the next draft call queues behind it.
+    fn commit_rows(&self, st: &mut State, keep: usize, rows: usize) -> Result<(), String> {
+        let Some((_, n)) = commit_replay(rows, keep) else { return Ok(()) };
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let hp = &self.hp;
+        self.rollback_to(st, 0, rows - keep)?;
+        for il in 0..hp.n_layer {
+            if !hp.recr[il] {
+                continue;
+            }
+            let (conv, dt, a, norm, cs, s) = match &r.layers[il].mix { GMix::Gdn { conv, dt, a, norm, st, s } => (conv, dt, a, norm, st, s), _ => unreachable!() };
+            let nq = self.layers[il].cat_mix.n_out;
+            let qk = self.keep_ptr(r, il);
+            self.rl_gdn_conv(qk, nq, conv, cs.current().ptr, n, 0, 0);
+            self.rl_gdn_rec(qk, nq, dt, a, norm, s.ptr, n, 0, 0);
+        }
+        if let Some((_, _, value, pg, pmv, _, _, ncw, convw, hist, _)) = r.ple.as_ref() {
+            // the history over the same rows; the kernel's add to the residual lands in scratch (the pass's rows are spent)
+            let (ne, hcd) = (hp.n_embd, HC * hp.n_embd);
+            let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (r.gate.ptr, value.ptr, pg.ptr, pmv.ptr, ncw.ptr, convw.ptr, hist.ptr);
+            let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, n as i32, hp.eps, 0u64, 0);
+            self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
+                cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7)]);
+        }
+        Ok(())
     }
 
     /// Copy snapshot `slot` back into the live recurrent state and take `drop` rows off the position and the tokens.
@@ -9947,7 +10111,37 @@ impl<'a> Model<'a> {
             cp(&mut b0), cp(&mut b1), cp(&mut b2)]);
     }
 
-    fn r_gdn(&self, r: &Resident, l: &Layer, gl: &GLayer, t: usize, snap: bool) {
+    /// `q4_gdn_conv_l2`: the conv state in place through `t` rows of `qk` ([qkvz | beta alpha], `nq` floats a row), silu,
+    /// and the L2 norm of the q and k heads, into `r.co`. `snap_st` with `nsnap >= 0`: a slot a row, the state after it;
+    /// `nsnap < 0`: slot 0 alone, the state before the first row (`snap_mode`).
+    fn rl_gdn_conv(&self, qk: u64, nq: usize, conv_w: &GpuAlloc, conv_state: u64, t: usize, snap_st: u64, nsnap: i32) {
+        let hp = &self.hp;
+        let r = self.res_gpu.as_ref().unwrap();
+        let (nk, nv, d) = (hp.ssm_groups, hp.ssm_vheads, hp.ssm_state);
+        let ch = d * (2 * nk + nv);
+        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn, mut nsn) =
+            (qk, nq as i32, conv_state, conv_w.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps, snap_st, nsnap);
+        self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn), cp(&mut nsn)]);
+    }
+
+    /// `q4_gdn_rec2`: the gated delta rule from the recurrent state `s` in place over the `t` rows of `qk`, their conv
+    /// output in `r.co`, into `r.o` and `r.oq8`. `snap_s` and `nsnap` as in `rl_gdn_conv`.
+    fn rl_gdn_rec(&self, qk: u64, nq: usize, dt: &GpuAlloc, a: &GpuAlloc, norm: &GpuAlloc, s: u64, t: usize, snap_s: u64, nsnap: i32) {
+        let hp = &self.hp;
+        let r = self.res_gpu.as_ref().unwrap();
+        let (nk, nv, d) = (hp.ssm_groups, hp.ssm_vheads, hp.ssm_state);
+        let ch = d * (2 * nk + nv);
+        let ba_off = (nq - 2 * nv) as u64 * 4;
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
+            (r.co.ptr, qk, nq as i32, qk + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s, r.o.ptr);
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr, snap_s, nsnap);
+        self.rl(r.f.gdn_rec2, (nv as u32, 1, 1), 4 * d as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
+            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8)]);
+    }
+
+    /// One recurrent trunk layer `il` over `t` rows. `snap`: a verify window, the kernels keep what `Resident::snap_n`
+    /// says of the state.
+    fn r_gdn(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, snap: bool) {
         let hp = &self.hp;
         let outw = match &l.mixer { Mixer::Gdn { out, .. } => out, _ => unreachable!() };
         let (conv, dt, a, norm, st, s) = match &gl.mix { GMix::Gdn { conv, dt, a, norm, st, s } => (conv, dt, a, norm, st, s), _ => unreachable!() };
@@ -9956,14 +10150,19 @@ impl<'a> Model<'a> {
         let ch = d * (2 * nk + nv);
         let cat = &l.cat_mix; // [qkvz | beta alpha] per token
         let nq = cat.n_out;
-        self.rmv(cat, r.mixed.ptr, r.mq8.ptr, r.qkvz.ptr, t);
+        let nsnap = if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+        // a commit window (nsnap < 0) writes its projection rows to this layer's rows of `keep` instead of the buffer
+        // every layer shares: the pass reads them there, and they are all the replay of the kept rows needs (r.co is
+        // computed again)
+        let qk = if nsnap < 0 { self.keep_ptr(r, il) } else { r.qkvz.ptr };
+        self.rmv(cat, r.mixed.ptr, r.mq8.ptr, qk, t);
         let active = st.current();
         if t == 1 && !snap {
             if let Some(spare) = st.spare.as_ref() {
                 use std::sync::atomic::Ordering::Relaxed;
                 let next = if st.use_spare.load(Relaxed) { &st.primary } else { spare };
                 let (mut qkvz, mut width, mut src, mut weights, mut dst) =
-                    (r.qkvz.ptr, nq as i32, active.ptr, conv.ptr, next.ptr);
+                    (qk, nq as i32, active.ptr, conv.ptr, next.ptr);
                 let (mut dt, mut a, mut norm, mut state, mut out, mut quant) =
                     (dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr, r.oq8.ptr);
                 let (mut nk, mut nv_i, mut d_i, mut ch, mut eps) = (nk as i32, nv as i32, d as i32, ch as i32, hp.eps);
@@ -9978,23 +10177,18 @@ impl<'a> Model<'a> {
                 return;
             }
         }
-        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn, mut nsnap) =
-            (r.qkvz.ptr, nq as i32, active.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps,
-             if snap { gl.snap_st.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) as i32 } else { 0 });
+        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps) =
+            (qk, nq as i32, active.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps);
         if t > 8 && !snap && envv("QWEN4_CONV_SEQ").is_none() {
             self.rl(r.f.gdn_conv_par, ((ch / d) as u32, t as u32, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps)]);
             self.rl(r.f.gdn_conv_state, (((ch + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut ich), cp(&mut it)]);
         } else {
-            self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn), cp(&mut nsnap)]);
+            self.rl_gdn_conv(qk, nq, conv, active.ptr, t, if snap { gl.snap_st.ptr } else { 0u64 }, nsnap);
         }
         let ba_off = (nq - 2 * nv) as u64 * 4;
-        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
-            (r.co.ptr, r.qkvz.ptr, nq as i32, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr);
-        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr,
-            if snap { gl.snap_s.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) as i32 } else { 0 });
         if t > 2 && !snap && d == 128 && envv("QWEN4_GDN2").is_none() {
             // prefill: warp-per-32-columns recurrence (state in registers, no per-token barriers), then the norm
-            let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_, mut c6_) = (r.co.ptr, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, s.ptr, r.o.ptr);
+            let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_, mut c6_) = (r.co.ptr, qk + ba_off, nq as i32, dt.ptr, a.ptr, s.ptr, r.o.ptr);
             let (mut c7_, mut c8_, mut c9_, mut c10_) = (t as i32, nk as i32, nv as i32, ch as i32);
             let g4 = envv("QWEN4_GDN5").is_none();
             const CK: usize = 32;
@@ -10010,7 +10204,7 @@ impl<'a> Model<'a> {
             if chunked {
                 let (wg, ug, pg, lgg) = (r.gate.ptr, r.gate.ptr + wb as u64, r.qf.ptr, r.qf.ptr + (nch * nv * CK * CK * 4) as u64);
                 let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5, mut e6, mut e7, mut e8, mut e9, mut e10, mut e11, mut e12) =
-                    (r.co.ptr, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, wg, ug, pg, lgg, t as i32, nk as i32, nv as i32, ch as i32);
+                    (r.co.ptr, qk + ba_off, nq as i32, dt.ptr, a.ptr, wg, ug, pg, lgg, t as i32, nk as i32, nv as i32, ch as i32);
                 let (phase1, phase1_threads) = if chunked_tc1 { (r.f.gdn_ck1_tc, 128) } else { (r.f.gdn_ck1, 256) };
                 self.rl(phase1, (nch as u32, nv as u32, 1), phase1_threads, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4), cp(&mut e5), cp(&mut e6), cp(&mut e7), cp(&mut e8),
                     cp(&mut e9), cp(&mut e10), cp(&mut e11), cp(&mut e12)]);
@@ -10077,11 +10271,10 @@ impl<'a> Model<'a> {
                 };
                 eprintln!("[check] GDN chunked vs token loop, {} tokens: output rel err {:.2e}, state rel err {:.2e}", t, rel(&oc, &orf), rel(&sc, &srf));
             }
-            let (mut n0_, mut n1_, mut n2_, mut n3_, mut n4_, mut n5_, mut n6_, mut n7_) = (r.o.ptr, r.qkvz.ptr, nq as i32, ch as i32, norm.ptr, nv as i32, hp.eps, r.oq8.ptr);
+            let (mut n0_, mut n1_, mut n2_, mut n3_, mut n4_, mut n5_, mut n6_, mut n7_) = (r.o.ptr, qk, nq as i32, ch as i32, norm.ptr, nv as i32, hp.eps, r.oq8.ptr);
             self.rl(r.f.gdn_onorm, ((t * nv) as u32, 1, 1), 128, &mut [cp(&mut n0_), cp(&mut n1_), cp(&mut n2_), cp(&mut n3_), cp(&mut n4_), cp(&mut n5_), cp(&mut n6_), cp(&mut n7_)]);
         } else {
-        self.rl(r.f.gdn_rec2, (nv as u32, 1, 1), 4 * d as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
-            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8)]);
+            self.rl_gdn_rec(qk, nq, dt, a, norm, s.ptr, t, if snap { gl.snap_s.ptr } else { 0u64 }, nsnap);
         }
         self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
     }
@@ -11700,7 +11893,7 @@ impl<'a> Model<'a> {
                             self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
                             self.r_hc_mix(r, &l.hc_attn, len);
                         }
-                        if hp.recr[il] { self.r_gdn(r, l, gl, len, false); } else { self.r_attn(r, l, gl, pos_base + c0, len)?; }
+                        if hp.recr[il] { self.r_gdn(r, il, l, gl, len, false); } else { self.r_attn(r, l, gl, pos_base + c0, len)?; }
                         if self.xn_lazy(&l.hc_ffn, len) {
                             self.r_post_norm_lazy(r, gl.hc_ffn_norm.ptr, len);
                             self.r_hc_mix_lazy(r, &l.hc_ffn, gl.hc_ffn_norm.ptr, len);
@@ -12388,7 +12581,7 @@ impl<'a> Model<'a> {
         let hcd = HC * ne;
         let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (r.res.ptr, value.ptr, pg.ptr, pmv.ptr, ncw.ptr, convw.ptr, hist.ptr);
         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps,
-            if snap { hsnap.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) as i32 } else { 0 });
+            if snap { hsnap.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 });
         self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
             cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7)]);
         Ok(())
@@ -12399,8 +12592,10 @@ impl<'a> Model<'a> {
         self.step_fast2(st, toks, want_logits, false, false)
     }
 
-    /// all_logits: logits for every token (t x vocab); snap: keep the recurrent state after each of the first
-    /// `State::snap_rows` tokens (MTP verify: one snapshot a draft, so a rejected draft can be undone without a replay)
+    /// all_logits: logits for every token (t x vocab); snap: a verify window. The recurrent kernels keep what
+    /// `snap_mode` says of the state: after each of the first `State::snap_rows` rows (MTP verify: one snapshot a draft,
+    /// so a rejected draft is undone without a replay), or with QWEN4_COMMIT the state before the window alone, and the
+    /// commit replays the kept rows (`commit_rows`)
     pub fn step_fast2(&self, st: &mut State, toks: &[i32], want_logits: bool, all_logits: bool, snap: bool) -> Result<Option<Vec<f32>>, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
@@ -12410,7 +12605,9 @@ impl<'a> Model<'a> {
         let t = toks.len();
         assert!(t >= 1 && t <= r.tb);
         // the recurrent kernels read this while the layers run (a field of Resident: no signature changes, issue #120)
-        r.snap_n.store(if snap { st.snap_rows.clamp(1, SNAP_ROWS_MAX) } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        let mode = snap_mode(snap, commit_on(), st.snap_rows);
+        assert!(mode != SNAP_PRE_PASS || t <= WINDOW_ROWS_MAX, "a commit window is at most {WINDOW_ROWS_MAX} rows, not {t}");
+        r.snap_n.store(mode, std::sync::atomic::Ordering::Relaxed);
         st.tokens.extend_from_slice(toks);
         let ple_toks = &st.tokens[st.tokens.len().saturating_sub(t + 8)..];
         let mut ple_reply = if t <= 2 {
@@ -12455,7 +12652,7 @@ impl<'a> Model<'a> {
             }
             self.r_hc_mix(r, &l.hc_attn, t);
             if hp.recr[il] {
-                self.r_gdn(r, l, gl, t, snap);
+                self.r_gdn(r, il, l, gl, t, snap);
             } else {
                 self.r_attn(r, l, gl, st.pos, t)?;
             }
@@ -12936,5 +13133,129 @@ mod hybrid_moe_tests {
     #[should_panic(expected = "past the 64-bit mask")]
     fn a_pair_past_the_mask_is_refused() {
         let _ = pair_mask(&[HYB_PAIRS]);
+    }
+}
+
+/// The commit of a verify window (`QWEN4_COMMIT`) without a GPU and without a model: which rows run again, what a
+/// window keeps for it, the snapshot rows and the VRAM budget with the switch off and on, and the lines that say it.
+/// The kernels themselves ran on this Mac as C++ (one OS thread a CUDA thread), not here: see the handoff.
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+
+    /// This model as the engine loads it: 40 trunk layers, 30 of them recurrent, 2048 wide; a recurrent layer projects
+    /// [qkvz | beta alpha]: 8192 conv channels (128 x (2 x 16 key heads + 32 value heads)), 32 gates of 128, 32 betas,
+    /// 32 alphas. Its PLE keeps 9 rows of history (the 0.295 MB the load line prints).
+    const N_GDN: usize = 30;
+    const NQ: usize = 8192 + 32 * 128 + 2 * 32;
+    const NE: usize = 2048;
+    fn snap_row() -> (usize, usize) {
+        (N_GDN * (3 * 8192 * 4 + 32 * 128 * 128 * 4), 9 * HC * NE * 4)
+    }
+
+    #[test]
+    fn a_window_is_as_long_as_the_hybrid_moe_path_takes_rows() {
+        assert_eq!(WINDOW_ROWS_MAX, 8);
+        assert_eq!(WINDOW_ROWS_MAX, HYB_ROWS, "every row of a window goes through the hybrid MoE paths");
+        assert_eq!(WINDOW_ROWS_MAX, SNAP_ROWS_MAX + 1, "the certain token and the drafts");
+    }
+
+    #[test]
+    fn every_row_kept_runs_nothing_again() {
+        for rows in 2..=WINDOW_ROWS_MAX {
+            assert_eq!(commit_replay(rows, rows), None, "{rows} rows, all kept: the live state is already theirs");
+        }
+        assert_eq!(commit_replay(2, 2), None, "the one-draft path with its draft accepted");
+    }
+
+    #[test]
+    fn a_rejected_draft_runs_the_kept_rows_again_from_the_first() {
+        assert_eq!(commit_replay(2, 1), Some((0, 1)), "the one-draft path: row 0, the certain token, again");
+        for rows in 2..=WINDOW_ROWS_MAX {
+            for keep in 1..rows {
+                assert_eq!(commit_replay(rows, keep), Some((0, keep)), "{keep} of {rows} rows kept: rows 0..{keep}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_rollback_of_the_refused_drafts_keeps_the_certain_token_and_the_accepted_ones() {
+        // mtp_step: a window of k + 1 rows, a drafts accepted, `rollback_rows(st, k - a)`: k + 1 - (k - a) = a + 1 rows
+        // stay, which run again from row 0 unless every draft was accepted
+        for k in 1..=SNAP_ROWS_MAX {
+            for a in 0..=k {
+                let (rows, r) = (k + 1, k - a);
+                let keep = rows - r;
+                assert_eq!(keep, a + 1);
+                assert_eq!(commit_replay(rows, keep), (a < k).then_some((0, a + 1)), "k {k}, accepted {a}");
+            }
+        }
+        assert_eq!(commit_replay(2, 2 - 1), Some((0, 1)), "rollback1: a window of 2 rows, 1 dropped");
+    }
+
+    #[test]
+    fn a_window_keeps_the_projection_rows_of_its_recurrent_layers() {
+        assert_eq!(NQ, 12352);
+        let (per, ple_in) = commit_row_bytes(N_GDN, NQ, NE);
+        assert_eq!(per, 1_482_240, "new VRAM a row: 30 layers of 49,408 bytes, against a snapshot row of 65.9 MB");
+        assert_eq!(ple_in, 8_212, "the PLE's value, gate and mean of the row: the pass's own buffers, none new");
+        assert_eq!(keep_bytes(N_GDN, NQ), 11_857_920, "every row a window can have: 8 x 1,482,240");
+        assert_eq!(keep_bytes(N_GDN, NQ), per * WINDOW_ROWS_MAX);
+        assert_eq!(keep_bytes(0, NQ), 0, "a model without recurrent layers keeps nothing");
+    }
+
+    #[test]
+    fn a_snapshot_row_is_every_recurrent_layer_s_state_and_the_ple_history() {
+        let (row, ple) = snap_row();
+        assert_eq!(row, 65_863_680, "30 x (98,304 bytes of conv history + 2,097,152 of recurrent state)");
+        assert_eq!(ple, 294_912, "9 x 4 x 2048 x 4");
+        assert_eq!(row + ple, 66_158_592, "the 66 MB a row takes from the expert cache");
+        assert_eq!((row + ple) / commit_row_bytes(N_GDN, NQ, NE).0, 44, "one snapshot row is 44.6 kept rows: 64.7 MB of its 66.2 are given back, a row");
+    }
+
+    #[test]
+    fn the_kernels_hear_minus_one_for_a_verify_window_only_with_the_switch_on() {
+        assert_eq!(SNAP_PRE_PASS, -1);
+        assert_eq!(snap_mode(false, true, 7), 0, "no verify window: nothing is kept, switch or not");
+        assert_eq!(snap_mode(false, false, 7), 0);
+        for rows in 1..=SNAP_ROWS_MAX {
+            assert_eq!(snap_mode(true, true, rows), SNAP_PRE_PASS, "{rows} drafts: the state before the window, in slot 0");
+            assert_eq!(snap_mode(true, false, rows), rows as i32, "{rows} drafts, switch off: a snapshot a row, as before");
+        }
+        assert_eq!(snap_mode(true, false, 0), 1, "no setting is the one-draft path");
+        assert_eq!(snap_mode(true, false, 99), SNAP_ROWS_MAX as i32, "above the window is the window");
+    }
+
+    #[test]
+    fn the_switch_is_one_and_nothing_else() {
+        assert!(commit_on_of(Some("1")));
+        for v in [None, Some("0"), Some(""), Some("true"), Some(" 1"), Some("yes")] {
+            assert!(!commit_on_of(v), "{v:?} leaves the snapshots as they were");
+        }
+    }
+
+    #[test]
+    fn the_commit_line_counts_the_steps_that_ran_rows_again() {
+        let mut s = MtpStats::new(7);
+        assert_eq!(mtp_commit_line(false, &s), "", "switch off: the MTP: line is the one of issue #120");
+        assert_eq!(mtp_commit_line(true, &s), "; commit replayed 0 steps (0 rows)", "switch on, every draft accepted");
+        s.commits = 12;
+        s.commit_rows = 25;
+        assert_eq!(mtp_commit_line(true, &s), "; commit replayed 12 steps (25 rows)");
+        assert_eq!((s.commits, s.commit_rows), (12, 25), "a step that replays a + 1 rows counts once and its rows");
+    }
+
+    #[test]
+    fn the_ids_line_names_the_tokens_and_a_hash_of_their_bytes() {
+        assert_eq!(ids_hash(&[]), 0xcbf29ce484222325, "FNV-1a's offset basis");
+        let mut h = 0xcbf29ce484222325u64;
+        for b in [1u32.to_le_bytes(), 2_147_483_648u32.to_le_bytes()].concat() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        assert_eq!(ids_hash(&[1, i32::MIN]), h, "the ids' little-endian bytes, in order");
+        assert_ne!(ids_hash(&[1, 2]), ids_hash(&[2, 1]), "another order is another run");
+        assert_eq!(gen_ids_line(&[151944, 198, 9707]), format!("[qwen4] generated 3 ids, hash {:016x}: 151944 198 9707", ids_hash(&[151944, 198, 9707])));
+        assert_eq!(gen_ids_line(&[]), "[qwen4] generated 0 ids, hash cbf29ce484222325: ");
     }
 }
