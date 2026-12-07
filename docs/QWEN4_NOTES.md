@@ -32,9 +32,13 @@ strata8gb --qwen4 <model.gguf> --serve [--host 127.0.0.1] [--port 8092] [--api-k
 - `--mtp` turns the block on and drafts one token a step (the default, unchanged). `--mtp-drafts N` (1 to 7, default 1;
   `QWEN4_MTP_DRAFTS` overrides the flag, `QWEN4_MTP_PMIN` stops the chain at a low draft probability) chains the block's
   own output for up to N drafts and verifies them in one window of N + 1 rows (issue #120). A draft beyond the first takes
-  about 79 MB of recurrent snapshots out of the MTP share of the VRAM budget; with 2 or more the `MTP:` line also prints
-  the drafts a step, the acceptance of each draft position and the rollback time. `QWEN4_MTP_MARGIN` applies to the
-  one-draft path only.
+  one snapshot row (65.9 MB of recurrent state and 0.3 MB of PLE history) out of the MTP share of the VRAM budget; with 2
+  or more the `MTP:` line also prints the drafts a step, the acceptance of each draft position and the rollback time.
+  `QWEN4_MTP_MARGIN` applies to the one-draft path only.
+- `QWEN4_COMMIT=1` (off by default; issue #81): a verify window keeps the state before its first row only, and a rejected
+  draft is undone by running the kept rows again, so every draft count takes one snapshot row in all and about 1.5 MB a
+  window row for the replay's inputs (11.9 MB at 8 rows). The `MTP:` line then ends with `commit replayed N steps (M rows)`,
+  and its rollback time holds the replay. `QWEN4_GEN_IDS` makes a command-line run print the ids it generated with a hash.
 
 - Endpoints:
   - `GET /health` and `GET /v1/kv/status`: status, busy flag, counters, last request timing;

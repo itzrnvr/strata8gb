@@ -1291,6 +1291,11 @@ fn snap_mode(snap: bool, commit: bool, rows: usize) -> i32 {
     if !snap { 0 } else if commit { SNAP_PRE_PASS } else { rows.clamp(1, SNAP_ROWS_MAX) as i32 }
 }
 
+/// Snapshot rows a verify window is given at load: one a draft, or with the commit the one before the window.
+fn snap_rows_alloc(drafts: usize, commit: bool) -> usize {
+    if commit { 1 } else { drafts.clamp(1, SNAP_ROWS_MAX) }
+}
+
 /// The rows a window of `rows` rows runs again when `keep` of them stay (the commit): none when all stay, since the live
 /// state is already the state after the last row; else rows 0..keep, from the state before the window. `(first, count)`.
 fn commit_replay(rows: usize, keep: usize) -> Option<(usize, usize)> {
@@ -1306,6 +1311,12 @@ fn commit_row_bytes(n_gdn: usize, nq: usize, n_embd: usize) -> (usize, usize) {
 }
 /// The new VRAM of the rows above, for every row a window can have: [layer][row][nq].
 fn keep_bytes(n_gdn: usize, nq: usize) -> usize { n_gdn * WINDOW_ROWS_MAX * nq * 4 }
+
+/// The VRAM a draft setting takes beyond the one-draft path, in bytes: the snapshot rows beyond the first; with the
+/// commit, the rows the window keeps for the replay instead of them. `snap_row` is `snap_row_bytes`.
+fn mtp_extra_bytes(drafts: usize, commit: bool, snap_row: (usize, usize), keep: usize) -> usize {
+    (snap_rows_alloc(drafts, commit) - 1) * (snap_row.0 + snap_row.1) + if commit { keep } else { 0 }
+}
 
 /// The early stop of a chained draft (`QWEN4_MTP_PMIN`, issue #120): a draft whose top-1 probability is under it ends
 /// the chain before it. 0 is off, the default; llama.cpp's `--spec-draft-p-min` is the same rule.
@@ -2932,9 +2943,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         } else { 0.0 };
         // the MTP share: the block's K/V, its 96-slot expert cache and the verify window's snapshots. A step that drafts
         // D tokens keeps one recurrent state a draft, and the one-draft path already held one of those rows (0.5 GB).
+        // With QWEN4_COMMIT the window keeps that one row, the state before it, and the rows of its replay instead.
         let mtp_take = if use_mtp {
             let (row, ple) = model.snap_row_bytes();
-            0.5 + (mtp_drafts_n().saturating_sub(1) * (row + ple)) as f64 / 1e9
+            0.5 + mtp_extra_bytes(mtp_drafts_n(), commit_on(), (row, ple), model.keep_bytes().0) as f64 / 1e9
         } else { 0.0 };
         let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + extra_conv + mtp_take;
         cache_gb = (4.17 - extra).max(1.0); // ~30 MB margin: an over-full card fails launches (error 2) or pages
@@ -9122,17 +9134,18 @@ impl<'a> Model<'a> {
         let mut host_kv: Vec<(usize, usize)> = Vec::new();
         let mut kv_first = 0usize;                // cells the page-locked K/V stores hold at first (0: K/V in VRAM)
         let use_mtp = self.mtp.is_some();
-        // snapshot slots: one a row of a verify window (issue #120). 1 without MTP and on the one-draft path, which is
-        // the allocation this engine always had; a longer draft takes one row a draft.
-        let snap_n = if use_mtp { mtp_drafts_n() } else { 1 };
-        if snap_n >= 2 {
-            let (row, ple) = self.snap_row_bytes();
-            eprintln!("[qwen4] MTP: {} drafts a step; verify snapshots {} rows of {:.2} MB (recurrent) + {:.3} MB (PLE)",
-                snap_n, snap_n, snap_n as f64 * row as f64 / 1e6, snap_n as f64 * ple as f64 / 1e6);
-        }
         // QWEN4_COMMIT: the window keeps the state before its first row, a rejected draft is undone by replaying the kept
         // rows, and the rows the replay reads are the pass's own projection rows
         let commit = use_mtp && commit_on();
+        // snapshot slots: one a row of a verify window (issue #120). 1 without MTP and on the one-draft path, which is
+        // the allocation this engine always had; a longer draft takes one row a draft, or with the commit the one row of
+        // the state before the window, and the rows of the replay (`keep`) instead of the rest.
+        let snap_n = if use_mtp { snap_rows_alloc(mtp_drafts_n(), commit) } else { 1 };
+        if use_mtp && (snap_n >= 2 || commit) {
+            let (row, ple) = self.snap_row_bytes();
+            eprintln!("[qwen4] MTP: {} drafts a step; verify snapshots {} rows of {:.2} MB (recurrent) + {:.3} MB (PLE)",
+                mtp_drafts_n(), snap_n, snap_n as f64 * row as f64 / 1e6, snap_n as f64 * ple as f64 / 1e6);
+        }
         let (keep_b, keep_nq, n_gdn) = if commit { self.keep_bytes() } else { (16, 0, 0) };
         if commit_on() && !use_mtp {
             eprintln!("[qwen4] QWEN4_COMMIT=1: read; idle, the model runs without the MTP layer and has no verify window");
@@ -9222,7 +9235,7 @@ impl<'a> Model<'a> {
             xg: z(t * hp.n_used * q8b(ne))?,
             hm: z(t * hcd * 4)?, me: z(t * ne * 4)?, mx: z(if use_mtp { t * HC * 2 * ne * 4 } else { 16 })?, mxq: z(if use_mtp { t * HC * q8b(2 * ne) } else { 16 })?,
             m_norms: match self.mtp.as_ref() { Some(m) => Some((up(&m.enorm)?, up(&m.hnorm)?, up(&m.head.norm)?)), None => None },
-            mtp_seed: z(if use_mtp && snap_n >= 2 { hcd * 4 } else { 16 })?,
+            mtp_seed: z(if use_mtp && mtp_drafts_n() >= 2 { hcd * 4 } else { 16 })?, // a chained draft's seed row: the draft count, not the snapshots
             kv_host, kv_cells: std::sync::atomic::AtomicUsize::new(kv_first), kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
@@ -13211,6 +13224,36 @@ mod commit_tests {
         assert_eq!(ple, 294_912, "9 x 4 x 2048 x 4");
         assert_eq!(row + ple, 66_158_592, "the 66 MB a row takes from the expert cache");
         assert_eq!((row + ple) / commit_row_bytes(N_GDN, NQ, NE).0, 44, "one snapshot row is 44.6 kept rows: 64.7 MB of its 66.2 are given back, a row");
+    }
+
+    #[test]
+    fn one_snapshot_row_with_the_commit_however_many_drafts() {
+        for d in 1..=SNAP_ROWS_MAX {
+            assert_eq!(snap_rows_alloc(d, false), d, "{d} drafts: a row a draft (issue #120)");
+            assert_eq!(snap_rows_alloc(d, true), 1, "{d} drafts: the state before the window only");
+        }
+        assert_eq!(snap_rows_alloc(0, false), 1, "no drafts is the one-draft path");
+        assert_eq!(snap_rows_alloc(99, false), SNAP_ROWS_MAX, "above the window is the window");
+    }
+
+    #[test]
+    fn the_budget_gives_the_snapshot_rows_back_and_takes_the_kept_rows() {
+        let row = snap_row();
+        let keep = keep_bytes(N_GDN, NQ);
+        assert_eq!(mtp_extra_bytes(1, false, row, keep), 0, "off, one draft: nothing beyond the one-draft path's 0.5 GB, as before");
+        for d in 2..=SNAP_ROWS_MAX {
+            assert_eq!(mtp_extra_bytes(d, false, row, keep), (d - 1) * (row.0 + row.1), "off, {d} drafts: as before");
+            assert_eq!(mtp_extra_bytes(d, true, row, keep), keep, "on, {d} drafts: the replay's rows instead of the snapshots");
+        }
+        assert_eq!(mtp_extra_bytes(1, true, row, keep), keep, "on, one draft: the replay's rows are new VRAM");
+        // what the expert cache gains (positive) or gives (negative), in bytes, at 2, 4 and 8 rows of a window
+        let gain = |d: usize| mtp_extra_bytes(d, false, row, keep) as i128 - mtp_extra_bytes(d, true, row, keep) as i128;
+        assert_eq!(gain(1), -(keep as i128), "2 rows: 11.86 MB given");
+        assert_eq!(gain(3), 120_459_264, "4 rows: two snapshot rows less the kept rows");
+        assert_eq!(gain(7), 385_093_632, "8 rows: six snapshot rows less the kept rows");
+        assert_eq!((gain(7) as f64 / 1e9 * 1000.0).round(), 385.0, "the GB of the budget line, in MB");
+        assert_eq!(mtp_extra_bytes(7, false, row, keep) as f64 / 1e9, 0.396_951_552, "the 0.40 GB the budget took at 8 rows before");
+        assert_eq!(mtp_extra_bytes(7, true, row, keep) as f64 / 1e9, 0.011_857_920, "and now");
     }
 
     #[test]
