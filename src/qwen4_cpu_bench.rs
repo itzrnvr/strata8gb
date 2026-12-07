@@ -20,7 +20,10 @@
 //! it has no E=40 point, so its two RAM lines say `n/a`.
 //!
 //! A run stops at the first loop top after `BUDGET` (20 s) and prints `[cpubench] budget_stop`
-//! and then its summary with the points measured so far.
+//! and then its summary with the points measured so far. The sweep walks its grids so that the
+//! points of the two RAM lines come first (T=8 opens the thread loop, the largest R opens the
+//! `moe` pass, E=40 opens every expert loop; the rest keep their order), so a run that the limit
+//! ends early still has them.
 //!
 //! No model file, no GPU, no environment variable is needed: `main` dispatches the switch before
 //! any model or GPU work and exits. `moe` reads `QWEN4_NO_CPUSHARE` to decide whether several rows
@@ -57,6 +60,10 @@ pub const RS_QUICK: &[usize] = &[2];
 pub const TS_QUICK: &[usize] = &[8, 16];
 /// Copy points run at these thread counts only (the promotion ring copies on one thread).
 pub const TS_COPY: &[usize] = &[1, 2];
+/// The RAM-rate point of the summary (`moe_E40_T8_gbps`, `read_over_moe_E40_T8`): 40 experts at 8 threads,
+/// at the largest R of the sweep. The run measures it first (`run_order`).
+pub const E_RAM: usize = 40;
+pub const T_RAM: usize = 8;
 
 /// Timed calls per point; the report is their median.
 pub const CALLS: usize = 20;
@@ -383,8 +390,9 @@ fn summary_line(name: &str, value: Option<String>, missing: &str) -> String {
 
 /// The closing lines of one run, in print order. The summary prints only when at least one point exists.
 /// Every line is computed from points that exist: when a point was not measured (a `quick` sweep has no
-/// E=40; a budget stop can end a full sweep before T=8) its line says `n/a` instead of taking a number
-/// from another point, so nothing is divided that was not measured.
+/// E=40; a budget stop can end a full sweep inside its first thread block, before the read point of E=40)
+/// its line says `n/a` instead of taking a number from another point, so nothing is divided that was not
+/// measured.
 pub fn summary_lines(moe_pts: &[Meas], read_pts: &[Meas], budget_stopped: bool) -> Vec<String> {
     let mut v = Vec::new();
     if budget_stopped {
@@ -409,13 +417,32 @@ pub fn summary_lines(moe_pts: &[Meas], read_pts: &[Meas], budget_stopped: bool) 
                         "read and moe at E=13 T=8 not both measured"));
     // The RAM rates: E=40 is 72.1 MB of weights, more than any cache holds, at the engine's own thread
     // count and at the largest R the sweep measured there (the most dots per byte read).
-    let (m40, r40) = (moe_largest_r(moe_pts, 40, 8), read_pts.iter().find(|m| m.e == 40 && m.t == 8));
+    let (m40, r40) = (moe_largest_r(moe_pts, E_RAM, T_RAM), read_pts.iter().find(|m| m.e == E_RAM && m.t == T_RAM));
     v.push(summary_line("moe_E40_T8_gbps", m40.map(|m| format!("{:.1} (largest measured R={})", m.gbps, m.r)),
                         "moe at E=40 T=8 not measured"));
     v.push(summary_line("read_over_moe_E40_T8",
                         m40.and_then(|m| over(r40, Some(m)).map(|x| format!("{x:.2} (largest measured R={})", m.r))),
                         "read and moe at E=40 T=8 not both measured"));
     v
+}
+
+/// `grid` with `first` moved to the front (when the grid has it); every other value keeps its order.
+fn first_then_rest(grid: &[usize], first: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = grid.iter().copied().filter(|&x| x == first).collect();
+    v.extend(grid.iter().copied().filter(|&x| x != first));
+    v
+}
+
+/// The order a run walks the three grids in, as (experts, rows, threads): the same points as the grids,
+/// with the values of the RAM-rate point in front of each. T=8 opens the thread loop of the `moe` and
+/// `read` passes, the largest R opens the `moe` pass, and E=40 opens every expert loop (the inner loop
+/// of the `moe` pass, `read` and `copy`). The first point of a full run is therefore the point of
+/// `moe_E40_T8_gbps`, and its `read` point follows that thread block, before any other thread count:
+/// a run that the budget ends early still has both. `quick` keeps its old order: its T=8 is already
+/// first, it has one R and no E=40.
+pub fn run_order(es: &[usize], rs: &[usize], ts: &[usize]) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let r_max = rs.iter().copied().max().unwrap_or(0);
+    (first_then_rest(es, E_RAM), first_then_rest(rs, r_max), first_then_rest(ts, T_RAM))
 }
 
 /// One run of the sweep under the default `BUDGET`.
@@ -433,6 +460,9 @@ pub fn run_with_budget(quick: bool, budget: Duration) -> Result<(), String> {
     let e_max = *es.last().ok_or("empty expert sweep")?;
     let r_max = *rs.last().ok_or("empty row sweep")?;
     let exps = Experts::make(e_max);
+    // From here on the grids are walked in the order of `run_order`: only the order changes, every
+    // point of the grids is measured.
+    let (es, rs, ts) = run_order(es, rs, ts);
     let bytes_per_point: Vec<u64> = es.iter().map(|&e| exps.total_bytes(e)).collect();
     let (n_moe, n_read, n_copy) =
         (es.len() * rs.len() * ts.len(), es.len() * ts.len(), es.len() * TS_COPY.len());
@@ -447,14 +477,14 @@ pub fn run_with_budget(quick: bool, budget: Duration) -> Result<(), String> {
     // stops at the next of these checks and leaves both loops; the summary then reports the stop
     // (`budget_stop`) and the points measured so far.
     let mut budget_stopped = false;
-    'sweep: for &t in ts {
+    'sweep: for &t in &ts {
         if t0.elapsed() >= budget {
             budget_stopped = true;
             break 'sweep;
         }
         let pool = SpinPool::new(t);
         let mut sc = Scratch::new();
-        for &r in rs {
+        for &r in &rs {
             let x = make_x(r);
             for (&e, &bytes) in es.iter().zip(&bytes_per_point) {
                 if t0.elapsed() >= budget {
@@ -721,18 +751,52 @@ mod tests {
     }
 
     #[test]
+    fn the_ram_rate_points_are_measured_first() {
+        // the full sweep: the same points, with the RAM-rate point's values in front of each grid
+        assert_eq!(run_order(ES_FULL, RS_FULL, TS_FULL),
+            (vec![40, 1, 2, 4, 8, 13, 18, 26], vec![8, 1, 2], vec![8, 4, 6, 10, 12, 16]));
+        // the `quick` sweep keeps its old order: its T=8 is already first, it has one R and no E=40
+        assert_eq!(run_order(ES_QUICK, RS_QUICK, TS_QUICK),
+            (ES_QUICK.to_vec(), RS_QUICK.to_vec(), TS_QUICK.to_vec()));
+        // nothing is lost or doubled: sorted, every ordered grid is the grid it came from
+        let (es, rs, ts) = run_order(ES_FULL, RS_FULL, TS_FULL);
+        for (ordered, grid) in [(es, ES_FULL), (rs, RS_FULL), (ts, TS_FULL)] {
+            let mut sorted = ordered;
+            sorted.sort_unstable();
+            assert_eq!(sorted, grid);
+        }
+    }
+
+    #[test]
     fn summary_after_a_budget_stop_keeps_the_points_measured() {
-        // the sweep stopped in the R=2 pass at T=8: E=40 has R=1 and R=2 there, and no read point at T=8
-        let moe = vec![moe_at_rate(1, 1, 4, 34.0), moe_at_rate(40, 1, 8, 32.0), moe_at_rate(40, 2, 8, 20.0)];
-        let read = vec![read_at_rate(1, 4, 30.0)];
-        assert_eq!(summary_lines(&moe, &read, true), [
+        // the stop came inside the first thread block: the RAM-rate moe point (the first of the run) is
+        // there and its read point is not
+        let moe = vec![moe_at_rate(40, 8, 8, 16.0), moe_at_rate(1, 8, 8, 70.0)];
+        assert_eq!(summary_lines(&moe, &[], true), [
             "[cpubench] budget_stop",
-            "[cpubench] summary best_moe_gbps=34.0 (E=1 R=1 T=4)",
-            "[cpubench] summary best_read_gbps=30.0 (E=1 T=4)",
+            "[cpubench] summary best_moe_gbps=70.0 (E=1 R=8 T=8)",
+            "[cpubench] summary best_read_gbps=n/a (no read point measured)",
             "[cpubench] summary moe_E13_T8_gbps=n/a (moe at E=13 T=8 not measured)",
             "[cpubench] summary read_over_moe_E13_T8=n/a (read and moe at E=13 T=8 not both measured)",
-            "[cpubench] summary moe_E40_T8_gbps=20.0 (largest measured R=2)",
+            "[cpubench] summary moe_E40_T8_gbps=16.0 (largest measured R=8)",
             "[cpubench] summary read_over_moe_E40_T8=n/a (read and moe at E=40 T=8 not both measured)",
+        ]);
+        // the stop came after the read pass of T=8: both RAM lines hold their numbers
+        let moe = vec![
+            moe_at_rate(40, 8, 8, 16.0),
+            moe_at_rate(13, 8, 8, 58.0),
+            moe_at_rate(1, 8, 8, 70.0),
+            moe_at_rate(40, 8, 4, 10.0), // the first point of the next thread block
+        ];
+        let read = vec![read_at_rate(40, 8, 40.0), read_at_rate(1, 8, 85.0)];
+        assert_eq!(summary_lines(&moe, &read, true), [
+            "[cpubench] budget_stop",
+            "[cpubench] summary best_moe_gbps=70.0 (E=1 R=8 T=8)",
+            "[cpubench] summary best_read_gbps=85.0 (E=1 T=8)",
+            "[cpubench] summary moe_E13_T8_gbps=58.0 (best R=8)",
+            "[cpubench] summary read_over_moe_E13_T8=1.47",
+            "[cpubench] summary moe_E40_T8_gbps=16.0 (largest measured R=8)",
+            "[cpubench] summary read_over_moe_E40_T8=2.50 (largest measured R=8)",
         ]);
         // nothing measured: the stop line alone, and no summary line that could divide by zero
         assert_eq!(summary_lines(&[], &[], true), ["[cpubench] budget_stop"]);

@@ -11,6 +11,11 @@
   T={4,6,8,10,12,16}, quick = E{4,13,26} x R{2} x T{8,16}; (2) `read` — the same bytes touched line-by-line in
   moe's own work split (16-row gate/up items, 32-row down items) at each T; (3) `copy` — the same bytes copied to
   a scratch buffer at T={1,2} (the promotion ring's shape, one contiguous expert region per item).
+- **Order of the run** (`run_order`; every point of the grids stays): T=8 opens the thread loop of the `moe` and
+  the `read` pass, the largest R opens the `moe` pass, E=40 opens every expert loop, and the rest keep their order.
+  The key point comes first because a run that the 20 s limit ends early still has the two RAM rates: the first
+  point of a full run is the point of `moe_E40_T8_gbps`, and its `read` point follows that thread block, before
+  any other thread count. `quick` keeps its old order: its T=8 is already first, it has one R and no E=40.
 - **Threads**: the engine builds its pool with `SpinPool::new(nt)` (unpinned, `nt` from `QWEN4_CPU_THREADS`,
   default 8); the thread count is an argument, not a constant, so the bench builds one `SpinPool::new(T)` per
   T. `SpinPool` was not touched. Worker `tid` is pinned only via `new_pinned(n, step)` (Windows
@@ -66,16 +71,21 @@ Run it with the engine idle (the bench does not touch the GPU but loads all core
   copies every byte at T=1 and T=2, `moe` runs without panic on the made-up experts, engine's own
   `cpu_dots_match_dequant` and `spin_pool_runs_all` still pass. `cargo check --target x86_64-pc-windows-msvc
   --tests`: 0 errors, 16 warnings (the base count, none from this module).
-- Measured after the review of 7 Dec (same stand-in crate, `untracked/cpubench-selftest`): 13 tests pass — the
-  7 of this module, 4 new ones (the RAM lines at E=40 T=8 take the largest measured R; a sweep without that
+- Measured after the review of 7 Dec (same stand-in crate, `untracked/cpubench-selftest`): 14 tests pass — the
+  7 of this module, 5 new ones (the RAM lines at E=40 T=8 take the largest measured R; a sweep without that
   point gets `n/a` and takes no number from another E; the summary after a budget stop, and only the stop line
-  with no point; a zero budget stops before the first point and is not an error) and the engine's 2.
-  `run` end to end on the mac (scalar fallback, so slow that the `quick` sweep passes 20 s): the sweep stopped
-  after a moe point and, in another run, at the top of the read loop; a release build of the same crate with a
-  budget of 2.4 s stopped in the copy pass, once at the top of its thread loop and once at the top of its point
-  loop. Every stop printed `budget_stop` once, then the summary of the points measured so far, and returned
-  `Ok`; a complete run prints no `budget_stop` line. A zero budget printed the plan line, `budget_stop` and
-  `logical_cpus`, nothing else. Windows type-check as above: 0 errors, 16 warnings.
+  with no point; a zero budget stops before the first point and is not an error; the order of the run puts the
+  RAM-rate point's values first and leaves `quick` as it was) and the engine's 2.
+  `run` end to end on the mac (release build): in full mode with a 6 s budget the sweep stopped at 40 of 208
+  points (the T=8 block, then the first row pass of T=4) and the summary held `moe_E40_T8_gbps=2.0 (largest
+  measured R=8)` and `read_over_moe_E40_T8=22.74 (largest measured R=8)` (20.79 in a second run); with
+  300 ms only the first point (`moe E=40 R=8 T=8`) was measured: the `moe` line held its number, the ratio
+  line said `n/a`.
+  Stops seen in `quick` (debug build, scalar fallback: after a moe point and at the top of the read loop; release
+  build with 2.4 s and 2.46 s budgets: in the copy pass): every stop printed `budget_stop` once, then the
+  summary of the points measured so far, and returned `Ok`; a complete run prints no `budget_stop` line. A zero
+  budget printed the plan line, `budget_stop` and `logical_cpus`, nothing else. Windows type-check as above:
+  0 errors, 16 warnings.
 - Inferred (not run anywhere): all timing. est_seconds assumes ~20 GB/s moe, ~30 read, ~12 copy; the 25 s budget
   is from the arithmetic floor (~2 weights/cycle/core, R=8 worst case ≈ 12 s) with thermal margin.
 
@@ -86,9 +96,12 @@ Run it with the engine idle (the bench does not touch the GPU but loads all core
   the run and the engine slow each other. Windows scheduling variance shows as medians, not outliers.
 - If the PC's RAM goes slower than the estimate (thermals), the run exceeds est_seconds but the 20-call spec
   per point stands, until the 20 s limit (`BUDGET` in the module) stops the sweep at the next loop top; a point
-  that has started runs to its end. The sweep measures T=4 and T=6 before T=8, so on a slow or hot PC the stop
-  can come before the E=40, T=8 point: the two RAM lines then print `n/a`. `--cpu-bench quick` has no E=40
-  point at all, so its two RAM lines always say `n/a`.
+  that has started runs to its end. The run measures the points of the two RAM lines first (the whole T=8 block;
+  by the rates behind `est_seconds` about 1 s on the target PC, not measured there), so every stop after that
+  block leaves both RAM lines with their numbers. Only a stop inside it, before its `read` point of E=40, prints
+  `n/a` on the ratio line. The order of the point lines in a full log differs from the logs before this change:
+  compare points by kind, E, R and T. `--cpu-bench quick` has no E=40 point at all, so its two RAM lines always
+  say `n/a`.
 
 ## Next step
 Run `--cpu-bench quick`, then full. If the ratio at E=13 T=8 comes out ≥ ~1.5 (read clearly above moe and R=8
