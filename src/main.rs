@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 // =====================================================================================================================
 // Qwen4-35B-A3B (issue 81): CPU reference ops, wired into the engine in later steps.
 mod qwen4_cpu;
+mod qwen4_cpu_bench;
 mod qwen4_gdn;
 mod qwen4_hc;
 mod qwen4_ple;
@@ -29220,6 +29221,16 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a == "--cpu-bench").unwrap_or(false) {
+        // CPU-only benchmark of the hybrid MoE's RAM expert path (issue 81): strata8gb --cpu-bench [quick].
+        // No model file, no GPU, no environment variable; runs before any model or GPU work and exits.
+        let quick = args.get(2).map(|a| a == "quick").unwrap_or(false);
+        if let Err(e) = qwen4_cpu_bench::run(quick) {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).map(|a| a == "--qwen4").unwrap_or(false) {
         // Qwen4-35B-A3B path (issue 81): strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]
         if let Err(e) = qwen4::cli(&args[2..]) {
