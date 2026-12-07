@@ -21,8 +21,15 @@
 - **GB/s def** = bytes read per call (E x per-expert bytes: 1,703,936 for blocks 0-23, 1,900,544 for 24-39)
   / median call time; 20 timed calls after 3 warm-ups; median. Each point prints
   `[cpubench] kind=moe E=13 R=2 T=8 pairs=26 us_call=… us_expert=… gbps=…` (read/copy print `R=0`:
-  rows do not apply there). Summary prints best moe GB/s, best read GB/s, `moe_E13_T8_gbps` (best R) and
-  `read_over_moe_E13_T8` (the ratio), then `logical_cpus` (available_parallelism) — nothing else about the machine.
+  rows do not apply there). Lines after the points: `[cpubench] budget_stop` (only when the 20 s limit
+  ended the sweep: it stops at the next loop top, and the lines of points that were not measured say
+  `n/a`), then the summary — best moe GB/s, best read GB/s, `moe_E13_T8_gbps` (best R),
+  `read_over_moe_E13_T8` (the ratio), `moe_E40_T8_gbps` (largest measured R) and
+  `read_over_moe_E40_T8` (same R) — then `logical_cpus` (available_parallelism) — nothing else about the machine.
+  **The RAM rates are `moe_E40_T8_gbps` and `read_over_moe_E40_T8`**: 40 experts are 72.1 MB of weights, more
+  than the 16 MB level-3 cache holds, while the four earlier summary lines pick the best rate of any point and
+  the review of 7 Dec found theirs at E of 8 or less (1.7 to 14.4 MB), which sits in that cache and measures
+  cache speed.
 - **Weights**: random payload bytes (deterministic xorshift64), f16 scale bytes written sane (d=2^-9, dmin=2^-10,
   the engine's own ignored `bench_cpu_moe` does the same: random scale bytes give denormals/NaN that hit slow FP
   paths). Activations: random f32 in [-1, 1]. Outputs are never inspected (NaN-robust: nothing asserts on them).
@@ -59,6 +66,16 @@ Run it with the engine idle (the bench does not touch the GPU but loads all core
   copies every byte at T=1 and T=2, `moe` runs without panic on the made-up experts, engine's own
   `cpu_dots_match_dequant` and `spin_pool_runs_all` still pass. `cargo check --target x86_64-pc-windows-msvc
   --tests`: 0 errors, 16 warnings (the base count, none from this module).
+- Measured after the review of 7 Dec (same stand-in crate, `untracked/cpubench-selftest`): 13 tests pass — the
+  7 of this module, 4 new ones (the RAM lines at E=40 T=8 take the largest measured R; a sweep without that
+  point gets `n/a` and takes no number from another E; the summary after a budget stop, and only the stop line
+  with no point; a zero budget stops before the first point and is not an error) and the engine's 2.
+  `run` end to end on the mac (scalar fallback, so slow that the `quick` sweep passes 20 s): the sweep stopped
+  after a moe point and, in another run, at the top of the read loop; a release build of the same crate with a
+  budget of 2.4 s stopped in the copy pass, once at the top of its thread loop and once at the top of its point
+  loop. Every stop printed `budget_stop` once, then the summary of the points measured so far, and returned
+  `Ok`; a complete run prints no `budget_stop` line. A zero budget printed the plan line, `budget_stop` and
+  `logical_cpus`, nothing else. Windows type-check as above: 0 errors, 16 warnings.
 - Inferred (not run anywhere): all timing. est_seconds assumes ~20 GB/s moe, ~30 read, ~12 copy; the 25 s budget
   is from the arithmetic floor (~2 weights/cycle/core, R=8 worst case ≈ 12 s) with thermal margin.
 
@@ -68,7 +85,10 @@ Run it with the engine idle (the bench does not touch the GPU but loads all core
 - The bench takes 16 unpinned spinning/parking threads: if the owner's engine generates during the run, both
   the run and the engine slow each other. Windows scheduling variance shows as medians, not outliers.
 - If the PC's RAM goes slower than the estimate (thermals), the run exceeds est_seconds but the 20-call spec
-  per point stands; the whole-run cap of 25 s is an engineering estimate, not enforced in code.
+  per point stands, until the 20 s limit (`BUDGET` in the module) stops the sweep at the next loop top; a point
+  that has started runs to its end. The sweep measures T=4 and T=6 before T=8, so on a slow or hot PC the stop
+  can come before the E=40, T=8 point: the two RAM lines then print `n/a`. `--cpu-bench quick` has no E=40
+  point at all, so its two RAM lines always say `n/a`.
 
 ## Next step
 Run `--cpu-bench quick`, then full. If the ratio at E=13 T=8 comes out ≥ ~1.5 (read clearly above moe and R=8

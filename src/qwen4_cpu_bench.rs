@@ -14,7 +14,13 @@
 //!   - `copy`: the same bytes copied into a scratch buffer, one and two threads (the engine's
 //!             promotion ring copies whole expert slots on one thread).
 //! Every point prints one greppable line; the summary names the best GB/s of `moe` and of `read`
-//! and the ratio of the two at E=13, T=8. `quick` runs E={4,13,26}, R=2, T={8,16}.
+//! and the ratio of the two at E=13, T=8, then the same two rates at E=40, T=8: those are the RAM
+//! rates, because 40 experts are 72.1 MB of weights, 4.5 times the CPU's 16 MB level-3 cache (a
+//! small E fits in that cache and measures cache speed). `quick` runs E={4,13,26}, R=2, T={8,16};
+//! it has no E=40 point, so its two RAM lines say `n/a`.
+//!
+//! A run stops at the first loop top after `BUDGET` (20 s) and prints `[cpubench] budget_stop`
+//! and then its summary with the points measured so far.
 //!
 //! No model file, no GPU, no environment variable is needed: `main` dispatches the switch before
 //! any model or GPU work and exits. `moe` reads `QWEN4_NO_CPUSHARE` to decide whether several rows
@@ -32,7 +38,7 @@ use crate::qwen4_cpu::{CpuExpert, Scratch, SpinPool, moe};
 use crate::quant::GgmlType;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Hidden width of the expert input `x` (the model's hidden size; `moe`'s `ne`).
 pub const NE: usize = 2048;
@@ -56,6 +62,11 @@ pub const TS_COPY: &[usize] = &[1, 2];
 pub const CALLS: usize = 20;
 /// Unrecorded calls before the timed ones (fill `Scratch`, warm the caches).
 pub const WARMUPS: usize = 3;
+
+/// Wall-clock limit of one run. The full sweep takes 8 to 12 s on the target PC and 20 to 30 s on a
+/// slow or hot one; past this limit the sweep stops at the next loop top (a point that has started
+/// runs to its end) and the summary prints with the points measured so far.
+pub const BUDGET: Duration = Duration::from_secs(20);
 
 /// `moe`'s work item, in gate/up rows (src/qwen4_cpu.rs, `CHUNK`); its down phase hands out 2 * CHUNK.
 const CHUNK: usize = 16;
@@ -350,7 +361,71 @@ fn best(v: &[Meas]) -> Result<&Meas, &'static str> {
     v.iter().max_by(|a, b| a.gbps.total_cmp(&b.gbps)).ok_or("no points measured")
 }
 
+/// The `moe` point at E=`e`, T=`t` with the largest R measured there (`read` and `copy` points carry R=0).
+fn moe_largest_r(pts: &[Meas], e: usize, t: usize) -> Option<&Meas> {
+    pts.iter().filter(|m| m.kind == "moe" && m.e == e && m.t == t).max_by_key(|m| m.r)
+}
+
+/// `read.gbps / moe.gbps` for two points: `None` without both, or when the `moe` rate is not a positive
+/// finite number (nothing to divide by).
+fn over(read: Option<&Meas>, moe: Option<&Meas>) -> Option<f64> {
+    let (r, m) = read.zip(moe)?;
+    (m.gbps > 0.0 && m.gbps.is_finite()).then_some(r.gbps / m.gbps)
+}
+
+/// One summary line: `name=value (detail)`, or `name=n/a (what is missing)`.
+fn summary_line(name: &str, value: Option<String>, missing: &str) -> String {
+    match value {
+        Some(s) => format!("[cpubench] summary {name}={s}"),
+        None => format!("[cpubench] summary {name}=n/a ({missing})"),
+    }
+}
+
+/// The closing lines of one run, in print order. The summary prints only when at least one point exists.
+/// Every line is computed from points that exist: when a point was not measured (a `quick` sweep has no
+/// E=40; a budget stop can end a full sweep before T=8) its line says `n/a` instead of taking a number
+/// from another point, so nothing is divided that was not measured.
+pub fn summary_lines(moe_pts: &[Meas], read_pts: &[Meas], budget_stopped: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if budget_stopped {
+        v.push("[cpubench] budget_stop".to_string());
+    }
+    if moe_pts.is_empty() && read_pts.is_empty() {
+        return v;
+    }
+    // The four lines below are the summary of the first version of this bench, kept as they were.
+    // `best_*` takes the highest GB/s of all points, and a small E sits inside the CPU's level-3 cache:
+    // 1 to 8 experts are 1.7 to 14.4 MB of weights against 16 MB of cache, so a best rate from one of
+    // those points is a cache speed, not a RAM speed. The RAM rates are the two E=40 lines below.
+    let (bm, br) = (best(moe_pts).ok(), best(read_pts).ok());
+    let mt = moe_pts.iter().filter(|m| m.e == 13 && m.t == 8).max_by(|a, b| a.gbps.total_cmp(&b.gbps));
+    v.push(summary_line("best_moe_gbps", bm.map(|m| format!("{:.1} (E={} R={} T={})", m.gbps, m.e, m.r, m.t)),
+                        "no moe point measured"));
+    v.push(summary_line("best_read_gbps", br.map(|m| format!("{:.1} (E={} T={})", m.gbps, m.e, m.t)),
+                        "no read point measured"));
+    v.push(summary_line("moe_E13_T8_gbps", mt.map(|m| format!("{:.1} (best R={})", m.gbps, m.r)),
+                        "moe at E=13 T=8 not measured"));
+    v.push(summary_line("read_over_moe_E13_T8", over(br, mt).map(|x| format!("{x:.2}")),
+                        "read and moe at E=13 T=8 not both measured"));
+    // The RAM rates: E=40 is 72.1 MB of weights, more than any cache holds, at the engine's own thread
+    // count and at the largest R the sweep measured there (the most dots per byte read).
+    let (m40, r40) = (moe_largest_r(moe_pts, 40, 8), read_pts.iter().find(|m| m.e == 40 && m.t == 8));
+    v.push(summary_line("moe_E40_T8_gbps", m40.map(|m| format!("{:.1} (largest measured R={})", m.gbps, m.r)),
+                        "moe at E=40 T=8 not measured"));
+    v.push(summary_line("read_over_moe_E40_T8",
+                        m40.and_then(|m| over(r40, Some(m)).map(|x| format!("{x:.2} (largest measured R={})", m.r))),
+                        "read and moe at E=40 T=8 not both measured"));
+    v
+}
+
+/// One run of the sweep under the default `BUDGET`.
 pub fn run(quick: bool) -> Result<(), String> {
+    run_with_budget(quick, BUDGET)
+}
+
+/// One run with its own wall-clock limit (the tests pass `Duration::ZERO` to stop before the first point).
+pub fn run_with_budget(quick: bool, budget: Duration) -> Result<(), String> {
+    let t0 = Instant::now();
     // `moe` reads QWEN4_NO_CPUSHARE to decide whether rows share one read of an expert's weights;
     // the printed GB/s assumes they do, so make sure the var cannot flip moe's path mid-benchmark.
     std::env::remove_var("QWEN4_NO_CPUSHARE");
@@ -368,12 +443,24 @@ pub fn run(quick: bool) -> Result<(), String> {
     let mut out = vec![0.0f32; e_max * r_max * NE];
     let mut moe_pts: Vec<Meas> = Vec::new();
     let mut read_pts: Vec<Meas> = Vec::new();
-    for &t in ts {
+    // The budget is checked at the top of the thread loop and of every point loop. Past it the sweep
+    // stops at the next of these checks and leaves both loops; the summary then reports the stop
+    // (`budget_stop`) and the points measured so far.
+    let mut budget_stopped = false;
+    'sweep: for &t in ts {
+        if t0.elapsed() >= budget {
+            budget_stopped = true;
+            break 'sweep;
+        }
         let pool = SpinPool::new(t);
         let mut sc = Scratch::new();
         for &r in rs {
             let x = make_x(r);
             for (&e, &bytes) in es.iter().zip(&bytes_per_point) {
+                if t0.elapsed() >= budget {
+                    budget_stopped = true;
+                    break 'sweep;
+                }
                 let ex = pair_list(&exps, e, r, out.as_mut_ptr());
                 let us = median_us(WARMUPS, CALLS, || moe(&pool, &mut sc, &x, NE, FF, &ex));
                 black_box(out[0]);
@@ -383,6 +470,10 @@ pub fn run(quick: bool) -> Result<(), String> {
             }
         }
         for (&e, &bytes) in es.iter().zip(&bytes_per_point) {
+            if t0.elapsed() >= budget {
+                budget_stopped = true;
+                break 'sweep;
+            }
             let mut sink = 0u64;
             let us = median_us(WARMUPS, CALLS, || sink = sink.wrapping_add(read_pass(&pool, &exps, e)));
             black_box(sink);
@@ -395,9 +486,17 @@ pub fn run(quick: bool) -> Result<(), String> {
     }
     let mut dst = mirror_buffers(&exps);
     let mut copy_pts: Vec<Meas> = Vec::new();
-    for &t in TS_COPY {
+    'copy: for &t in TS_COPY {
+        if t0.elapsed() >= budget {
+            budget_stopped = true;
+            break 'copy;
+        }
         let pool = SpinPool::new(t);
         for (&e, &bytes) in es.iter().zip(&bytes_per_point) {
+            if t0.elapsed() >= budget {
+                budget_stopped = true;
+                break 'copy;
+            }
             let us = median_us(WARMUPS, CALLS, || {
                 copy_pass(&pool, &exps, e, &mut dst);
             });
@@ -414,18 +513,9 @@ pub fn run(quick: bool) -> Result<(), String> {
         }
         drop(pool);
     }
-    // summary: the best rate of each kind, the moe point at E=13 T=8 (best R), and their ratio.
-    let bm = best(&moe_pts)?;
-    let br = best(&read_pts)?;
-    let mt = moe_pts
-        .iter()
-        .filter(|m| m.e == 13 && m.t == 8)
-        .max_by(|a, b| a.gbps.total_cmp(&b.gbps))
-        .unwrap_or(bm);
-    println!("[cpubench] summary best_moe_gbps={:.1} (E={} R={} T={})", bm.gbps, bm.e, bm.r, bm.t);
-    println!("[cpubench] summary best_read_gbps={:.1} (E={} T={})", br.gbps, br.e, br.t);
-    println!("[cpubench] summary moe_E13_T8_gbps={:.1} (best R={})", mt.gbps, mt.r);
-    println!("[cpubench] summary read_over_moe_E13_T8={:.2}", br.gbps / mt.gbps);
+    for l in summary_lines(&moe_pts, &read_pts, budget_stopped) {
+        println!("{}", l);
+    }
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     println!("[cpubench] logical_cpus={}", cpus);
     Ok(())
@@ -572,5 +662,88 @@ mod tests {
         for v in &out {
             assert_ne!(*v, 7.7e33); // every pair's NE outputs were written
         }
+    }
+
+    // ---- summary lines (made-up points, no timing)
+
+    /// Bytes of the first `e` made-up experts (the two families alternate: 1,703,936 and 1,900,544).
+    fn experts_bytes(e: usize) -> u64 {
+        (0..e).map(|i| if i & 1 == 0 { 1_703_936u64 } else { 1_900_544 }).sum()
+    }
+
+    /// A `moe` point of `e` experts read at `rate` GB/s (`us_call` follows from the bytes).
+    fn moe_at_rate(e: usize, r: usize, t: usize, rate: f64) -> Meas {
+        let bytes = experts_bytes(e);
+        Meas::moe(e, r, t, e * r, bytes as f64 / (rate * 1e3), bytes)
+    }
+
+    /// A `read` point of `e` experts read at `rate` GB/s.
+    fn read_at_rate(e: usize, t: usize, rate: f64) -> Meas {
+        let bytes = experts_bytes(e);
+        Meas::other("read", e, t, bytes as f64 / (rate * 1e3), bytes)
+    }
+
+    #[test]
+    fn summary_names_the_ram_rates_at_e40_t8() {
+        let moe = vec![
+            moe_at_rate(1, 1, 4, 70.0), // 1.7 MB: cache speed, and so the best moe rate of the sweep
+            moe_at_rate(13, 1, 8, 58.0),
+            moe_at_rate(13, 2, 8, 60.0),
+            moe_at_rate(40, 1, 8, 32.0),
+            moe_at_rate(40, 2, 8, 20.0),
+            moe_at_rate(40, 8, 8, 16.0), // the largest R measured at E=40: the RAM-rate point
+        ];
+        let read = vec![read_at_rate(1, 8, 85.0), read_at_rate(40, 8, 40.0)];
+        assert_eq!(summary_lines(&moe, &read, false), [
+            "[cpubench] summary best_moe_gbps=70.0 (E=1 R=1 T=4)",
+            "[cpubench] summary best_read_gbps=85.0 (E=1 T=8)",
+            "[cpubench] summary moe_E13_T8_gbps=60.0 (best R=2)",
+            "[cpubench] summary read_over_moe_E13_T8=1.42",
+            // 40.0 GB/s of read over 16.0 GB/s of moe at the same point
+            "[cpubench] summary moe_E40_T8_gbps=16.0 (largest measured R=8)",
+            "[cpubench] summary read_over_moe_E40_T8=2.50 (largest measured R=8)",
+        ]);
+    }
+
+    #[test]
+    fn summary_says_n_a_where_the_sweep_has_no_point() {
+        // a `quick` sweep (E={4,13,26}) has no E=40: the RAM lines say so and take nothing from E=26
+        let moe = vec![moe_at_rate(13, 2, 8, 60.0), moe_at_rate(26, 2, 8, 22.0)];
+        let read = vec![read_at_rate(26, 8, 30.0)];
+        assert_eq!(summary_lines(&moe, &read, false), [
+            "[cpubench] summary best_moe_gbps=60.0 (E=13 R=2 T=8)",
+            "[cpubench] summary best_read_gbps=30.0 (E=26 T=8)",
+            "[cpubench] summary moe_E13_T8_gbps=60.0 (best R=2)",
+            "[cpubench] summary read_over_moe_E13_T8=0.50",
+            "[cpubench] summary moe_E40_T8_gbps=n/a (moe at E=40 T=8 not measured)",
+            "[cpubench] summary read_over_moe_E40_T8=n/a (read and moe at E=40 T=8 not both measured)",
+        ]);
+    }
+
+    #[test]
+    fn summary_after_a_budget_stop_keeps_the_points_measured() {
+        // the sweep stopped in the R=2 pass at T=8: E=40 has R=1 and R=2 there, and no read point at T=8
+        let moe = vec![moe_at_rate(1, 1, 4, 34.0), moe_at_rate(40, 1, 8, 32.0), moe_at_rate(40, 2, 8, 20.0)];
+        let read = vec![read_at_rate(1, 4, 30.0)];
+        assert_eq!(summary_lines(&moe, &read, true), [
+            "[cpubench] budget_stop",
+            "[cpubench] summary best_moe_gbps=34.0 (E=1 R=1 T=4)",
+            "[cpubench] summary best_read_gbps=30.0 (E=1 T=4)",
+            "[cpubench] summary moe_E13_T8_gbps=n/a (moe at E=13 T=8 not measured)",
+            "[cpubench] summary read_over_moe_E13_T8=n/a (read and moe at E=13 T=8 not both measured)",
+            "[cpubench] summary moe_E40_T8_gbps=20.0 (largest measured R=2)",
+            "[cpubench] summary read_over_moe_E40_T8=n/a (read and moe at E=40 T=8 not both measured)",
+        ]);
+        // nothing measured: the stop line alone, and no summary line that could divide by zero
+        assert_eq!(summary_lines(&[], &[], true), ["[cpubench] budget_stop"]);
+        assert!(summary_lines(&[], &[], false).is_empty());
+    }
+
+    #[test]
+    fn a_zero_budget_stops_before_the_first_point() {
+        // the check at the top of the thread loop: no pool is built, no point is measured, and the stop
+        // is not an error (the summary has nothing to divide)
+        assert_eq!(run_with_budget(true, Duration::ZERO), Ok(()));
+        assert_eq!(run_with_budget(false, Duration::ZERO), Ok(()));
     }
 }
