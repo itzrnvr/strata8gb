@@ -16,10 +16,12 @@
 //!
 //! Handoff, with the block layouts and the engine's order of accumulation: `docs/handoffs/issue81-cpudot.md`.
 
-use crate::qwen4_cpu::{BlockQ8K, QK};
+use crate::qwen4_cpu::{abs_blocks, quantize_q8k, BlockQ8K, CpuExpert, Scratch, SpinPool, QK};
 use crate::quant::{self, GgmlType};
 use std::ffi::OsStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 /// Bytes per 256-weight block of each weight type the CPU experts use (`GgmlType::block_bytes`).
 pub const BLOCK_BYTES_IQ4XS: usize = 136;
@@ -1088,6 +1090,422 @@ pub fn dot_tokens(k: Kernel, t: GgmlType, row: &[u8], y: &[&[BlockQ8K]], ya: &[&
     }
 }
 
+// ---------------------------------------------------------------- the engine's `moe` for one kernel
+
+/// Rows a work item takes (the engine's `CHUNK`, qwen4_cpu.rs).
+const CHUNK: usize = 16;
+/// From this many experts on, `Rows` and `Hidden` run the hidden stage on the pool.
+const HIDDEN_POOL_MIN: usize = 4;
+/// Experts a work item of the hidden stage takes.
+const HIDDEN_CHUNK: usize = 8;
+
+/// A raw pointer for a pool closure (the engine's `P`).
+#[derive(Clone, Copy)]
+struct Raw<T>(*mut T);
+unsafe impl<T> Send for Raw<T> {}
+unsafe impl<T> Sync for Raw<T> {}
+
+/// Phase 1 row `r` of an expert group (the gate rows, then the up rows): its type and its bytes.
+#[inline]
+fn gate_up_row<'a>(e: &CpuExpert<'a>, ne: usize, ff: usize, r: usize) -> (GgmlType, &'a [u8]) {
+    if r < ff {
+        let rb = e.tg.row_bytes(ne);
+        (e.tg, &e.gate[r * rb..(r + 1) * rb])
+    } else {
+        let (rb, q) = (e.tu.row_bytes(ne), r - ff);
+        (e.tu, &e.up[q * rb..(q + 1) * rb])
+    }
+}
+
+/// The hidden stage of one expert: silu(gate) * up, in Q8_K. The engine's expression, element for element.
+#[inline]
+fn hidden_one(g: &[f32], u: &[f32], h: &mut [f32], out: &mut [BlockQ8K]) {
+    for i in 0..h.len() {
+        h[i] = g[i] / (1.0 + (-g[i]).exp()) * u[i];
+    }
+    quantize_q8k(h, out);
+}
+
+/// `qwen4_cpu::moe` with the kernel `k`: the engine's phases, grouping and work items, with the kernel's dots. The
+/// hidden stage goes to the pool for `Rows` and `Hidden`.
+pub fn moe(k: Kernel, pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) {
+    if ex.is_empty() {
+        return;
+    }
+    let nx = x.len() / ne;
+    let (bx, bh) = (ne / QK, ff / QK);
+    sc.xq.resize(nx * bx, BlockQ8K::default());
+    for r in 0..nx {
+        quantize_q8k(&x[r * ne..(r + 1) * ne], &mut sc.xq[r * bx..(r + 1) * bx]);
+    }
+    abs_blocks(&sc.xq, &mut sc.xa);
+    let m = ex.len();
+    sc.gu.resize(m * 2 * ff, 0.0);
+    // The engine's grouping (qwen4_cpu.rs:613): the same expert for several tokens is one work item per weight row.
+    let share = std::env::var_os("QWEN4_NO_CPUSHARE").is_none();
+    let (mut grp, mut mem) = (Vec::with_capacity(m), Vec::with_capacity(m));
+    {
+        let mut done = vec![false; m];
+        for a in 0..m {
+            if done[a] {
+                continue;
+            }
+            let st = mem.len();
+            for b in a..m {
+                if !done[b] && (b == a || (share && ex[b].gate.as_ptr() == ex[a].gate.as_ptr() && ex[b].down.as_ptr() == ex[a].down.as_ptr())) {
+                    done[b] = true;
+                    mem.push(b);
+                }
+            }
+            grp.push((st, mem.len() - st));
+        }
+    }
+    let nu = grp.len();
+    let (nt, pairs) = (k == Kernel::Ntload, k == Kernel::Rows);
+    let pf = provider();
+    // phase 1: gate and up rows of every expert, in CHUNK-row work items
+    {
+        let rows = nu * 2 * ff;
+        let gu = Raw(sc.gu.as_mut_ptr());
+        let (xq, xa) = (&sc.xq, &sc.xa);
+        let (grp, mem) = (&grp, &mem);
+        let next = AtomicUsize::new(0);
+        pool.run(&|_tid| {
+            let gu = gu; // the whole wrapper, not its pointer field (as the engine's closure does)
+            loop {
+                let r0 = next.fetch_add(CHUNK, Ordering::Relaxed);
+                if r0 >= rows {
+                    break;
+                }
+                if let (true, Some(isa)) = (nt, pf) {
+                    // the first two lines of the rows after this work item
+                    for r in r0 + CHUNK..(r0 + CHUNK + PREFETCH_ROWS).min(rows) {
+                        let (u, rr) = (r / (2 * ff), r % (2 * ff));
+                        let (_, bytes) = gate_up_row(&ex[mem[grp[u].0]], ne, ff, rr);
+                        for line in 0..2 {
+                            unsafe { isa.prefetch(bytes.as_ptr().add(64 * line), true) };
+                        }
+                    }
+                }
+                for r in r0..(r0 + CHUNK).min(rows) {
+                    let (u, rr) = (r / (2 * ff), r % (2 * ff));
+                    let (st, cnt) = grp[u];
+                    let toks = &mem[st..st + cnt];
+                    let (ty, bytes) = gate_up_row(&ex[toks[0]], ne, ff, rr);
+                    let mut i = 0;
+                    while i < cnt {
+                        let mut o = [0f32; 2];
+                        let take = if pairs && i + 1 < cnt { 2 } else { 1 };
+                        if take == 2 {
+                            let (a, b) = (&ex[toks[i]], &ex[toks[i + 1]]);
+                            dot_tokens(
+                                k,
+                                ty,
+                                bytes,
+                                &[&xq[a.x * bx..(a.x + 1) * bx], &xq[b.x * bx..(b.x + 1) * bx]],
+                                &[&xa[a.x * bx..(a.x + 1) * bx], &xa[b.x * bx..(b.x + 1) * bx]],
+                                &mut o,
+                            );
+                        } else {
+                            let a = &ex[toks[i]];
+                            dot_tokens(k, ty, bytes, &[&xq[a.x * bx..(a.x + 1) * bx]], &[&xa[a.x * bx..(a.x + 1) * bx]], &mut o[..1]);
+                        }
+                        for (j, &pair) in toks[i..i + take].iter().enumerate() {
+                            unsafe { *gu.0.add(pair * 2 * ff + rr) = o[j] };
+                        }
+                        i += take;
+                    }
+                }
+            }
+        });
+    }
+    // hidden: silu(g) * u, in Q8_K
+    sc.hq.resize(m * bh, BlockQ8K::default());
+    if (k == Kernel::Rows || k == Kernel::Hidden) && m >= HIDDEN_POOL_MIN && pool.n() > 1 {
+        let gu: &[f32] = &sc.gu;
+        let hq = Raw(sc.hq.as_mut_ptr());
+        let next = AtomicUsize::new(0);
+        pool.run(&|_tid| {
+            let hq = hq; // the whole wrapper, not its pointer field
+            let mut h = vec![0.0f32; ff];
+            loop {
+                let k0 = next.fetch_add(HIDDEN_CHUNK, Ordering::Relaxed);
+                if k0 >= m {
+                    break;
+                }
+                for e in k0..(k0 + HIDDEN_CHUNK).min(m) {
+                    unsafe {
+                        hidden_one(
+                            &gu[e * 2 * ff..e * 2 * ff + ff],
+                            &gu[e * 2 * ff + ff..(e + 1) * 2 * ff],
+                            &mut h,
+                            std::slice::from_raw_parts_mut(hq.0.add(e * bh), bh),
+                        );
+                    }
+                }
+            }
+        });
+    } else {
+        let mut h = vec![0.0f32; ff];
+        for e in 0..m {
+            hidden_one(&sc.gu[e * 2 * ff..e * 2 * ff + ff], &sc.gu[e * 2 * ff + ff..(e + 1) * 2 * ff], &mut h, &mut sc.hq[e * bh..(e + 1) * bh]);
+        }
+    }
+    abs_blocks(&sc.hq, &mut sc.ha);
+    // phase 2: down rows, in work items of 2 x CHUNK rows
+    {
+        let rows = nu * ne;
+        let (hq, ha) = (&sc.hq, &sc.ha);
+        let (grp, mem) = (&grp, &mem);
+        let next = AtomicUsize::new(0);
+        pool.run(&|_tid| loop {
+            let r0 = next.fetch_add(2 * CHUNK, Ordering::Relaxed);
+            if r0 >= rows {
+                break;
+            }
+            if let (true, Some(isa)) = (nt, pf) {
+                for r in r0 + 2 * CHUNK..(r0 + 2 * CHUNK + PREFETCH_ROWS).min(rows) {
+                    let (u, rr) = (r / ne, r % ne);
+                    let e = &ex[mem[grp[u].0]];
+                    let rb = e.td.row_bytes(ff);
+                    let bytes = &e.down[rr * rb..(rr + 1) * rb];
+                    for line in 0..2 {
+                        unsafe { isa.prefetch(bytes.as_ptr().add(64 * line), true) };
+                    }
+                }
+            }
+            for r in r0..(r0 + 2 * CHUNK).min(rows) {
+                let (u, rr) = (r / ne, r % ne);
+                let (st, cnt) = grp[u];
+                let toks = &mem[st..st + cnt];
+                let e = &ex[toks[0]];
+                let rb = e.td.row_bytes(ff);
+                let bytes = &e.down[rr * rb..(rr + 1) * rb];
+                let mut i = 0;
+                while i < cnt {
+                    let mut o = [0f32; 2];
+                    let take = if pairs && i + 1 < cnt { 2 } else { 1 };
+                    let a = toks[i];
+                    if take == 2 {
+                        let b = toks[i + 1];
+                        dot_tokens(
+                            k,
+                            e.td,
+                            bytes,
+                            &[&hq[a * bh..(a + 1) * bh], &hq[b * bh..(b + 1) * bh]],
+                            &[&ha[a * bh..(a + 1) * bh], &ha[b * bh..(b + 1) * bh]],
+                            &mut o,
+                        );
+                        unsafe {
+                            *ex[a].out.add(rr) = o[0];
+                            *ex[b].out.add(rr) = o[1];
+                        }
+                    } else {
+                        dot_tokens(k, e.td, bytes, &[&hq[a * bh..(a + 1) * bh]], &[&ha[a * bh..(a + 1) * bh]], &mut o[..1]);
+                        unsafe { *ex[a].out.add(rr) = o[0] };
+                    }
+                    i += take;
+                }
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------- --cpu-dot-check
+
+/// A difference is tolerated up to this fraction of the root mean square of the engine's outputs of its shape:
+/// 2^-17 (7.6e-6). The candidates keep the engine's groups and its order of float operations, so on the PC, where
+/// the engine runs its AVX2 kernel, 0 is expected. Where the engine falls back to its scalar kernel (a host without
+/// AVX2), the two sum in another order and differ by rounding: 2.2e-6 of the rms was the largest such difference in
+/// the tests. One wrong sub-block scale or min would show as 1e-3 or more of the rms. So the band lies above the
+/// rounding of a summation order and far below an arithmetic error.
+pub const TOL_REL: f64 = 1.0 / 131072.0;
+
+fn next(s: &mut u64) -> u32 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    (*s >> 16) as u32
+}
+
+/// `rows` rows of `n` weights of type `t`, random bytes; the f16 scale(s) of every block in [0.001, 0.03] (random
+/// f16 bits give NaN and denormals, which change what a timing and a difference mean).
+fn random_weights(s: &mut u64, t: GgmlType, rows: usize, n: usize) -> Vec<u8> {
+    let rb = t.row_bytes(n);
+    let (bs, offs): (usize, &[usize]) = match t {
+        GgmlType::Q4_K => (BLOCK_BYTES_Q4K, &[0, 2]),
+        GgmlType::Q5_K => (BLOCK_BYTES_Q5K, &[0, 2]),
+        _ => (BLOCK_BYTES_IQ4XS, &[0]),
+    };
+    let mut v: Vec<u8> = (0..rows * rb).map(|_| next(s) as u8).collect();
+    for b in 0..rows * rb / bs {
+        for &o in offs {
+            let h = 0x1400u16 + (next(s) % 0x1800) as u16;
+            v[b * bs + o..b * bs + o + 2].copy_from_slice(&h.to_le_bytes());
+        }
+    }
+    v
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+fn type_name(t: GgmlType) -> &'static str {
+    match t {
+        GgmlType::IQ4_XS => "IQ4_XS",
+        GgmlType::Q4_K => "Q4_K",
+        GgmlType::Q5_K => "Q5_K",
+        _ => "?",
+    }
+}
+
+/// `--cpu-dot-check`: random experts with the real shapes and types, the engine's kernel against every candidate
+/// through `moe`, on the same data. Returns true when every candidate is within `TOL_REL` of the engine (the
+/// candidates are built to be identical: 0). No model file, no GPU, no environment variable.
+///
+/// Prints, for a shape and a token count, a line `[cpudot] shape="..." tokens=N pairs=M`, then one line a kernel,
+/// `[cpudot] name=<kernel> max_abs_diff=<x> max_rel_diff=<y> us_engine=<a> us_candidate=<b>` (with a note when the
+/// kernel is not identical to the engine), then `[cpudot-l1]` lines: dots on a row that stays in the L1 cache (the
+/// arithmetic alone, one thread); at the end `[cpudot] OK` or `[cpudot] FAIL`.
+pub fn cpu_dot_check(experts: usize, repeats: usize) -> bool {
+    cpu_dot_check_with(experts, repeats, 4000)
+}
+
+/// `cpu_dot_check` with the number of dots of each L1 timing loop given too (small in the tests on a machine
+/// without AVX2, where the kernel runs as emulated instructions).
+pub fn cpu_dot_check_with(experts: usize, repeats: usize, l1_reps: usize) -> bool {
+    let (ne, ff) = (2048usize, 512usize);
+    let threads = std::env::var("QWEN4_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).max(1);
+    let pool = SpinPool::new(threads);
+    println!("[cpudot] --cpu-dot-check: the engine's CPU kernel against the QWEN4_CPU_DOT candidates through moe; no model, no GPU");
+    println!("[cpudot] the candidates run on: {}", backend_name());
+    println!("[cpudot] {threads} threads, {experts} experts a shape, {repeats} timed rounds each, ne {ne}, ff {ff}, activations in [-1, 1]");
+    println!("[cpudot] max_rel_diff = max |candidate - engine| / rms(engine outputs of the shape); OK up to {TOL_REL:.3e}; 0 is expected from these kernels");
+    let shapes = [
+        ("blocks 0-23: IQ4_XS gate and up, Q4_K down", GgmlType::IQ4_XS, GgmlType::Q4_K),
+        ("blocks 24-39: Q4_K gate and up, Q5_K down", GgmlType::Q4_K, GgmlType::Q5_K),
+    ];
+    let mut ok = true;
+    let mut s = 0x81e1_2a7b_c4d5_e6f7u64;
+    for (name, tg, td) in shapes {
+        let rbg = tg.row_bytes(ne);
+        let rbd = td.row_bytes(ff);
+        let gate: Vec<Vec<u8>> = (0..experts).map(|_| random_weights(&mut s, tg, ff, ne)).collect();
+        let up: Vec<Vec<u8>> = (0..experts).map(|_| random_weights(&mut s, tg, ff, ne)).collect();
+        let down: Vec<Vec<u8>> = (0..experts).map(|_| random_weights(&mut s, td, ne, ff)).collect();
+        for toks in [1usize, 8] {
+            // pairs: expert e with 1 token, or with 1..=toks of them
+            let pairs: Vec<(usize, usize)> = (0..experts)
+                .flat_map(|e| {
+                    let c = if toks == 1 { 1 } else { 1 + next(&mut s) as usize % toks };
+                    (0..c).map(move |j| (e, (e + j) % toks))
+                })
+                .collect();
+            let x: Vec<f32> = (0..toks * ne).map(|_| next(&mut s) as f32 / u32::MAX as f32 * 2.0 - 1.0).collect();
+            let m = pairs.len();
+            let (mut out_e, mut out_c) = (vec![0f32; m * ne], vec![0f32; m * ne]);
+            let list = |out: *mut f32| -> Vec<CpuExpert> {
+                pairs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(e, tok))| CpuExpert {
+                        gate: &gate[e],
+                        up: &up[e],
+                        down: &down[e],
+                        tg,
+                        tu: tg,
+                        td,
+                        x: tok,
+                        out: unsafe { out.add(i * ne) },
+                    })
+                    .collect()
+            };
+            let ex_e = list(out_e.as_mut_ptr());
+            let ex_c = list(out_c.as_mut_ptr());
+            let n = Kernel::ALL.len();
+            let mut us = vec![vec![0f64; repeats]; n + 1];
+            for rep in 0..repeats.max(1) {
+                let mut sc = Scratch::new();
+                let t0 = Instant::now();
+                crate::qwen4_cpu::moe_engine(&pool, &mut sc, &x, ne, ff, &ex_e);
+                us[0][rep] = t0.elapsed().as_secs_f64() * 1e6;
+                for (i, k) in Kernel::ALL.iter().enumerate() {
+                    let mut sc = Scratch::new();
+                    let t0 = Instant::now();
+                    moe(*k, &pool, &mut sc, &x, ne, ff, &ex_c);
+                    us[i + 1][rep] = t0.elapsed().as_secs_f64() * 1e6;
+                }
+            }
+            let rms = (out_e.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / out_e.len() as f64).sqrt();
+            let us_engine = median(&mut us[0]);
+            println!("[cpudot] shape=\"{name}\" tokens={toks} pairs={m}");
+            for (i, k) in Kernel::ALL.iter().enumerate() {
+                let (mut max_abs, mut max_rel) = (0f64, 0f64);
+                for (c, e) in out_c.iter().zip(&out_e) {
+                    let d = (*c - *e).abs() as f64;
+                    max_abs = max_abs.max(d);
+                    max_rel = max_rel.max(d / rms);
+                }
+                let good = max_rel <= TOL_REL;
+                ok &= good;
+                let note = if max_abs == 0.0 {
+                    ""
+                } else if good {
+                    "  <- not identical, within tolerance"
+                } else {
+                    "  <- outside tolerance"
+                };
+                println!(
+                    "[cpudot] name={} max_abs_diff={max_abs:.3e} max_rel_diff={max_rel:.3e} us_engine={us_engine:.1} us_candidate={:.1}{}",
+                    k.name(),
+                    median(&mut us[i + 1]),
+                    note
+                );
+            }
+        }
+        // the arithmetic alone: one row-dots again and again, the row in the L1 cache, one thread
+        for (t, n, rows) in [(tg, ne, &gate[0]), (td, ff, &down[0])] {
+            let rb = t.row_bytes(n);
+            let row = &rows[..rb];
+            let xv: Vec<f32> = (0..n).map(|_| next(&mut s) as f32 / u32::MAX as f32 * 2.0 - 1.0).collect();
+            let mut xq = vec![BlockQ8K::default(); n / QK];
+            quantize_q8k(&xv, &mut xq);
+            let mut xa = Vec::new();
+            abs_blocks(&xq, &mut xa);
+            let reps = l1_reps.max(1);
+            let mut ns = [0f64; 5];
+            for round in 0..3 {
+                let t0 = Instant::now();
+                let mut acc = 0f32;
+                for _ in 0..reps {
+                    acc += std::hint::black_box(crate::qwen4_cpu::dot_a(t, std::hint::black_box(row), &xq, &xa));
+                }
+                ns[0] = ns[0].max(if round == 0 { 0.0 } else { t0.elapsed().as_secs_f64() * 1e9 / reps as f64 });
+                let _ = acc;
+                for (i, k) in Kernel::ALL.iter().enumerate() {
+                    let t0 = Instant::now();
+                    let mut acc = 0f32;
+                    for _ in 0..reps {
+                        let mut o = [0f32; 1];
+                        dot_tokens(*k, t, std::hint::black_box(row), &[&xq], &[&xa], &mut o);
+                        acc += o[0];
+                    }
+                    ns[i + 1] = ns[i + 1].max(if round == 0 { 0.0 } else { t0.elapsed().as_secs_f64() * 1e9 / reps as f64 });
+                    let _ = acc;
+                }
+            }
+            println!(
+                "[cpudot-l1] type={} weights={n} ns_per_dot: engine={:.1} int8={:.1} ntload={:.1} rows={:.1} hidden={:.1}  (best of 3; one thread, the row in L1)",
+                type_name(t), ns[0], ns[1], ns[2], ns[3], ns[4]
+            );
+        }
+    }
+    println!("[cpudot] {}", if ok { "OK" } else { "FAIL" });
+    ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1141,7 +1559,7 @@ mod tests {
     }
 
     /// `|a - b| <= 2^-19 * (sum of |w * x|) + 1e-6`: about 16 float32 ulps of the size of the terms.
-    const TOL_REL: f64 = 1.0 / 524288.0;
+    const TOL_TERMS: f64 = 1.0 / 524288.0;
 
     #[test]
     fn unset_empty_or_unknown_selects_the_engine() {
@@ -1236,7 +1654,7 @@ mod tests {
                         let row = make_row(t, n, &mut s);
                         let (want, abs) = float_reference(t, &row, &xd);
                         let got = if q5 { twin_k45(&row, &xq, true) } else { twin_dot(t, &row, &xq, &xa) };
-                        let tol = TOL_REL * abs + 1e-6;
+                        let tol = TOL_TERMS * abs + 1e-6;
                         let err = (got as f64 - want).abs();
                         assert!(err <= tol, "{:?} n {} amp {}: twin {} reference {} |diff| {} > {}", t as u32, n, amp, got, want, err, tol);
                         worst = worst.max(err / (abs + 1e-300));
@@ -1245,7 +1663,7 @@ mod tests {
                 }
             }
         }
-        eprintln!("twins against the float reference: {count} dots, largest |diff| / sum|w*x| = {:.3e} (limit {:.3e})", worst, TOL_REL);
+        eprintln!("twins against the float reference: {count} dots, largest |diff| / sum|w*x| = {:.3e} (limit {:.3e})", worst, TOL_TERMS);
     }
 
     #[test]
@@ -1264,7 +1682,7 @@ mod tests {
                     let got = twin_dot(t, &row, &xq, &xa);
                     let a = if q5 { dot(t, &row, &xq) } else { dot_a(t, &row, &xq, &xa) };
                     let r = dot_ref(t, &row, &xq);
-                    let tol = TOL_REL * abs + 1e-6;
+                    let tol = TOL_TERMS * abs + 1e-6;
                     assert!((got - a).abs() as f64 <= tol, "{:?} n {}: twin {} engine {} |diff| {} > {}", t as u32, n, got, a, (got - a).abs(), tol);
                     assert!((got - r).abs() as f64 <= tol, "{:?} n {}: twin {} dot_ref {} |diff| {} > {}", t as u32, n, got, r, (got - r).abs(), tol);
                 }
@@ -1346,6 +1764,19 @@ mod tests {
     #[cfg(not(target_arch = "x86_64"))]
     macro_rules! pc_only {
         ($($t:tt)*) => { $($t)* };
+    }
+    /// A test that needs the engine's AVX2 kernel too (it compares with it bit for bit): only on x86, and skipped
+    /// by default there.
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! x86_only {
+        ($($t:tt)*) => {
+            #[ignore]
+            $($t)*
+        };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    macro_rules! x86_only {
+        ($($t:tt)*) => {};
     }
 
     /// `kernel_dot` through the test provider, with the switches (`NT`: prefetch on, `T`: tokens).
@@ -1519,6 +1950,169 @@ mod tests {
             })
             .collect()
     }
+
+    // ---- moe: the engine's against each kernel's, on random experts with the real shapes
+
+    /// Random experts of one shape, with the pairs (expert, token) the engine would list.
+    struct Case {
+        name: &'static str,
+        tg: GgmlType,
+        td: GgmlType,
+        gate: Vec<Vec<u8>>,
+        up: Vec<Vec<u8>>,
+        down: Vec<Vec<u8>>,
+        pairs: Vec<(usize, usize)>,
+        x: Vec<f32>,
+    }
+
+    fn make_case(s: &mut u64, name: &'static str, tg: GgmlType, td: GgmlType, experts: usize, toks: usize) -> Case {
+        let (ne, ff) = (2048usize, 512usize);
+        let gate: Vec<Vec<u8>> = (0..experts).map(|_| random_weights(s, tg, ff, ne)).collect();
+        let up: Vec<Vec<u8>> = (0..experts).map(|_| random_weights(s, tg, ff, ne)).collect();
+        let down: Vec<Vec<u8>> = (0..experts).map(|_| random_weights(s, td, ne, ff)).collect();
+        // expert e with one token, or with 1..=toks of them
+        let pairs: Vec<(usize, usize)> = (0..experts)
+            .flat_map(|e| {
+                let c = if toks == 1 { 1 } else { 1 + rng(s) as usize % toks };
+                (0..c).map(move |j| (e, (e + j) % toks))
+            })
+            .collect();
+        let x: Vec<f32> = (0..toks * ne).map(|_| rng(s) as f32 / u32::MAX as f32 * 2.0 - 1.0).collect();
+        Case { name, tg, td, gate, up, down, pairs, x }
+    }
+
+    /// `moe` with a kernel (`None`: the engine's) on the case: the output of every pair.
+    fn run_case(case: &Case, kernel: Option<Kernel>, pool: &SpinPool) -> Vec<f32> {
+        let (ne, m) = (2048usize, case.pairs.len());
+        let mut out = vec![0f32; m * ne];
+        let ex: Vec<CpuExpert> = case
+            .pairs
+            .iter()
+            .enumerate()
+            .map(|(i, &(e, tok))| CpuExpert {
+                gate: &case.gate[e],
+                up: &case.up[e],
+                down: &case.down[e],
+                tg: case.tg,
+                tu: case.tg,
+                td: case.td,
+                x: tok,
+                out: unsafe { out.as_mut_ptr().add(i * ne) },
+            })
+            .collect();
+        let mut sc = Scratch::new();
+        match kernel {
+            Some(k) => moe(k, pool, &mut sc, &case.x, ne, 512, &ex),
+            None => crate::qwen4_cpu::moe_engine(pool, &mut sc, &case.x, ne, 512, &ex),
+        }
+        out
+    }
+
+    fn rms(v: &[f32]) -> f64 {
+        (v.iter().map(|a| (*a as f64) * (*a as f64)).sum::<f64>() / v.len() as f64).sqrt()
+    }
+
+    fn cases() -> Vec<Case> {
+        let mut s = 0x3c4e_5f6a_7b8c_9d0eu64;
+        let mut v = Vec::new();
+        for (name, tg, td) in [("IQ4_XS, IQ4_XS, Q4_K", GgmlType::IQ4_XS, GgmlType::Q4_K), ("Q4_K, Q4_K, Q5_K", GgmlType::Q4_K, GgmlType::Q5_K)] {
+            for toks in [1usize, 6] {
+                v.push(make_case(&mut s, name, tg, td, 6, toks));
+            }
+        }
+        v
+    }
+
+    /// On a machine without AVX2 the engine's kernel is its scalar one, which groups the sums in another way: the
+    /// candidates keep the AVX2 kernel's groups, so the two agree to rounding here.
+    #[test]
+    fn every_kernel_through_moe_is_within_tolerance_of_the_engine() {
+        let pool = SpinPool::new(6);
+        for case in cases() {
+            let want = run_case(&case, None, &pool);
+            let r = rms(&want);
+            for k in Kernel::ALL {
+                let got = run_case(&case, Some(k), &pool);
+                let max_rel = got.iter().zip(&want).map(|(a, b)| ((*a - *b).abs() as f64) / r).fold(0.0, f64::max);
+                assert!(max_rel <= TOL_REL, "{} tokens {}: kernel {}: max |diff| / rms {max_rel:.3e} > {TOL_REL:.3e}", case.name, case.x.len() / 2048, k.name());
+                eprintln!("moe {}: tokens {}: kernel {:<7} max |diff| / rms = {max_rel:.3e}", case.name, case.x.len() / 2048, k.name());
+            }
+        }
+    }
+
+    x86_only! {
+        #[test]
+        fn every_kernel_through_moe_is_the_engine_bit_for_bit() {
+            let pool = SpinPool::new(8);
+            let mut count = 0;
+            for case in cases() {
+                let want = run_case(&case, None, &pool);
+                for k in Kernel::ALL {
+                    let got = run_case(&case, Some(k), &pool);
+                    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                        assert!(same_bits(*a, *b), "{} tokens {}: kernel {}: output {i}: {} against the engine's {}", case.name, case.x.len() / 2048, k.name(), a, b);
+                    }
+                    count += got.len();
+                }
+            }
+            eprintln!("moe: {count} outputs of the 4 kernels, identical bit for bit to the engine's");
+        }
+    }
+
+    /// The kernels share one arithmetic, so they must give the same bits although they split the work differently
+    /// (`Rows`: two tokens a row, the hidden stage on the pool; `Hidden`: the hidden stage on the pool).
+    #[test]
+    fn the_kernels_agree_bit_for_bit_through_moe() {
+        let pool = SpinPool::new(6);
+        for case in cases() {
+            let base = run_case(&case, Some(Kernel::Int8), &pool);
+            for k in [Kernel::Ntload, Kernel::Rows, Kernel::Hidden] {
+                let got = run_case(&case, Some(k), &pool);
+                for (i, (a, b)) in got.iter().zip(&base).enumerate() {
+                    assert!(same_bits(*a, *b), "{} tokens {}: kernel {} against int8 at output {i}: {} and {}", case.name, case.x.len() / 2048, k.name(), a, b);
+                }
+            }
+        }
+    }
+
+    /// With the variable unset, `moe` is `moe_engine`.
+    #[test]
+    fn moe_is_the_engine_while_the_variable_is_unset() {
+        if std::env::var_os("QWEN4_CPU_DOT").is_some() {
+            eprintln!("QWEN4_CPU_DOT is set in this environment: the unset case cannot be observed here");
+            return;
+        }
+        let mut s = 0x0dd_ba11_5eed_f00du64;
+        let case = make_case(&mut s, "IQ4_XS, IQ4_XS, Q4_K", GgmlType::IQ4_XS, GgmlType::Q4_K, 5, 4);
+        let pool = SpinPool::new(6);
+        let mut via_moe = vec![0f32; case.pairs.len() * 2048];
+        {
+            let ex: Vec<CpuExpert> = case
+                .pairs
+                .iter()
+                .enumerate()
+                .map(|(i, &(e, tok))| CpuExpert {
+                    gate: &case.gate[e],
+                    up: &case.up[e],
+                    down: &case.down[e],
+                    tg: case.tg,
+                    tu: case.tg,
+                    td: case.td,
+                    x: tok,
+                    out: unsafe { via_moe.as_mut_ptr().add(i * 2048) },
+                })
+                .collect();
+            let mut sc = Scratch::new();
+            crate::qwen4_cpu::moe(&pool, &mut sc, &case.x, 2048, 512, &ex);
+        }
+        let engine = run_case(&case, None, &pool);
+        assert!(via_moe.iter().zip(&engine).all(|(a, b)| same_bits(*a, *b)));
+        assert!(engine.iter().any(|v| *v != 0.0), "the case must produce something");
+    }
+
+    /// The check itself, end to end, on a small input (the kernels run as emulated instructions here).
+    #[test]
+    fn cpu_dot_check_runs_and_passes() {
+        assert!(cpu_dot_check_with(2, 1, 12));
+    }
 }
-
-

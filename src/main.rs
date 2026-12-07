@@ -29220,6 +29220,10 @@ Fixed static GPU working-set slab: [n_kv, W_blocks, 64] in Q8_0/Q4_0 (~34 MiB to
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a == "--cpu-dot-check").unwrap_or(false) {
+        // The CPU expert kernels against the engine's own (issue 81): random weights, no model file, no GPU.
+        std::process::exit(if qwen4_cpu_dot::cpu_dot_check(48, 5) { 0 } else { 1 });
+    }
     if args.get(1).map(|a| a == "--qwen4").unwrap_or(false) {
         // Qwen4-35B-A3B path (issue 81): strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]
         if let Err(e) = qwen4::cli(&args[2..]) {
