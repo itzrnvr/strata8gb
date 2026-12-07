@@ -1,0 +1,571 @@
+//! CPU-only benchmark of the hybrid MoE's CPU expert path (issue 81): `strata8gb --cpu-bench [quick]`.
+//!
+//! The engine keeps routed experts in system RAM and computes on the CPU the ones the VRAM cache
+//! misses (`qwen4_cpu::moe`). On the target PC one expert costs ~78 us against ~1.8 MB of DRAM read
+//! (about 22 GB/s), and the open question is whether that path is limited by its arithmetic or by
+//! reading RAM. One process measures three things with made-up experts that carry the model's real
+//! shapes and quantised types:
+//!   - `moe`:  the engine's own `moe` over E distinct experts x R activation rows (pairs = E x R,
+//!             one `CpuExpert` per pair, R of them sharing each expert's weights, as the engine
+//!             passes them), on T pool threads;
+//!   - `read`: the same E experts' bytes touched line by line in moe's own work split (16-row
+//!             gate/up items, 32-row down items), on T threads - the practical RAM read rate to
+//!             compare `moe` against;
+//!   - `copy`: the same bytes copied into a scratch buffer, one and two threads (the engine's
+//!             promotion ring copies whole expert slots on one thread).
+//! Every point prints one greppable line; the summary names the best GB/s of `moe` and of `read`
+//! and the ratio of the two at E=13, T=8. `quick` runs E={4,13,26}, R=2, T={8,16}.
+//!
+//! No model file, no GPU, no environment variable is needed: `main` dispatches the switch before
+//! any model or GPU work and exits. `moe` reads `QWEN4_NO_CPUSHARE` to decide whether several rows
+//! share one read of an expert's weights (src/qwen4_cpu.rs, `moe`); `run` removes that variable at
+//! start so the printed GB/s - bytes read once per distinct expert per call - always matches what
+//! ran, whatever the calling shell exported.
+//!
+//! The weight payloads are random bytes and the f16 scale bytes are written sane (d = 2^-9,
+//! dmin = 2^-10): the dot kernels are table lookups and integer multiplies, so their time does not
+//! depend on the payload, but denormal/NaN scale bytes hit slow FP paths (the engine's own
+//! `bench_cpu_moe` test notes this), and with sane scales no NaN can appear either. Nothing inspects
+//! the outputs, so a NaN anywhere would only change timing-free traffic, never a reported value.
+
+use crate::qwen4_cpu::{CpuExpert, Scratch, SpinPool, moe};
+use crate::quant::GgmlType;
+use std::hint::black_box;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+/// Hidden width of the expert input `x` (the model's hidden size; `moe`'s `ne`).
+pub const NE: usize = 2048;
+/// Expert intermediate width (`moe`'s `ff`): gate/up are FF rows of NE weights, down is NE rows of FF weights.
+pub const FF: usize = 512;
+
+/// Distinct-expert counts of the full sweep.
+pub const ES_FULL: &[usize] = &[1, 2, 4, 8, 13, 18, 26, 40];
+/// Activation rows of the full sweep (R `CpuExpert` entries per expert, one row each).
+pub const RS_FULL: &[usize] = &[1, 2, 8];
+/// Pool thread counts of the full sweep (`moe` and `read` run at each).
+pub const TS_FULL: &[usize] = &[4, 6, 8, 10, 12, 16];
+/// The `quick` sweep.
+pub const ES_QUICK: &[usize] = &[4, 13, 26];
+pub const RS_QUICK: &[usize] = &[2];
+pub const TS_QUICK: &[usize] = &[8, 16];
+/// Copy points run at these thread counts only (the promotion ring copies on one thread).
+pub const TS_COPY: &[usize] = &[1, 2];
+
+/// Timed calls per point; the report is their median.
+pub const CALLS: usize = 20;
+/// Unrecorded calls before the timed ones (fill `Scratch`, warm the caches).
+pub const WARMUPS: usize = 3;
+
+/// `moe`'s work item, in gate/up rows (src/qwen4_cpu.rs, `CHUNK`); its down phase hands out 2 * CHUNK.
+const CHUNK: usize = 16;
+
+/// Deterministic xorshift64* byte generator (same shape as the tests of `qwen4_cpu`).
+fn rng(s: &mut u64) -> u32 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    (*s >> 16) as u32
+}
+
+// ---------------------------------------------------------------- made-up experts
+
+/// One expert family: the quantised types and byte sizes of its three tensors. `CpuExpert` lays
+/// gate/up out as FF rows of NE weights and down as NE rows of FF weights (src/qwen4_cpu.rs).
+pub struct Family {
+    pub tg: GgmlType,
+    pub tu: GgmlType,
+    pub td: GgmlType,
+    pub gsz: usize,
+    pub usz: usize,
+    pub dsz: usize,
+}
+
+impl Family {
+    fn new(tg: GgmlType, tu: GgmlType, td: GgmlType) -> Self {
+        Self { tg, tu, td, gsz: FF * tg.row_bytes(NE), usz: FF * tu.row_bytes(NE), dsz: NE * td.row_bytes(FF) }
+    }
+    fn bytes(&self) -> usize {
+        self.gsz + self.usz + self.dsz
+    }
+}
+
+/// E made-up experts: family 0 carries the types of blocks 0-23 (gate/up IQ4_XS, down Q4_K),
+/// family 1 those of blocks 24-39 (gate/up Q4_K, down Q5_K). Expert i belongs to family i % 2 and
+/// its gate|up|down bytes are contiguous at family-buffer offset (i / 2) * stride.
+pub struct Experts {
+    fams: [Family; 2],
+    stride: [usize; 2],
+    buf: [Vec<u8>; 2],
+}
+
+impl Experts {
+    pub fn make(n: usize) -> Self {
+        let fams = [Family::new(GgmlType::IQ4_XS, GgmlType::IQ4_XS, GgmlType::Q4_K),
+                    Family::new(GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q5_K)];
+        let per_family = n.div_ceil(2);
+        let stride = [fams[0].bytes(), fams[1].bytes()];
+        let mut s = 0x243F_6A88_85A3_08D3u64;
+        let mut buf = [Vec::new(), Vec::new()];
+        for f in 0..2 {
+            let mut v = vec![0u8; per_family * stride[f]];
+            for b in v.iter_mut() {
+                *b = rng(&mut s) as u8;
+            }
+            // sane f16 block scales at the layout the dot kernels read: d (and dmin for K-quants)
+            for j in 0..per_family {
+                let base = j * stride[f];
+                for (t, sz) in [(fams[f].tg, fams[f].gsz), (fams[f].tu, fams[f].usz), (fams[f].td, fams[f].dsz)] {
+                    for o in (0..sz).step_by(t.block_bytes()) {
+                        v[base + o..base + o + 2].copy_from_slice(&0x1800u16.to_le_bytes());
+                        if matches!(t, GgmlType::Q4_K | GgmlType::Q5_K) {
+                            v[base + o + 2..base + o + 4].copy_from_slice(&0x1400u16.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            buf[f] = v;
+        }
+        Self { fams, stride, buf }
+    }
+
+    /// Bytes read for one call over the first `e` experts (each expert's three tensors once).
+    pub fn total_bytes(&self, e: usize) -> u64 {
+        (0..e).map(|i| self.stride[i & 1] as u64).sum()
+    }
+
+    /// The three weight slices and types of expert i.
+    fn parts(&self, i: usize) -> (&[u8], &[u8], &[u8], GgmlType, GgmlType, GgmlType) {
+        let (f, j) = (i & 1, i >> 1);
+        let fam = &self.fams[f];
+        let b = j * self.stride[f];
+        let (g, u, d) = (b + 0, b + fam.gsz, b + fam.gsz + fam.usz);
+        (&self.buf[f][g..g + fam.gsz], &self.buf[f][u..u + fam.usz], &self.buf[f][d..d + fam.dsz], fam.tg, fam.tu, fam.td)
+    }
+
+    /// Expert i's gate (`half` = 0) or up (`half` = 1) weight row `rr`, exactly as `moe` addresses it.
+    fn gate_up_row(&self, i: usize, half: usize, rr: usize) -> &[u8] {
+        let (f, j) = (i & 1, i >> 1);
+        let fam = &self.fams[f];
+        let t = if half == 0 { fam.tg } else { fam.tu };
+        let rb = t.row_bytes(NE);
+        let base = j * self.stride[f] + if half == 0 { 0 } else { fam.gsz } + rr * rb;
+        &self.buf[f][base..base + rb]
+    }
+
+    /// Expert i's down weight row `rr` (rr in 0..NE), as `moe`'s phase 2 addresses it.
+    fn down_row(&self, i: usize, rr: usize) -> &[u8] {
+        let (f, j) = (i & 1, i >> 1);
+        let fam = &self.fams[f];
+        let rb = fam.td.row_bytes(FF);
+        let base = j * self.stride[f] + fam.gsz + fam.usz + rr * rb;
+        &self.buf[f][base..base + rb]
+    }
+}
+
+/// Scratch with the same shape as `exps` (zeroed) for the `copy` reference.
+fn mirror_buffers(exps: &Experts) -> Vec<Vec<u8>> {
+    (0..exps.buf.len()).map(|f| vec![0u8; exps.buf[f].len()]).collect()
+}
+
+/// Expert activations: `rows` rows of NE floats in [-1, 1] (deterministic).
+fn make_x(rows: usize) -> Vec<f32> {
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    (0..rows * NE).map(|_| (rng(&mut s) as f32 / u32::MAX as f32) * 2.0 - 1.0).collect()
+}
+
+/// The pairs the engine passes: one `CpuExpert` per (row, expert), E entries per row sharing the
+/// expert's weights, row-major as `src/qwen4.rs` builds them (`x: s / k`).
+fn pair_list<'a>(exps: &'a Experts, e: usize, rows: usize, out: *mut f32) -> Vec<CpuExpert<'a>> {
+    let mut v = Vec::with_capacity(e * rows);
+    for r in 0..rows {
+        for i in 0..e {
+            let (g, u, d, tg, tu, td) = exps.parts(i);
+            v.push(CpuExpert {
+                gate: g, up: u, down: d, tg, tu, td,
+                x: r,
+                out: unsafe { out.add((r * e + i) * NE) },
+            });
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------- reference passes
+
+/// Add every byte of `b` into the running sum, as 8-byte words (row sizes are multiples of 8):
+/// one load and one add per 8 bytes keeps the pass RAM-bound instead of 1-add-per-byte compute-bound.
+fn word_sum(b: &[u8]) -> u64 {
+    let mut s = 0u64;
+    for w in b.chunks_exact(8) {
+        s = s.wrapping_add(u64::from_le_bytes(w.try_into().unwrap()));
+    }
+    for x in b.chunks_exact(8).remainder() {
+        s += *x as u64;
+    }
+    s
+}
+
+/// Touch every cache line of the first `e` experts' bytes in `moe`'s own work split - 16-row gate/up
+/// items, 32-row down items, items grabbed from an atomic counter - and add the bytes into a sum.
+pub fn read_pass(pool: &SpinPool, exps: &Experts, e: usize) -> u64 {
+    let sum = AtomicU64::new(0);
+    {
+        let rows = e * 2 * FF;
+        let next = AtomicUsize::new(0);
+        pool.run(&|_tid| {
+            let mut s = 0u64;
+            loop {
+                let r0 = next.fetch_add(CHUNK, Ordering::Relaxed);
+                if r0 >= rows {
+                    break;
+                }
+                for r in r0..(r0 + CHUNK).min(rows) {
+                    let (i, rr) = (r / (2 * FF), r % (2 * FF));
+                    s = s.wrapping_add(if rr < FF {
+                        word_sum(exps.gate_up_row(i, 0, rr))
+                    } else {
+                        word_sum(exps.gate_up_row(i, 1, rr - FF))
+                    });
+                }
+            }
+            sum.fetch_add(s, Ordering::Relaxed);
+        });
+    }
+    {
+        let rows = e * NE;
+        let next = AtomicUsize::new(0);
+        pool.run(&|_tid| {
+            let mut s = 0u64;
+            loop {
+                let r0 = next.fetch_add(2 * CHUNK, Ordering::Relaxed);
+                if r0 >= rows {
+                    break;
+                }
+                for r in r0..(r0 + 2 * CHUNK).min(rows) {
+                    let (i, rr) = (r / NE, r % NE);
+                    s = s.wrapping_add(word_sum(exps.down_row(i, rr)));
+                }
+            }
+            sum.fetch_add(s, Ordering::Relaxed);
+        });
+    }
+    sum.load(Ordering::Relaxed)
+}
+
+/// Raw destination pointer shareable across the pool's threads (the engine's `P(*mut f32)` pattern).
+struct PB(*mut u8);
+unsafe impl Send for PB {}
+unsafe impl Sync for PB {}
+
+/// Copy the first `e` experts' bytes into `dst` (same layout), one contiguous expert region per work
+/// item - the promotion ring's shape: one thread copies whole expert slots (src/qwen4.rs, q4promote).
+pub fn copy_pass(pool: &SpinPool, exps: &Experts, e: usize, dst: &mut [Vec<u8>]) -> usize {
+    let db: Vec<PB> = dst.iter_mut().map(|v| PB(v.as_mut_ptr())).collect();
+    let next = AtomicUsize::new(0);
+    let copied = AtomicUsize::new(0);
+    pool.run(&|_tid| {
+        let mut c = 0usize;
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= e {
+                break;
+            }
+            let (f, j) = (i & 1, i >> 1);
+            let b = j * exps.stride[f];
+            unsafe {
+                std::ptr::copy_nonoverlapping(exps.buf[f].as_ptr().add(b), db[f].0.add(b), exps.stride[f]);
+            }
+            c += exps.stride[f];
+        }
+        copied.fetch_add(c, Ordering::Relaxed);
+    });
+    copied.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------- measurement
+
+/// One reported point. `bytes` is the read volume of one call (GB/s = bytes / call time).
+pub struct Meas {
+    pub kind: &'static str,
+    pub e: usize,
+    pub r: usize,
+    pub t: usize,
+    pub pairs: usize,
+    pub us_call: f64,
+    pub gbps: f64,
+}
+
+impl Meas {
+    fn moe(e: usize, r: usize, t: usize, pairs: usize, us_call: f64, bytes: u64) -> Self {
+        Self { kind: "moe", e, r, t, pairs, us_call, gbps: gbps(bytes, us_call) }
+    }
+    /// A `read`/`copy` point: rows do not apply (the weights are read once per distinct expert).
+    fn other(kind: &'static str, e: usize, t: usize, us_call: f64, bytes: u64) -> Self {
+        Self { kind, e, r: 0, t, pairs: e, us_call, gbps: gbps(bytes, us_call) }
+    }
+    /// The one-line report, easy to grep and to read.
+    pub fn line(&self) -> String {
+        format!("[cpubench] kind={} E={} R={} T={} pairs={} us_call={:.1} us_expert={:.1} gbps={:.1}",
+                self.kind, self.e, self.r, self.t, self.pairs, self.us_call, self.us_call / self.e as f64, self.gbps)
+    }
+}
+
+fn gbps(bytes: u64, us_call: f64) -> f64 {
+    bytes as f64 / (us_call * 1e-6) / 1e9
+}
+
+/// `calls` timed invocations of `f` after `warmups` unrecorded ones; returns their median, in us.
+fn median_us(warmups: usize, calls: usize, mut f: impl FnMut()) -> f64 {
+    for _ in 0..warmups {
+        f();
+    }
+    let mut v = vec![0.0f64; calls];
+    for s in v.iter_mut() {
+        let t0 = Instant::now();
+        f();
+        *s = t0.elapsed().as_secs_f64() * 1e6;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    (v[calls / 2 - 1] + v[calls / 2]) / 2.0
+}
+
+/// Rough whole-run estimate at target-PC rates (~20 GB/s moe, ~30 GB/s read, ~12 GB/s copy), plus
+/// setup. The sweep is sized so even the arithmetic-bound worst case stays under 25 s on that PC.
+fn estimate_seconds(sum_bytes: u64, n_r: usize, n_t: usize) -> f64 {
+    let b = sum_bytes as f64 * (WARMUPS + CALLS) as f64;
+    b * (n_r * n_t) as f64 / 2.0e10
+        + b * n_t as f64 / 3.0e10
+        + b * TS_COPY.len() as f64 / 1.2e10
+        + 0.5
+}
+
+/// The point with the best GB/s of a kind.
+fn best(v: &[Meas]) -> Result<&Meas, &'static str> {
+    v.iter().max_by(|a, b| a.gbps.total_cmp(&b.gbps)).ok_or("no points measured")
+}
+
+pub fn run(quick: bool) -> Result<(), String> {
+    // `moe` reads QWEN4_NO_CPUSHARE to decide whether rows share one read of an expert's weights;
+    // the printed GB/s assumes they do, so make sure the var cannot flip moe's path mid-benchmark.
+    std::env::remove_var("QWEN4_NO_CPUSHARE");
+    let (es, rs, ts) = if quick { (ES_QUICK, RS_QUICK, TS_QUICK) } else { (ES_FULL, RS_FULL, TS_FULL) };
+    let e_max = *es.last().ok_or("empty expert sweep")?;
+    let r_max = *rs.last().ok_or("empty row sweep")?;
+    let exps = Experts::make(e_max);
+    let bytes_per_point: Vec<u64> = es.iter().map(|&e| exps.total_bytes(e)).collect();
+    let (n_moe, n_read, n_copy) =
+        (es.len() * rs.len() * ts.len(), es.len() * ts.len(), es.len() * TS_COPY.len());
+    let est = estimate_seconds(bytes_per_point.iter().sum(), rs.len(), ts.len());
+    println!("[cpubench] plan mode={} points={} (moe={} read={} copy={}) calls_per_point={} est_seconds={:.0}",
+            if quick { "quick" } else { "full" }, n_moe + n_read + n_copy, n_moe, n_read, n_copy,
+            WARMUPS + CALLS, est);
+    let mut out = vec![0.0f32; e_max * r_max * NE];
+    let mut moe_pts: Vec<Meas> = Vec::new();
+    let mut read_pts: Vec<Meas> = Vec::new();
+    for &t in ts {
+        let pool = SpinPool::new(t);
+        let mut sc = Scratch::new();
+        for &r in rs {
+            let x = make_x(r);
+            for (&e, &bytes) in es.iter().zip(&bytes_per_point) {
+                let ex = pair_list(&exps, e, r, out.as_mut_ptr());
+                let us = median_us(WARMUPS, CALLS, || moe(&pool, &mut sc, &x, NE, FF, &ex));
+                black_box(out[0]);
+                let m = Meas::moe(e, r, t, e * r, us, bytes);
+                println!("{}", m.line());
+                moe_pts.push(m);
+            }
+        }
+        for (&e, &bytes) in es.iter().zip(&bytes_per_point) {
+            let mut sink = 0u64;
+            let us = median_us(WARMUPS, CALLS, || sink = sink.wrapping_add(read_pass(&pool, &exps, e)));
+            black_box(sink);
+            let m = Meas::other("read", e, t, us, bytes);
+            println!("{}", m.line());
+            read_pts.push(m);
+        }
+        drop(sc);
+        drop(pool);
+    }
+    let mut dst = mirror_buffers(&exps);
+    let mut copy_pts: Vec<Meas> = Vec::new();
+    for &t in TS_COPY {
+        let pool = SpinPool::new(t);
+        for (&e, &bytes) in es.iter().zip(&bytes_per_point) {
+            let us = median_us(WARMUPS, CALLS, || {
+                copy_pass(&pool, &exps, e, &mut dst);
+            });
+            let mut sink = 0u64;
+            for i in 0..e {
+                let (f, j) = (i & 1, i >> 1);
+                let b = j * exps.stride[f];
+                sink ^= u64::from_le_bytes(dst[f][b..b + 8].try_into().unwrap());
+            }
+            black_box(sink);
+            let m = Meas::other("copy", e, t, us, bytes);
+            println!("{}", m.line());
+            copy_pts.push(m);
+        }
+        drop(pool);
+    }
+    // summary: the best rate of each kind, the moe point at E=13 T=8 (best R), and their ratio.
+    let bm = best(&moe_pts)?;
+    let br = best(&read_pts)?;
+    let mt = moe_pts
+        .iter()
+        .filter(|m| m.e == 13 && m.t == 8)
+        .max_by(|a, b| a.gbps.total_cmp(&b.gbps))
+        .unwrap_or(bm);
+    println!("[cpubench] summary best_moe_gbps={:.1} (E={} R={} T={})", bm.gbps, bm.e, bm.r, bm.t);
+    println!("[cpubench] summary best_read_gbps={:.1} (E={} T={})", br.gbps, br.e, br.t);
+    println!("[cpubench] summary moe_E13_T8_gbps={:.1} (best R={})", mt.gbps, mt.r);
+    println!("[cpubench] summary read_over_moe_E13_T8={:.2}", br.gbps / mt.gbps);
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    println!("[cpubench] logical_cpus={}", cpus);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- tests (no AVX2, no timing)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tensor_sizes_match_the_type_block_layout() {
+        let ex = Experts::make(4);
+        let f0 = &ex.fams[0];
+        let f1 = &ex.fams[1];
+        // blocks 0-23: gate/up IQ4_XS (FF rows x NE weights), down Q4_K (NE rows x FF weights)
+        assert_eq!(f0.tg, GgmlType::IQ4_XS);
+        assert_eq!(f0.tu, GgmlType::IQ4_XS);
+        assert_eq!(f0.td, GgmlType::Q4_K);
+        assert_eq!(f0.gsz, 557_056);
+        assert_eq!(f0.usz, 557_056);
+        assert_eq!(f0.dsz, 589_824);
+        assert_eq!(f0.bytes(), 1_703_936);
+        // blocks 24-39: gate/up Q4_K, down Q5_K
+        assert_eq!(f1.tg, GgmlType::Q4_K);
+        assert_eq!(f1.td, GgmlType::Q5_K);
+        assert_eq!(f1.gsz, 589_824);
+        assert_eq!(f1.usz, 589_824);
+        assert_eq!(f1.dsz, 720_896);
+        assert_eq!(f1.bytes(), 1_900_544);
+        // the sizes follow from the types, not from hand-set constants
+        assert_eq!(f0.gsz, FF * GgmlType::IQ4_XS.row_bytes(NE));
+        assert_eq!(f0.dsz, NE * GgmlType::Q4_K.row_bytes(FF));
+        assert_eq!(f1.gsz, FF * GgmlType::Q4_K.row_bytes(NE));
+        assert_eq!(f1.dsz, NE * GgmlType::Q5_K.row_bytes(FF));
+        assert_eq!(ex.stride, [f0.bytes(), f1.bytes()]);
+        assert_eq!(ex.buf[0].len(), ex.buf[0].len() / f0.bytes() * f0.bytes());
+        // expert i is family i % 2; per-expert bytes alternate with i
+        assert_eq!(ex.total_bytes(1), 1_703_936u64);
+        assert_eq!(ex.total_bytes(2), 1_703_936 + 1_900_544);
+        assert_eq!(ex.total_bytes(40), 20 * (1_703_936 + 1_900_544));
+        // moe's row addressing: a gate row is row_bytes(NE) wide, a down row row_bytes(FF)
+        assert_eq!(ex.gate_up_row(0, 0, 0).len(), GgmlType::IQ4_XS.row_bytes(NE));
+        assert_eq!(ex.gate_up_row(1, 1, 5).len(), GgmlType::Q4_K.row_bytes(NE));
+        assert_eq!(ex.down_row(0, 7).len(), GgmlType::Q4_K.row_bytes(FF));
+        assert_eq!(ex.down_row(1, 7).len(), GgmlType::Q5_K.row_bytes(FF));
+    }
+
+    #[test]
+    fn sweep_points_are_the_specified_ones() {
+        assert_eq!(ES_FULL, &[1usize, 2, 4, 8, 13, 18, 26, 40]);
+        assert_eq!(RS_FULL, &[1usize, 2, 8]);
+        assert_eq!(TS_FULL, &[4usize, 6, 8, 10, 12, 16]);
+        assert_eq!(ES_QUICK, &[4usize, 13, 26]);
+        assert_eq!(RS_QUICK, &[2usize]);
+        assert_eq!(TS_QUICK, &[8usize, 16]);
+        // full run: 8 x 3 x 6 moe + 8 x 6 read + 8 x 2 copy points; quick: 6 + 6 + 6
+        assert_eq!(ES_FULL.len() * RS_FULL.len() * TS_FULL.len(), 144);
+        assert_eq!(ES_FULL.len() * TS_FULL.len(), 48);
+        assert_eq!(ES_FULL.len() * TS_COPY.len(), 16);
+        assert_eq!(144 + 48 + 16, 208);
+        assert_eq!(ES_QUICK.len() * RS_QUICK.len() * TS_QUICK.len(), 6);
+        assert_eq!(ES_QUICK.len() * TS_QUICK.len() + ES_QUICK.len() * TS_COPY.len(), 12);
+    }
+
+    #[test]
+    fn printed_line_matches_the_stated_format() {
+        let m = Meas::moe(13, 2, 8, 26, 390.0, 11_700_000);
+        assert_eq!(m.line(),
+            "[cpubench] kind=moe E=13 R=2 T=8 pairs=26 us_call=390.0 us_expert=30.0 gbps=30.0");
+        let r = Meas::other("read", 13, 8, 200.0, 1_900_544);
+        assert_eq!(r.line(),
+            "[cpubench] kind=read E=13 R=0 T=8 pairs=13 us_call=200.0 us_expert=15.4 gbps=9.5");
+        let c = Meas::other("copy", 1, 1, 1000.0, 1_703_936);
+        assert_eq!(c.line(),
+            "[cpubench] kind=copy E=1 R=0 T=1 pairs=1 us_call=1000.0 us_expert=1000.0 gbps=1.7");
+    }
+
+    #[test]
+    fn weights_carry_sane_scales_over_random_payload() {
+        let ex = Experts::make(2);
+        let (g, _u, d, _, _, _) = ex.parts(0);
+        assert_eq!(&g[0..2], &0x1800u16.to_le_bytes()); // each IQ4_XS block starts with a normal f16 d
+        assert_eq!(&g[136..138], &0x1800u16.to_le_bytes());
+        assert_eq!(&d[0..2], &0x1800u16.to_le_bytes()); // Q4_K block: d then dmin
+        assert_eq!(&d[2..4], &0x1400u16.to_le_bytes());
+        let (g1, u1, d1, _, _, _) = ex.parts(1);
+        assert_eq!(&g1[144..146], &0x1800u16.to_le_bytes()); // expert 1: blocks 24-39 types
+        assert_eq!(&u1[144 * 512 + 2..144 * 512 + 4], &0x1400u16.to_le_bytes());
+        assert_eq!(&d1[176..178], &0x1800u16.to_le_bytes()); // Q5_K block 176 bytes
+        // payload bytes are random, not a constant filler
+        let payload = &g[136 + 8..136 + 40];
+        assert!(payload.iter().any(|&b| b != payload[0]));
+    }
+
+    #[test]
+    fn read_pass_covers_every_byte_once() {
+        let mut ex = Experts::make(2);
+        let pool = SpinPool::new(2);
+        let s = read_pass(&pool, &ex, 2);
+        let mut want = 0u64;
+        for i in 0..2 {
+            let (g, u, d, _, _, _) = ex.parts(i);
+            for b in [g, u, d] {
+                want = want.wrapping_add(word_sum(b));
+            }
+        }
+        assert_eq!(s, want);
+        // one flipped byte inside expert 1's gate must move the sum
+        ex.buf[1][100] ^= 0xFF;
+        assert_ne!(read_pass(&pool, &ex, 2), s);
+    }
+
+    #[test]
+    fn copy_pass_copies_every_byte() {
+        let ex = Experts::make(3);
+        let mut dst = mirror_buffers(&ex);
+        for t in TS_COPY {
+            let pool = SpinPool::new(*t);
+            let n = copy_pass(&pool, &ex, 3, &mut dst);
+            assert_eq!(n, ex.total_bytes(3) as usize);
+            for i in 0..3 {
+                let (g, u, d, _, _, _) = ex.parts(i);
+                let (f, j) = (i & 1, i >> 1);
+                let b = j * ex.stride[f];
+                assert_eq!(&dst[f][b..b + g.len()], g);
+                assert_eq!(&dst[f][b + g.len()..b + g.len() + u.len()], u);
+                assert_eq!(&dst[f][b + g.len() + u.len()..b + g.len() + u.len() + d.len()], d);
+            }
+        }
+    }
+
+    #[test]
+    fn moe_runs_on_the_made_up_experts() {
+        let ex = Experts::make(1);
+        let pool = SpinPool::new(2);
+        let mut sc = Scratch::new();
+        let x = make_x(2);
+        let mut out = vec![7.7e33f32; 2 * NE];
+        let ex = pair_list(&ex, 1, 2, out.as_mut_ptr());
+        assert_eq!(ex.len(), 2);
+        moe(&pool, &mut sc, &x, NE, FF, &ex);
+        for v in &out {
+            assert_ne!(*v, 7.7e33); // every pair's NE outputs were written
+        }
+    }
+}
