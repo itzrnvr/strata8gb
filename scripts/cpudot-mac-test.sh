@@ -7,7 +7,8 @@
 #   test      cargo test on this Mac. The scalar twins and the kernels under the scalar emulation of the
 #             instructions run here; the real intrinsics are not built on ARM.
 #   check-x86 cargo check --target x86_64-pc-windows-msvc --tests: the vector kernels next to the engine's, type-checked.
-#   asm-x86   the assembly of that target (release profile, as the engine's), in <dest>/asm/.
+#   asm-x86   code generation for the Windows target (release profile, as the engine's), no link. `cargo check` does
+#             not evaluate constants or generate code; this step does, and fails when that fails. It keeps no file.
 set -eu
 wt="$(cd "$(dirname "$0")/.." && pwd)"
 dest="$1"
@@ -63,8 +64,7 @@ case "$mode" in
   check-x86)
     ~/.cargo/bin/cargo check --target x86_64-pc-windows-msvc --tests ;;
   asm-x86)
-    # no link: only the compiler's output for the Windows target
-    ~/.cargo/bin/cargo rustc --lib --release --target x86_64-pc-windows-msvc -- --emit asm -C codegen-units=1
-    mkdir -p asm && cp target/x86_64-pc-windows-msvc/release/deps/*.s asm/ && ls -la asm ;;
+    # no link, and no file is kept: the exit status alone says whether code generation stands
+    ~/.cargo/bin/cargo rustc --lib --release --target x86_64-pc-windows-msvc -- --emit asm -C codegen-units=1 >/dev/null ;;
   *) echo "unknown mode $mode" >&2; exit 2 ;;
 esac

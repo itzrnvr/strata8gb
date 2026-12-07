@@ -506,7 +506,7 @@ impl Isa for Soft {
     unsafe fn srli16<const N: i32>(self, a: Vi) -> Vi {
         let mut v = a.w();
         for x in v.iter_mut() {
-            *x = if N > 15 { 0 } else { *x >> N };
+            *x = if (0..16).contains(&N) { *x >> N as u32 } else { 0 };
         }
         Vi::from_w(&v)
     }
@@ -514,7 +514,7 @@ impl Isa for Soft {
     unsafe fn slli16<const N: i32>(self, a: Vi) -> Vi {
         let mut v = a.w();
         for x in v.iter_mut() {
-            *x = if N > 15 { 0 } else { *x << N };
+            *x = if (0..16).contains(&N) { *x << N as u32 } else { 0 };
         }
         Vi::from_w(&v)
     }
@@ -522,7 +522,7 @@ impl Isa for Soft {
     unsafe fn srli64<const N: i32>(self, a: Vi) -> Vi {
         let mut v = a.q();
         for x in v.iter_mut() {
-            *x = if N > 63 { 0 } else { *x >> N };
+            *x = if (0..64).contains(&N) { *x >> N as u32 } else { 0 };
         }
         Vi::from_q(&v)
     }
@@ -873,6 +873,9 @@ unsafe fn kernel_iq4xs<S: Isa, const NT: bool, const T: usize>(
         // The eight scales `ls - 32` in lanes 0..8 (the route of `iq4xs_scales`), and in memory for the broadcasts.
         let mut ls_mem = [0u16; 16];
         isa.store(scale_vec(isa, hb), ls_mem.as_mut_ptr() as *mut u8);
+        // Through a pointer the compiler cannot look through: a provider then reads each scale where it lies (one
+        // broadcast from memory), instead of fishing the eight out into registers (seen in the assembly).
+        let ls_ptr = std::hint::black_box(ls_mem.as_ptr());
         // Two sub-blocks at a time, the even one into `s0` and the odd one into `s1` (the engine's two chains).
         let (mut s0, mut s1) = ([isa.zero(); T], [isa.zero(); T]);
         for pair in 0..4 {
@@ -884,7 +887,7 @@ unsafe fn kernel_iq4xs<S: Isa, const NT: bool, const T: usize>(
                 for t in 0..T {
                     let (q8, qa) = ((*y[t].add(i)).qs.as_ptr() as *const u8, (ya[t] as *const u8).add(i * QK));
                     let p = isa.maddubs(isa.load(qa.add(32 * ib)), isa.sign8(v, isa.load(q8.add(32 * ib))));
-                    s[t] = isa.add32(s[t], isa.madd(p, isa.splat_u16(ls_mem[ib])));
+                    s[t] = isa.add32(s[t], isa.madd(p, isa.splat_u16(*ls_ptr.add(ib))));
                 }
             }
         }
@@ -934,6 +937,7 @@ unsafe fn kernel_k45<S: Isa, const NT: bool, const T: usize>(
         for k in 0..8 {
             sc16[k] = sc[k] as u16;
         }
+        let sc_ptr = std::hint::black_box(sc16.as_ptr());
         for t in 0..T {
             // Min term, four lanes among eight (the zeros do not change the sums): `vpsrlq` 16 puts each odd block
             // sum into the low half of its dword, `vpaddw` makes the pair sums in the even 16-bit lanes, `vpshufb`
@@ -948,37 +952,41 @@ unsafe fn kernel_k45<S: Isa, const NT: bool, const T: usize>(
         let zero = isa.zero();
         let hbits = if q5 { isa.load(qh) } else { zero };
         let mut sumi = [zero; T];
-        // Four groups of 64 weights, unrolled so that every shift amount is a literal.
+        // Four groups of 64 weights, unrolled so that every shift amount is a literal, and a valid one: the 5th
+        // bit of weight 64j + l (and of 64j + 32 + l) is bit 2j (then 2j + 1) of qh[l], and a 16-bit lane shift
+        // moves it to bit 4 of its own byte: left by 4 - c while c <= 4, else right by c - 4.
         macro_rules! group {
-            ($j:literal) => {{
+            ($j:literal, $lo:ident, $ln:literal, $hi:ident, $hn:literal) => {{
                 let bits = isa.load(qs.add(32 * $j));
                 let mut lo = isa.and(bits, m0f);
                 let mut hi = isa.and(isa.srli16::<4>(bits), m0f);
                 if q5 {
-                    // The 5th bit of weight 64j + l (and of 64j + 32 + l) is bit 2j (then 2j + 1) of qh[l]. A 16-bit
-                    // lane shift moves it to bit 4 of its own byte: left by 4 - c while c <= 4, else right by c - 4.
                     macro_rules! bit4 {
-                        ($c:expr) => {
-                            if $c <= 4 { isa.slli16::<{ 4 - $c }>(hbits) } else { isa.srli16::<{ $c - 4 }>(hbits) }
+                        (l, $n:literal) => {
+                            isa.slli16::<$n>(hbits)
+                        };
+                        (r, $n:literal) => {
+                            isa.srli16::<$n>(hbits)
                         };
                     }
-                    lo = isa.or(lo, isa.and(bit4!(2 * $j), m10));
-                    hi = isa.or(hi, isa.and(bit4!(2 * $j + 1), m10));
+                    lo = isa.or(lo, isa.and(bit4!($lo, $ln), m10));
+                    hi = isa.or(hi, isa.and(bit4!($hi, $hn), m10));
                 }
                 for t in 0..T {
                     let q8 = (*y[t].add(i)).qs.as_ptr() as *const u8;
                     let pl = isa.maddubs(lo, isa.load(q8.add(64 * $j)));
                     let ph = isa.maddubs(hi, isa.load(q8.add(64 * $j + 32)));
-                    let a = isa.madd(pl, isa.splat_u16(sc16[2 * $j]));
-                    let c = isa.madd(ph, isa.splat_u16(sc16[2 * $j + 1]));
+                    let a = isa.madd(pl, isa.splat_u16(*sc_ptr.add(2 * $j)));
+                    let c = isa.madd(ph, isa.splat_u16(*sc_ptr.add(2 * $j + 1)));
                     sumi[t] = isa.add32(sumi[t], isa.add32(a, c));
                 }
             }};
         }
-        group!(0);
-        group!(1);
-        group!(2);
-        group!(3);
+        // j, then the shifts for bits 2j and 2j + 1: left or right, by how much
+        group!(0, l, 4, l, 3);
+        group!(1, l, 2, l, 1);
+        group!(2, l, 0, r, 1);
+        group!(3, r, 2, r, 3);
         for t in 0..T {
             let d = (*y[t].add(i)).d * f16(hb, 0);
             acc[t] = isa.fmadd(isa.splat_f32(d), isa.cvt_i32_f32(sumi[t]), acc[t]);
@@ -1012,13 +1020,42 @@ unsafe fn kernel_dot<S: Isa, const NT: bool, const T: usize>(
     }
 }
 
-/// Run `kernel_dot` through the compile-time switch for prefetching.
+/// Where the kernel runs on x86: one function with the target features. The intrinsics of `std` are inlined only
+/// into a function that has them; in a plain function each one stays a call (seen in the emitted assembly). This
+/// function stays out of line (one call a row-dot, as the engine's kernel functions); the kernel and the provider's
+/// methods, all `#[inline(always)]`, are folded into it first, and the intrinsics follow.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn kernel_entry<const NT: bool, const T: usize>(
+    t: GgmlType,
+    row: &[u8],
+    y: [&[BlockQ8K]; T],
+    ya: [&[[i8; QK]]; T],
+    out: &mut [f32],
+) {
+    kernel_dot::<x86::X86, NT, T>(x86::X86, t, row, y, ya, out)
+}
+
+/// Elsewhere the kernel runs under `Soft`.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn kernel_entry<const NT: bool, const T: usize>(
+    t: GgmlType,
+    row: &[u8],
+    y: [&[BlockQ8K]; T],
+    ya: [&[[i8; QK]]; T],
+    out: &mut [f32],
+) {
+    kernel_dot::<Soft, NT, T>(Soft, t, row, y, ya, out)
+}
+
+/// Run `kernel_entry` through the compile-time switch for prefetching.
 macro_rules! run_dot {
-    ($isa:expr, $nt:expr, $n:literal, $t:expr, $row:expr, [$($y:expr),+], [$($ya:expr),+], $out:expr) => {
+    ($nt:expr, $n:literal, $t:expr, $row:expr, [$($y:expr),+], [$($ya:expr),+], $out:expr) => {
         if $nt {
-            kernel_dot::<_, true, $n>($isa, $t, $row, [$($y),+], [$($ya),+], $out)
+            unsafe { kernel_entry::<true, $n>($t, $row, [$($y),+], [$($ya),+], $out) }
         } else {
-            kernel_dot::<_, false, $n>($isa, $t, $row, [$($y),+], [$($ya),+], $out)
+            unsafe { kernel_entry::<false, $n>($t, $row, [$($y),+], [$($ya),+], $out) }
         }
     };
 }
@@ -1067,25 +1104,23 @@ pub fn backend_name() -> &'static str {
 /// The dots of one weight row for 1, 2 or more tokens: `out[t] = row . y[t]`.
 pub fn dot_tokens(k: Kernel, t: GgmlType, row: &[u8], y: &[&[BlockQ8K]], ya: &[&[[i8; QK]]], out: &mut [f32]) {
     debug_assert!(y.len() == ya.len() && y.len() <= out.len());
-    let Some(isa) = provider() else {
-        // an x86 without AVX2 and FMA: the engine's scalar kernel, which the engine uses there as well
+    // on an x86 without AVX2 and FMA: the engine's scalar kernel, which the engine uses there as well
+    if provider().is_none() {
         for (o, (yb, yab)) in out.iter_mut().zip(y.iter().zip(ya)) {
             *o = crate::qwen4_cpu::dot_a(t, row, yb, yab);
         }
         return;
-    };
+    }
     let nt = k == Kernel::Ntload;
     let pairs = k == Kernel::Rows;
-    unsafe {
-        let mut i = 0;
-        while i < y.len() {
-            if pairs && i + 1 < y.len() {
-                run_dot!(isa, nt, 2, t, row, [y[i], y[i + 1]], [ya[i], ya[i + 1]], &mut out[i..i + 2]);
-                i += 2;
-            } else {
-                run_dot!(isa, nt, 1, t, row, [y[i]], [ya[i]], &mut out[i..i + 1]);
-                i += 1;
-            }
+    let mut i = 0;
+    while i < y.len() {
+        if pairs && i + 1 < y.len() {
+            run_dot!(nt, 2, t, row, [y[i], y[i + 1]], [ya[i], ya[i + 1]], &mut out[i..i + 2]);
+            i += 2;
+        } else {
+            run_dot!(nt, 1, t, row, [y[i]], [ya[i]], &mut out[i..i + 1]);
+            i += 1;
         }
     }
 }
@@ -1784,7 +1819,7 @@ mod tests {
         let ya: Vec<Vec<[i8; QK]>> = y.iter().map(|yb| abs_of(yb)).collect();
         let ys = std::array::from_fn::<&[BlockQ8K], T, _>(|t| y[t]);
         unsafe {
-            kernel_dot::<TestProvider, NT, T>(test_provider(), t, row, ys, std::array::from_fn(|t| ya[t].as_slice()), out);
+            kernel_entry::<NT, T>(t, row, ys, std::array::from_fn(|t| ya[t].as_slice()), out);
         }
     }
 
