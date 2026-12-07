@@ -652,6 +652,9 @@ pub struct CpuMoe {
     inflight: Mutex<std::collections::HashSet<(u16, u16)>>,
     tx: Mutex<mpsc::Sender<(usize, Vec<(usize, usize)>)>>, // ring index, pieces (src addr, len)
     pub cpu_experts: std::sync::atomic::AtomicU64,
+    /// distinct experts the CPU computed: the units of every `qwen4_cpu::moe` call summed. The price of a call is
+    /// per unit, not per pair, so this and not `cpu_experts` is what the miss path costs.
+    pub cpu_distinct: std::sync::atomic::AtomicU64,
     pub promoted: std::sync::atomic::AtomicU64,
     seq: std::sync::atomic::AtomicU64,
     miss_cnt: Mutex<(Vec<u8>, u64)>, // per (layer, expert) recent misses, and misses since the last decay
@@ -889,7 +892,7 @@ impl CpuMoe {
             hx: hx as usize, hout: hout as usize, hids: hids as usize, dx: dx as u64, dout: dout as u64, dids: dids as u64,
             tabk: std::sync::atomic::AtomicUsize::new(0), ring: ring_addr, slot_bytes,
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
-            cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
+            cpu_experts: AtomicU64::new(0), cpu_distinct: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
             miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
             dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
         })
@@ -3506,7 +3509,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         if let Some(cm) = model.gpu.as_ref().and_then(|g| g.cpu.as_ref()) {
             use std::sync::atomic::Ordering::Relaxed;
-            eprintln!("[qwen4] hybrid MoE: {} expert evaluations on the CPU, {} experts promoted to VRAM", cm.cpu_experts.load(Relaxed), cm.promoted.load(Relaxed));
+            eprintln!("[qwen4] hybrid MoE: {} expert evaluations on the CPU, {} distinct experts, {} experts promoted to VRAM", cm.cpu_experts.load(Relaxed), cm.cpu_distinct.load(Relaxed), cm.promoted.load(Relaxed));
             for m in 1..=HYB_PAIRS {
                 let n = CPU_HISTN[m].load(Relaxed);
                 if n > 0 {
@@ -11075,7 +11078,8 @@ impl<'a> Model<'a> {
             {
                 let mut sc = cm.scratch.lock().unwrap();
                 let t0 = Instant::now();
-                crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
+                let nu = crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
+                cm.cpu_distinct.fetch_add(nu as u64, std::sync::atomic::Ordering::Relaxed);
                 let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 CPU_HISTN[m].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -11215,7 +11219,8 @@ impl<'a> Model<'a> {
             {
                 let mut sc = cm.scratch.lock().unwrap();
                 let t0 = Instant::now();
-                crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
+                let nu = crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
+                cm.cpu_distinct.fetch_add(nu as u64, Relaxed);
                 let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 CPU_HISTN[m].fetch_add(1, Relaxed);
