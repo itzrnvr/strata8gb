@@ -29,6 +29,7 @@ mod qwen4_qsa;
 mod qwen4;
 mod qwen4_api;
 mod qwen4_serve;
+mod qwen4_cpu_dot;
 
 mod win {
     use super::*;

@@ -1042,7 +1042,7 @@ fn provider() -> Option<Provider> {
     });
     #[cfg(target_arch = "x86_64")]
     {
-        ok.then(x86::X86)
+        ok.then(|| x86::X86)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
