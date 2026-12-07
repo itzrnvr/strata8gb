@@ -492,7 +492,8 @@ pub fn run_with_budget(quick: bool, budget: Duration) -> Result<(), String> {
                     break 'sweep;
                 }
                 let ex = pair_list(&exps, e, r, out.as_mut_ptr());
-                let us = median_us(WARMUPS, CALLS, || moe(&pool, &mut sc, &x, NE, FF, &ex));
+                // moe returns the units it computed (the GPU timer's per-expert counter): the timing wants no value
+                let us = median_us(WARMUPS, CALLS, || { moe(&pool, &mut sc, &x, NE, FF, &ex); });
                 black_box(out[0]);
                 let m = Meas::moe(e, r, t, e * r, us, bytes);
                 println!("{}", m.line());
