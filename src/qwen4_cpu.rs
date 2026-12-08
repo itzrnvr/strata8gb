@@ -602,8 +602,7 @@ const CHUNK: usize = 16; // rows a work item (dynamic: fast threads take more)
 pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) -> usize {
     // QWEN4_CPU_DOT (issue 81): one branch a call. Unset, empty or unknown keeps the engine's kernel and its loops.
     if let Some(k) = crate::qwen4_cpu_dot::selected() {
-        crate::qwen4_cpu_dot::moe(k, pool, sc, x, ne, ff, ex);
-        return;
+        return crate::qwen4_cpu_dot::moe(k, pool, sc, x, ne, ff, ex);
     }
     moe_engine(pool, sc, x, ne, ff, ex)
 }
