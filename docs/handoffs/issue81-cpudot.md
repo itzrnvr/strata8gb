@@ -6,8 +6,9 @@ accumulation are in D's twins and tests (`twin_iq4xs`, `twin_k45`, `kernel_iq4xs
 
 ## Decisions
 - **Behind `QWEN4_CPU_DOT=<int8|ntload|rows|hidden>`**, read once a process; unset, empty or an unknown name runs the
-  engine's kernel (`moe` is then `moe_engine`). A name that is not known prints one stderr line
-  `[cpudot] QWEN4_CPU_DOT="..." -> kernel ...`, so a measurement window must look for `-> kernel` to know which kernel ran.
+  engine's kernel (`moe` is then `moe_engine`). A known name prints `[cpudot] QWEN4_CPU_DOT="..." -> kernel <name>` at the
+  first call; an unknown one prints its own line without `-> kernel`; with the variable unset there is no line at all.
+  So a window checks for `-> kernel` and reads the name after it to know which kernel ran.
 - **One text per kernel, two providers**: `x86::X86` (the AVX2 and FMA intrinsics, inside `kernel_entry`) and `Soft` (a
   scalar emulation on every target), so the kernel text itself is tested on a Mac; the scalar twins are the tests' reference.
 - **`int8`**: the engine's arithmetic with the eight scales of a block from one vector (`scale_vec`).
