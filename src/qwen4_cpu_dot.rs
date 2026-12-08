@@ -3,18 +3,20 @@
 //! The engine's kernel (`qwen4_cpu::avx`) is already an int8 kernel: the 4-bit weights go through a byte shuffle,
 //! the products through `vpmaddubsw` and `vpmaddwd`. This module is the same arithmetic with fewer operations, and
 //! two other splits of the work. Every kernel keeps the engine's integer groups and its order of float operations,
-//! so an output is meant to be identical bit for bit to the engine's; `--cpu-dot-check` measures that on the PC.
+//! so an output is meant to be identical bit for bit to the engine's; `--cpu-dot-check` compares each kernel on its
+//! own and, where the candidates run as hardware instructions, passes only an identical result.
 //!
 //! Layers:
 //! * selection: `select` (a pure function of the variable's value) and `selected` (reads it once a process);
 //! * scalar twins (`twin_*`), on every target: the same algebra as the vector kernels as plain scalar code, vector
 //!   lanes kept, with the `i16` saturation of `vpmaddubsw`. The tests of the arithmetic run on them;
-//! * `x86` (`target_arch = "x86_64"` only): the vector kernels, each `#[target_feature(enable = "avx2,fma,f16c")]`
-//!   as the engine's are. A plain `cargo build --release` compiles for the baseline (SSE2) target, so a
-//!   `cfg(target_feature = "avx2")` would leave them out of the binary;
+//! * `x86` (`target_arch = "x86_64"` only): the vector kernels, run inside `kernel_entry`, whose attribute is
+//!   `#[target_feature(enable = "avx2,fma")]`. A plain `cargo build --release` compiles for the baseline (SSE2)
+//!   target, so a `cfg(target_feature = "avx2")` would leave them out of the binary;
 //! * `moe`: the engine's `moe` for one kernel; `cpu_dot_check`: the PC's `--cpu-dot-check`.
 //!
-//! Handoff, with the block layouts and the engine's order of accumulation: `docs/handoffs/issue81-cpudot.md`.
+//! Handoff, with the block layouts: `docs/handoffs/issue81-cpudot.md`. The engine's order of accumulation is that of
+//! the twins and the kernels (`twin_iq4xs`, `twin_k45`, `kernel_iq4xs`, `kernel_k45`), read from `qwen4_cpu.rs`.
 
 use crate::qwen4_cpu::{abs_blocks, quantize_q8k, BlockQ8K, CpuExpert, Scratch, SpinPool, QK};
 use crate::quant::{self, GgmlType};
@@ -994,7 +996,7 @@ unsafe fn kernel_k45<S: Isa, const NT: bool, const T: usize>(
     }
     for t in 0..T {
         // The engine: `hsum(acc) + ((accm0 + accm2) + (accm1 + accm3))`; here the four lanes of `accm` are in
-        // lanes 0, 1, 6, 7 and `hsum8` gives the same two sums.
+        // lanes 0, 1, 4, 5 and `hsum8` gives the same two sums.
         out[t] = isa.hsum8(acc[t]) + isa.hsum8(accm[t]);
     }
 }
@@ -1348,13 +1350,20 @@ pub fn moe(k: Kernel, pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, f
 
 // ---------------------------------------------------------------- --cpu-dot-check
 
-/// A difference is tolerated up to this fraction of the root mean square of the engine's outputs of its shape:
-/// 2^-17 (7.6e-6). The candidates keep the engine's groups and its order of float operations, so on the PC, where
-/// the engine runs its AVX2 kernel, 0 is expected. Where the engine falls back to its scalar kernel (a host without
-/// AVX2), the two sum in another order and differ by rounding: 2.2e-6 of the rms was the largest such difference in
-/// the tests. One wrong sub-block scale or min would show as 1e-3 or more of the rms. So the band lies above the
-/// rounding of a summation order and far below an arithmetic error.
+/// The tolerance of the check where it does not require an identical result (`Diff::passes`): a difference passes up
+/// to this fraction of the root mean square of the engine's outputs of its shape, 2^-17 (7.6e-6). The candidates keep
+/// the engine's AVX2 kernel's groups and its order of float operations. Where the engine's kernel and the candidates
+/// do not both run as AVX2 instructions (an x86 without them, where the engine falls back to its scalar kernel; a
+/// machine where the candidates are an emulation of the instructions), the two sum in another order and differ by
+/// rounding: 2.2e-6 of the rms was the largest such difference in the tests, 2.6e-6 in the check on a Mac. One wrong
+/// sub-block scale or min would show as 1e-3 or more of the rms. So the band lies above the rounding of a summation
+/// order and far below an arithmetic error.
 pub const TOL_REL: f64 = 1.0 / 131072.0;
+
+/// The rounds of a `[cpudot-l1]` timing loop: the first only warms up and is not timed; the line prints the fastest
+/// of the `L1_TIMED_ROUNDS` after it.
+const L1_WARMUP_ROUNDS: usize = 1;
+const L1_TIMED_ROUNDS: usize = 2;
 
 fn next(s: &mut u64) -> u32 {
     *s ^= *s << 13;
@@ -1396,14 +1405,103 @@ fn type_name(t: GgmlType) -> &'static str {
     }
 }
 
+/// A candidate's outputs against the engine's, over one shape and token count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Diff {
+    /// The largest `|candidate - engine|` over the outputs.
+    max_abs: f64,
+    /// The largest `|candidate - engine|` over the outputs, over the rms of the engine's outputs.
+    max_rel: f64,
+}
+
+impl Diff {
+    /// The pass rule of `--cpu-dot-check`. `identical`: the candidates run as hardware instructions here (an x86
+    /// with AVX2 and FMA), and only a result identical to the engine's passes, `max_abs` exactly 0. These kernels
+    /// keep the engine's integer groups and its order of float operations, so a difference there, however small,
+    /// means that the kernel is not a drop-in replacement for the engine's. Otherwise the engine's kernel and the
+    /// candidates run as plain scalar code, in two summation orders, and `max_rel` up to `TOL_REL` passes.
+    fn passes(self, identical: bool) -> bool {
+        if identical {
+            self.max_abs == 0.0
+        } else {
+            self.max_rel <= TOL_REL
+        }
+    }
+
+    /// The words at the end of a kernel's line: none when its result is identical to the engine's.
+    fn note(self, good: bool, identical: bool) -> &'static str {
+        if self.max_abs == 0.0 {
+            ""
+        } else if good {
+            "  <- not identical to the engine, within tolerance"
+        } else if identical {
+            "  <- not identical to the engine: not a drop-in replacement on this machine"
+        } else {
+            "  <- outside tolerance"
+        }
+    }
+}
+
+/// The difference of a candidate's outputs from the engine's; `rms` is that of the engine's outputs. A NaN on
+/// either side, or two infinite outputs of different signs, is an infinite difference: `max` passes over a NaN, so
+/// without this a NaN output would read as no difference at all.
+fn diff(engine: &[f32], candidate: &[f32], rms: f64) -> Diff {
+    debug_assert_eq!(engine.len(), candidate.len());
+    let mut d = Diff { max_abs: 0.0, max_rel: 0.0 };
+    for (c, e) in candidate.iter().zip(engine) {
+        let abs = if c.is_finite() && e.is_finite() {
+            (*c - *e).abs() as f64
+        } else if c == e {
+            0.0
+        } else {
+            f64::INFINITY
+        };
+        // With no rms to measure against (0, or not finite) a difference keeps no size relative to it.
+        let rel = if rms > 0.0 && rms.is_finite() { abs / rms } else if abs == 0.0 { 0.0 } else { f64::INFINITY };
+        d.max_abs = d.max_abs.max(abs);
+        d.max_rel = d.max_rel.max(rel);
+    }
+    d
+}
+
+/// Whether only an identical result passes the check on this machine: the candidates run as hardware instructions
+/// here, the AVX2 intrinsics on an x86 with AVX2 and FMA. Elsewhere the engine's kernel and the candidates run as
+/// plain scalar code (on an x86 without the instructions both are the engine's kernel). The engine's AVX2 kernel
+/// asks for F16C as well (`has_avx2`, qwen4_cpu.rs); this does not test it, so on an x86 with AVX2 and FMA and
+/// without F16C the engine would run its scalar kernel, and the check reports the difference.
+fn identical_required() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        provider().is_some()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// One kernel on one shape and token count: its difference from the engine and its verdict, as its line says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Verdict {
+    kernel: Kernel,
+    diff: Diff,
+    good: bool,
+}
+
+fn all_pass(verdicts: &[Verdict]) -> bool {
+    verdicts.iter().all(|v| v.good)
+}
+
 /// `--cpu-dot-check`: random experts with the real shapes and types, the engine's kernel against every candidate
-/// through `moe`, on the same data. Returns true when every candidate is within `TOL_REL` of the engine (the
-/// candidates are built to be identical: 0). No model file, no GPU, no environment variable.
+/// through `moe`, on the same data and each candidate into an output buffer of its own. No model file, no GPU, no
+/// environment variable. Returns true when every candidate passes `Diff::passes` on every shape: a result identical
+/// to the engine's where the candidates run as hardware instructions, within `TOL_REL` elsewhere.
 ///
-/// Prints, for a shape and a token count, a line `[cpudot] shape="..." tokens=N pairs=M`, then one line a kernel,
-/// `[cpudot] name=<kernel> max_abs_diff=<x> max_rel_diff=<y> us_engine=<a> us_candidate=<b>` (with a note when the
-/// kernel is not identical to the engine), then `[cpudot-l1]` lines: dots on a row that stays in the L1 cache (the
-/// arithmetic alone, one thread); at the end `[cpudot] OK` or `[cpudot] FAIL`.
+/// Prints, for a shape and a token count, a line `[cpudot] shape="..." tokens=N pairs=M`, then one line a kernel with
+/// that kernel's own difference and timing, `[cpudot] name=<kernel> max_abs_diff=<x> max_rel_diff=<y> us_engine=<a>
+/// us_candidate=<b>` (and a note when the kernel is not identical to the engine or does not pass), then
+/// `[cpudot-l1]` lines: dots on a row that stays in the L1 cache (the arithmetic alone, one thread); at the end
+/// `[cpudot] OK` or `[cpudot] FAIL`.
 pub fn cpu_dot_check(experts: usize, repeats: usize) -> bool {
     cpu_dot_check_with(experts, repeats, 4000)
 }
@@ -1411,18 +1509,30 @@ pub fn cpu_dot_check(experts: usize, repeats: usize) -> bool {
 /// `cpu_dot_check` with the number of dots of each L1 timing loop given too (small in the tests on a machine
 /// without AVX2, where the kernel runs as emulated instructions).
 pub fn cpu_dot_check_with(experts: usize, repeats: usize, l1_reps: usize) -> bool {
+    all_pass(&cpu_dot_check_verdicts(experts, repeats, l1_reps, None))
+}
+
+/// `--cpu-dot-check` itself: the verdict of every kernel on every shape and token count, in the order of its lines.
+/// `wrong` is for the test of the check: the outputs of that kernel are negated right after each of its own runs, as
+/// the outputs of a kernel with a wrong result would be there for the comparison. `None` in the engine.
+fn cpu_dot_check_verdicts(experts: usize, repeats: usize, l1_reps: usize, wrong: Option<Kernel>) -> Vec<Verdict> {
     let (ne, ff) = (2048usize, 512usize);
+    let (identical, rounds) = (identical_required(), repeats.max(1));
     let threads = std::env::var("QWEN4_CPU_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).max(1);
     let pool = SpinPool::new(threads);
     println!("[cpudot] --cpu-dot-check: the engine's CPU kernel against the QWEN4_CPU_DOT candidates through moe; no model, no GPU");
     println!("[cpudot] the candidates run on: {}", backend_name());
-    println!("[cpudot] {threads} threads, {experts} experts a shape, {repeats} timed rounds each, ne {ne}, ff {ff}, activations in [-1, 1]");
-    println!("[cpudot] max_rel_diff = max |candidate - engine| / rms(engine outputs of the shape); OK up to {TOL_REL:.3e}; 0 is expected from these kernels");
+    println!("[cpudot] {threads} threads, {experts} experts a shape, {rounds} timed rounds each, ne {ne}, ff {ff}, activations in [-1, 1]");
+    if identical {
+        println!("[cpudot] pass rule on this machine: a kernel passes only when its result is identical to the engine's (max_abs_diff = 0 on every output)");
+    } else {
+        println!("[cpudot] pass rule on this machine: max_rel_diff = max |candidate - engine| / rms(engine outputs of the shape) up to {TOL_REL:.3e} passes; 0 is expected from these kernels");
+    }
+    let mut verdicts = Vec::new();
     let shapes = [
         ("blocks 0-23: IQ4_XS gate and up, Q4_K down", GgmlType::IQ4_XS, GgmlType::Q4_K),
         ("blocks 24-39: Q4_K gate and up, Q5_K down", GgmlType::Q4_K, GgmlType::Q5_K),
     ];
-    let mut ok = true;
     let mut s = 0x81e1_2a7b_c4d5_e6f7u64;
     for (name, tg, td) in shapes {
         let rbg = tg.row_bytes(ne);
@@ -1440,7 +1550,12 @@ pub fn cpu_dot_check_with(experts: usize, repeats: usize, l1_reps: usize) -> boo
                 .collect();
             let x: Vec<f32> = (0..toks * ne).map(|_| next(&mut s) as f32 / u32::MAX as f32 * 2.0 - 1.0).collect();
             let m = pairs.len();
-            let (mut out_e, mut out_c) = (vec![0f32; m * ne], vec![0f32; m * ne]);
+            let n = Kernel::ALL.len();
+            // One output buffer a kernel, next to the engine's. The raw pointers to the buffers are taken here, before
+            // anything runs through them, and the list of each kernel holds the pointer of its own buffer.
+            let (mut out_e, mut out_c) = (vec![0f32; m * ne], vec![vec![0f32; m * ne]; n]);
+            let out_e_ptr = out_e.as_mut_ptr();
+            let out_c_ptr: Vec<*mut f32> = out_c.iter_mut().map(|o| o.as_mut_ptr()).collect();
             let list = |out: *mut f32| -> Vec<CpuExpert> {
                 pairs
                     .iter()
@@ -1457,11 +1572,10 @@ pub fn cpu_dot_check_with(experts: usize, repeats: usize, l1_reps: usize) -> boo
                     })
                     .collect()
             };
-            let ex_e = list(out_e.as_mut_ptr());
-            let ex_c = list(out_c.as_mut_ptr());
-            let n = Kernel::ALL.len();
-            let mut us = vec![vec![0f64; repeats]; n + 1];
-            for rep in 0..repeats.max(1) {
+            let ex_e = list(out_e_ptr);
+            let ex_c: Vec<Vec<CpuExpert>> = out_c_ptr.iter().map(|&out| list(out)).collect();
+            let mut us = vec![vec![0f64; rounds]; n + 1];
+            for rep in 0..rounds {
                 let mut sc = Scratch::new();
                 let t0 = Instant::now();
                 crate::qwen4_cpu::moe_engine(&pool, &mut sc, &x, ne, ff, &ex_e);
@@ -1469,35 +1583,34 @@ pub fn cpu_dot_check_with(experts: usize, repeats: usize, l1_reps: usize) -> boo
                 for (i, k) in Kernel::ALL.iter().enumerate() {
                     let mut sc = Scratch::new();
                     let t0 = Instant::now();
-                    moe(*k, &pool, &mut sc, &x, ne, ff, &ex_c);
+                    moe(*k, &pool, &mut sc, &x, ne, ff, &ex_c[i]);
                     us[i + 1][rep] = t0.elapsed().as_secs_f64() * 1e6;
+                    if Some(*k) == wrong {
+                        // for the test of the check: after this kernel's own run
+                        unsafe {
+                            for j in 0..m * ne {
+                                *out_c_ptr[i].add(j) = -*out_c_ptr[i].add(j);
+                            }
+                        }
+                    }
                 }
             }
             let rms = (out_e.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / out_e.len() as f64).sqrt();
             let us_engine = median(&mut us[0]);
             println!("[cpudot] shape=\"{name}\" tokens={toks} pairs={m}");
             for (i, k) in Kernel::ALL.iter().enumerate() {
-                let (mut max_abs, mut max_rel) = (0f64, 0f64);
-                for (c, e) in out_c.iter().zip(&out_e) {
-                    let d = (*c - *e).abs() as f64;
-                    max_abs = max_abs.max(d);
-                    max_rel = max_rel.max(d / rms);
-                }
-                let good = max_rel <= TOL_REL;
-                ok &= good;
-                let note = if max_abs == 0.0 {
-                    ""
-                } else if good {
-                    "  <- not identical, within tolerance"
-                } else {
-                    "  <- outside tolerance"
-                };
+                // the buffer of this kernel against the engine's, and the time of this kernel
+                let d = diff(&out_e, &out_c[i], rms);
+                let good = d.passes(identical);
                 println!(
-                    "[cpudot] name={} max_abs_diff={max_abs:.3e} max_rel_diff={max_rel:.3e} us_engine={us_engine:.1} us_candidate={:.1}{}",
+                    "[cpudot] name={} max_abs_diff={:.3e} max_rel_diff={:.3e} us_engine={us_engine:.1} us_candidate={:.1}{}",
                     k.name(),
+                    d.max_abs,
+                    d.max_rel,
                     median(&mut us[i + 1]),
-                    note
+                    d.note(good, identical)
                 );
+                verdicts.push(Verdict { kernel: *k, diff: d, good });
             }
         }
         // the arithmetic alone: one row-dots again and again, the row in the L1 cache, one thread
@@ -1510,14 +1623,18 @@ pub fn cpu_dot_check_with(experts: usize, repeats: usize, l1_reps: usize) -> boo
             let mut xa = Vec::new();
             abs_blocks(&xq, &mut xa);
             let reps = l1_reps.max(1);
-            let mut ns = [0f64; 5];
-            for round in 0..3 {
+            // ns a dot, the engine's and each kernel's: the fastest of the timed rounds (the warm-up round is not timed)
+            let mut ns = [f64::INFINITY; 5];
+            for round in 0..L1_WARMUP_ROUNDS + L1_TIMED_ROUNDS {
+                let timed = round >= L1_WARMUP_ROUNDS;
                 let t0 = Instant::now();
                 let mut acc = 0f32;
                 for _ in 0..reps {
                     acc += std::hint::black_box(crate::qwen4_cpu::dot_a(t, std::hint::black_box(row), &xq, &xa));
                 }
-                ns[0] = ns[0].max(if round == 0 { 0.0 } else { t0.elapsed().as_secs_f64() * 1e9 / reps as f64 });
+                if timed {
+                    ns[0] = ns[0].min(t0.elapsed().as_secs_f64() * 1e9 / reps as f64);
+                }
                 let _ = acc;
                 for (i, k) in Kernel::ALL.iter().enumerate() {
                     let t0 = Instant::now();
@@ -1527,18 +1644,20 @@ pub fn cpu_dot_check_with(experts: usize, repeats: usize, l1_reps: usize) -> boo
                         dot_tokens(*k, t, std::hint::black_box(row), &[&xq], &[&xa], &mut o);
                         acc += o[0];
                     }
-                    ns[i + 1] = ns[i + 1].max(if round == 0 { 0.0 } else { t0.elapsed().as_secs_f64() * 1e9 / reps as f64 });
+                    if timed {
+                        ns[i + 1] = ns[i + 1].min(t0.elapsed().as_secs_f64() * 1e9 / reps as f64);
+                    }
                     let _ = acc;
                 }
             }
             println!(
-                "[cpudot-l1] type={} weights={n} ns_per_dot: engine={:.1} int8={:.1} ntload={:.1} rows={:.1} hidden={:.1}  (best of 3; one thread, the row in L1)",
+                "[cpudot-l1] type={} weights={n} ns_per_dot: engine={:.1} int8={:.1} ntload={:.1} rows={:.1} hidden={:.1}  (the fastest of {L1_TIMED_ROUNDS} timed rounds, after {L1_WARMUP_ROUNDS} round of warm-up; one thread, the row in L1)",
                 type_name(t), ns[0], ns[1], ns[2], ns[3], ns[4]
             );
         }
     }
-    println!("[cpudot] {}", if ok { "OK" } else { "FAIL" });
-    ok
+    println!("[cpudot] {}", if all_pass(&verdicts) { "OK" } else { "FAIL" });
+    verdicts
 }
 
 #[cfg(test)]
@@ -2119,19 +2238,21 @@ mod tests {
         v
     }
 
-    /// On a machine without AVX2 the engine's kernel is its scalar one, which groups the sums in another way: the
-    /// candidates keep the AVX2 kernel's groups, so the two agree to rounding here.
+    /// Every kernel through `moe` against the engine, under the rule of `--cpu-dot-check` (`Diff::passes`): an
+    /// identical result where the candidates run as the intrinsics. Where the engine's kernel is its scalar one (a
+    /// machine without AVX2), it groups the sums in another way than the candidates do, and the two agree to rounding.
     #[test]
-    fn every_kernel_through_moe_is_within_tolerance_of_the_engine() {
+    fn every_kernel_through_moe_passes_the_rule_of_the_check() {
         let pool = SpinPool::new(6);
+        let identical = identical_required();
         for case in cases() {
             let want = run_case(&case, None, &pool);
             let r = rms(&want);
             for k in Kernel::ALL {
                 let got = run_case(&case, Some(k), &pool);
-                let max_rel = got.iter().zip(&want).map(|(a, b)| ((*a - *b).abs() as f64) / r).fold(0.0, f64::max);
-                assert!(max_rel <= TOL_REL, "{} tokens {}: kernel {}: max |diff| / rms {max_rel:.3e} > {TOL_REL:.3e}", case.name, case.x.len() / 2048, k.name());
-                eprintln!("moe {}: tokens {}: kernel {:<7} max |diff| / rms = {max_rel:.3e}", case.name, case.x.len() / 2048, k.name());
+                let d = diff(&want, &got, r);
+                assert!(d.passes(identical), "{} tokens {}: kernel {}: {d:?}, an identical result required: {identical}", case.name, case.x.len() / 2048, k.name());
+                eprintln!("moe {}: tokens {}: kernel {:<7} max |diff| = {:.3e}, over the rms {:.3e}", case.name, case.x.len() / 2048, k.name(), d.max_abs, d.max_rel);
             }
         }
     }
@@ -2210,5 +2331,73 @@ mod tests {
     #[test]
     fn cpu_dot_check_runs_and_passes() {
         assert!(cpu_dot_check_with(2, 1, 12));
+    }
+
+    // ---- the comparison and the pass rule of the check
+
+    /// The comparison of the check on made-up outputs: four kernels, one of them wrong in one output. Only that
+    /// kernel's difference is not 0, and it passes under neither rule. One step of float rounding is inside the
+    /// tolerance where no identical result is required, and is not an identical result. A NaN output is a difference.
+    #[test]
+    fn the_check_measures_the_difference_of_one_kernel_alone() {
+        let engine = [1.0f32, -2.0, 4.0, -8.0, 16.0];
+        let mut kernels = [engine; 4];
+        kernels[2][3] = 2.0 * engine[3];
+        let r = rms(&engine);
+        for (i, candidate) in kernels.iter().enumerate() {
+            let d = diff(&engine, candidate, r);
+            if i == 2 {
+                assert!(d.max_abs > 0.0 && d.max_rel > 0.0, "the wrong kernel: {d:?}");
+                assert!(!d.passes(true) && !d.passes(false), "the wrong kernel passes under a rule: {d:?}");
+                assert_ne!(d.note(false, true), "");
+                assert_ne!(d.note(false, false), "");
+            } else {
+                assert_eq!(d, Diff { max_abs: 0.0, max_rel: 0.0 }, "kernel {i}");
+                assert!(d.passes(true) && d.passes(false), "kernel {i}");
+                assert_eq!(d.note(true, true), "");
+                assert_eq!(d.note(true, false), "");
+            }
+        }
+        let mut rounded = engine;
+        rounded[0] = f32::from_bits(engine[0].to_bits() ^ 1);
+        let d = diff(&engine, &rounded, r);
+        assert!(d.max_abs > 0.0 && d.max_rel <= TOL_REL, "{d:?}");
+        assert!(d.passes(false), "one step of rounding is inside the tolerance");
+        assert!(!d.passes(true), "one step of rounding is not an identical result");
+        let mut nan = engine;
+        nan[1] = f32::NAN;
+        let d = diff(&engine, &nan, r);
+        assert_eq!((d.max_abs, d.max_rel), (f64::INFINITY, f64::INFINITY));
+        assert!(!d.passes(true) && !d.passes(false), "a NaN output passes under a rule");
+        // The rms of outputs that are all 0 is 0: a difference has no size relative to it, and still fails.
+        let d = diff(&[0.0f32; 4], &[0.0, 1.0, 0.0, 0.0], 0.0);
+        assert_eq!((d.max_abs, d.max_rel), (1.0, f64::INFINITY));
+        assert!(!d.passes(false) && !d.passes(true));
+    }
+
+    /// A kernel with a wrong result fails the check on its own line: its difference is outside the tolerance, it is
+    /// the only kernel that fails, and the verdicts make the final line FAIL (and the exit code 1). The wrong outputs
+    /// are put in after the kernel's own run and before the next one's, so a check that compared one buffer for every
+    /// kernel (its first version) lets the first three kernels pass here and fails this test.
+    #[test]
+    fn a_kernel_with_a_wrong_result_fails_the_check() {
+        for wrong in Kernel::ALL {
+            let verdicts = cpu_dot_check_verdicts(2, 1, 4, Some(wrong));
+            assert_eq!(verdicts.len(), 2 * 2 * Kernel::ALL.len(), "a kernel, a shape and a token count each");
+            assert!(!all_pass(&verdicts), "kernel {} made wrong: the check passed", wrong.name());
+            for v in &verdicts {
+                let made_wrong = v.kernel == wrong;
+                assert_eq!(v.good, !made_wrong, "kernel {}, {:?}, with {} made wrong", v.kernel.name(), v.diff, wrong.name());
+                if made_wrong {
+                    // its own line: a difference outside the tolerance on every shape, under either rule
+                    assert!(v.diff.max_abs > 0.0 && v.diff.max_rel > TOL_REL, "kernel {}, {:?}, with {} made wrong", v.kernel.name(), v.diff, wrong.name());
+                } else if identical_required() {
+                    // the other lines are identical to the engine's where that is the rule (elsewhere they differ by
+                    // rounding from the engine's scalar kernel, inside the tolerance)
+                    assert_eq!(v.diff.max_abs, 0.0, "kernel {}, {:?}, with {} made wrong", v.kernel.name(), v.diff, wrong.name());
+                }
+            }
+        }
+        assert!(all_pass(&cpu_dot_check_verdicts(2, 1, 4, None)), "no kernel made wrong: the check failed");
     }
 }
