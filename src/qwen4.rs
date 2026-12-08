@@ -855,8 +855,10 @@ fn cpu_expert<'m>(gate: &Mat<'m>, up: &Mat<'m>, down: &Mat<'m>, e: usize, s: usi
 }
 
 /// The card's wait in Rust (`q4_moe_post_norm_hb`, `q4_import_rows_bell`): `s` is the ring it waits for, 0 for none, and the
-/// wait is over when `ack` is that ring (one ring is outstanding at a time: the next is rung behind the combine of the last).
-fn bell_wait_over(ack: u32, s: u32) -> bool { s == 0 || ack == s }
+/// wait is over when `ack` is that ring (one ring is outstanding at a time: the next is rung behind the combine of the last),
+/// or when the card stopped waiting for an earlier ring (`late`): then every later layer waits no longer, or a stuck host
+/// thread would cost each of them its full second (review of 7 Dec).
+fn bell_wait_over(ack: u32, s: u32, late: bool) -> bool { s == 0 || ack == s || late }
 
 /// The ring counter of `q4_tab_bell`: one up, and never 0, which the combine reads as "no ring".
 fn next_ring(counter: &mut u32) -> u32 {
@@ -889,7 +891,8 @@ impl BellShared {
                 let list: Vec<crate::qwen4_cpu::CpuExpert> = js.iter().map(|&(e, s)| cpu_expert(&l.gate, &l.up, &l.down, e, s, self.k, self.ff, self.ne, self.hout)).collect();
                 jobs = js;
                 let mut sc = self.scratch.lock().unwrap();
-                // a panic must not leave the card waiting: caught, the ack goes out, the engine thread fails at its next layer
+                // a debug build catches a panic here and still gives the ack; the release profile of this crate aborts on a
+                // panic, so there the process ends at once (the card's own bound of a second ends each of its waits)
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &list)));
                 let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
@@ -4210,7 +4213,7 @@ extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_hb(float* __
     uint32_t s = seq ? seq[1] : 0u;
     if (threadIdx.x == 0 && s != 0u && bell) {
         unsigned long long t0 = q4_globaltimer();
-        while (bell->ack != s && !bell->abort_flag) {
+        while (bell->ack != s && !bell->abort_flag && !bell->late) {
             __nanosleep(500);
             __threadfence_system();
             if (q4_globaltimer() - t0 > Q4_BELL_WAIT_NS) { bell->late = 1; __threadfence_system(); break; }
@@ -9049,7 +9052,7 @@ extern "C" __global__ void q4_import_rows_bell(const volatile float* hout, float
     uint32_t s = seq ? seq[1] : 0u;
     if (threadIdx.x == 0 && s != 0u && bell) {
         unsigned long long t0 = q4_globaltimer();
-        while (bell->ack != s && !bell->abort_flag) {
+        while (bell->ack != s && !bell->abort_flag && !bell->late) {
             __nanosleep(500);
             __threadfence_system();
             if (q4_globaltimer() - t0 > Q4_BELL_WAIT_NS) { bell->late = 1; __threadfence_system(); break; }
@@ -10843,6 +10846,12 @@ impl<'a> Model<'a> {
             && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty));
         if hybrid {
             let cm = g.cpu.as_ref().unwrap();
+            // QWEN4_BELL=1: after a ring the host answered late, the sync above returns while the bell thread may still
+            // compute with the same thread pool, and a second user of that pool can wait forever (with QWEN4_MTP_CPU=1).
+            // The engine is going then: fail here, as `r_moe_tab` does, before the pool is touched (review of 7 Dec).
+            if let Some(m) = cm.bell_failure() {
+                panic!("the bell thread did not answer a ring: {m}");
+            }
             g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(cm.hx as *mut u8, t * ne * 4) }, r.mixed.ptr, g.cu.st_main).unwrap();
         }
         let hid = r.h_ids.get() as *mut u8;
@@ -12859,6 +12868,14 @@ impl<'a> Model<'a> {
 
     /// all_logits: logits for every token (t x vocab); snap: keep the recurrent state after each of the first
     /// `State::snap_rows` tokens (MTP verify: one snapshot a draft, so a rejected draft can be undone without a replay)
+    /// QWEN4_BELL=1, at the end of a step, after its last GPU sync and before anything is sampled: a ring the host
+    /// answered late leaves rows the card never received, so the step's result must not be used. The engine thread runs a
+    /// step ahead of the card, so a check at the next layer came too late: the step's token had gone out (review of 7 Dec).
+    /// `failure` is what `CpuMoe::bell_failure` reports: nothing with the bell off or with every ring answered.
+    fn bell_step_check(failure: Option<String>) -> Result<(), String> {
+        failure.map_or(Ok(()), |m| Err(format!("the bell thread did not answer a ring: {m}")))
+    }
+
     pub fn step_fast2(&self, st: &mut State, toks: &[i32], want_logits: bool, all_logits: bool, snap: bool) -> Result<Option<Vec<f32>>, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
@@ -12934,12 +12951,15 @@ impl<'a> Model<'a> {
         }
         if !want_logits {
             g.cu.sync()?;
+            Self::bell_step_check(g.cpu.as_ref().and_then(|cm| cm.bell_failure()))?;
             return Ok(None);
         }
         let (first, nl) = if all_logits { (0, t) } else { (t - 1, 1) };
         self.r_norm(r, r.res.ptr + (first * hcd * 4) as u64, r.head_norm.ptr, nl);
         self.r_hc_mix(r, &self.head, nl);
-        self.head_logits(r, nl)
+        let logits = self.head_logits(r, nl)?;
+        Self::bell_step_check(g.cpu.as_ref().and_then(|cm| cm.bell_failure()))?;
+        Ok(logits)
     }
 }
 
@@ -13528,15 +13548,25 @@ mod bell_tests {
 
     #[test]
     fn the_card_waits_until_the_ack_is_the_ring() {
-        assert!(bell_wait_over(0, 0), "no ring: nothing to wait for");
-        assert!(!bell_wait_over(0, 1) && !bell_wait_over(4, 5), "a ring not answered yet");
-        assert!(bell_wait_over(5, 5), "answered");
+        assert!(bell_wait_over(0, 0, false), "no ring: nothing to wait for");
+        assert!(!bell_wait_over(0, 1, false) && !bell_wait_over(4, 5, false), "a ring not answered yet");
+        assert!(bell_wait_over(5, 5, false), "answered");
+        // a late ring: the card stopped waiting, so the wait of every later layer is over at once
+        assert!(bell_wait_over(0, 7, true) && bell_wait_over(4, 5, true), "after a late ring no layer waits");
         // the counter never rings 0, which the combine would read as "no ring": after its largest ring comes 1 again
         let mut c = 0u32;
         assert_eq!((next_ring(&mut c), next_ring(&mut c), next_ring(&mut c)), (1, 2, 3));
         c = u32::MAX - 1;
         assert_eq!((next_ring(&mut c), next_ring(&mut c), next_ring(&mut c)), (u32::MAX, 1, 2));
         // across that wrap the card's compare (is the ack this ring?) holds, where "ack below the ring" would not
-        assert!(!bell_wait_over(u32::MAX, 1) && bell_wait_over(1, 1));
+        assert!(!bell_wait_over(u32::MAX, 1, false) && bell_wait_over(1, 1, false));
+    }
+
+    #[test]
+    fn a_step_is_refused_after_a_late_ring_and_passes_without_the_bell() {
+        // the check at the end of a step: no failure (the bell is off, or every ring was answered) lets the step through
+        assert_eq!(Model::bell_step_check(None), Ok(()));
+        let err = Model::bell_step_check(Some("the card stopped waiting for ring 7".to_string())).unwrap_err();
+        assert!(err.contains("ring 7"), "{err}");
     }
 }

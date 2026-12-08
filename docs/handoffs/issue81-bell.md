@@ -29,8 +29,13 @@ Branch `wt/q4-bell`, base `wt/q4-hybrid8` `5814944`. A port of the Inkling bell 
   `cm.poll`, which stays there: it calls the driver and writes the mirror; one writer keeps mirror and table in step. No two locks held together.
 - **Who touches what.** Engine thread: the mirror, `q4_tab_set`, `pending` and `touched` (takes); `pool`, `scratch`, `hout` only behind a
   stream sync, which cannot pass a waiting combine. Bell thread: `ack`, `hx`, `hids` (reads), `hout` (writes), `pool`, `scratch`, `pending`, `touched` (pushes).
-- **Shutdown**: `Drop for CpuMoe` (`:793`) sets the stop flag and `abort_flag = 1`, fences, joins. A job that panics is caught: `ack`
-  still goes out, the message is kept, and the engine thread fails at its next `r_moe_tab`.
+- **Shutdown**: `Drop for CpuMoe` (`:793`) sets the stop flag and `abort_flag = 1`, fences, joins. A job that panics ends the process
+  in the release profile (`panic = "abort"`); a debug build catches it, gives the `ack`, and the engine thread fails at its next `r_moe_tab`.
+- **A late answer fails the step (review of 7 Dec, applied by the manager)**: `step_fast2` ends with `Model::bell_step_check`, after its
+  last GPU sync and before anything is sampled, so a ring the host answered late is an error of that step and none of its tokens goes out.
+  The two wait loops also end on `late`: after one late ring no later layer waits. `r_moe` fails before it touches the thread pool after a late ring.
+  The flag is never cleared, so a late ring is final for the process: that step ends with an error and no token, the next step fails at its first
+  layer as before, and the proxy's guard starts the engine again.
 
 ## Measured vs inferred
 - Mac: `cargo check --target x86_64-pc-windows-msvc --tests`: no error, the base's 16 warnings. apitest: 76 passed.
@@ -56,4 +61,6 @@ Branch `wt/q4-bell`, base `wt/q4-hybrid8` `5814944`. A port of the Inkling bell 
 
 ## Next step
 The manager's proof: greedy, 256 tokens, 4K prompt, `QWEN4_MTP_DRAFTS` 1, 2 and 7, bell off and on in one binary: token ids identical,
-then `[qwen4] MTP: ... verify ... ms/step` off against on (29.3 and 73.0 on 7 Dec). If it holds: fuse `q4_tab_bell` into the router's last block.
+then `[qwen4] MTP: ... verify ... ms/step` off against on (29.3 and 73.0 on 7 Dec). Both runs set `QWEN4_NO_PROMOTE=1` and
+`QWEN4_NO_WARM=1`: without them a run moves experts between the CPU and the GPU at a moment of its own, which changes the rounding and so the text.
+If it holds: fuse `q4_tab_bell` into the router's last block.
