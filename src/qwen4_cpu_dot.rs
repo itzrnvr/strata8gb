@@ -1165,9 +1165,9 @@ fn hidden_one(g: &[f32], u: &[f32], h: &mut [f32], out: &mut [BlockQ8K]) {
 
 /// `qwen4_cpu::moe` with the kernel `k`: the engine's phases, grouping and work items, with the kernel's dots. The
 /// hidden stage goes to the pool for `Rows` and `Hidden`.
-pub fn moe(k: Kernel, pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) {
+pub fn moe(k: Kernel, pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) -> usize {
     if ex.is_empty() {
-        return;
+        return 0;
     }
     let nx = x.len() / ne;
     let (bx, bh) = (ne / QK, ff / QK);
@@ -1346,6 +1346,9 @@ pub fn moe(k: Kernel, pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, f
             }
         });
     }
+    // the units of the call, as the engine's `moe` returns them (issue 81, the GPU timer's per-expert counter): one
+    // for each expert whose weights were read once, its pairs sharing the read
+    nu
 }
 
 // ---------------------------------------------------------------- --cpu-dot-check
@@ -2217,8 +2220,8 @@ mod tests {
             .collect();
         let mut sc = Scratch::new();
         match kernel {
-            Some(k) => moe(k, pool, &mut sc, &case.x, ne, 512, &ex),
-            None => crate::qwen4_cpu::moe_engine(pool, &mut sc, &case.x, ne, 512, &ex),
+            Some(k) => { moe(k, pool, &mut sc, &case.x, ne, 512, &ex); }
+            None => { crate::qwen4_cpu::moe_engine(pool, &mut sc, &case.x, ne, 512, &ex); }
         }
         out
     }
