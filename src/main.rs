@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 // Qwen4-35B-A3B (issue 81): CPU reference ops, wired into the engine in later steps.
 mod qwen4_cpu;
 mod qwen4_cpu_bench;
+mod qwen4_cpu_dot;
 mod qwen4_gdn;
 mod qwen4_hc;
 mod qwen4_ple;
@@ -29324,6 +29325,10 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    if args.get(1).map(|a| a == "--cpu-dot-check").unwrap_or(false) {
+        // The CPU expert kernels against the engine's own (issue 81): random weights, no model file, no GPU.
+        std::process::exit(if qwen4_cpu_dot::cpu_dot_check(48, 5) { 0 } else { 1 });
     }
     if args.get(1).map(|a| a == "--qwen4").unwrap_or(false) {
         // Qwen4-35B-A3B path (issue 81): strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]

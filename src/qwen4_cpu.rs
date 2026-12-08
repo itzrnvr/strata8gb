@@ -384,7 +384,7 @@ pub fn dot_a(t: GgmlType, row: &[u8], y: &[BlockQ8K], ya: &[[i8; QK]]) -> f32 {
     dot(t, row, y)
 }
 
-fn abs_blocks(y: &[BlockQ8K], out: &mut Vec<[i8; QK]>) {
+pub(crate) fn abs_blocks(y: &[BlockQ8K], out: &mut Vec<[i8; QK]>) {
     out.clear();
     for b in y {
         let mut a = [0i8; QK];
@@ -579,13 +579,13 @@ struct P(*mut f32);
 unsafe impl Send for P {}
 unsafe impl Sync for P {}
 
-/// Scratch for `moe`: activations in Q8_K, gate|up results, hidden in Q8_K.
+/// Scratch for `moe`: activations in Q8_K, gate|up results, hidden in Q8_K. The fields are for `qwen4_cpu_dot`.
 pub struct Scratch {
-    xq: Vec<BlockQ8K>,
-    xa: Vec<[i8; QK]>,
-    gu: Vec<f32>,
-    hq: Vec<BlockQ8K>,
-    ha: Vec<[i8; QK]>,
+    pub(crate) xq: Vec<BlockQ8K>,
+    pub(crate) xa: Vec<[i8; QK]>,
+    pub(crate) gu: Vec<f32>,
+    pub(crate) hq: Vec<BlockQ8K>,
+    pub(crate) ha: Vec<[i8; QK]>,
 }
 
 impl Scratch {
@@ -600,6 +600,15 @@ const CHUNK: usize = 16; // rows a work item (dynamic: fast threads take more)
 /// it computed: one for each expert whose weights it read once (its pairs share the read), which is what a call
 /// costs, not the number of pairs.
 pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) -> usize {
+    // QWEN4_CPU_DOT (issue 81): one branch a call. Unset, empty or unknown keeps the engine's kernel and its loops.
+    if let Some(k) = crate::qwen4_cpu_dot::selected() {
+        return crate::qwen4_cpu_dot::moe(k, pool, sc, x, ne, ff, ex);
+    }
+    moe_engine(pool, sc, x, ne, ff, ex)
+}
+
+/// The engine's kernel: the body of `moe` as it was before `QWEN4_CPU_DOT`, unchanged. Returns the units, as `moe` does.
+pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) -> usize {
     if ex.is_empty() {
         return 0;
     }
