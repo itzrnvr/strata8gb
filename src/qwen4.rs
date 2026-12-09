@@ -2258,6 +2258,13 @@ fn kvck_pk_bytes_at(pos: usize, kpool: usize, idx_dim: usize, cap: usize) -> usi
     (((pos / kpool.max(1)) + 1) * idx_dim * 2).min(cap)
 }
 
+/// Byte offset where a chunk's pooled-key (`pk`) slice starts: the filled size at `prev_pos`,
+/// except at 0 — `kvck_pk_bytes_at(0)` counts one pooled block (the `state_buffers` size rule at
+/// pos 0), but a first chunk must store from byte 0 or the first pooled block is lost on restore.
+fn kvck_pk_seam(prev_pos: usize, kpool: usize, idx_dim: usize, cap: usize, endb: usize) -> usize {
+    if prev_pos == 0 { 0 } else { kvck_pk_bytes_at(prev_pos, kpool, idx_dim, cap).min(endb) }
+}
+
 /// The byte-slicing decision for one chunk `[prev_pos, pos]`, pure (no GPU): buffers named `*.kc`,
 /// `*.vc` or `*.pk` are position-scaled and contribute `[bytes*prev_pos/pos, bytes]`; every other
 /// buffer (conv/recurrent state, the `rk` ring, the PLE history) is fixed-size and contributes its
@@ -2389,6 +2396,15 @@ mod kv_chunk_tests {
         assert_eq!(kvck_pk_bytes_at(413000, 4, 128, big), (413000 / 4 + 1) * 256);
         assert_eq!(kvck_pk_bytes_at(413000, 4, 128, 1000), 1000);
         assert_eq!(kvck_pk_bytes_at(100, 0, 128, big), 101 * 256);
+    }
+
+    #[test]
+    fn pk_seam_first_chunk_starts_at_zero() {
+        let big = usize::MAX / 2;
+        // the first chunk stores the pooled keys from byte 0, not from the pos-0 size rule
+        assert_eq!(kvck_pk_seam(0, 4, 128, big, 9999), 0);
+        assert_eq!(kvck_pk_seam(16384, 4, 128, big, usize::MAX), (16384 / 4 + 1) * 256);
+        assert_eq!(kvck_pk_seam(16384, 4, 128, big, 1000), 1000);
     }
 }
 
@@ -12843,7 +12859,7 @@ impl<'a> Model<'a> {
                 let il: usize = name[1..name.find('.').unwrap()].parse().unwrap_or(0);
                 let cap = match &r.layers[il].mix { GMix::Attn { pk, .. } => pk.bytes, _ => 0 };
                 let endb = sl.1 + sl.2;
-                let off = kvck_pk_bytes_at(prev_pos, hp.kpool, hp.idx_dim, cap).min(endb);
+                let off = kvck_pk_seam(prev_pos, hp.kpool, hp.idx_dim, cap, endb);
                 sl.1 = off;
                 sl.2 = endb - off;
             }
