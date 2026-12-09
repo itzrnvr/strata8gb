@@ -11522,6 +11522,15 @@ impl<'a> Model<'a> {
             g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hid.add(pairs * 4), t * npred * 4) }, r.pids.ptr, g.cu.st_main).unwrap();
         }
         g.cu.sync().unwrap();
+        // QWEN4_BELL=1: `late` can be set during the sync above (the combine the step was still waiting on). A CPU job
+        // started after it would use the thread pool while the bell thread may still be answering it. Checked here too,
+        // after the sync, for the same reason as before it (review of 9 Dec).
+        if hybrid {
+            let cm = g.cpu.as_ref().unwrap();
+            if let Some(m) = cm.bell_failure() {
+                panic!("the bell thread did not answer a ring: {m}");
+            }
+        }
         let ids: Vec<usize> = (0..pairs).map(|i| unsafe { *(hid as *const i32).add(i) } as usize).collect();
         // routing trace (QWEN4_TRACE, issue #81): a pass of a trunk layer keeps whether each pair's expert was in the
         // store when this pass looked it up. The MTP layer has its own store and no window rows: not traced. A prompt

@@ -33,7 +33,7 @@ Branch `wt/q4-bell`, base `wt/q4-hybrid8` `5814944`. A port of the Inkling bell 
   in the release profile (`panic = "abort"`); a debug build catches it, gives the `ack`, and the engine thread fails at its next `r_moe_tab`.
 - **A late answer fails the step (review of 7 Dec, applied by the manager)**: `step_fast2` ends with `Model::bell_step_check`, after its
   last GPU sync and before anything is sampled, so a ring the host answered late is an error of that step and none of its tokens goes out.
-  The two wait loops also end on `late`: after one late ring no later layer waits. `r_moe` fails before it touches the thread pool after a late ring.
+  The two wait loops also end on `late`: after one late ring no later layer waits. `r_moe` fails before it touches the thread pool after a late ring, checked before its copy and again after its sync (the sync is where `late` can arrive; review of 9 Dec).
   The flag is never cleared, so a late ring is final for the process: that step ends with an error and no token, the next step fails at its first
   layer as before, and the proxy's guard starts the engine again.
 
