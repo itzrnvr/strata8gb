@@ -4033,7 +4033,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     // during-prefill chunk checkpoints (env off by default): resume from the last 16K boundary;
     // a whole-prompt restore carries no logits, so it runs in full
     if let (Some(dir), 0, true) = (kv_disk_dir(), pc_skip, fast) {
-        let n = model.prompt_cache_load_chunks(&mut st, &dir, &ids);
+        // minus the last token, as in serve_generate: a whole-prompt chunk restore carries no
+        // logits, so leave a tail to prefill instead of discarding the restore and redoing all
+        let upto = if ids.len() > 1 { ids.len() - 1 } else { ids.len() };
+        let n = model.prompt_cache_load_chunks(&mut st, &dir, &ids[..upto]);
         if n > 0 && n < ids.len() {
             pc_skip = n;
         } else if n > 0 {
@@ -11041,7 +11044,8 @@ impl<'a> Model<'a> {
         let mut last_len = 0usize;
         // Disk-cache resume precedence: the caller's whole-state manifest restore first (it carries
         // saved logits, so it can resume a whole prompt), then during-prefill chunk checkpoints
-        // (env off by default; a whole-prompt chunk restore carries no logits, so it runs in full).
+        // (env off by default; chunk loads run against the prompt minus its last token so a full
+        // restore still leaves a tail to prefill for the logits).
         let kv_dir = kv_disk_dir();
         let mut restored = 0usize;
         let mut restored_logits: Option<Vec<f32>> = None;
@@ -11055,7 +11059,11 @@ impl<'a> Model<'a> {
                 self.reset_state()?;
                 let mut fresh = State::new(self);
                 if let Some(dir) = &kv_dir {
-                    restored = self.prompt_cache_load_chunks(&mut fresh, dir, ids);
+                    // load against the prompt minus its last token: chunks carry no logits, so a
+                    // whole-prompt restore must leave a tail to prefill (discarding a full restore
+                    // re-prefills everything — minutes of identical chunk rewrites on a 400K prompt)
+                    let upto = if ids.len() > 1 { ids.len() - 1 } else { ids.len() };
+                    restored = self.prompt_cache_load_chunks(&mut fresh, dir, &ids[..upto]);
                     if restored == ids.len() && restored > 0 {
                         fresh = State::new(self);
                         restored = 0;
@@ -12947,7 +12955,8 @@ impl<'a> Model<'a> {
     /// earlier copies in each file are skipped). Finishes exactly like `prompt_cache_load`: the
     /// VRAM block cache over host K/V is invalidated and `st.tokens`/`st.pos` become the restored
     /// prefix (chunk files carry no logits, so a restore of the whole prompt cannot decode at
-    /// once — callers treat that case as a miss). With MTP on, the restored prefix has no MTP-layer
+    /// once — callers load against the prompt minus its last token, leaving a tail to prefill).
+    /// With MTP on, the restored prefix has no MTP-layer
     /// KV (state_buffers holds none, as for the prompt cache): drafts may be poor until the MTP KV
     /// fills again, but every emitted token is still decided by the trunk verify.
     pub fn prompt_cache_load_chunks(&self, st: &mut State, dir: &Path, ids: &[i32]) -> usize {
