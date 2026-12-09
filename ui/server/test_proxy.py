@@ -127,6 +127,20 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(a[-8:], ["--expert-cache-gb", "4.2", "--host-cache-gb", "8",
                                   "--chunk", "512", "--threads", "12"])
 
+    def test_qwen4_ram_and_vram_limits(self):
+        cfg = dict(self.cfg, engine="qwen4")
+        cfg["qwen4"] = dict(cfg["qwen4"], vram_limit_gb=6.0, expert_cache_gb=0)
+        a = proxy.build_args(cfg)
+        self.assertEqual(a[a.index("--expert-cache-gb") + 1], "2.7")   # 6.0 - fixed 3.3 GB
+        orig = proxy._total_ram_gb
+        proxy._total_ram_gb = lambda: 33.5
+        try:
+            cfg["qwen4"] = dict(cfg["qwen4"], ram_limit_gb=8)
+            env = proxy.engine_env(cfg)
+            self.assertEqual(env["QWEN4_LOCK_FREE_GB"], "25.5")          # 33.5 total - 8 limit
+        finally:
+            proxy._total_ram_gb = orig
+
     def test_changing_the_qwen4_block_changes_the_command_line(self):
         cfg = proxy.default_config()
         cfg["engine"] = "qwen4"
@@ -538,6 +552,16 @@ class ConfigTests(unittest.TestCase):
         self.assertIs(cfg["qwen4"]["mtp"], False)
         self.assertEqual(cfg["qwen4"]["model"], proxy.QWEN4_DEFAULTS["model"])   # not wiped
         self.assertEqual(cfg["qwen4"]["env"], {"QWEN4_NO_KVSTAGE": "1"})
+
+    def test_env_merges_key_wise(self):
+        cfg = proxy.default_config()
+        cfg["qwen4"]["env"] = {"QWEN4_NO_KVSTAGE": "1", "QWEN4_KV_DISK_DIR": r"D:\kv",
+                               "QWEN4_PLE_CACHE_ROWS": "0"}
+        proxy.merge_config(cfg, {"qwen4": {"env": {"QWEN4_NO_KVSTAGE": "1"}}})
+        self.assertEqual(cfg["qwen4"]["env"]["QWEN4_KV_DISK_DIR"], r"D:\kv")   # a partial save must not wipe it
+        self.assertEqual(cfg["qwen4"]["env"]["QWEN4_PLE_CACHE_ROWS"], "0")
+        proxy.merge_config(cfg, {"qwen4": {"env": {"QWEN4_KV_DISK_DIR": ""}}})
+        self.assertNotIn("QWEN4_KV_DISK_DIR", cfg["qwen4"]["env"])              # empty deletes
 
     def test_unknown_keys_are_ignored(self):
         cfg = proxy.default_config()

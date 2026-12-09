@@ -117,9 +117,14 @@ export function Qwen4Form({
 
       <Fold
         title="Memory"
-        summary={`expert cache ${value.expert_cache_gb > 0 ? `${value.expert_cache_gb} GB` : "automatic"} · host cache ${
-          value.host_cache_gb > 0 ? `${value.host_cache_gb} GB` : "automatic"
-        }`}
+        summary={[
+          value.ram_limit_gb > 0 ? `RAM limit ${value.ram_limit_gb} GB` : null,
+          value.vram_limit_gb > 0 ? `VRAM limit ${value.vram_limit_gb} GB` : null,
+          `expert cache ${value.expert_cache_gb > 0 ? `${value.expert_cache_gb} GB` : "automatic"}`,
+          `host cache ${value.host_cache_gb > 0 ? `${value.host_cache_gb} GB` : "automatic"}`,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
       >
         <div className="grid grid-cols-1 gap-x-4 gap-y-4 @min-[420px]:grid-cols-2">
           <NumberField
@@ -138,6 +143,24 @@ export function Qwen4Form({
             min={0}
             step={1}
             hint="0 lets the engine choose. RAM kept for weights that do not fit in VRAM."
+            disabled={disabled}
+          />
+          <NumberField
+            label="RAM limit (GB)"
+            value={value.ram_limit_gb}
+            onChange={(ram_limit_gb) => onChange({ ram_limit_gb })}
+            min={0}
+            step={0.5}
+            hint="Total RAM the model may pin for experts. 0 = automatic. Lower leaves more room for other apps; long prompts get slower."
+            disabled={disabled}
+          />
+          <NumberField
+            label="VRAM limit (GB)"
+            value={value.vram_limit_gb}
+            onChange={(vram_limit_gb) => onChange({ vram_limit_gb })}
+            min={0}
+            step={0.5}
+            hint="Total model VRAM budget. The expert cache gets what remains after weights and KV (about 3.3 GB). 0 = automatic. Below about 4.5 GB long prompts fail."
             disabled={disabled}
           />
         </div>

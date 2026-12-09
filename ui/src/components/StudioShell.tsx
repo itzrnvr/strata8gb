@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  Activity,
   Boxes,
   CircleDot,
   FlaskConical,
@@ -19,6 +20,7 @@ import { ChatPanel } from "./ChatPanel";
 import { ObservabilityRail } from "./ObservabilityRail";
 import { ConfigPanel } from "./ConfigPanel";
 import { BenchPanel } from "./BenchPanel";
+import { MetricsPanel } from "./MetricsPanel";
 import { ThemeMenu } from "./ThemeMenu";
 import { useStudio } from "@/lib/store";
 import { useEngineInfo } from "@/lib/engineInfo";
@@ -208,7 +210,7 @@ export function StudioShell() {
   return (
     <Tabs
             value={centerTab}
-            onValueChange={(v) => setCenterTab(v as "chat" | "bench" | "config")}
+            onValueChange={(v) => setCenterTab(v as "chat" | "bench" | "config" | "metrics")}
             className="flex h-dvh flex-col gap-0 overflow-hidden bg-background"
           >
       <header className="flex h-12 shrink-0 items-center gap-1 border-b border-border px-2 sm:gap-1.5 sm:px-3">
@@ -220,7 +222,7 @@ export function StudioShell() {
           <PanelLeft />
         </IconButton>
         <span className="min-w-0 flex-1 truncate px-2 text-sm font-medium">
-          {centerTab === "chat" ? sessionTitle || "Strata Studio" : centerTab === "bench" ? "Bench" : "Config"}
+          {centerTab === "chat" ? sessionTitle || "Strata Studio" : centerTab === "bench" ? "Bench" : centerTab === "metrics" ? "Metrics" : "Config"}
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
           {phase !== "idle" ? (
@@ -288,6 +290,13 @@ export function StudioShell() {
                 >
                   <Settings2 className="size-3.5" /> <span className="hidden lg:inline">Config</span>
                 </TabsTrigger>
+                <TabsTrigger
+                  value="metrics"
+                  className="gap-1.5 px-2.5 after:bottom-0 sm:px-3"
+                  aria-label="Realtime metrics"
+                >
+                  <Activity className="size-3.5" /> <span className="hidden lg:inline">Metrics</span>
+                </TabsTrigger>
               </TabsList>
           <ThemeMenu />
           <IconButton
@@ -325,6 +334,9 @@ export function StudioShell() {
             </TabsContent>
             <TabsContent value="config" className="min-h-0 flex-1 overflow-auto">
               <ConfigPanel />
+            </TabsContent>
+            <TabsContent value="metrics" className="min-h-0 flex-1 overflow-auto">
+              <MetricsPanel />
             </TabsContent>
         </main>
 

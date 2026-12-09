@@ -47,7 +47,7 @@ interface StudioState {
   liveTps: number;
   tpsHistory: TpsPoint[];
   bench: BenchRun[];
-  centerTab: "chat" | "bench" | "config";
+  centerTab: "chat" | "bench" | "config" | "metrics";
   /** Light, dark, or the operating system setting. */
   themeMode: ThemeMode;
   setThemeMode: (mode: ThemeMode) => void;
@@ -106,7 +106,7 @@ interface StudioState {
   resetTps: () => void;
   addBench: (b: BenchRun) => void;
   clearBench: () => void;
-  setCenterTab: (t: "chat" | "bench" | "config") => void;
+  setCenterTab: (t: "chat" | "bench" | "config" | "metrics") => void;
   toggleReasoning: () => void;
   setSystemPrompt: (s: string) => void;
 
