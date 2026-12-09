@@ -500,7 +500,10 @@ mod windows_io {
         fn default() -> Self {
             Self {
                 queue_depth: 256,
-                cache_rows: 262_144,
+                cache_rows: std::env::var("QWEN4_PLE_CACHE_ROWS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(262_144),
             }
         }
     }
@@ -585,6 +588,7 @@ mod windows_io {
             let cache_len = row_bytes
                 .checked_mul(options.cache_rows)
                 .ok_or_else(|| invalid("PLE row cache size overflow"))?;
+            eprintln!("[qwen4] PLE reader: row cache {} rows ({:.2} MB)", options.cache_rows, cache_len as f64 / 1e6);
             let path = path.as_ref();
             let direct = OpenOptions::new()
                 .read(true)
