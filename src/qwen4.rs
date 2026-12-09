@@ -1274,26 +1274,57 @@ fn mtp_drafts_n() -> usize {
     MTP_DRAFTS.load(std::sync::atomic::Ordering::Relaxed).clamp(1, SNAP_ROWS_MAX)
 }
 
-/// `QWEN4_COMMIT=1`: a verify window keeps the recurrent state before its first row only, and a rejected draft is undone
-/// by running the kept rows again from it (the reference's `commit`, `q36_engine.cu:3099`; llama.cpp's "GDN: use replay
-/// instead of rollback", PR 31669) instead of by one snapshot a row. Off until the card proves the parity.
-fn commit_on() -> bool { commit_on_of(envv("QWEN4_COMMIT")) }
-fn commit_on_of(v: Option<&str>) -> bool { v == Some("1") }
+/// How a rejected draft of a verify window is undone, a setting of the process: a snapshot a row, copied back (issue
+/// #120), or the commit, the kept rows run again from the state before the window (the reference's `commit`,
+/// `q36_engine.cu:3099`; llama.cpp's "GDN: use replay instead of rollback", PR 31669). `QWEN4_COMMIT=1` is the commit,
+/// off until the card proves the parity; `QWEN4_COMMIT_CHECK=1` the commit with its check on the card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Roll {
+    Snap,           // one snapshot a row
+    Commit,         // QWEN4_COMMIT: the state before the window only; the kept rows run again
+    CommitChecked,  // QWEN4_COMMIT_CHECK: the commit, and the window keeps the snapshots too, to compare each commit with
+}
+impl Roll {
+    /// The kept rows run again (with the check or without).
+    fn commit(self) -> bool { self != Roll::Snap }
+}
+const ENV_COMMIT: &str = "QWEN4_COMMIT";
+const ENV_CHECK: &str = "QWEN4_COMMIT_CHECK";
+fn roll_of(commit: Option<&str>, check: Option<&str>) -> Roll {
+    if check == Some("1") { Roll::CommitChecked } else if commit == Some("1") { Roll::Commit } else { Roll::Snap }
+}
+/// The same from what `get` gives for a switch's name: the environment in `roll_mode`, a table in the tests.
+fn roll_env(get: &dyn Fn(&str) -> Option<&'static str>) -> Roll { roll_of(get(ENV_COMMIT), get(ENV_CHECK)) }
+fn roll_mode() -> Roll { roll_env(&envv) }
+fn commit_on() -> bool { roll_mode().commit() }
+fn commit_check_on() -> bool { roll_mode() == Roll::CommitChecked }
 
 /// Rows a verify window has at most: the certain token and `SNAP_ROWS_MAX` drafts.
 const WINDOW_ROWS_MAX: usize = SNAP_ROWS_MAX + 1;
 
 /// What the recurrent kernels keep of the state on a pass (the `snap` pointer and `nsnap` of their launches): 0 nothing;
-/// 1..=SNAP_ROWS_MAX, one snapshot a row of a verify window, slot c after row c (issue #120); `SNAP_PRE_PASS` with the
-/// commit: slot 0 alone, the state before the first row, written as the kernel starts.
+/// 1..=SNAP_ROWS_MAX, one snapshot a row of a verify window, slot c after row c (issue #120, and the check, which moves
+/// them one slot up: `Resident::snap_off`); `SNAP_PRE_PASS` with the commit: slot 0 alone, the state before the first
+/// row, written as the kernel starts.
 const SNAP_PRE_PASS: i32 = -1;
-fn snap_mode(snap: bool, commit: bool, rows: usize) -> i32 {
-    if !snap { 0 } else if commit { SNAP_PRE_PASS } else { rows.clamp(1, SNAP_ROWS_MAX) as i32 }
+fn snap_mode(snap: bool, roll: Roll, rows: usize) -> i32 {
+    if !snap { 0 } else if roll == Roll::Commit { SNAP_PRE_PASS } else { rows.clamp(1, SNAP_ROWS_MAX) as i32 }
 }
 
-/// Snapshot rows a verify window is given at load: one a draft, or with the commit the one before the window.
-fn snap_rows_alloc(drafts: usize, commit: bool) -> usize {
-    if commit { 1 } else { drafts.clamp(1, SNAP_ROWS_MAX) }
+/// Snapshot rows a verify window is given at load: one a draft; with the commit the one before the window; with the
+/// check that one and a row a draft.
+fn snap_rows_alloc(drafts: usize, roll: Roll) -> usize {
+    match roll {
+        Roll::Snap => drafts.clamp(1, SNAP_ROWS_MAX),
+        Roll::Commit => 1,
+        Roll::CommitChecked => drafts.clamp(1, SNAP_ROWS_MAX) + 1,
+    }
+}
+
+/// The snapshot slot that holds the state after row `keep - 1` of a window (what a commit of `keep` rows must leave):
+/// with the check, slot `keep`, above the state before the window in slot 0. `None` without the check.
+fn check_slot(roll: Roll, keep: usize) -> Option<usize> {
+    (roll == Roll::CommitChecked).then_some(keep)
 }
 
 /// The rows a window of `rows` rows runs again when `keep` of them stay (the commit): none when all stay, since the live
@@ -1314,8 +1345,21 @@ fn keep_bytes(n_gdn: usize, nq: usize) -> usize { n_gdn * WINDOW_ROWS_MAX * nq *
 
 /// The VRAM a draft setting takes beyond the one-draft path, in bytes: the snapshot rows beyond the first; with the
 /// commit, the rows the window keeps for the replay instead of them. `snap_row` is `snap_row_bytes`.
-fn mtp_extra_bytes(drafts: usize, commit: bool, snap_row: (usize, usize), keep: usize) -> usize {
-    (snap_rows_alloc(drafts, commit) - 1) * (snap_row.0 + snap_row.1) + if commit { keep } else { 0 }
+fn mtp_extra_bytes(drafts: usize, roll: Roll, snap_row: (usize, usize), keep: usize) -> usize {
+    (snap_rows_alloc(drafts, roll) - 1) * (snap_row.0 + snap_row.1) + if roll.commit() { keep } else { 0 }
+}
+
+/// The check's counters (`QWEN4_COMMIT_CHECK`): commits compared with the snapshot of the row they kept, and how many
+/// of them differ from it, bit for bit.
+static CHECK_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CHECK_DIFF: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CHECK_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn commit_check_line_of(n: usize, d: usize) -> String {
+    format!("[qwen4] QWEN4_COMMIT_CHECK: {} commits compared with the snapshot of the row each kept, {} of them differ{}", n, d,
+        if n > 0 && d == 0 { " (bit for bit the same)" } else { "" })
+}
+fn commit_check_line() -> String {
+    commit_check_line_of(CHECK_N.load(std::sync::atomic::Ordering::Relaxed), CHECK_DIFF.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The early stop of a chained draft (`QWEN4_MTP_PMIN`, issue #120): a draft whose top-1 probability is under it ends
@@ -2946,7 +2990,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         // With QWEN4_COMMIT the window keeps that one row, the state before it, and the rows of its replay instead.
         let mtp_take = if use_mtp {
             let (row, ple) = model.snap_row_bytes();
-            0.5 + mtp_extra_bytes(mtp_drafts_n(), commit_on(), (row, ple), model.keep_bytes().0) as f64 / 1e9
+            0.5 + mtp_extra_bytes(mtp_drafts_n(), roll_mode(), (row, ple), model.keep_bytes().0) as f64 / 1e9
         } else { 0.0 };
         let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + extra_conv + mtp_take;
         cache_gb = (4.17 - extra).max(1.0); // ~30 MB margin: an over-full card fails launches (error 2) or pages
@@ -3238,6 +3282,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     eprintln!("[qwen4] decode {} tok in {:.2}s ({:.2} tok/s)", n_done, dt, n_done as f32 / dt.max(1e-6));
     if gen_ids_on() {
         eprintln!("{}", gen_ids_line(&GEN_IDS.lock().unwrap()));
+    }
+    if commit_check_on() {
+        eprintln!("{}", commit_check_line());
     }
     if let Some(p) = model.ple.as_ref() {
         let n = PLE_N.load(std::sync::atomic::Ordering::Relaxed).max(1);
@@ -9021,6 +9068,11 @@ pub struct Resident {
     /// QWEN4_COMMIT: the projection rows [qkvz | beta alpha] the pass of a verify window read, of every recurrent layer
     /// ([layer][row][keep_nq], up to WINDOW_ROWS_MAX rows): all the replay of the kept rows needs
     keep: GpuAlloc, keep_nq: usize,
+    /// a verify window's projection rows go to `keep` (the commit, with the check or without)
+    keep_on: bool,
+    /// QWEN4_COMMIT_CHECK: the rows' snapshots sit this many slots above slot 0, which holds the state before the window
+    /// (copied there by the host ahead of the pass); 0 otherwise
+    snap_off: usize,
     res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, isel: GpuAlloc, pfsel: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
     qkvz: GpuAlloc, ba: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
@@ -9136,19 +9188,24 @@ impl<'a> Model<'a> {
         let use_mtp = self.mtp.is_some();
         // QWEN4_COMMIT: the window keeps the state before its first row, a rejected draft is undone by replaying the kept
         // rows, and the rows the replay reads are the pass's own projection rows
-        let commit = use_mtp && commit_on();
+        let roll = if use_mtp { roll_mode() } else { Roll::Snap };
+        let commit = roll.commit();
         // snapshot slots: one a row of a verify window (issue #120). 1 without MTP and on the one-draft path, which is
         // the allocation this engine always had; a longer draft takes one row a draft, or with the commit the one row of
-        // the state before the window, and the rows of the replay (`keep`) instead of the rest.
-        let snap_n = if use_mtp { snap_rows_alloc(mtp_drafts_n(), commit) } else { 1 };
+        // the state before the window, and the rows of the replay (`keep`) instead of the rest; the check keeps both.
+        let snap_n = if use_mtp { snap_rows_alloc(mtp_drafts_n(), roll) } else { 1 };
         if use_mtp && (snap_n >= 2 || commit) {
             let (row, ple) = self.snap_row_bytes();
             eprintln!("[qwen4] MTP: {} drafts a step; verify snapshots {} rows of {:.2} MB (recurrent) + {:.3} MB (PLE)",
                 mtp_drafts_n(), snap_n, snap_n as f64 * row as f64 / 1e6, snap_n as f64 * ple as f64 / 1e6);
         }
         let (keep_b, keep_nq, n_gdn) = if commit { self.keep_bytes() } else { (16, 0, 0) };
-        if commit_on() && !use_mtp {
-            eprintln!("[qwen4] QWEN4_COMMIT=1: read; idle, the model runs without the MTP layer and has no verify window");
+        // the switch is read once here, in the arm's log: without MTP there is no verify window, and it does nothing
+        match (use_mtp, roll) {
+            (false, Roll::Commit) => eprintln!("[qwen4] QWEN4_COMMIT=1: read; idle, the model runs without the MTP layer and has no verify window"),
+            (false, Roll::CommitChecked) => eprintln!("[qwen4] QWEN4_COMMIT_CHECK=1: read; idle, the model runs without the MTP layer and has no verify window"),
+            (true, Roll::CommitChecked) => eprintln!("[qwen4] QWEN4_COMMIT_CHECK: the window also keeps a snapshot a row (slots 1..={}), and every commit compares the state it replayed with the snapshot of the row it kept, bit for bit", mtp_drafts_n()),
+            _ => {}
         }
         if commit {
             let (per, ple_in) = commit_row_bytes(n_gdn, keep_nq, hp.n_embd);
@@ -9241,7 +9298,7 @@ impl<'a> Model<'a> {
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
             snap_n: std::sync::atomic::AtomicI32::new(0),
-            keep: z(keep_b)?, keep_nq,
+            keep: z(keep_b)?, keep_nq, keep_on: commit, snap_off: usize::from(roll == Roll::CommitChecked),
             isc: z(((64usize << 20) / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?, pfsel: z(2 * (PF_TOP * 4 + 8) * 4 + 64)?,
@@ -9983,6 +10040,79 @@ impl<'a> Model<'a> {
             self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
                 cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7)]);
         }
+        if let Some(slot) = check_slot(roll_mode(), keep) {
+            self.commit_check(slot)?;
+        }
+        Ok(())
+    }
+
+    /// The check's reference (`QWEN4_COMMIT_CHECK`): the live state as it is now, the state before the window, copied
+    /// into snapshot slot 0 of every recurrent layer and of the PLE history. Queued ahead of the pass's layers on the
+    /// main stream; without the check the kernels write slot 0 themselves as they start.
+    fn snap_pre_pass(&self) -> Result<(), String> {
+        let r = self.res_gpu.as_ref().unwrap();
+        let g = self.gpu.as_ref().unwrap();
+        let hp = &self.hp;
+        let (d, nv) = (hp.ssm_state, hp.ssm_vheads);
+        let ch = d * (2 * hp.ssm_groups + nv);
+        for il in 0..hp.n_layer {
+            if let GMix::Gdn { st: cs, s, .. } = &r.layers[il].mix {
+                g.cu.dtod_async(r.layers[il].snap_st.ptr, cs.current().ptr, 3 * ch * 4, g.cu.st_main)?;
+                g.cu.dtod_async(r.layers[il].snap_s.ptr, s.ptr, nv * d * d * 4, g.cu.st_main)?;
+            }
+        }
+        if let Some((.., hist, hsnap)) = r.ple.as_ref() {
+            g.cu.dtod_async(hsnap.ptr, hist.ptr, hist.bytes.min(hsnap.bytes), g.cu.st_main)?;
+        }
+        Ok(())
+    }
+
+    /// The check of a commit (`QWEN4_COMMIT_CHECK`): the live state the replay left against snapshot `slot`, the state
+    /// the pass wrote after the last kept row, word for word, on the host. The first differing commits are printed as
+    /// they happen; the run's line has the counts.
+    fn commit_check(&self, slot: usize) -> Result<(), String> {
+        let r = self.res_gpu.as_ref().unwrap();
+        let g = self.gpu.as_ref().unwrap();
+        let hp = &self.hp;
+        let (d, nv) = (hp.ssm_state, hp.ssm_vheads);
+        let ch = d * (2 * hp.ssm_groups + nv);
+        let mut parts: Vec<(String, u64, u64, usize)> = Vec::new();
+        for il in 0..hp.n_layer {
+            if let GMix::Gdn { st: cs, s, .. } = &r.layers[il].mix {
+                parts.push((format!("layer {il}, conv history"), cs.current().ptr, r.layers[il].snap_st.ptr + (slot * 3 * ch * 4) as u64, 3 * ch * 4));
+                parts.push((format!("layer {il}, recurrent state"), s.ptr, r.layers[il].snap_s.ptr + (slot * nv * d * d * 4) as u64, nv * d * d * 4));
+            }
+        }
+        if let Some((.., hist, hsnap)) = r.ple.as_ref() {
+            let row = hist.bytes.min(hsnap.bytes);
+            parts.push(("PLE history".to_string(), hist.ptr, hsnap.ptr + (slot * row) as u64, row));
+        }
+        let (mut words, mut differing, mut first) = (0usize, 0usize, None::<String>);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (name, live, snap, bytes) in parts {
+            a.resize(bytes, 0);
+            b.resize(bytes, 0);
+            g.cu.dtoh(&mut a, live)?;
+            g.cu.dtoh(&mut b, snap)?;
+            for (i, (x, y)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+                words += 1;
+                if x != y {
+                    differing += 1;
+                    if first.is_none() {
+                        let f = |v: &[u8]| f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                        first = Some(format!("{name}, word {i} of {}: {:.9e} replayed against {:.9e} in the snapshot", bytes / 4, f(x), f(y)));
+                    }
+                }
+            }
+        }
+        CHECK_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if differing > 0 {
+            CHECK_DIFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if CHECK_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                eprintln!("[qwen4] QWEN4_COMMIT_CHECK: a commit differs from its snapshot: {} of {words} words, the first: {}",
+                    differing, first.unwrap_or_default());
+            }
+        }
         Ok(())
     }
 
@@ -10164,10 +10294,10 @@ impl<'a> Model<'a> {
         let cat = &l.cat_mix; // [qkvz | beta alpha] per token
         let nq = cat.n_out;
         let nsnap = if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
-        // a commit window (nsnap < 0) writes its projection rows to this layer's rows of `keep` instead of the buffer
-        // every layer shares: the pass reads them there, and they are all the replay of the kept rows needs (r.co is
-        // computed again)
-        let qk = if nsnap < 0 { self.keep_ptr(r, il) } else { r.qkvz.ptr };
+        // a commit window (with the check or without) writes its projection rows to this layer's rows of `keep` instead
+        // of the buffer every layer shares: the pass reads them there, and they are all the replay of the kept rows
+        // needs (r.co is computed again)
+        let qk = if snap && r.keep_on { self.keep_ptr(r, il) } else { r.qkvz.ptr };
         self.rmv(cat, r.mixed.ptr, r.mq8.ptr, qk, t);
         let active = st.current();
         if t == 1 && !snap {
@@ -10196,7 +10326,7 @@ impl<'a> Model<'a> {
             self.rl(r.f.gdn_conv_par, ((ch / d) as u32, t as u32, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps)]);
             self.rl(r.f.gdn_conv_state, (((ch + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut ich), cp(&mut it)]);
         } else {
-            self.rl_gdn_conv(qk, nq, conv, active.ptr, t, if snap { gl.snap_st.ptr } else { 0u64 }, nsnap);
+            self.rl_gdn_conv(qk, nq, conv, active.ptr, t, if snap { gl.snap_st.ptr + (r.snap_off * 3 * ch * 4) as u64 } else { 0u64 }, nsnap);
         }
         let ba_off = (nq - 2 * nv) as u64 * 4;
         if t > 2 && !snap && d == 128 && envv("QWEN4_GDN2").is_none() {
@@ -10287,7 +10417,7 @@ impl<'a> Model<'a> {
             let (mut n0_, mut n1_, mut n2_, mut n3_, mut n4_, mut n5_, mut n6_, mut n7_) = (r.o.ptr, qk, nq as i32, ch as i32, norm.ptr, nv as i32, hp.eps, r.oq8.ptr);
             self.rl(r.f.gdn_onorm, ((t * nv) as u32, 1, 1), 128, &mut [cp(&mut n0_), cp(&mut n1_), cp(&mut n2_), cp(&mut n3_), cp(&mut n4_), cp(&mut n5_), cp(&mut n6_), cp(&mut n7_)]);
         } else {
-            self.rl_gdn_rec(qk, nq, dt, a, norm, s.ptr, t, if snap { gl.snap_s.ptr } else { 0u64 }, nsnap);
+            self.rl_gdn_rec(qk, nq, dt, a, norm, s.ptr, t, if snap { gl.snap_s.ptr + (r.snap_off * hp.ssm_vheads * d * d * 4) as u64 } else { 0u64 }, nsnap);
         }
         self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
     }
@@ -12594,7 +12724,7 @@ impl<'a> Model<'a> {
         let hcd = HC * ne;
         let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (r.res.ptr, value.ptr, pg.ptr, pmv.ptr, ncw.ptr, convw.ptr, hist.ptr);
         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps,
-            if snap { hsnap.ptr } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 });
+            if snap { hsnap.ptr + (r.snap_off * hist.bytes.min(hsnap.bytes)) as u64 } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 });
         self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
             cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7)]);
         Ok(())
@@ -12618,9 +12748,13 @@ impl<'a> Model<'a> {
         let t = toks.len();
         assert!(t >= 1 && t <= r.tb);
         // the recurrent kernels read this while the layers run (a field of Resident: no signature changes, issue #120)
-        let mode = snap_mode(snap, commit_on(), st.snap_rows);
+        let mode = snap_mode(snap, roll_mode(), st.snap_rows);
         assert!(mode != SNAP_PRE_PASS || t <= WINDOW_ROWS_MAX, "a commit window is at most {WINDOW_ROWS_MAX} rows, not {t}");
         r.snap_n.store(mode, std::sync::atomic::Ordering::Relaxed);
+        if snap && commit_check_on() {
+            // the check's reference, ahead of the layers on the same stream: the state before the window, in slot 0
+            self.snap_pre_pass()?;
+        }
         st.tokens.extend_from_slice(toks);
         let ple_toks = &st.tokens[st.tokens.len().saturating_sub(t + 8)..];
         let mut ple_reply = if t <= 2 {
@@ -13229,52 +13363,104 @@ mod commit_tests {
     #[test]
     fn one_snapshot_row_with_the_commit_however_many_drafts() {
         for d in 1..=SNAP_ROWS_MAX {
-            assert_eq!(snap_rows_alloc(d, false), d, "{d} drafts: a row a draft (issue #120)");
-            assert_eq!(snap_rows_alloc(d, true), 1, "{d} drafts: the state before the window only");
+            assert_eq!(snap_rows_alloc(d, Roll::Snap), d, "{d} drafts: a row a draft (issue #120)");
+            assert_eq!(snap_rows_alloc(d, Roll::Commit), 1, "{d} drafts: the state before the window only");
+            assert_eq!(snap_rows_alloc(d, Roll::CommitChecked), d + 1, "{d} drafts with the check: that row and a row a draft");
         }
-        assert_eq!(snap_rows_alloc(0, false), 1, "no drafts is the one-draft path");
-        assert_eq!(snap_rows_alloc(99, false), SNAP_ROWS_MAX, "above the window is the window");
+        assert_eq!(snap_rows_alloc(0, Roll::Snap), 1, "no drafts is the one-draft path");
+        assert_eq!(snap_rows_alloc(99, Roll::Snap), SNAP_ROWS_MAX, "above the window is the window");
+        assert_eq!(snap_rows_alloc(99, Roll::CommitChecked), WINDOW_ROWS_MAX, "the check's slots: a window of rows");
     }
 
     #[test]
     fn the_budget_gives_the_snapshot_rows_back_and_takes_the_kept_rows() {
         let row = snap_row();
         let keep = keep_bytes(N_GDN, NQ);
-        assert_eq!(mtp_extra_bytes(1, false, row, keep), 0, "off, one draft: nothing beyond the one-draft path's 0.5 GB, as before");
+        assert_eq!(mtp_extra_bytes(1, Roll::Snap, row, keep), 0, "off, one draft: nothing beyond the one-draft path's 0.5 GB, as before");
         for d in 2..=SNAP_ROWS_MAX {
-            assert_eq!(mtp_extra_bytes(d, false, row, keep), (d - 1) * (row.0 + row.1), "off, {d} drafts: as before");
-            assert_eq!(mtp_extra_bytes(d, true, row, keep), keep, "on, {d} drafts: the replay's rows instead of the snapshots");
+            assert_eq!(mtp_extra_bytes(d, Roll::Snap, row, keep), (d - 1) * (row.0 + row.1), "off, {d} drafts: as before");
+            assert_eq!(mtp_extra_bytes(d, Roll::Commit, row, keep), keep, "on, {d} drafts: the replay's rows instead of the snapshots");
+            assert_eq!(mtp_extra_bytes(d, Roll::CommitChecked, row, keep), d * (row.0 + row.1) + keep, "the check, {d} drafts: every snapshot row and the replay's rows");
         }
-        assert_eq!(mtp_extra_bytes(1, true, row, keep), keep, "on, one draft: the replay's rows are new VRAM");
+        assert_eq!(mtp_extra_bytes(1, Roll::Commit, row, keep), keep, "on, one draft: the replay's rows are new VRAM");
         // what the expert cache gains (positive) or gives (negative), in bytes, at 2, 4 and 8 rows of a window
-        let gain = |d: usize| mtp_extra_bytes(d, false, row, keep) as i128 - mtp_extra_bytes(d, true, row, keep) as i128;
+        let gain = |d: usize| mtp_extra_bytes(d, Roll::Snap, row, keep) as i128 - mtp_extra_bytes(d, Roll::Commit, row, keep) as i128;
         assert_eq!(gain(1), -(keep as i128), "2 rows: 11.86 MB given");
         assert_eq!(gain(3), 120_459_264, "4 rows: two snapshot rows less the kept rows");
         assert_eq!(gain(7), 385_093_632, "8 rows: six snapshot rows less the kept rows");
         assert_eq!((gain(7) as f64 / 1e9 * 1000.0).round(), 385.0, "the GB of the budget line, in MB");
-        assert_eq!(mtp_extra_bytes(7, false, row, keep) as f64 / 1e9, 0.396_951_552, "the 0.40 GB the budget took at 8 rows before");
-        assert_eq!(mtp_extra_bytes(7, true, row, keep) as f64 / 1e9, 0.011_857_920, "and now");
+        assert_eq!(mtp_extra_bytes(7, Roll::Snap, row, keep) as f64 / 1e9, 0.396_951_552, "the 0.40 GB the budget took at 8 rows before");
+        assert_eq!(mtp_extra_bytes(7, Roll::Commit, row, keep) as f64 / 1e9, 0.011_857_920, "and now");
+        // the check is a test setting: it gives nothing back, it costs every snapshot row there was, one more for the
+        // state before the window, and the replay's rows
+        assert_eq!(mtp_extra_bytes(7, Roll::CommitChecked, row, keep), 7 * (row.0 + row.1) + keep);
+        assert_eq!(mtp_extra_bytes(7, Roll::CommitChecked, row, keep) as f64 / 1e9, 0.474_968_064);
     }
 
     #[test]
     fn the_kernels_hear_minus_one_for_a_verify_window_only_with_the_switch_on() {
         assert_eq!(SNAP_PRE_PASS, -1);
-        assert_eq!(snap_mode(false, true, 7), 0, "no verify window: nothing is kept, switch or not");
-        assert_eq!(snap_mode(false, false, 7), 0);
+        assert_eq!(snap_mode(false, Roll::Commit, 7), 0, "no verify window: nothing is kept, switch or not");
+        assert_eq!(snap_mode(false, Roll::Snap, 7), 0);
+        assert_eq!(snap_mode(false, Roll::CommitChecked, 7), 0);
         for rows in 1..=SNAP_ROWS_MAX {
-            assert_eq!(snap_mode(true, true, rows), SNAP_PRE_PASS, "{rows} drafts: the state before the window, in slot 0");
-            assert_eq!(snap_mode(true, false, rows), rows as i32, "{rows} drafts, switch off: a snapshot a row, as before");
+            assert_eq!(snap_mode(true, Roll::Commit, rows), SNAP_PRE_PASS, "{rows} drafts: the state before the window, in slot 0");
+            assert_eq!(snap_mode(true, Roll::Snap, rows), rows as i32, "{rows} drafts, switch off: a snapshot a row, as before");
+            assert_eq!(snap_mode(true, Roll::CommitChecked, rows), rows as i32, "the check: the kernels write a snapshot a row again, one slot up");
         }
-        assert_eq!(snap_mode(true, false, 0), 1, "no setting is the one-draft path");
-        assert_eq!(snap_mode(true, false, 99), SNAP_ROWS_MAX as i32, "above the window is the window");
+        assert_eq!(snap_mode(true, Roll::Snap, 0), 1, "no setting is the one-draft path");
+        assert_eq!(snap_mode(true, Roll::Snap, 99), SNAP_ROWS_MAX as i32, "above the window is the window");
     }
 
     #[test]
-    fn the_switch_is_one_and_nothing_else() {
-        assert!(commit_on_of(Some("1")));
-        for v in [None, Some("0"), Some(""), Some("true"), Some(" 1"), Some("yes")] {
-            assert!(!commit_on_of(v), "{v:?} leaves the snapshots as they were");
+    fn the_switches_are_one_and_nothing_else() {
+        assert_eq!(roll_of(Some("1"), None), Roll::Commit);
+        assert_eq!(roll_of(None, Some("1")), Roll::CommitChecked, "the check turns the commit on");
+        assert_eq!(roll_of(Some("1"), Some("1")), Roll::CommitChecked, "and wins when both are set");
+        assert_eq!(roll_of(None, None), Roll::Snap, "the default");
+        for (c, k) in [(Some("0"), None), (Some(""), None), (Some("true"), None), (Some(" 1"), None), (None, Some("0")), (None, Some("yes")), (Some("1"), Some(""))] {
+            assert_eq!(roll_of(c, k), if c == Some("1") { Roll::Commit } else { Roll::Snap }, "{c:?} and {k:?}");
         }
+        assert!(Roll::Commit.commit() && Roll::CommitChecked.commit() && !Roll::Snap.commit());
+    }
+
+    #[test]
+    fn the_check_reads_the_snapshot_of_the_last_kept_row() {
+        // the pass writes slot c + 1 after row c (one slot above the state before the window): keep rows stay, so the
+        // commit's result is the state after row keep - 1, which is slot keep
+        for keep in 1..WINDOW_ROWS_MAX {
+            assert_eq!(check_slot(Roll::CommitChecked, keep), Some(keep), "{keep} rows kept");
+            assert_eq!(check_slot(Roll::Commit, keep), None, "no snapshots a row without the check");
+            assert_eq!(check_slot(Roll::Snap, keep), None);
+        }
+        assert_eq!(snap_rows_alloc(SNAP_ROWS_MAX, Roll::CommitChecked), WINDOW_ROWS_MAX, "the last slot, keep = 7, exists: 1 + 7 rows");
+    }
+
+    /// A table of switch names and values, as `envv` answers from the environment.
+    fn env_of(table: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<&'static str> {
+        move |name| table.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+    }
+
+    #[test]
+    fn the_setting_is_read_from_its_two_switches_by_name() {
+        const BOTH: &[(&str, &str)] = &[("QWEN4_MTP_DRAFTS", "7"), ("QWEN4_COMMIT_CHECK", "1"), ("QWEN4_COMMIT", "0")];
+        const COMMIT: &[(&str, &str)] = &[("QWEN4_COMMIT", "1"), ("QWEN4_COMMIT_CHECK", "0")];
+        const NONE: &[(&str, &str)] = &[("QWEN4_MTP_DRAFTS", "1")];
+        assert_eq!(roll_env(&env_of(BOTH)), Roll::CommitChecked, "the check's switch, wherever it sits in the environment");
+        assert_eq!(roll_env(&env_of(COMMIT)), Roll::Commit, "the commit's switch");
+        assert_eq!(roll_env(&env_of(NONE)), Roll::Snap, "neither switch set: as before");
+        assert_eq!(roll_env(&env_of(&[])), Roll::Snap);
+        assert_eq!((ENV_COMMIT, ENV_CHECK), ("QWEN4_COMMIT", "QWEN4_COMMIT_CHECK"));
+    }
+
+    #[test]
+    fn the_check_line_counts_the_commits_that_differ() {
+        assert_eq!(commit_check_line_of(0, 0), "[qwen4] QWEN4_COMMIT_CHECK: 0 commits compared with the snapshot of the row each kept, 0 of them differ", "nothing compared: no verdict");
+        assert_eq!(commit_check_line_of(37, 0), "[qwen4] QWEN4_COMMIT_CHECK: 37 commits compared with the snapshot of the row each kept, 0 of them differ (bit for bit the same)");
+        assert_eq!(commit_check_line_of(37, 2), "[qwen4] QWEN4_COMMIT_CHECK: 37 commits compared with the snapshot of the row each kept, 2 of them differ", "a commit that differs leaves no verdict");
+        // the run's line is made of the process's counters (which no test sets)
+        let (n, d) = (CHECK_N.load(std::sync::atomic::Ordering::Relaxed), CHECK_DIFF.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(commit_check_line(), commit_check_line_of(n, d));
     }
 
     #[test]

@@ -39,6 +39,10 @@ strata8gb --qwen4 <model.gguf> --serve [--host 127.0.0.1] [--port 8092] [--api-k
   draft is undone by running the kept rows again, so every draft count takes one snapshot row in all and about 1.5 MB a
   window row for the replay's inputs (11.9 MB at 8 rows). The `MTP:` line then ends with `commit replayed N steps (M rows)`,
   and its rollback time holds the replay. `QWEN4_GEN_IDS` makes a command-line run print the ids it generated with a hash.
+- `QWEN4_COMMIT_CHECK=1` is the commit with its check on the card: the window keeps the snapshots as well (slot 0 the state
+  before the window, one slot a row above it), and every commit compares the state it replayed with the snapshot of the row it
+  kept. A command-line run ends with `[qwen4] QWEN4_COMMIT_CHECK: N commits compared ..., D of them differ`. A test setting: it
+  takes a snapshot row more than before issue #81 and gives none back.
 
 - Endpoints:
   - `GET /health` and `GET /v1/kv/status`: status, busy flag, counters, last request timing;
