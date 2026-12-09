@@ -2188,6 +2188,210 @@ impl State {
     }
 }
 
+// ---- during-prefill chunk checkpoints (Q4KC1): resumable KV at 16K boundaries, env-gated off by default ----
+//
+// With `QWEN4_KV_DISK_DIR` set, a long prefill appends one chunk file (`chunk-<start>-<end>.kvchunk`) per
+// 16K-token boundary crossed, so a client disconnect mid-prefill leaves a resumable checkpoint at the last
+// boundary instead of restarting from token 0. Unset (the default) nothing is written or read and the
+// prefill loops take a single `None` test a super-chunk. Chunk linkage is an FNV-1a 64-bit chain over the
+// token ids (std has no SHA-256; the SHA-256 block chain of the whole-prompt store lives in `kvstore`):
+// each chunk header stores the chain value before its range (`prev`) and after it (`chunk`), seeded with
+// the FNV offset basis at token 0. The loader recomputes the chain over the request's ids and only
+// restores a contiguous run of chunks from token 0 whose hashes match exactly.
+//
+// Buffer slicing follows `state_buffers`: `kc`/`vc` grow linearly with pos (`pos * row`), so a chunk
+// stores only the new cells `[prev_pos*row, pos*row]` — the proportional rule in `chunk_slices` is exact
+// for them. `pk` grows by pooled blocks (`(pos/kpool + 1) * idx_dim * 2`, capped at the allocation), so
+// its slice is `[pk_bytes_at(prev), pk_bytes_at(pos])` computed with the exact block formula in
+// `chunk_plan` (the proportional rule would misalign every pooled block after the first seam).
+// Everything else is a fixed-size allocation whose *contents* are the current state — the GDN conv and
+// recurrent buffers, the raw-key ring `rk` (`4096 * idx_dim * 4` bytes whatever the pos) and the PLE
+// history buffer — so chunks store them whole and the loader takes them from the last chunk only;
+// slicing a ring proportionally would keep stale heads. Fixed buffers are therefore rewritten each chunk
+// (v1; an async writer that overlaps the copy with the next super-chunk is the follow-up).
+
+/// Chunk-checkpoint due rule: write a snapshot when prefill crosses the next boundary in
+/// (last, pos] — log-spaced early boundaries (1K, 2K, 4K, 8K) so a prompt diverging after a few
+/// thousand shared tokens still resumes from a snapshot, then every 16K tokens. KV blocks are
+/// indexed at 256 tokens (`kvstore::BLOCK_TOKENS`); snapshots are coarser because the fixed GDN
+/// recurrent/conv buffers are rewritten whole in every chunk.
+fn kvck_due(pos: usize, last: usize) -> bool {
+    if pos <= last {
+        return false;
+    }
+    if pos / 16384 > last / 16384 {
+        return true;
+    }
+    let mut b = 1024usize;
+    while b <= pos {
+        if b > last {
+            return true;
+        }
+        b *= 2;
+    }
+    false
+}
+const KVCK_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const KVCK_FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const KVCK_MAGIC: &[u8; 8] = b"Q4KC1\0\0\0";
+const KVCK_HDR_LEN: usize = 64;
+
+/// Fold token ids (little-endian bytes) into a running FNV-1a 64-bit chain value.
+fn kvck_fnv_update(mut h: u64, toks: &[i32]) -> u64 {
+    for &t in toks {
+        for b in t.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(KVCK_FNV_PRIME);
+        }
+    }
+    h
+}
+
+/// The chunk directory from `QWEN4_KV_DISK_DIR` (unset or empty = off, the default).
+fn kv_disk_dir() -> Option<PathBuf> {
+    envv("QWEN4_KV_DISK_DIR").filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+}
+
+/// Bytes of one attention layer's pooled keys (`pk`) filled at `pos`, capped at the allocation: the
+/// size `state_buffers(pos)` reports for `pk`, factored out so writer and loader agree on the seam.
+fn kvck_pk_bytes_at(pos: usize, kpool: usize, idx_dim: usize, cap: usize) -> usize {
+    (((pos / kpool.max(1)) + 1) * idx_dim * 2).min(cap)
+}
+
+/// The byte-slicing decision for one chunk `[prev_pos, pos]`, pure (no GPU): buffers named `*.kc`,
+/// `*.vc` or `*.pk` are position-scaled and contribute `[bytes*prev_pos/pos, bytes]`; every other
+/// buffer (conv/recurrent state, the `rk` ring, the PLE history) is fixed-size and contributes its
+/// whole bytes. Exact for `kc`/`vc` (linear through the origin); `pk` is refined to the exact block
+/// seam by `Model::chunk_plan`.
+fn chunk_slices(buffers: &[(&str, usize)], prev_pos: usize, pos: usize) -> Vec<(String, usize, usize)> {
+    buffers.iter().map(|(name, bytes)| {
+        let scaled = name.ends_with(".kc") || name.ends_with(".vc") || name.ends_with(".pk");
+        if scaled && pos > 0 {
+            let off = bytes * prev_pos / pos;
+            (name.to_string(), off, bytes - off)
+        } else {
+            (name.to_string(), 0, *bytes)
+        }
+    }).collect()
+}
+
+/// Header of one `.kvchunk` file (64 bytes): magic, token range, the FNV chain values around the
+/// range, the buffer count and the model/KV-format compatibility fields `prompt_cache_load` checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KvChunkHeader {
+    token_start: u32,
+    token_end: u32,
+    prev_fnv: u64,
+    chunk_fnv: u64,
+    n_buffers: u64,
+    n_layer: u64,
+    n_embd: u64,
+    kv_fmt0: i32,
+    kv_fmt1: i32,
+}
+
+fn kvck_header_encode(h: &KvChunkHeader) -> [u8; KVCK_HDR_LEN] {
+    let mut b = [0u8; KVCK_HDR_LEN];
+    b[..8].copy_from_slice(KVCK_MAGIC);
+    b[8..12].copy_from_slice(&h.token_start.to_le_bytes());
+    b[12..16].copy_from_slice(&h.token_end.to_le_bytes());
+    let kvp = (h.kv_fmt0 as u32 as u64) | ((h.kv_fmt1 as u32 as u64) << 32);
+    for (i, x) in [h.prev_fnv, h.chunk_fnv, h.n_buffers, h.n_layer, h.n_embd, kvp].iter().enumerate() {
+        b[16 + 8 * i..24 + 8 * i].copy_from_slice(&x.to_le_bytes());
+    }
+    b
+}
+
+fn kvck_header_decode(b: &[u8]) -> Option<KvChunkHeader> {
+    if b.len() < KVCK_HDR_LEN || &b[..8] != KVCK_MAGIC { return None; }
+    let u32at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let u64at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let kvp = u64at(56);
+    Some(KvChunkHeader {
+        token_start: u32at(8),
+        token_end: u32at(12),
+        prev_fnv: u64at(16),
+        chunk_fnv: u64at(24),
+        n_buffers: u64at(32),
+        n_layer: u64at(40),
+        n_embd: u64at(48),
+        kv_fmt0: (kvp & 0xffff_ffff) as u32 as i32,
+        kv_fmt1: (kvp >> 32) as u32 as i32,
+    })
+}
+
+#[cfg(test)]
+mod kv_chunk_tests {
+    use super::*;
+
+    #[test]
+    fn chunk_slices_scaled_and_fixed_offsets() {
+        // at pos=32768: kc/vc are exactly proportional, pk is proportional in this helper, and the
+        // fixed-size buffers (conv, recurrent, rk ring, PLE history) are taken whole at offset 0
+        let bufs: Vec<(&str, usize)> = vec![
+            ("l0.conv", 1000), ("l0.rec", 2000),
+            ("l1.kc", 32768 * 64), ("l1.vc", 32768 * 32),
+            ("l1.rk", 4096 * 128 * 4), ("l1.pk", (32768 / 4 + 1) * 128 * 2),
+            ("ple", 999),
+        ];
+        let s = chunk_slices(&bufs, 16384, 32768);
+        let get = |n: &str| s.iter().find(|(x, _, _)| x == n).unwrap().clone();
+        assert_eq!(get("l1.kc"), ("l1.kc".into(), 16384 * 64, 16384 * 64));
+        assert_eq!(get("l1.vc"), ("l1.vc".into(), 16384 * 32, 16384 * 32));
+        let (_, off, len) = get("l1.pk");
+        assert_eq!((off, len), (((32768 / 4 + 1) * 256) / 2, ((32768 / 4 + 1) * 256) / 2));
+        assert_eq!(get("l0.conv"), ("l0.conv".into(), 0, 1000));
+        assert_eq!(get("l0.rec"), ("l0.rec".into(), 0, 2000));
+        assert_eq!(get("l1.rk"), ("l1.rk".into(), 0, 4096 * 128 * 4));
+        assert_eq!(get("ple"), ("ple".into(), 0, 999));
+        // the first chunk starts at 0: scaled buffers contribute everything, still no partial write
+        let s0 = chunk_slices(&bufs, 0, 32768);
+        assert!(s0.iter().all(|(_, o, _)| *o == 0));
+        // pos=0 never divides by zero and slices nothing for scaled buffers of size 0
+        let s1 = chunk_slices(&[("l1.kc", 0), ("l0.rec", 5)], 0, 0);
+        assert_eq!(s1, vec![("l1.kc".into(), 0, 0), ("l0.rec".into(), 0, 5)]);
+    }
+
+    #[test]
+    fn chunk_header_roundtrip_and_rejects() {
+        let h = KvChunkHeader { token_start: 16384, token_end: 32768, prev_fnv: 0x0123_4567_89ab_cdef, chunk_fnv: 0xfedc_ba98_7654_3210, n_buffers: 170, n_layer: 40, n_embd: 2048, kv_fmt0: 2, kv_fmt1: 0 };
+        let b = kvck_header_encode(&h);
+        assert_eq!(&b[..8], b"Q4KC1\0\0\0");
+        assert_eq!(kvck_header_decode(&b), Some(h));
+        let h2 = KvChunkHeader { kv_fmt0: -1, kv_fmt1: 3, ..h };
+        assert_eq!(kvck_header_decode(&kvck_header_encode(&h2)), Some(h2));
+        assert_eq!(kvck_header_decode(&b[..63]), None);
+        let mut bad = b;
+        bad[0] = b'X';
+        assert_eq!(kvck_header_decode(&bad), None);
+    }
+
+    #[test]
+    fn fnv_chain_determinism_split_and_sensitivity() {
+        // the same values the PFHASH line folds: determinism, chain split across chunks, sensitivity
+        assert_eq!(kvck_fnv_update(KVCK_FNV_OFFSET, &[]), KVCK_FNV_OFFSET);
+        assert_eq!(kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2, 3]), 0xfd1f_0f43_81eb_0395);
+        let whole = kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2, 3, 4, 5]);
+        let split = kvck_fnv_update(kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2]), &[3, 4, 5]);
+        assert_eq!(whole, split);
+        assert_eq!(whole, kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2, 3, 4, 5]));
+        assert_ne!(kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2, 3]), kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2, 4]));
+        // a negative token id hashes its two's-complement bytes like any other
+        assert_ne!(kvck_fnv_update(KVCK_FNV_OFFSET, &[-1]), kvck_fnv_update(KVCK_FNV_OFFSET, &[1]));
+    }
+
+    #[test]
+    fn pk_bytes_at_blocks_and_cap() {
+        let big = usize::MAX / 2;
+        assert_eq!(kvck_pk_bytes_at(0, 4, 128, big), 256);
+        assert_eq!(kvck_pk_bytes_at(16384, 4, 128, big), (16384 / 4 + 1) * 256);
+        assert_eq!(kvck_pk_bytes_at(16385, 4, 128, big), (16384 / 4 + 1) * 256);
+        assert_eq!(kvck_pk_bytes_at(413000, 4, 128, big), (413000 / 4 + 1) * 256);
+        assert_eq!(kvck_pk_bytes_at(413000, 4, 128, 1000), 1000);
+        assert_eq!(kvck_pk_bytes_at(100, 0, 128, big), 101 * 256);
+    }
+}
+
 // ---------------------------------------------------------------- forward
 
 impl<'a> Model<'a> {
@@ -3802,6 +4006,16 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             if lg.is_some() { logits = lg; }
         }
     }
+    // during-prefill chunk checkpoints (env off by default): resume from the last 16K boundary;
+    // a whole-prompt restore carries no logits, so it runs in full
+    if let (Some(dir), 0, true) = (kv_disk_dir(), pc_skip, fast) {
+        let n = model.prompt_cache_load_chunks(&mut st, &dir, &ids);
+        if n > 0 && n < ids.len() {
+            pc_skip = n;
+        } else if n > 0 {
+            st = State::new(&model);
+        }
+    }
     // first run with --prompt-cache-prefix N: prefill N tokens, save them, then go on with the rest
     let mut pc_saved = false;
     if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp && pc_skip == 0 && pc_prefix > 0 && pc_prefix < ids.len()) {
@@ -3826,6 +4040,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         logits = model.prefill_lm2(&mut st, rest, true, use_mtp)?;
         if use_mtp { last_len = 1; }
     }
+    let ckpt_dir = kv_disk_dir();
+    let mut ckpt_last = pc_skip;
+    let mut ckpt_logged = false;
     for (k, ch) in chunks.iter().enumerate() {
         if lm { break; }
         logits = if fast { model.step_fast(&mut st, ch, k + 1 == chunks.len())? } else { model.step_batch(&mut st, ch, k + 1 == chunks.len())? };
@@ -3838,6 +4055,20 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         c0 += ch.len();
         last_len = ch.len();
+        // same boundary rule as the layer-major loop; never fails the prefill
+        if let (true, Some(dir)) = (fast, &ckpt_dir) {
+            if kvck_due(st.pos, ckpt_last) {
+                match model.prompt_cache_append_chunk(&st, dir, ckpt_last, st.pos) {
+                    Ok(()) => ckpt_last = st.pos,
+                    Err(e) => {
+                        if !ckpt_logged {
+                            ckpt_logged = true;
+                            eprintln!("[qwen4] kv chunk checkpoint failed (prefill continues): {}", e);
+                        }
+                    }
+                }
+            }
+        }
     }
     let pf = tp.elapsed().as_secs_f32();
     eprintln!("[qwen4] prefill {} tok in {:.2}s ({:.2} tok/s){}", ids.len(), pf, ids.len() as f32 / pf,
@@ -10771,6 +11002,7 @@ impl<'a> Model<'a> {
     /// `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
     /// generated, prefill s, decode s, drafts accepted, drafts).
     pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, drafts: usize, chunk: usize,
+                          kv_restore: Option<(State, usize, Option<Vec<f32>>)>, on_prompt_end: &mut dyn FnMut(&State, Option<&Vec<f32>>),
                           stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         // the routing trace (QWEN4_TRACE) is this request, prompt chunks (`p`) and decode steps (`d`)
@@ -10779,20 +11011,46 @@ impl<'a> Model<'a> {
         // than it holds: this request gets the whole row (the guard clears the flag on every return path)
         let _full = FullRow::set(sp.penalises() || sp.top_k > TOPK);
         gt_decode(false); // this request's prefill is not decode, and a step the last request left open is closed
-        self.reset_state()?;
-        let mut st = State::new(self);
         let use_mtp = use_mtp && self.mtp.is_some();
         let tp = Instant::now();
         let mut logits = None;
         let mut last_len = 0usize;
+        // Disk-cache resume precedence: the caller's whole-state manifest restore first (it carries
+        // saved logits, so it can resume a whole prompt), then during-prefill chunk checkpoints
+        // (env off by default; a whole-prompt chunk restore carries no logits, so it runs in full).
+        let kv_dir = kv_disk_dir();
+        let mut restored = 0usize;
+        let mut restored_logits: Option<Vec<f32>> = None;
+        let mut st = match kv_restore {
+            Some((rst, nrest, rlog)) if nrest > 0 && nrest <= ids.len() && (nrest < ids.len() || rlog.is_some()) => {
+                restored = nrest;
+                restored_logits = rlog;
+                rst
+            }
+            _ => {
+                self.reset_state()?;
+                let mut fresh = State::new(self);
+                if let Some(dir) = &kv_dir {
+                    restored = self.prompt_cache_load_chunks(&mut fresh, dir, ids);
+                    if restored == ids.len() && restored > 0 {
+                        fresh = State::new(self);
+                        restored = 0;
+                    }
+                }
+                fresh
+            }
+        };
+        let rest: &[i32] = &ids[restored..];
         // layer-major from 256 tokens (QWEN4_SERVE_LM): the chunked path copies missed experts synchronously
         let lm_min: usize = envv("QWEN4_SERVE_LM").and_then(|v| v.parse().ok()).unwrap_or(256);
-        if ids.len() >= lm_min && envv("QWEN4_NO_LM").is_none() {
-            logits = self.prefill_lm2(&mut st, ids, true, use_mtp)?;
+        if rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none() {
+            logits = self.prefill_lm2(&mut st, rest, true, use_mtp)?;
             last_len = 1;
         } else {
-            let chunks: Vec<&[i32]> = ids.chunks(chunk.max(1)).collect();
-            let mut c0 = 0usize;
+            let chunks: Vec<&[i32]> = rest.chunks(chunk.max(1)).collect();
+            let mut c0 = restored;
+            let mut ckpt_last = restored;
+            let mut ckpt_logged = false;
             for (k, ch) in chunks.iter().enumerate() {
                 logits = self.step_fast(&mut st, ch, k + 1 == chunks.len())?;
                 if use_mtp {
@@ -10801,10 +11059,28 @@ impl<'a> Model<'a> {
                 }
                 c0 += ch.len();
                 last_len = ch.len();
+                // same boundary rule as the layer-major loop; never fails the prefill
+                if let Some(dir) = &kv_dir {
+                    if kvck_due(st.pos, ckpt_last) {
+                        match self.prompt_cache_append_chunk(&st, dir, ckpt_last, st.pos) {
+                            Ok(()) => ckpt_last = st.pos,
+                            Err(e) => {
+                                if !ckpt_logged {
+                                    ckpt_logged = true;
+                                    eprintln!("[qwen4] kv chunk checkpoint failed (prefill continues): {}", e);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        let mut logits = logits.ok_or("prefill gave no logits")?;
+        if rest.is_empty() { last_len = 1; }
+        let mut logits = logits.or(restored_logits.take()).ok_or("prefill gave no logits")?;
         let prefill_s = tp.elapsed().as_secs_f32();
+        if restored < ids.len() {
+            on_prompt_end(&st, Some(&logits));
+        }
         gt_decode(true); // from here the steps are decode
         let td = Instant::now();
         let mut rng = Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1);
@@ -12524,6 +12800,233 @@ impl<'a> Model<'a> {
         Ok(Some((nt, if nt == ids.len() && nl > 0 { Some(lg) } else { None })))
     }
 
+    /// `state_buffers` with names (`l<il>.conv/.rec` for GDN layers, `l<il>.kc/.vc/.rk/.pk` for
+    /// attention layers, `ple` for the PLE history), in exactly the same order: chunk slicing is
+    /// decided by these names (`chunk_slices`).
+    fn state_buffers_named(&self, pos: usize) -> Vec<(String, u64, usize)> {
+        let hp = &self.hp;
+        let r = self.res_gpu.as_ref().unwrap();
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let (krow, vrow) = (hp.n_head_kv * hb(self.kv_fmt.0), hp.n_head_kv * hb(self.kv_fmt.1));
+        let mut v = Vec::new();
+        for (il, gl) in r.layers.iter().enumerate() {
+            match &gl.mix {
+                GMix::Gdn { st, s, .. } => {
+                    let conv = st.current();
+                    v.push((format!("l{il}.conv"), conv.ptr, conv.bytes));
+                    v.push((format!("l{il}.rec"), s.ptr, s.bytes));
+                }
+                GMix::Attn { kc, vc, rk, pk, .. } => {
+                    v.push((format!("l{il}.kc"), kc.ptr(), pos * krow));
+                    v.push((format!("l{il}.vc"), vc.ptr(), pos * vrow));
+                    v.push((format!("l{il}.rk"), rk.ptr, rk.bytes));
+                    v.push((format!("l{il}.pk"), pk.ptr, ((pos / hp.kpool.max(1) + 1) * hp.idx_dim * 2).min(pk.bytes)));
+                }
+            }
+        }
+        if let Some(t) = r.ple.as_ref() { v.push(("ple".to_string(), t.9.ptr, t.9.bytes)); }
+        v
+    }
+
+    /// The slices one chunk `[prev_pos, end_pos]` stores, as (name, device ptr, offset, len,
+    /// position-scaled) in `state_buffers` order. Starts from the pure proportional rule
+    /// (`chunk_slices`, exact for `kc`/`vc`) and refines each `pk` seam to the exact pooled-block
+    /// size at `prev_pos` under that layer's allocation cap.
+    fn chunk_plan(&self, prev_pos: usize, end_pos: usize) -> Vec<(String, u64, usize, usize, bool)> {
+        let named = self.state_buffers_named(end_pos);
+        let refs: Vec<(&str, usize)> = named.iter().map(|(n, _, s)| (n.as_str(), *s)).collect();
+        let mut slices = chunk_slices(&refs, prev_pos, end_pos);
+        let hp = &self.hp;
+        let r = self.res_gpu.as_ref().unwrap();
+        for ((name, _, _), sl) in named.iter().zip(slices.iter_mut()) {
+            if name.ends_with(".pk") {
+                let il: usize = name[1..name.find('.').unwrap()].parse().unwrap_or(0);
+                let cap = match &r.layers[il].mix { GMix::Attn { pk, .. } => pk.bytes, _ => 0 };
+                let endb = sl.1 + sl.2;
+                let off = kvck_pk_bytes_at(prev_pos, hp.kpool, hp.idx_dim, cap).min(endb);
+                sl.1 = off;
+                sl.2 = endb - off;
+            }
+        }
+        slices.into_iter().zip(named.iter()).map(|((n, off, len), (_, ptr, _))| {
+            let scaled = n.ends_with(".kc") || n.ends_with(".vc") || n.ends_with(".pk");
+            (n, *ptr, off, len, scaled)
+        }).collect()
+    }
+
+    /// Append the checkpoint chunk covering absolute positions `[prev_pos, pos]` (the state after
+    /// prefilling up to `pos`, `st.tokens` holding every token up to there): write
+    /// `dir/chunk-<prev_pos>-<pos>.kvchunk` atomically (tmp + rename). Only the FNV-1a chain values
+    /// over the token ids are stored, never the tokens themselves; the previous chain value is
+    /// recomputed from `st.tokens[..prev_pos]` so a stale file from another prompt can never be
+    /// chained onto by accident (the loader's hash check rejects it). Synchronous v1 (see the
+    /// async follow-up note at the helpers); callers log a failure once and never fail the prefill.
+    pub fn prompt_cache_append_chunk(&self, st: &State, dir: &Path, prev_pos: usize, pos: usize) -> Result<(), String> {
+        use std::io::Write;
+        if pos <= prev_pos || pos > st.tokens.len() {
+            return Err(format!("kv chunk range {}..{} outside {} saved tokens", prev_pos, pos, st.tokens.len()));
+        }
+        let g = self.gpu.as_ref().ok_or("no GPU")?;
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        if pos > r.max_ctx { return Err(format!("kv chunk end {} past max context {}", pos, r.max_ctx)); }
+        let t0 = Instant::now();
+        let prev_fnv = kvck_fnv_update(KVCK_FNV_OFFSET, &st.tokens[..prev_pos]);
+        let chunk_fnv = kvck_fnv_update(prev_fnv, &st.tokens[prev_pos..pos]);
+        std::fs::create_dir_all(dir).map_err(|e| format!("kv chunk mkdir {}: {}", dir.display(), e))?;
+        let plan = self.chunk_plan(prev_pos, pos);
+        let hdr = KvChunkHeader {
+            token_start: prev_pos as u32, token_end: pos as u32, prev_fnv, chunk_fnv,
+            n_buffers: plan.len() as u64, n_layer: self.hp.n_layer as u64, n_embd: self.hp.n_embd as u64,
+            kv_fmt0: self.kv_fmt.0, kv_fmt1: self.kv_fmt.1,
+        };
+        g.cu.sync()?;
+        let tmp = dir.join(format!("chunk-{}-{}.kvchunk.tmp", prev_pos, pos));
+        let fin = dir.join(format!("chunk-{}-{}.kvchunk", prev_pos, pos));
+        let we = |e: std::io::Error| format!("kv chunk write {}: {}", fin.display(), e);
+        let write = (|| -> Result<u64, String> {
+            let f = std::fs::File::create(&tmp).map_err(|e| format!("kv chunk create {}: {}", tmp.display(), e))?;
+            let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
+            w.write_all(&kvck_header_encode(&hdr)).map_err(we)?;
+            let (bb, bn) = pc_bounce(g);
+            let mut total = KVCK_HDR_LEN as u64;
+            for (_, ptr, off, len, _) in &plan {
+                w.write_all(&(*len as u64).to_le_bytes()).map_err(we)?;
+                let mut o = 0usize;
+                while o < *len {
+                    let m = (*len - o).min(bn);
+                    let dst = unsafe { std::slice::from_raw_parts_mut(bb as *mut u8, m) };
+                    g.cu.dtoh(dst, ptr + (off + o) as u64)?;
+                    w.write_all(dst).map_err(we)?;
+                    o += m;
+                }
+                total += 8 + *len as u64;
+            }
+            w.flush().map_err(we)?;
+            Ok(total)
+        })();
+        let total = match write {
+            Ok(t) => t,
+            Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(e); }
+        };
+        std::fs::rename(&tmp, &fin).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("kv chunk rename {}: {}", fin.display(), e)
+        })?;
+        eprintln!("[qwen4] kv chunk checkpoint: tokens {}..{} ({:.1} MB) to {} in {:.2}s", prev_pos, pos, total as f64 / 1e6, fin.display(), t0.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    /// Restore the longest contiguous run of chunk checkpoints from token 0 whose FNV-1a chain
+    /// matches `ids` (0 when the first chunk is missing, stale or for another prompt — `st` is then
+    /// untouched and the caller runs the full prefill). Position-scaled slices land at their offsets
+    /// in the current buffers; fixed-size buffers are copied whole from the last chunk only (the
+    /// earlier copies in each file are skipped). Finishes exactly like `prompt_cache_load`: the
+    /// VRAM block cache over host K/V is invalidated and `st.tokens`/`st.pos` become the restored
+    /// prefix (chunk files carry no logits, so a restore of the whole prompt cannot decode at
+    /// once — callers treat that case as a miss). With MTP on, the restored prefix has no MTP-layer
+    /// KV (state_buffers holds none, as for the prompt cache): drafts may be poor until the MTP KV
+    /// fills again, but every emitted token is still decided by the trunk verify.
+    pub fn prompt_cache_load_chunks(&self, st: &mut State, dir: &Path, ids: &[i32]) -> usize {
+        use std::io::{Read, Seek, SeekFrom};
+        let run = |st: &mut State| -> Result<usize, String> {
+            let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+            let g = self.gpu.as_ref().ok_or("no GPU")?;
+            let t0 = Instant::now();
+            // index the chunk files by their starting token
+            let mut by_start: std::collections::HashMap<u32, (u32, PathBuf)> = std::collections::HashMap::new();
+            let rd = match std::fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(e) => return Err(format!("kv chunk dir {}: {}", dir.display(), e)),
+            };
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some(mid) = name.strip_prefix("chunk-").and_then(|s| s.strip_suffix(".kvchunk")) else { continue };
+                let mut it = mid.split('-');
+                if let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) {
+                    if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                        by_start.insert(a, (b, ent.path()));
+                    }
+                }
+            }
+            // validate the chain from token 0 (a bad or unreadable header ends the run, keeping
+            // the chunks validated so far)
+            let mut chain: Vec<(u32, u32, PathBuf)> = Vec::new();
+            let (mut expect, mut prev_fnv) = (0u32, KVCK_FNV_OFFSET);
+            while let Some((end, path)) = by_start.get(&expect).cloned() {
+                if end <= expect || end as usize > ids.len() { break; }
+                let hdr = std::fs::File::open(&path).and_then(|mut f| {
+                    let mut hb = [0u8; KVCK_HDR_LEN];
+                    f.read_exact(&mut hb)?;
+                    Ok(kvck_header_decode(&hb).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad Q4KC1 header"))?)
+                });
+                let Ok(h) = hdr else { break };
+                if h.token_start != expect || h.token_end != end || h.prev_fnv != prev_fnv { break; }
+                if h.n_layer as usize != self.hp.n_layer || h.n_embd as usize != self.hp.n_embd
+                    || h.kv_fmt0 != self.kv_fmt.0 || h.kv_fmt1 != self.kv_fmt.1 { break; }
+                if h.chunk_fnv != kvck_fnv_update(prev_fnv, &ids[expect as usize..end as usize]) { break; }
+                prev_fnv = h.chunk_fnv;
+                expect = end;
+                chain.push((h.token_start, end, path));
+            }
+            if chain.is_empty() { return Ok(0); }
+            let final_pos = chain.last().unwrap().1 as usize;
+            if final_pos > r.max_ctx { return Ok(0); }
+            let named_final = self.state_buffers_named(final_pos);
+            g.cu.sync()?;
+            // the VRAM block cache over host K/V holds no valid blocks now (as in prompt_cache_load)
+            for gl in &r.layers {
+                if let GMix::Attn { kvc: Some(kv), .. } = &gl.mix {
+                    let neg = vec![0xFFu8; kv.btab.bytes.max(kv.sown.bytes)];
+                    g.cu.htod(kv.btab.ptr, &neg[..kv.btab.bytes])?;
+                    g.cu.htod(kv.sown.ptr, &neg[..kv.sown.bytes])?;
+                    g.cu.htod(kv.ctr.ptr, &vec![0u8; kv.ctr.bytes])?;
+                }
+            }
+            let (bb, bn) = pc_bounce(g);
+            let re = |e: std::io::Error| format!("kv chunk read: {}", e);
+            for (ci, (cs, ce, path)) in chain.iter().enumerate() {
+                let last = ci + 1 == chain.len();
+                let plan = self.chunk_plan(*cs as usize, *ce as usize);
+                if plan.len() != named_final.len() { return Err(format!("kv chunk {}: {} buffers, model has {}", path.display(), plan.len(), named_final.len())); }
+                let f = std::fs::File::open(path).map_err(|e| format!("kv chunk open {}: {}", path.display(), e))?;
+                let mut rd = std::io::BufReader::with_capacity(8 << 20, f);
+                rd.seek(SeekFrom::Current(KVCK_HDR_LEN as i64)).map_err(re)?;
+                let mut l8 = [0u8; 8];
+                for (i, (_, _, off, len, scaled)) in plan.iter().enumerate() {
+                    rd.read_exact(&mut l8).map_err(re)?;
+                    let m = u64::from_le_bytes(l8) as usize;
+                    if m != *len { return Err(format!("kv chunk {} buffer {}: stored {} bytes, plan {}", path.display(), i, m, len)); }
+                    if *scaled || last {
+                        let dst_ptr = named_final[i].1 + *off as u64;
+                        let mut o = 0usize;
+                        while o < *len {
+                            let k = (*len - o).min(bn);
+                            let src = unsafe { std::slice::from_raw_parts_mut(bb as *mut u8, k) };
+                            rd.read_exact(src).map_err(re)?;
+                            g.cu.htod(dst_ptr + o as u64, src)?;
+                            o += k;
+                        }
+                    } else {
+                        rd.seek(SeekFrom::Current(*len as i64)).map_err(re)?;
+                    }
+                }
+            }
+            st.tokens = ids[..final_pos].to_vec();
+            st.pos = final_pos;
+            eprintln!("[qwen4] kv chunk checkpoint: restored {} of {} prompt tokens from {} chunk(s) in {} in {:.2}s", final_pos, ids.len(), chain.len(), dir.display(), t0.elapsed().as_secs_f64());
+            Ok(final_pos)
+        };
+        match run(st) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("[qwen4] kv chunk restore failed (full prefill instead): {}", e);
+                0
+            }
+        }
+    }
+
     /// allocate the prefill's pinned staging now (load time) instead of on the first long prompt
     pub fn prefill_prealloc(&self) {
         let Some(g) = self.gpu.as_ref() else { return };
@@ -12660,6 +13163,10 @@ impl<'a> Model<'a> {
         // the super-chunk loop as a whole (its own work outside the parts is the line `other`); the final GPU sync is
         // inside it, so the loop's last queued work is drained before the span ends
         let t_loop = if ppt { Some(Instant::now()) } else { None };
+        // during-prefill chunk checkpoints (env off by default): absolute pos of the last chunk written
+        // (entry pos: a restored prefix is never re-chunked, and the first chunk still waits for the
+        // next snapshot boundary, so no partial first chunk is ever written)
+        let ckpt_dir = kv_disk_dir();
         std::thread::scope(|sc| -> Result<(), String> {
             // helper: copy every expert of a requested layer into the staging half (layer % 2)
             let (req_tx, req_rx) = mpsc::channel::<usize>();
@@ -12695,6 +13202,8 @@ impl<'a> Model<'a> {
                     if done_tx.send(il).is_err() { break; }
                 }
             });
+            let mut ckpt_last = st.pos;
+            let mut ckpt_logged = false;
             let mut c_start = 0;
             while c_start < toks.len() {
                 let n = (toks.len() - c_start).min(PRE_S);
@@ -13204,6 +13713,22 @@ impl<'a> Model<'a> {
                     if let Some(t) = tp_moe { g.cu.sync()?; ppt_add(PPT_MOE, t, Some(hp.recr[il])); }
                 }
                 st.pos += n;
+                // chunk checkpoint at the next snapshot boundary (a super-chunk may span several: the
+                // chunk then covers up to it, and the next starts where this one ended); a failure is
+                // logged once and never fails the prefill
+                if let Some(dir) = &ckpt_dir {
+                    if kvck_due(st.pos, ckpt_last) {
+                        match self.prompt_cache_append_chunk(st, dir, ckpt_last, st.pos) {
+                            Ok(()) => ckpt_last = st.pos,
+                            Err(e) => {
+                                if !ckpt_logged {
+                                    ckpt_logged = true;
+                                    eprintln!("[qwen4] kv chunk checkpoint failed (prefill continues): {}", e);
+                                }
+                            }
+                        }
+                    }
+                }
                 let tp_head = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                 if want_logits && c_start + n == toks.len() {
                     let last = res_all + ((n - 1) * hcd * 4) as u64;

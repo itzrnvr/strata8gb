@@ -29,6 +29,7 @@ mod qwen4_hc;
 mod qwen4_ple;
 mod qwen4_qsa;
 mod qwen4;
+mod kvstore;
 mod qwen4_api;
 mod qwen4_serve;
 mod qwen4_trace;
