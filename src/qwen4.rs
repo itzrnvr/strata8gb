@@ -2259,10 +2259,15 @@ fn kvck_pk_bytes_at(pos: usize, kpool: usize, idx_dim: usize, cap: usize) -> usi
 }
 
 /// Byte offset where a chunk's pooled-key (`pk`) slice starts: the filled size at `prev_pos`,
-/// except at 0 — `kvck_pk_bytes_at(0)` counts one pooled block (the `state_buffers` size rule at
-/// pos 0), but a first chunk must store from byte 0 or the first pooled block is lost on restore.
+/// backed up one pooled block, except at 0 — `kvck_pk_bytes_at(0)` counts one pooled block (the
+/// `state_buffers` size rule at pos 0), but a first chunk must store from byte 0 or the first
+/// pooled block is lost on restore. The one-block overlap matters at every later seam: the block
+/// straddling `prev_pos` is incomplete in the previous chunk (pooling only writes a block when it
+/// completes) and complete by this chunk's end, so this chunk re-stores it completed; the loader
+/// copies chunks in order, so the completed copy wins.
 fn kvck_pk_seam(prev_pos: usize, kpool: usize, idx_dim: usize, cap: usize, endb: usize) -> usize {
-    if prev_pos == 0 { 0 } else { kvck_pk_bytes_at(prev_pos, kpool, idx_dim, cap).min(endb) }
+    if prev_pos == 0 { return 0; }
+    kvck_pk_bytes_at(prev_pos, kpool, idx_dim, cap).saturating_sub(idx_dim * 2).min(endb)
 }
 
 /// The byte-slicing decision for one chunk `[prev_pos, pos]`, pure (no GPU): buffers named `*.kc`,
@@ -2403,7 +2408,10 @@ mod kv_chunk_tests {
         let big = usize::MAX / 2;
         // the first chunk stores the pooled keys from byte 0, not from the pos-0 size rule
         assert_eq!(kvck_pk_seam(0, 4, 128, big, 9999), 0);
-        assert_eq!(kvck_pk_seam(16384, 4, 128, big, usize::MAX), (16384 / 4 + 1) * 256);
+        // later seams back up one pooled block (256 bytes here): the straddling block is
+        // incomplete in the previous chunk and complete by this chunk's end
+        assert_eq!(kvck_pk_seam(16384, 4, 128, big, usize::MAX), (16384 / 4) * 256);
+        assert_eq!(kvck_pk_seam(16385, 4, 128, big, usize::MAX), (16384 / 4) * 256);
         assert_eq!(kvck_pk_seam(16384, 4, 128, big, 1000), 1000);
     }
 }
