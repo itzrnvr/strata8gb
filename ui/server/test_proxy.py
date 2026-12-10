@@ -575,6 +575,12 @@ class ConfigTests(unittest.TestCase):
         proxy.merge_config(cfg, {"model_dirs": [r"D:\a", "  ", r"E:\b"]})
         self.assertEqual(cfg["model_dirs"], [r"D:\a", r"E:\b"])
 
+    def test_engine_prefill_sanitizes_status_values(self):
+        self.assertEqual(proxy._engine_prefill({"prefill_pos": 9412, "prefill_total": 18823}), (9412, 18823))
+        self.assertEqual(proxy._engine_prefill({}), (0, 0))
+        self.assertEqual(proxy._engine_prefill({"prefill_pos": -5, "prefill_total": "x"}), (0, 0))
+        self.assertEqual(proxy._engine_prefill({"prefill_pos": "123", "prefill_total": 456.9}), (123, 456))
+
 
 class DefaultsTests(unittest.TestCase):
     def test_qwen4_defaults(self):

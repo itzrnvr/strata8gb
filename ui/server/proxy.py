@@ -1471,6 +1471,16 @@ def _watchdog():
         _watchdog_step()
 
 
+def _engine_prefill(engine):
+    """(pos, total) live prefill progress from the engine status feed, sanitized; (0, 0) if absent."""
+    try:
+        pos = int(engine.get("prefill_pos") or 0)
+        total = int(engine.get("prefill_total") or 0)
+    except Exception:
+        return 0, 0
+    return max(pos, 0), max(total, 0)
+
+
 def _prefill_done_tokens(started_at):
     """Prompt tokens checkpointed to the disk-KV dir since `started_at` (max chunk end), or 0.
 
@@ -1514,6 +1524,13 @@ def _stats():
     _act = s["live_requests"].get("active")
     if _act and _act["state"] == "prefill":
         _done = _prefill_done_tokens(_act["started_at"])
+        _pos, _tot = _engine_prefill(eng)
+        if eng.get("busy"):
+            # the engine's own counter advances every chunk, ahead of the next disk checkpoint
+            if _pos > _done:
+                _done = _pos
+            if _tot > 0:
+                _act["prompt_tokens_est"] = _tot
         _act["prefill_done_tokens"] = _done
         _act["prefill_tok_s"] = round(_done / _act["elapsed_s"], 1) if _done > 0 and _act["elapsed_s"] > 0 else None
     s["engine_proc"] = {"running": running, "pid": pid, "uptime_s": uptime, "managed": managed}

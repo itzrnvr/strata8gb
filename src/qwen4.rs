@@ -28,6 +28,12 @@ const HYB_PAIRS: usize = 64;
 
 /// HC weights in VRAM as Q8R (file values, half the bytes of F16) unless QWEN4_HC_F16 is set.
 static FPTC_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Live prefill progress for the status endpoint: prompt tokens of the current serve request
+/// already processed (a restored prefix counts from the start) and the full prompt length.
+/// Written at serve entry and after every prefill chunk/super-chunk, so the Studio proxy can
+/// report a true prefill percent and speed while prefill is still running.
+pub static PREFILL_POS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static PREFILL_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 thread_local! { static FPTC_REF: std::cell::RefCell<Option<(Vec<u8>, usize, usize)>> = std::cell::RefCell::new(None); }
 const PF_PRE_MAX: usize = 32768;
 // pinned host buffers of the layer-major prefill (tables; two halves of one layer's experts). Pinning ~0.8 GB takes
@@ -11220,6 +11226,8 @@ impl<'a> Model<'a> {
                           kv_restore: Option<(State, usize, Option<Vec<f32>>)>, on_prompt_end: &mut dyn FnMut(&State, Option<&Vec<f32>>),
                           stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
+        PREFILL_TOTAL.store(ids.len(), std::sync::atomic::Ordering::Relaxed);
+        PREFILL_POS.store(0, std::sync::atomic::Ordering::Relaxed);
         // the routing trace (QWEN4_TRACE) is this request, prompt chunks (`p`) and decode steps (`d`)
         if let Some(tr) = crate::qwen4_trace::get() { tr.begin(ids.len()); }
         // a penalty reaches tokens the compact top-K row does not carry, and a top_k above TOPK needs more candidates
@@ -11261,6 +11269,7 @@ impl<'a> Model<'a> {
             }
         };
         let rest: &[i32] = &ids[restored..];
+        PREFILL_POS.store(restored, std::sync::atomic::Ordering::Relaxed);
         // layer-major from 256 tokens (QWEN4_SERVE_LM): the chunked path copies missed experts synchronously
         let lm_min: usize = envv("QWEN4_SERVE_LM").and_then(|v| v.parse().ok()).unwrap_or(256);
         if rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none() {
@@ -11278,6 +11287,7 @@ impl<'a> Model<'a> {
                     if !next.is_empty() { self.mtp_forward(&mut st, &next, 0, c0, false)?; }
                 }
                 c0 += ch.len();
+                PREFILL_POS.store(c0, std::sync::atomic::Ordering::Relaxed);
                 last_len = ch.len();
                 // same boundary rule as the layer-major loop; never fails the prefill
                 if let Some(dir) = &kv_dir {
@@ -13934,6 +13944,7 @@ impl<'a> Model<'a> {
                     if let Some(t) = tp_moe { g.cu.sync()?; ppt_add(PPT_MOE, t, Some(hp.recr[il])); }
                 }
                 st.pos += n;
+                PREFILL_POS.store(st.pos, std::sync::atomic::Ordering::Relaxed);
                 // chunk checkpoint at the next snapshot boundary (a super-chunk may span several: the
                 // chunk then covers up to it, and the next starts where this one ended); a failure is
                 // logged once and never fails the prefill

@@ -743,6 +743,8 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                         ("model", Val::Str(MODEL_ID.into())),
                         ("busy", Val::Bool(sh2.busy.load(Ordering::Relaxed))),
                         ("pos", n(pos)),
+                        ("prefill_pos", n(crate::qwen4::PREFILL_POS.load(Ordering::Relaxed) as u64)),
+                        ("prefill_total", n(crate::qwen4::PREFILL_TOTAL.load(Ordering::Relaxed) as u64)),
                         ("max_context", n(max_ctx as u64)),
                         ("kv_format", Val::Str(info.kv_format.clone())),
                         ("kv_vram_bytes", n(info.kv_vram_bytes)),
