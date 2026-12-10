@@ -1,7 +1,19 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { Info, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+  QWEN4_ENV_GROUPS,
+  QWEN4_ENV_VARS,
+  envToggleChecked,
+  splitQwen4Env,
+  withEnvToggle,
+  withEnvValue,
+  type Qwen4EnvVar,
+} from "@/lib/qwen4Env";
 import {
   CONTEXT_PRESETS,
   QWEN4_KV_FORMATS,
@@ -170,10 +182,185 @@ export function Qwen4Form({
         title="Environment variables"
         summary={`${Object.keys(cleanEnv(value.env)).length} ${
           Object.keys(cleanEnv(value.env)).length === 1 ? "variable" : "variables"
-        } · QWEN4_NO_KVSTAGE`}
+        }`}
       >
-        <EnvEditor env={value.env} onChange={(env) => onChange({ env })} disabled={disabled} />
+        <GuidedEnvPanel env={value.env} onChange={(env) => onChange({ env })} disabled={disabled} />
+        <div className="flex flex-col gap-2 border-t border-border pt-3">
+          <span className="text-[13px] font-medium text-foreground">Custom variables</span>
+          <EnvEditor
+            env={splitQwen4Env(value.env).custom}
+            onChange={(custom) => onChange({ env: { ...splitQwen4Env(value.env).known, ...custom } })}
+            disabled={disabled}
+          />
+        </div>
       </Fold>
+    </div>
+  );
+}
+
+/** Bounds shown on the few number rows where the engine clamps or rejects values. */
+const NUMBER_BOUNDS: Record<string, { min?: number; max?: number; step?: string }> = {
+  QWEN4_MTP_DRAFTS: { min: 1, max: 7 },
+  QWEN4_MTP_PMIN: { min: 0, max: 1, step: "any" },
+  QWEN4_MTP_MARGIN: { step: "any" },
+  QWEN4_HYB_ROWS: { min: 1, max: 8 },
+  QWEN4_PRED: { min: 0, max: 16 },
+  QWEN4_PPT: { min: 0, max: 2 },
+};
+
+/** Select value meaning "no variable set; the engine default applies". */
+const DEFAULT_OPTION = "__default__";
+
+/**
+ * Guided rows for every known QWEN4_* variable: a plain label, the env key in
+ * small mono text, the right control, and an info button explaining the
+ * setting and what happens when it is unset. Edits merge into the existing
+ * env object, so custom keys are never dropped.
+ */
+function GuidedEnvPanel({
+  env,
+  onChange,
+  disabled,
+}: {
+  env: Record<string, string>;
+  onChange: (env: Record<string, string>) => void;
+  disabled?: boolean;
+}) {
+  const [filter, setFilter] = useState("");
+  const query = filter.trim().toLowerCase();
+  const matches = (entry: Qwen4EnvVar) =>
+    query === "" ||
+    entry.label.toLowerCase().includes(query) ||
+    entry.key.toLowerCase().includes(query) ||
+    entry.group.toLowerCase().includes(query);
+  const shown = QWEN4_ENV_VARS.filter(matches);
+
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-[12px] leading-tight text-[var(--ds-text-muted)]">
+        Known engine settings. Turning a switch on sets its variable; turning it off, or clearing a
+        box, removes the variable so the engine default applies. Custom variables stay below.
+      </p>
+      <Input
+        value={filter}
+        disabled={disabled}
+        spellCheck={false}
+        autoComplete="off"
+        aria-label="Filter environment settings"
+        placeholder="Filter settings…"
+        onChange={(e) => setFilter(e.target.value)}
+        className="h-7 text-xs md:text-xs"
+      />
+      {QWEN4_ENV_GROUPS.map((group) => {
+        const entries = shown.filter((entry) => entry.group === group);
+        if (entries.length === 0) return null;
+        return (
+          <div key={group} className="flex flex-col gap-1.5">
+            <h4 className="text-[12px] font-medium text-muted-foreground">{group}</h4>
+            {entries.map((entry) => (
+              <EnvVarRow key={entry.key} entry={entry} env={env} onChange={onChange} disabled={disabled} />
+            ))}
+          </div>
+        );
+      })}
+      {shown.length === 0 ? (
+        <p className="text-[12px] text-[var(--ds-text-muted)]" role="status">
+          No settings match “{filter.trim()}”.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function EnvVarRow({
+  entry,
+  env,
+  onChange,
+  disabled,
+}: {
+  entry: Qwen4EnvVar;
+  env: Record<string, string>;
+  onChange: (env: Record<string, string>) => void;
+  disabled?: boolean;
+}) {
+  const id = useId();
+  const raw = env[entry.key];
+
+  return (
+    <div className="flex items-center gap-2 rounded-lg border border-border px-3 py-1.5">
+      <div className="flex min-w-0 flex-1 flex-col">
+        <span className="text-[13px] leading-tight font-normal text-foreground">{entry.label}</span>
+        <span className="metric text-[11px] text-muted-foreground">{entry.key}</span>
+      </div>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <button
+              type="button"
+              aria-label={`About ${entry.key}`}
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-1 focus-visible:outline-offset-2 focus-visible:outline-link"
+            >
+              <Info className="size-3.5" />
+            </button>
+          }
+        />
+        <TooltipContent className="max-w-xs">
+          <div className="flex flex-col gap-1">
+            <p className="leading-tight">{entry.explanation}</p>
+            <p className="leading-tight opacity-80">{entry.unsetBehavior}</p>
+          </div>
+        </TooltipContent>
+      </Tooltip>
+      {entry.kind === "toggle" ? (
+        <Switch
+          id={id}
+          checked={envToggleChecked(env, entry)}
+          disabled={disabled}
+          aria-label={entry.label}
+          onCheckedChange={(on) => onChange(withEnvToggle(env, entry, on))}
+        />
+      ) : entry.kind === "readonly" ? (
+        <span className="metric w-36 shrink-0 truncate text-right text-xs text-muted-foreground" title={raw ?? "Automatic"}>
+          {raw ?? "Automatic"}
+        </span>
+      ) : entry.kind === "select" ? (
+        <Select
+          value={raw ?? DEFAULT_OPTION}
+          disabled={disabled}
+          onValueChange={(v) => onChange(withEnvValue(env, entry.key, v === DEFAULT_OPTION ? "" : (v ?? "")))}
+        >
+          <SelectTrigger className="w-36 shrink-0" aria-label={entry.label}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={DEFAULT_OPTION}>Default</SelectItem>
+            {(entry.options ?? []).map((option) => (
+              <SelectItem key={option} value={option}>
+                {option}
+              </SelectItem>
+            ))}
+            {raw && !(entry.options ?? []).includes(raw) ? <SelectItem value={raw}>{raw}</SelectItem> : null}
+          </SelectContent>
+        </Select>
+      ) : (
+        <Input
+          id={id}
+          className="metric h-7 w-36 shrink-0 text-xs md:text-xs"
+          type={entry.kind === "number" ? "number" : "text"}
+          inputMode={entry.kind === "number" ? "decimal" : undefined}
+          step={NUMBER_BOUNDS[entry.key]?.step ?? (entry.kind === "number" ? 1 : undefined)}
+          min={NUMBER_BOUNDS[entry.key]?.min}
+          max={NUMBER_BOUNDS[entry.key]?.max}
+          value={raw ?? ""}
+          placeholder={entry.placeholder}
+          title={raw}
+          spellCheck={false}
+          autoComplete="off"
+          disabled={disabled}
+          aria-label={entry.label}
+          onChange={(e) => onChange(withEnvValue(env, entry.key, e.target.value))}
+        />
+      )}
     </div>
   );
 }
@@ -217,8 +404,8 @@ function EnvEditor({
   return (
     <div className="@container flex flex-col gap-2">
       <p className="text-[12px] leading-tight text-[var(--ds-text-muted)]">
-        Extra settings the engine reads at start. QWEN4_NO_KVSTAGE=1 is needed by the Qwen4 server so a second
-        prompt does not break.
+        Custom variables the engine reads at start, for keys not listed above. Known settings are edited in the
+        guided list and never appear here.
       </p>
       {pairs.map((pair, i) => (
         <div
