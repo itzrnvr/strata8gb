@@ -1932,7 +1932,7 @@ pub struct Model<'a> {
     gpu: Option<Gpu>,
     res_gpu: Option<Resident>,
     pub dense_attn: bool,
-    pub kv_fmt: (i32, i32), // K, V cache formats: 0 f16, 1 fp8, 2 q8_0, 3 q4_0
+    pub kv_fmt: (i32, i32), // K, V cache formats: 0 f16, 1 fp8, 2 q8_0, 3 q4_0, 4 nvfp4c (E2M1 microscaled, 5.0 bits/val)
     force_cpu: std::sync::atomic::AtomicBool,
     /// routed-expert use of the last prompt tokens of the latest prefill (layer-major), for warm starts after a cache restore
     last_hot: Mutex<Option<Vec<u32>>>,
@@ -2287,6 +2287,60 @@ fn chunk_slices(buffers: &[(&str, usize)], prev_pos: usize, pos: usize) -> Vec<(
     }).collect()
 }
 
+/// nvfp4c (`--kv nvfp4c`, KV format 4): per-head-vector groups of 16 elements along head_dim, each group
+/// stored as 8 bytes of packed E2M1 codes (2 a byte, low nibble = the even element in the group) plus one
+/// FP16 scale: 10 bytes a group, 5.0 bits a value. A code is bit 3 sign and bits 2..0 magnitude index m
+/// with value `{0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}[m]`, negated under the sign bit. This scalar reference
+/// mirrors the GPU kernels in `Q4_CU` exactly (warp quantize in `kv_put_warp`, paired `prmt` dequant in
+/// `q4_attn_tc`, scalar reads in `kv_get`); the CPU forward keeps its f32 state and never reads these bytes.
+#[allow(dead_code)]
+const NVFP4C_MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+#[allow(dead_code)]
+const NVFP4C_THRESH: [f32; 7] = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0];
+
+/// The E2M1 code of `x` at group scale `scale` (the f32 `amax / 6`, before its FP16 rounding): the nearest
+/// magnitude at the midpoints above, ties away from zero; 0 (positive zero) for `x == 0` or a zero scale.
+#[allow(dead_code)]
+fn nvfp4c_code(x: f32, scale: f32) -> u8 {
+    if x == 0.0 || scale == 0.0 { return 0; }
+    let t = x.abs() / scale;
+    let m = NVFP4C_THRESH.iter().take_while(|&&th| t >= th).count();
+    (m as u8) | if x < 0.0 { 8 } else { 0 }
+}
+
+/// Quantize one head vector (length a multiple of 16) into nvfp4c bytes.
+#[allow(dead_code)]
+fn nvfp4c_quantize_head(xs: &[f32]) -> Vec<u8> {
+    debug_assert!(xs.len() % 16 == 0);
+    let mut out = vec![0u8; xs.len() / 16 * 10];
+    for (g, grp) in xs.chunks_exact(16).enumerate() {
+        let amax = grp.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        let scale = amax / 6.0;
+        for k in 0..8 {
+            out[g * 10 + k] = nvfp4c_code(grp[2 * k], scale) | (nvfp4c_code(grp[2 * k + 1], scale) << 4);
+        }
+        out[g * 10 + 8..g * 10 + 10].copy_from_slice(&quant::f32_to_f16_rne(scale).to_le_bytes());
+    }
+    out
+}
+
+/// Dequantize nvfp4c bytes (a multiple of 10) back to f32 values, by the stored FP16 scale.
+#[allow(dead_code)]
+fn nvfp4c_dequantize_head(bytes: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(bytes.len() / 10 * 16);
+    for grp in bytes.chunks_exact(10) {
+        let s = quant::f16_to_f32(u16::from_le_bytes([grp[8], grp[9]]));
+        for k in 0..8 {
+            for hi in [0u8, 4] {
+                let code = (grp[k] >> hi) & 15;
+                let v = NVFP4C_MAG[(code & 7) as usize] * s;
+                out.push(if code & 8 != 0 { -v } else { v });
+            }
+        }
+    }
+    out
+}
+
 /// Header of one `.kvchunk` file (64 bytes): magic, token range, the FNV chain values around the
 /// range, the buffer count and the model/KV-format compatibility fields `prompt_cache_load` checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2413,6 +2467,83 @@ mod kv_chunk_tests {
         assert_eq!(kvck_pk_seam(16384, 4, 128, big, usize::MAX), (16384 / 4) * 256);
         assert_eq!(kvck_pk_seam(16385, 4, 128, big, usize::MAX), (16384 / 4) * 256);
         assert_eq!(kvck_pk_seam(16384, 4, 128, big, 1000), 1000);
+    }
+}
+
+#[cfg(test)]
+mod nvfp4c_tests {
+    use super::*;
+
+    #[test]
+    fn nvfp4c_code_thresholds_and_sign() {
+        // scale 1: each value sits just beside a midpoint of {0, 0.5, 1, 1.5, 2, 3, 4, 6}
+        let cases: [(f32, u8); 15] = [
+            (0.0, 0), (0.24, 0), (0.26, 1), (0.74, 1), (0.76, 2), (1.24, 2), (1.26, 3), (1.74, 3),
+            (1.76, 4), (2.49, 4), (2.51, 5), (3.49, 5), (3.51, 6), (4.99, 6), (5.01, 7),
+        ];
+        for (x, want) in cases {
+            assert_eq!(nvfp4c_code(x, 1.0), want, "x={x}");
+            if x > 0.0 { assert_eq!(nvfp4c_code(-x, 1.0), want | 8, "x={}", -x); }
+        }
+        assert_eq!(nvfp4c_code(6.0, 1.0), 7);
+        assert_eq!(nvfp4c_code(-6.0, 1.0), 15);
+        assert_eq!(nvfp4c_code(-0.0, 1.0), 0);
+        assert_eq!(nvfp4c_code(3.0, 0.0), 0);
+    }
+
+    #[test]
+    fn nvfp4c_packing_order_and_scale() {
+        // amax 6 -> scale 1.0 (f16 0x3C00); elem0 = 1.0 (code 2), elem1 = -1.0 (code 10)
+        let mut xs = vec![0.0f32; 16];
+        xs[0] = 1.0; xs[1] = -1.0; xs[2] = 6.0; xs[3] = -0.5;
+        let b = nvfp4c_quantize_head(&xs);
+        assert_eq!(b.len(), 10);
+        assert_eq!(b[0], 2 | (10 << 4), "low nibble = even element, high nibble = odd");
+        assert_eq!(b[1], 7 | (9 << 4));
+        assert_eq!(&b[8..10], &[0x00, 0x3C]);
+        assert!(b[2..8].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn nvfp4c_exact_on_grid() {
+        // every magnitude with both signs at scale 1 (amax 6 present): the round-trip is exact
+        let xs = [6.0, -4.0, 3.0, -1.5, 0.5, -0.5, 0.0, 1.0, 2.0, -2.0, 1.5, -3.0, 4.0, -6.0, -1.0, 0.0];
+        assert_eq!(nvfp4c_dequantize_head(&nvfp4c_quantize_head(&xs)), xs.to_vec());
+    }
+
+    #[test]
+    fn nvfp4c_zero_group() {
+        let mut xs = vec![0.0f32; 32];
+        xs[16] = -6.0; xs[31] = 3.0;
+        let b = nvfp4c_quantize_head(&xs);
+        assert_eq!(&b[..10], &[0u8; 10], "a zero group stores scale 0 and code 0 everywhere");
+        let out = nvfp4c_dequantize_head(&b);
+        assert!(out[..16].iter().all(|&v| v == 0.0));
+        assert_eq!(out[16], -6.0);
+        assert_eq!(out[31], 3.0);
+    }
+
+    #[test]
+    fn nvfp4c_roundtrip_bound() {
+        // a deterministic pseudo-random head vector (256 = a full head_dim: 160 stored bytes)
+        let mut s = 0x1234_5678u32;
+        let mut next = move || { s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0 };
+        let xs: Vec<f32> = (0..256).map(|_| next() * 3.0).collect();
+        let b = nvfp4c_quantize_head(&xs);
+        assert_eq!(b.len(), 256 / 16 * 10);
+        let out = nvfp4c_dequantize_head(&b);
+        // half the gap to the neighbouring magnitudes (at most 0.5 * scale for magnitudes up to 2 and
+        // 1.0 * scale beyond), plus 1% of scale for the FP16 rounding of the stored scale
+        let halfgap = [0.25, 0.25, 0.25, 0.25, 0.5, 0.5, 1.0, 1.0];
+        for (g, grp) in xs.chunks_exact(16).enumerate() {
+            let s = quant::f16_to_f32(u16::from_le_bytes([b[g * 10 + 8], b[g * 10 + 9]]));
+            for (j, &x) in grp.iter().enumerate() {
+                let code = (b[g * 10 + (j >> 1)] >> ((j & 1) * 4)) & 15;
+                let m = (code & 7) as usize;
+                let bound = s * (halfgap[m] + 0.01);
+                assert!((x - out[g * 16 + j]).abs() <= bound, "group {g} elem {j}: x={x} deq={} code={code}", out[g * 16 + j]);
+            }
+        }
     }
 }
 
@@ -3891,8 +4022,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--api-key" => api_key = val()?,
             "--kv" => {
                 kv_fmt = match val()?.as_str() {
-                    "f16" => (0, 0), "fp8" => (1, 1), "q8_0" => (2, 2), "q4_0" => (3, 3), "k8v4" => (2, 3),
-                    other => return Err(format!("--kv {}: use f16, fp8, q8_0, q4_0 or k8v4", other)),
+                    "f16" => (0, 0), "fp8" => (1, 1), "q8_0" => (2, 2), "q4_0" => (3, 3), "k8v4" => (2, 3), "nvfp4c" => (4, 4),
+                    other => return Err(format!("--kv {}: use f16, fp8, q8_0, q4_0, k8v4 or nvfp4c", other)),
                 }
             }
             "--ctx" => max_ctx = val()?.parse().map_err(|_| "bad --ctx")?,
@@ -3949,7 +4080,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         // VRAM budget: 4.2 GB of experts fits next to a 16K f16 KV cache. A longer context or MTP takes its VRAM
         // from the expert cache: an oversubscribed card pages under WDDM and runs several times slower.
         let hp = &model.hp;
-        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let n_attn = (0..hp.n_layer).filter(|&il| !hp.recr[il]).count();
         let kv = |ctx: usize, host: bool| -> f64 {
             let cells = if host { 0 } else { ctx * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1)) };
@@ -3994,8 +4125,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         if !fast || model.res_gpu.is_none() { return Err("--serve needs the GPU-resident path".into()); }
         let use_mtp = use_mtp && model.mtp.is_some();
         let hp = &model.hp;
-        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
-        let fname = |f: i32| match f { 0 => "f16", 1 => "fp8", 2 => "q8_0", _ => "q4_0" };
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
+        let fname = |f: i32| match f { 0 => "f16", 1 => "fp8", 2 => "q8_0", 4 => "nvfp4c", _ => "q4_0" };
         let n_attn = (0..hp.n_layer).filter(|&il| !hp.recr[il]).count() + usize::from(use_mtp);
         let kv_bytes = (n_attn * max_ctx * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1))) as u64;
         let slots = model.gpu.as_ref().and_then(|g| g.experts.as_ref()).map(|c| c.lock().unwrap().n_slots).unwrap_or(0);
@@ -4362,9 +4493,10 @@ __device__ __forceinline__ float q4_sigmoid(float x) { return 1.0f / (1.0f + exp
 __device__ __forceinline__ float q4_softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 
-// ---- KV cache formats. A cell head is hd=256 values: f16 512 B, fp8 (E4M3) 256 B, q8_0 8x34 B, q4_0 8x18 B (ggml layouts)
+// ---- KV cache formats. A cell head is hd=256 values: f16 512 B, fp8 (E4M3) 256 B, q8_0 8x34 B, q4_0 8x18 B (ggml layouts),
+// nvfp4c (fmt 4) 16x10 B: per group of 16, 8 packed E2M1 bytes + one f16 scale (5.0 bits a value)
 __device__ __forceinline__ int kv_head_bytes(int fmt, int hd) {
-    return fmt == 0 ? hd * 2 : fmt == 1 ? hd : fmt == 2 ? (hd >> 5) * 34 : (hd >> 5) * 18;
+    return fmt == 0 ? hd * 2 : fmt == 1 ? hd : fmt == 2 ? (hd >> 5) * 34 : fmt == 4 ? (hd >> 4) * 10 : (hd >> 5) * 18;
 }
 // write element i (0..hd) of a head; must be called by a full warp holding 32 consecutive elements
 __device__ __forceinline__ void kv_put_warp(int fmt, uint8_t* __restrict__ h, int i, float x) {
@@ -4380,6 +4512,23 @@ __device__ __forceinline__ void kv_put_warp(int fmt, uint8_t* __restrict__ h, in
         uint8_t* blk = h + b * 34;
         blk[2 + lane] = (uint8_t)(int8_t)__float2int_rn(x * id);
         if (lane == 0) { uint16_t dh = f32_to_f16(d); blk[0] = dh & 0xff; blk[1] = dh >> 8; }
+        return;
+    }
+    if (fmt == 4) {
+        // nvfp4c: groups of 16 along the head dim, and this warp holds 32 consecutive elements = 2 groups,
+        // so the group amax is a half-warp butterfly (offsets 1..8 stay inside each group of 16 lanes)
+        int g = i >> 4, j = i & 15;
+        float amax = fabsf(x);
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        float scale = amax / 6.0f;
+        float t = scale != 0.0f ? fabsf(x) / scale : 0.0f;
+        int m = t < 0.25f ? 0 : t < 0.75f ? 1 : t < 1.25f ? 2 : t < 1.75f ? 3 : t < 2.5f ? 4 : t < 3.5f ? 5 : t < 5.0f ? 6 : 7;
+        int code = x == 0.0f ? 0 : (m | (x < 0.0f ? 8 : 0));
+        int partner = __shfl_xor_sync(0xffffffffu, code, 1);
+        uint8_t* grp = h + g * 10;
+        if ((j & 1) == 0) grp[j >> 1] = (uint8_t)(code | (partner << 4));
+        if (j == 0) { uint16_t sh = f32_to_f16(scale); grp[8] = sh & 0xff; grp[9] = sh >> 8; }
         return;
     }
     // q4_0 (ggml quantize_row_q4_0_ref): d = max / -8 where max is the signed value of largest magnitude
@@ -4406,10 +4555,32 @@ __device__ __forceinline__ float kv_get(int fmt, const uint8_t* __restrict__ h, 
         float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
         return d * (float)(int8_t)blk[2 + j];
     }
+    if (fmt == 4) {
+        const uint8_t* grp = h + (i >> 4) * 10;
+        float s = f16_to_f32((uint16_t)(grp[8] | (grp[9] << 8)));
+        int jj = i & 15;
+        uint32_t code = (grp[jj >> 1] >> ((jj & 1) * 4)) & 15u;
+        int m = (int)code & 7;
+        float mag = m == 0 ? 0.0f : m == 1 ? 0.5f : m == 2 ? 1.0f : m == 3 ? 1.5f : m == 4 ? 2.0f : m == 5 ? 3.0f : m == 6 ? 4.0f : 6.0f;
+        return (code & 8u) ? -s * mag : s * mag;
+    }
     const uint8_t* blk = h + b * 18;
     float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
     int q = j < 16 ? (blk[2 + j] & 15) : (blk[2 + j - 16] >> 4);
     return d * (float)(q - 8);
+}
+
+// nvfp4c paired dequant for the tensor-core tile: one packed byte holds elements 2k (low nibble) and 2k+1
+// (high nibble) of a group. The magnitude FP16 high bytes {00,38,3C,3E,40,42,44,46} (low bytes all zero) sit
+// in two table words; prmt.b32 picks bytes 1 and 3 (bytes 0 and 2 stay the zero low bytes), the sign bits
+// land in bits 15 and 31, and one mul.f16x2 by the broadcast group scale finishes the pair.
+__device__ __forceinline__ uint32_t nvfp4c_pack_h2(uint32_t code_byte, uint32_t scale2) {
+    uint32_t sel = ((code_byte & 7u) << 4) | (((code_byte >> 4) & 7u) << 12);
+    uint32_t mag = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+    mag |= ((code_byte & 8u) << 12) | ((code_byte & 0x80u) << 24);
+    uint32_t r;
+    asm("mul.f16x2 %0, %1, %2;" : "=r"(r) : "r"(mag), "r"(scale2));
+    return r;
 }
 
 // rms-normalise each (token, stream) row and scale by the [hc][ne] gamma
@@ -6617,6 +6788,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
                     const uint4* kr = (const uint4*)(krow + part16 * 32);
                     *(uint4*)&Ks[cl][part16 * 16] = kr[0];
                     *(uint4*)&Ks[cl][part16 * 16 + 8] = kr[1];
+                } else if (kf == 4) {
+                    // nvfp4c: this thread's 16 dims are exactly one group; paired prmt dequant by its scale
+                    const uint8_t* grp = krow + part16 * 10;
+                    uint32_t sh = (uint32_t)grp[8] | ((uint32_t)grp[9] << 8);
+                    uint32_t scale2 = sh | (sh << 16);
+#pragma unroll
+                    for (int q = 0; q < 8; ++q)
+                        *(uint32_t*)&Ks[cl][part16 * 16 + 2 * q] = nvfp4c_pack_h2(grp[q], scale2);
                 } else {
                     // fused dequantisation (fp8 / q8_0 / q4_0) into the f16 tile
 #pragma unroll
@@ -6630,6 +6809,15 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
                     const uint16_t* vh1 = (const uint16_t*)&v1;
 #pragma unroll
                     for (int q = 0; q < 8; ++q) { Vt[part16 * 16 + q][cl] = vh0[q]; Vt[part16 * 16 + 8 + q][cl] = vh1[q]; }
+                } else if (vf == 4) {
+                    const uint8_t* grp = vrow + part16 * 10;
+                    uint32_t sh = (uint32_t)grp[8] | ((uint32_t)grp[9] << 8);
+                    uint32_t scale2 = sh | (sh << 16);
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        uint32_t h2 = nvfp4c_pack_h2(grp[q], scale2);
+                        Vt[part16 * 16 + 2 * q][cl] = (uint16_t)(h2 & 0xFFFFu); Vt[part16 * 16 + 2 * q + 1][cl] = (uint16_t)(h2 >> 16);
+                    }
                 } else {
 #pragma unroll
                     for (int q = 0; q < 16; q += 2) {
@@ -10325,7 +10513,7 @@ impl<'a> Model<'a> {
                     s: z(hp.ssm_vheads * d * d * 4)?,
                 },
                 Mixer::Attn { qn, kn, iqn, ikn, .. } => {
-                    let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+                    let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
                     let (kcells, vcells) = (max_ctx * hp.n_head_kv * hb(self.kv_fmt.0), max_ctx * hp.n_head_kv * hb(self.kv_fmt.1));
                     let cells = kcells.max(vcells);
                     let rkb = 4096 * hp.idx_dim * 4;               // ring of raw indexer keys
@@ -10424,7 +10612,7 @@ impl<'a> Model<'a> {
             out_logits: z(4 * self.output.n_out * 4 + 4 * 128 * 32 * 8 + 4 * 64 * 4 + 1024)?,
             h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32), d_res: dres as u64, h_ple: SPtr(hple as *mut f32), d_ple: dple as u64,
         };
-        let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0"][f as usize];
+        let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0", "nvfp4c"][f as usize];
         eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells, K {} / V {} ({:.2} GB VRAM for KV + indexer, {:.2} GB K/V page-locked in host RAM{})",
             max_ctx, fname(self.kv_fmt.0), fname(self.kv_fmt.1), kv_bytes as f64 / 1e9, host_bytes as f64 / 1e9,
             if kv_first > 0 && kv_first < max_ctx { format!(" for {} cells now, growing to {:.2} GB with the context", kv_first, full_host_bytes as f64 / 1e9) } else { String::new() });
@@ -11656,7 +11844,7 @@ impl<'a> Model<'a> {
                     let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (kv.mlist.ptr, kv.mslot.ptr, kv.ctr.ptr, kv.c as i32, kv.sown.ptr, kv.btab.ptr, kv.bneed.ptr, ep, kv.c as i32);
                     self.rl(r.f.kvc_alloc, (1, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
                 }
-                let hb = |f: i32| match f { 0 => hd * 2, 1 => hd, 2 => hd / 32 * 34, _ => hd / 32 * 18 };
+                let hb = |f: i32| match f { 0 => hd * 2, 1 => hd, 2 => hd / 32 * 34, 4 => hd / 16 * 10, _ => hd / 32 * 18 };
                 let (kblk, vblk) = (hp.kpool * nkv * hb(self.kv_fmt.0), hp.kpool * nkv * hb(self.kv_fmt.1));
                 let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut f8) = (kv.mlist.ptr, kv.mslot.ptr, kv.ctr.ptr, kc.ptr, vc.ptr, kv.kcache.ptr, kv.vcache.ptr, kblk as i32, vblk as i32);
                 let fg = if t <= 2 { 128 } else { 1024 };
@@ -12683,7 +12871,7 @@ impl<'a> Model<'a> {
     fn state_buffers(&self, pos: usize) -> Vec<(u64, usize)> {
         let hp = &self.hp;
         let r = self.res_gpu.as_ref().unwrap();
-        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let (krow, vrow) = (hp.n_head_kv * hb(self.kv_fmt.0), hp.n_head_kv * hb(self.kv_fmt.1));
         let mut v = Vec::new();
         for gl in &r.layers {
@@ -12838,7 +13026,7 @@ impl<'a> Model<'a> {
     fn state_buffers_named(&self, pos: usize) -> Vec<(String, u64, usize)> {
         let hp = &self.hp;
         let r = self.res_gpu.as_ref().unwrap();
-        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let (krow, vrow) = (hp.n_head_kv * hb(self.kv_fmt.0), hp.n_head_kv * hb(self.kv_fmt.1));
         let mut v = Vec::new();
         for (il, gl) in r.layers.iter().enumerate() {
@@ -13120,7 +13308,7 @@ impl<'a> Model<'a> {
         let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4
             + (k + 1) * (routed_x_bytes + gate_up_bytes + q8b(ff) + ne * 4) + ne * 4 + 2 * k * 4;
         // host K/V: room for one layer's whole K/V (the layer-major prefill needs one layer at a time)
-        let hbf = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let hbf = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let (krow, vrow) = (hp.n_head_kv * hbf(self.kv_fmt.0), hp.n_head_kv * hbf(self.kv_fmt.1));
         let cells_end = st.pos + toks.len();
         self.kv_grow(cells_end + 64)?;           // before the host K/V is staged and written

@@ -49,7 +49,7 @@ export const INKLING_DEFAULTS: InklingConfig = {
   draft_conf: 0,
 };
 
-export const QWEN4_KV_FORMATS = ["f16", "fp8", "q8_0", "q4_0", "k8v4"] as const;
+export const QWEN4_KV_FORMATS = ["f16", "fp8", "q8_0", "q4_0", "k8v4", "nvfp4c"] as const;
 export const INKLING_KV_FORMATS = ["fp16", "fp8", "q8_0", "k8v4", "q4_0"] as const;
 export const ATTN_REQUANT = ["none", "q8_0", "q5_0"] as const;
 
@@ -94,6 +94,8 @@ export function kvLabel(value: string): string {
       return "q8_0 — 8-bit keys and values";
     case "q4_0":
       return "q4_0 — 4-bit, smallest";
+    case "nvfp4c":
+      return "nvfp4c — custom 5-bit float KV (fast LUT decode on this GPU)";
     case "k8v4":
       return "k8v4 — 8-bit keys, 4-bit values (smaller)";
     default:
