@@ -645,6 +645,12 @@ mod windows_io {
             self.stats
         }
 
+        /// Bytes of the packed-row cache allocated at open (cache_rows * row_bytes; 0 when the
+        /// cache is off, QWEN4_PLE_CACHE_ROWS=0). The buffer is allocated in full, filled or not.
+        pub fn cache_capacity_bytes(&self) -> usize {
+            self.cache_bytes.len()
+        }
+
         pub(crate) fn cache_slot(&self, row: u32) -> Option<usize> {
             let n = self.cache_tags.len();
             if n == 0 {

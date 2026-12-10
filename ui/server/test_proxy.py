@@ -916,6 +916,39 @@ class StatsTests(unittest.TestCase):
             proxy._snap.clear()
             proxy._snap.update(old)
 
+    def test_proc_memory_is_none_without_a_pid(self):
+        self.assertIsNone(proxy._proc_memory(None))
+        self.assertIsNone(proxy._proc_memory(0))
+        if proxy.os.name != "nt":
+            self.assertIsNone(proxy._proc_memory(4242))   # off Windows it never opens a handle
+
+    def test_stats_carry_the_engine_process_memory(self):
+        class LiveProc:
+            pid = 4242
+
+            def poll(self):
+                return None
+
+        old = (proxy._proc, proxy._proc_started, dict(proxy._snap))
+        try:
+            proxy._proc, proxy._proc_started = LiveProc(), 1.0
+            proxy._snap.update(engine={"pos": 10})
+            with mock.patch.object(proxy, "_proc_memory", return_value=(111, 222)) as pm:
+                s = proxy._stats()
+            pm.assert_called_once_with(4242)
+            self.assertEqual(s["engine"]["process_ws_bytes"], 111)
+            self.assertEqual(s["engine"]["process_private_bytes"], 222)
+            self.assertEqual(s["engine"]["pos"], 10)
+            self.assertNotIn("process_ws_bytes", proxy._snap["engine"])   # snapshot untouched
+            with mock.patch.object(proxy, "_proc_memory", return_value=None):
+                s = proxy._stats()
+            self.assertIsNone(s["engine"]["process_ws_bytes"])
+            self.assertIsNone(s["engine"]["process_private_bytes"])
+        finally:
+            proxy._proc, proxy._proc_started, snap = old
+            proxy._snap.clear()
+            proxy._snap.update(snap)
+
     def test_family_from_the_live_engine_models(self):
         self.assertEqual(proxy.family_from_models({"data": [{"id": "qwen4-35b-a3b"}]}), "qwen4")
         self.assertEqual(proxy.family_from_models({"data": [{"id": "Inkling-2-Mini"}]}), "inkling")

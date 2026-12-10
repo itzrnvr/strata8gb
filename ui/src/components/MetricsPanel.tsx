@@ -1,9 +1,10 @@
-import { Activity, CircuitBoard, Database, Gauge, HardDrive, History, Layers, Network, Server, Shield } from "lucide-react";
+import { Activity, CircuitBoard, Database, Gauge, HardDrive, History, Layers, MemoryStick, Network, Server, Shield } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Card, Meter, MiniArea, Stat, compact, n } from "./metrics";
 import { useStudio } from "../lib/store";
 import { useEngineInfo } from "../lib/engineInfo";
+import { buildMemoryRows, type MemoryRow } from "../lib/memoryRows";
 
 const gib = (value?: number | null, decimals = 2) => (value == null ? "—" : `${(value / 1024 ** 3).toFixed(decimals)} GiB`);
 const rate = (value?: number | null) => (value == null ? "—" : `${value.toFixed(1)} tok/s`);
@@ -42,6 +43,50 @@ const fmtElapsed = (ms: number) => {
   const ss = String(sec).padStart(2, "0");
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 };
+
+/** One stacked-bar segment colour per memory row key (remainder rows stay neutral). */
+const MEM_SEGMENTS: Record<string, string> = {
+  dense: "bg-link",
+  experts: "bg-[var(--ds-fill-success)]",
+  kv: "bg-[var(--ds-fill-warning)]",
+  indexer: "bg-[var(--ds-fill-danger)]",
+  workspace: "bg-[var(--ds-slider-fill)]",
+};
+
+/**
+ * A byte breakdown: an optional stacked bar sized against `totalBytes` (the driver total, so the
+ * segments sum to the card's used figure), then one line per row. Rows arrive pre-filtered from
+ * buildMemoryRows, so an older engine with no accounting renders nothing here at all.
+ */
+function MemoryBreakdown({ rows, totalBytes }: { rows: MemoryRow[]; totalBytes?: number | null }) {
+  if (rows.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-1.5">
+      {totalBytes != null && totalBytes > 0 ? (
+        <div className="flex h-1.5 overflow-hidden rounded-full bg-[var(--ds-bg-neutral)]" role="img" aria-label="Memory breakdown">
+          {rows.map((row) => (
+            <div
+              key={row.key}
+              className={MEM_SEGMENTS[row.key] ?? "bg-muted"}
+              style={{ width: `${Math.min(100, (row.bytes / totalBytes) * 100)}%` }}
+            />
+          ))}
+        </div>
+      ) : null}
+      <ul className="flex flex-col gap-0.5">
+        {rows.map((row) => (
+          <li key={row.key} className="flex items-baseline justify-between gap-3 text-[12px] leading-5">
+            <span className="truncate text-[var(--ds-text-secondary)]">
+              {row.label}
+              {row.note ? <span className="text-[var(--ds-text-muted)]"> · {row.note}</span> : null}
+            </span>
+            <span className="metric shrink-0 text-foreground">{gib(row.bytes)}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 /**
  * Full-page realtime metrics. The numbers come from the proxy's /api/stats poll, which the
@@ -174,6 +219,24 @@ export function MetricsPanel() {
   const phaseLabel = phase === "prefill" ? "Prefill" : phase === "decode" ? "Decode" : engine?.busy ? "Busy" : stats.engine_up ? "Idle" : "Offline";
   const updated = new Date(stats.ts * 1000).toLocaleTimeString();
   const ramPct = memory && memory.total_bytes > 0 ? (memory.used_bytes / memory.total_bytes) * 100 : null;
+  const memRows = buildMemoryRows({
+    denseVramBytes: engine?.dense_vram_bytes,
+    expertCacheVramBytes: engine?.expert_cache_vram_bytes,
+    kvVramBytes: engine?.kv_vram_bytes,
+    kvVramCells: engine?.kv_vram_cells,
+    indexerVramBytes: engine?.indexer_vram_bytes,
+    workspaceVramBytes: engine?.workspace_vram_bytes,
+    lockedExpertBytes: engine?.locked_expert_bytes,
+    prefaultBytes: engine?.prefault_bytes,
+    hostKvNowBytes: engine?.host_kv_now_bytes,
+    hostKvCapacityBytes: engine?.host_kv_capacity_bytes,
+    hostKvCellsNow: engine?.host_kv_cells_now,
+    pfStageBytes: engine?.pf_stage_bytes,
+    pleCacheBytes: engine?.ple_cache_bytes,
+    gpuUsedBytes: gpu ? gpu.mem_used_mib * 1024 ** 2 : null,
+    processWsBytes: engine?.process_ws_bytes,
+    processPrivateBytes: engine?.process_private_bytes,
+  });
   const bl = stats.live_requests?.active ?? null;
   const backendRecent = stats.live_requests?.recent ?? [];
   const liveState = bl ? (bl.state === "queued" ? "Queued" : bl.state === "decode" ? "Decode" : "Prefill") : live ? (live.phase === "decode" ? "Decode" : "Prefill") : null;
@@ -324,6 +387,7 @@ export function MetricsPanel() {
               <Stat label="Temperature" value={gpu ? `${Math.round(gpu.temp_c)} °C` : "—"} />
               <Stat label="VRAM used" value={gib(gpu ? gpu.mem_used_mib * 1024 ** 2 : null)} sub={gpu ? `${gib(gpu.mem_free_mib * 1024 ** 2)} free` : undefined} />
             </div>
+            <MemoryBreakdown rows={memRows.vramRows} totalBytes={gpu ? gpu.mem_used_mib * 1024 ** 2 : null} />
             <MiniArea data={points} dataKey="gpu" unit="%" height={56} />
           </Card>
 
@@ -338,6 +402,18 @@ export function MetricsPanel() {
             <MiniArea data={points} dataKey="cpu" unit="%" height={56} />
           </Card>
 
+          {memRows.ramHeadlineBytes != null || memRows.ramRows.length > 0 ? (
+            <Card title="Engine RAM" icon={<MemoryStick />}>
+              {memRows.ramHeadlineBytes != null ? (
+                <Stat
+                  label={engine?.process_ws_bytes != null ? "Process working set" : "Process private memory"}
+                  value={gib(memRows.ramHeadlineBytes)}
+                />
+              ) : null}
+              <MemoryBreakdown rows={memRows.ramRows} />
+            </Card>
+          ) : null}
+
           <Card title="Physical disk I/O" icon={<HardDrive />}>
             <div className="grid grid-cols-2 gap-2">
               <Stat label="Read" value={io(disk?.read_bytes_s)} />
@@ -349,6 +425,9 @@ export function MetricsPanel() {
           <Card title="KV cache" icon={<Layers />}>
             <Meter value={engine?.pos} max={engine?.max_context} label="Context used"
               detail={engine?.pos != null && engine.max_context != null ? `${n(engine.pos)} / ${n(engine.max_context)}` : null} />
+            {memRows.kvLocation ? (
+              <p className="text-[12px] leading-5 text-[var(--ds-text-secondary)]">{memRows.kvLocation}</p>
+            ) : null}
             <div className="grid grid-cols-2 gap-2">
               <Stat label="Host allocation" value={gib(engine?.kv_host_bytes, 3)} />
               <Stat label="VRAM allocation" value={gib(engine?.kv_vram_bytes, 3)} />

@@ -1037,6 +1037,49 @@ def _memory():
             "used_bytes": status.physical_total - status.physical_available}
 
 
+class _ProcessMemoryCountersEx(ctypes.Structure):
+    # PROCESS_MEMORY_COUNTERS_EX: the classic counters plus the working-set split. PrivateUsage
+    # (private commit bytes) is the last field both layouts share.
+    _fields_ = [
+        ("cb", ctypes.c_uint32), ("page_fault_count", ctypes.c_uint32),
+        ("peak_working_set_size", ctypes.c_size_t), ("working_set_size", ctypes.c_size_t),
+        ("quota_peak_paged_pool_usage", ctypes.c_size_t), ("quota_paged_pool_usage", ctypes.c_size_t),
+        ("quota_peak_non_paged_pool_usage", ctypes.c_size_t), ("quota_non_paged_pool_usage", ctypes.c_size_t),
+        ("pagefile_usage", ctypes.c_size_t), ("peak_pagefile_usage", ctypes.c_size_t),
+        ("private_usage", ctypes.c_size_t),
+        ("private_working_set_size", ctypes.c_size_t), ("shared_working_set_size", ctypes.c_size_t),
+    ]
+
+
+def _proc_memory(pid):
+    """(working set bytes, private bytes) of `pid` via psapi GetProcessMemoryInfo, or None off
+    Windows, for an unknown pid, or on any failure (the handle is always closed)."""
+    if not pid or os.name != "nt":
+        return None
+    try:
+        PROCESS_QUERY_INFORMATION = 0x0400
+        PROCESS_VM_READ = 0x0010
+        k32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessMemoryCountersEx), ctypes.c_uint32]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_bool
+        handle = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, int(pid))
+        if not handle:
+            return None
+        try:
+            pmc = _ProcessMemoryCountersEx()
+            pmc.cb = ctypes.sizeof(pmc)
+            if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), ctypes.sizeof(pmc)):
+                return None
+            return (int(pmc.working_set_size), int(pmc.private_usage))
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
 def _nvml_open():
     """Open the one NVML handle (GPU temperature). False off Windows or when the driver is absent."""
     with _win_lock:
@@ -1554,6 +1597,14 @@ def _stats():
         s["engine_family"] = family
         s["models_error"] = models_error
     s["models"] = models if EXTERNAL else None
+    # Engine process RAM for the Metrics memory cards: the pid from the engine_proc resolution
+    # above (managed child; an adopted or external engine's pid is unknown here and is skipped).
+    # Copied so the snapshot's engine dict is never mutated in place.
+    if s.get("engine") is not None:
+        eng = dict(eng)
+        pmem = _proc_memory(s["engine_proc"].get("pid")) if running else None
+        eng["process_ws_bytes"], eng["process_private_bytes"] = pmem if pmem else (None, None)
+        s["engine"] = eng
     s["derived"] = {
         "moe_gpu_pct": round(100.0 * eng.get("moe_gpu_slots", 0) / max(1, eng.get("moe_total_experts", 1)), 1),
         "df2_accept_pct": round(100.0 * eng.get("dflash2_accepted", 0) / max(1, eng.get("dflash2_drafts", 0)), 1),

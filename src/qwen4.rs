@@ -40,6 +40,16 @@ const PF_PRE_MAX: usize = 32768;
 // ~0.2 s, so they are allocated at load (prefill_prealloc), not on the first prompt.
 static PF_TABH: OnceLock<usize> = OnceLock::new();
 static PF_STAGE: OnceLock<(usize, usize)> = OnceLock::new();
+/// Bytes of the PF_STAGE allocation (2 * lay_bytes), recorded where it is allocated so the status
+/// endpoint can report the pinned staging without re-deriving it (0 until the first allocation).
+static PF_STAGE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn pf_stage(g: &Gpu, lay_bytes: usize) -> (usize, usize) {
+    *PF_STAGE.get_or_init(|| {
+        PF_STAGE_BYTES.store(2 * lay_bytes, std::sync::atomic::Ordering::Relaxed);
+        let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap();
+        (h as usize, d as usize)
+    })
+}
 /// 64 MB pinned bounce buffer for the prompt cache's file I/O
 fn pc_bounce(g: &Gpu) -> (usize, usize) {
     static B: OnceLock<usize> = OnceLock::new();
@@ -883,6 +893,10 @@ pub struct Gpu {
     y: GpuAlloc,
     keep: Vec<GpuAlloc>,
     pub bytes: usize,
+    /// Routed-expert file pages touched by the load-time prefault (evictable; reported in the status).
+    pub prefault_bytes: usize,
+    /// Bytes the load-time VirtualLock actually locked (`done` from win::lock_in_ram; pinned RAM).
+    pub locked_bytes: usize,
     experts: Option<Mutex<ExpertCache>>,
     mtp_experts: Option<Mutex<ExpertCache>>,
     host_tier: Option<Mutex<HostTier>>,
@@ -1602,7 +1616,7 @@ impl Gpu {
         let (hx, _) = cu.alloc_pinned(GPU_X_FLOATS * 4)?;
         let (hy, _) = cu.alloc_pinned(GPU_Y_FLOATS * 4)?;
         let (hs, _) = cu.alloc_pinned(STAGE_BYTES)?;
-        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None, mtp_experts: None, host_tier: None,
+        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, prefault_bytes: 0, locked_bytes: 0, experts: None, mtp_experts: None, host_tier: None,
                   hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize, files: Vec::new(), map_base: 0, cpu: None })
     }
     /// Device copy in F16, used with exact f32 activations (for matrices whose outputs cancel strongly).
@@ -2685,6 +2699,7 @@ impl<'a> Model<'a> {
                         }
                         sink.fetch_add(acc, std::sync::atomic::Ordering::Relaxed);
                     });
+                    g.prefault_bytes = tot;
                     eprintln!("[qwen4] prefaulted {:.1} GB of routed experts in {:.1}s", tot as f64 / 1e9, tp.elapsed().as_secs_f64());
                 }
             }
@@ -2704,6 +2719,7 @@ impl<'a> Model<'a> {
             let keep = envv("QWEN4_LOCK_FREE_GB").and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
             let budget = ((crate::win::total_ram_bytes() as f64 / 1e9 - keep).max(0.0) * 1e9) as usize;
             let (done, nt, refused, err) = crate::win::lock_in_ram(&spans, budget);
+            g.locked_bytes = done;
             eprintln!("[qwen4] locked {:.1} GB of routed experts in RAM: {} of {} tensors (budget {:.1} GB){}, in {:.1}s",
                 done as f64 / 1e9, nt, spans.len(), budget as f64 / 1e9,
                 if refused { format!(", stopped where the system refused (error {})", err) } else if done < tot { ", the rest does not fit the budget".to_string() } else { String::new() },
@@ -4136,12 +4152,52 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         let n_attn = (0..hp.n_layer).filter(|&il| !hp.recr[il]).count() + usize::from(use_mtp);
         let kv_bytes = (n_attn * max_ctx * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1))) as u64;
         let slots = model.gpu.as_ref().and_then(|g| g.experts.as_ref()).map(|c| c.lock().unwrap().n_slots).unwrap_or(0);
+        // Memory accounting for the Studio status panel. Every value is an allocation size taken
+        // where the allocation happens: dense weights are Gpu::bytes (the "dense weights in VRAM"
+        // line), expert cache is slots * slot_bytes of both caches, K/V and indexer bytes are the
+        // Resident split recorded in enable_resident, locked/prefault are the enable_gpu totals.
+        // Workspace derivation: Resident::setup_vram_used is the whole-device VRAM in use at the
+        // end of enable_resident (cuMemGetInfo total - free, the "VRAM after setup" line, taken
+        // after every setup allocation). Workspace = that total minus the itemized dense, expert
+        // cache, K/V and indexer bytes, so it holds everything else allocated at setup:
+        // activations and staging, the block-cache tables (btab/sown/ctr), selection buffers,
+        // the CUDA context and driver reservation, and any VRAM another process holds.
+        let gpu = model.gpu.as_ref();
+        let dense_vram_bytes = gpu.map(|g| g.bytes as u64).unwrap_or(0);
+        let expert_cache_vram_bytes = gpu.map(|g| {
+            let mut t = 0u64;
+            if let Some(c) = g.experts.as_ref() {
+                let c = c.lock().unwrap();
+                t += (c.n_slots * c.slot_bytes) as u64;
+            }
+            if let Some(c) = g.mtp_experts.as_ref() {
+                let c = c.lock().unwrap();
+                t += (c.n_slots * c.slot_bytes) as u64;
+            }
+            t
+        }).unwrap_or(0);
+        let res = model.res_gpu.as_ref();
+        let kv_vram_bytes = res.map(|r| r.kv_vram_bytes as u64).unwrap_or(0);
+        let setup_vram_used = res.map(|r| r.setup_vram_used as u64).unwrap_or(0);
+        let workspace_vram_bytes = setup_vram_used.saturating_sub(dense_vram_bytes + expert_cache_vram_bytes + kv_vram_bytes + res.map(|r| r.indexer_vram_bytes as u64).unwrap_or(0));
         let info = crate::qwen4_serve::Info {
             kv_format: format!("K {} / V {}", fname(kv_fmt.0), fname(kv_fmt.1)),
-            kv_vram_bytes: if kv_host { 0 } else { kv_bytes },
+            kv_vram_bytes,
             kv_host_bytes: if kv_host { kv_bytes } else { 0 },
             expert_slots: slots,
             total_experts: hp.n_layer * hp.n_expert,
+            dense_vram_bytes,
+            expert_cache_vram_bytes,
+            kv_vram_cells: res.map(|r| r.kv_vram_cells as u64).unwrap_or(0),
+            indexer_vram_bytes: res.map(|r| r.indexer_vram_bytes as u64).unwrap_or(0),
+            workspace_vram_bytes,
+            locked_expert_bytes: gpu.map(|g| g.locked_bytes as u64).unwrap_or(0),
+            prefault_bytes: gpu.map(|g| g.prefault_bytes as u64).unwrap_or(0),
+            host_kv_capacity_bytes: if kv_host { kv_bytes } else { 0 },
+            host_kv_first_cells: res.map(|r| r.kv_cells.load(std::sync::atomic::Ordering::Relaxed) as u64).unwrap_or(0),
+            host_kv_per_cell_bytes: if kv_host { (n_attn * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1))) as u64 } else { 0 },
+            pf_stage_bytes: PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed) as u64,
+            ple_cache_bytes: model.ple_cache_bytes(),
         };
         return crate::qwen4_serve::run(&model, &tok, &host, port, &api_key, max_ctx, use_mtp, chunk, info);
     }
@@ -10380,6 +10436,17 @@ struct GLayer {
 /// Device buffers for up to 8 tokens and the per-layer recurrent/KV state of one sequence.
 pub struct Resident {
     kv_host: bool,
+    /// K/V data bytes in VRAM at setup: the full K/V stores, or (host mode) the block-cache data
+    /// buffers. The block-cache tables are not in this count; they land in the workspace remainder.
+    kv_vram_bytes: usize,
+    /// Cells those VRAM bytes hold: max_ctx in VRAM mode, c * kpool (one block a slot) in host mode.
+    kv_vram_cells: usize,
+    /// Sparse-indexer buffers in VRAM (the rk ring and the pooled pk, every attention layer).
+    indexer_vram_bytes: usize,
+    /// Whole-device VRAM in use at the end of enable_resident (cuMemGetInfo total - free, the
+    /// "VRAM after setup" line). Workspace bytes = this minus the itemized fields above and the
+    /// dense weights and expert cache counted in enable_gpu.
+    setup_vram_used: usize,
     kv_over: [std::sync::atomic::AtomicU64; 2], // prefill: this layer's K/V staged in VRAM (0 = none)
     kv_cells: std::sync::atomic::AtomicUsize,      // cells the page-locked K/V stores hold now (0: K/V in VRAM)
     f: Fns,
@@ -10430,6 +10497,17 @@ fn q8b(n: usize) -> usize {
 }
 
 impl<'a> Model<'a> {
+    /// Total PLE row-cache bytes over the main reader and the extra prefill readers (each reader's
+    /// allocation, as opened; 0 with no PLE or with QWEN4_PLE_CACHE_ROWS=0).
+    pub fn ple_cache_bytes(&self) -> u64 {
+        let Some(p) = self.ple.as_ref() else { return 0 };
+        let mut total = p.reader.lock().unwrap().cache_capacity_bytes();
+        for r in &p.extra {
+            total += r.lock().unwrap().cache_capacity_bytes();
+        }
+        total as u64
+    }
+
     /// Device bytes of one snapshot row (issue #120): the conv and recurrence state of every recurrent layer, and the
     /// PLE history once. A verify window that drafts D tokens keeps D rows.
     fn snap_row_bytes(&self) -> (usize, usize) {
@@ -10493,6 +10571,9 @@ impl<'a> Model<'a> {
         }
         let mut layers = Vec::new();
         let mut kv_bytes = 0usize;
+        let mut kv_data_bytes = 0usize; // K/V data in VRAM (see Resident::kv_vram_bytes)
+        let mut indexer_bytes = 0usize; // rk + pk, every attention layer
+        let mut kv_vram_cells = 0usize;
         let mut host_bytes = 0usize;
         let mut full_host_bytes = 0usize;        // the K/V of the whole context, for the log
         let mut host_kv: Vec<(usize, usize)> = Vec::new();
@@ -10540,9 +10621,12 @@ impl<'a> Model<'a> {
                          KvStore::Host { ptr: std::sync::atomic::AtomicU64::new(dv), bytes: std::sync::atomic::AtomicUsize::new(vb), pinned: Mutex::new(hv as usize) })
                     } else {
                         kv_bytes += kcells + vcells;
+                        kv_data_bytes += kcells + vcells;
+                        kv_vram_cells = max_ctx;
                         (KvStore::Vram(z(kcells)?), KvStore::Vram(z(vcells)?))
                     };
                     kv_bytes += rkb + pkb;
+                    indexer_bytes += rkb + pkb;
                     let kvc = if kv_host && envv("QWEN4_KVC").map(|v| v != "0").unwrap_or(true) {
                         let c = envv("QWEN4_KVC").and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(4096);
                         let blocks = max_ctx / hp.kpool.max(1) + 2;
@@ -10554,6 +10638,8 @@ impl<'a> Model<'a> {
                         cu.htod(kv.btab.ptr, &neg[..blocks * 4])?;
                         cu.htod(kv.sown.ptr, &neg[..c * 4])?;
                         kv_bytes += c * (kblk + vblk) + blocks * 8 + c * 12;
+                        kv_data_bytes += c * (kblk + vblk);
+                        kv_vram_cells = c * hp.kpool;
                         Some(kv)
                     } else { None };
                     GMix::Attn { qn: up(qn)?, kn: up(kn)?, kc, vc, iqn: up(iqn)?, ikn: up(ikn)?, rk: z(rkb)?, pk: z(pkb)?, kvc }
@@ -10581,13 +10667,14 @@ impl<'a> Model<'a> {
         let (hlog, _) = cu.alloc_pinned(4 * self.output.n_out * 4)?;
         let (hres, dres) = cu.alloc_pinned(t * hcd * 4)?;
         let (hple, dple) = cu.alloc_pinned(4 << 20)?;
-        let r = Resident {
+        let mut r = Resident {
             perm_d: z(5 * t * hp.n_used * 4 + 64)?, perm_h: { let (h, _) = cu.alloc_pinned(5 * t * hp.n_used * 4 + 64)?; h as usize },
             xg: z(t * hp.n_used * q8b(ne))?,
             hm: z(t * hcd * 4)?, me: z(t * ne * 4)?, mx: z(if use_mtp { t * HC * 2 * ne * 4 } else { 16 })?, mxq: z(if use_mtp { t * HC * q8b(2 * ne) } else { 16 })?,
             m_norms: match self.mtp.as_ref() { Some(m) => Some((up(&m.enorm)?, up(&m.hnorm)?, up(&m.head.norm)?)), None => None },
             mtp_seed: z(if use_mtp && snap_n >= 2 { hcd * 4 } else { 16 })?,
-            kv_host, kv_cells: std::sync::atomic::AtomicUsize::new(kv_first), kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+            kv_host, kv_vram_bytes: kv_data_bytes, kv_vram_cells, indexer_vram_bytes: indexer_bytes, setup_vram_used: 0,
+            kv_cells: std::sync::atomic::AtomicUsize::new(kv_first), kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
@@ -10626,6 +10713,7 @@ impl<'a> Model<'a> {
         {
             let (mut fr, mut tot) = (0usize, 0usize);
             unsafe { (g.cu.api.cu_mem_get_info)(&mut fr, &mut tot) };
+            r.setup_vram_used = tot.saturating_sub(fr);
             eprintln!("[qwen4] VRAM after setup: {:.2} GB free of {:.2} GB", fr as f64 / 1e9, tot as f64 / 1e9);
         }
         self.res_gpu = Some(r);
@@ -12720,7 +12808,7 @@ impl<'a> Model<'a> {
         let (pft, t_pf) = (envv("QWEN4_PFT").is_some(), tw);
         let mut c = g.experts.as_ref().ok_or("no expert cache")?.lock().unwrap();
         let lay_bytes = nx * c.slot_bytes;
-        let hst = PF_STAGE.get_or_init(|| { let (hh, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (hh as usize, d as usize) }).0;
+        let hst = pf_stage(g, lay_bytes).0;
         let parts = |il: usize, e: usize| -> [&[u8]; 3] {
             let l = &self.layers[il];
             [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]
@@ -13264,7 +13352,7 @@ impl<'a> Model<'a> {
         let Some(ex) = g.experts.as_ref() else { return };
         let lay_bytes = self.hp.n_expert * ex.lock().unwrap().slot_bytes;
         PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PF_PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
-        PF_STAGE.get_or_init(|| { let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (h as usize, d as usize) });
+        pf_stage(g, lay_bytes);
     }
 
     pub fn prefill_lm(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
@@ -13363,7 +13451,7 @@ impl<'a> Model<'a> {
         }
         // pinned staging for one layer of experts, two halves
         let tabh = *PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
-        let (hst, _) = *PF_STAGE.get_or_init(|| { let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (h as usize, d as usize) });
+        let (hst, _) = pf_stage(g, lay_bytes);
         let parts = |il: usize, e: usize| -> [&[u8]; 3] {
             let l = &self.layers[il];
             [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]

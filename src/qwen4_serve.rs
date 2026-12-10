@@ -56,6 +56,22 @@ pub struct Info {
     pub kv_host_bytes: u64,
     pub expert_slots: usize,
     pub total_experts: usize,
+    /// Memory accounting at load (honest allocation sizes; see the Info build in qwen4.rs).
+    pub dense_vram_bytes: u64,
+    pub expert_cache_vram_bytes: u64,
+    pub kv_vram_cells: u64,
+    pub indexer_vram_bytes: u64,
+    pub workspace_vram_bytes: u64,
+    pub locked_expert_bytes: u64,
+    pub prefault_bytes: u64,
+    pub host_kv_capacity_bytes: u64,
+    /// Internal: cells the pinned host K/V stores hold at first, and their all-layers bytes a cell.
+    /// The status handler grows cells from the live position exactly as Model::kv_grow does, so the
+    /// "now" host KV figures track the context without the HTTP thread touching the model.
+    pub host_kv_first_cells: u64,
+    pub host_kv_per_cell_bytes: u64,
+    pub pf_stage_bytes: u64,
+    pub ple_cache_bytes: u64,
 }
 
 struct Shared {
@@ -738,6 +754,22 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                 ("GET", "/health") | ("GET", "/v1/kv/status") => {
                     let n = |x: u64| Val::Num(x as f64);
                     let pos = sh2.last_pos.load(Ordering::Relaxed);
+                    // Host KV grown so far, mirroring Model::kv_grow (doubling from the first store,
+                    // capped at max_ctx, first called for pos + 64): the stores hold that many cells
+                    // once the context reaches them. With QWEN4_KV_GROW=0 the first store is already
+                    // the whole context, so now == capacity from the start.
+                    let (host_now_bytes, host_now_cells) = if info.host_kv_per_cell_bytes > 0 && info.host_kv_first_cells > 0 {
+                        let need = pos.max(crate::qwen4::PREFILL_POS.load(Ordering::Relaxed) as u64) + 64;
+                        let cap = max_ctx as u64;
+                        let mut cells = info.host_kv_first_cells.min(cap);
+                        while cells < need && cells < cap {
+                            cells = cells.saturating_mul(2);
+                        }
+                        let cells = cells.min(cap);
+                        (cells * info.host_kv_per_cell_bytes, cells)
+                    } else {
+                        (0, 0)
+                    };
                     let v = obj(vec![
                         ("status", Val::Str("ok".into())),
                         ("model", Val::Str(MODEL_ID.into())),
@@ -749,6 +781,18 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                         ("kv_format", Val::Str(info.kv_format.clone())),
                         ("kv_vram_bytes", n(info.kv_vram_bytes)),
                         ("kv_host_bytes", n(info.kv_host_bytes)),
+                        ("dense_vram_bytes", n(info.dense_vram_bytes)),
+                        ("expert_cache_vram_bytes", n(info.expert_cache_vram_bytes)),
+                        ("kv_vram_cells", n(info.kv_vram_cells)),
+                        ("indexer_vram_bytes", n(info.indexer_vram_bytes)),
+                        ("workspace_vram_bytes", n(info.workspace_vram_bytes)),
+                        ("locked_expert_bytes", n(info.locked_expert_bytes)),
+                        ("prefault_bytes", n(info.prefault_bytes)),
+                        ("host_kv_capacity_bytes", n(info.host_kv_capacity_bytes)),
+                        ("host_kv_now_bytes", n(host_now_bytes)),
+                        ("host_kv_cells_now", n(host_now_cells)),
+                        ("pf_stage_bytes", n(info.pf_stage_bytes)),
+                        ("ple_cache_bytes", n(info.ple_cache_bytes)),
                         ("zha_enabled", Val::Bool(false)),
                         ("zha_chunks_built", n(0)),
                         ("session_reuse", Val::Bool(false)),
