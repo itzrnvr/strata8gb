@@ -340,9 +340,19 @@ export function settingsDiff(
 }
 
 /** The body of `POST /api/config` that saves the form and restarts the engine. */
-export function buildApplyBody(family: ModelFamily, draft: SettingsDraft): Record<string, unknown> {
+export function buildApplyBody(
+  family: ModelFamily,
+  draft: SettingsDraft,
+  config?: ProxyConfig | null,
+): Record<string, unknown> {
   if (family === "qwen4") {
-    return { engine: "qwen4", qwen4: { ...draft.qwen4, env: cleanEnv(draft.qwen4.env) }, restart: true };
+    const env = cleanEnv(draft.qwen4.env);
+    // The proxy merges env key-wise and preserves keys it does not see, so a variable the form
+    // deleted must be sent as "" — an absent key would be kept server-side and differ forever.
+    for (const k of Object.keys(config?.qwen4?.env ?? {})) {
+      if (!(k in env)) env[k] = "";
+    }
+    return { engine: "qwen4", qwen4: { ...draft.qwen4, env }, restart: true };
   }
   return { engine: "inkling", ...draft.inkling, restart: true };
 }

@@ -208,7 +208,7 @@ export function ConfigPanel() {
 
   const apply = () => {
     if (!dirty || busy || external || !serverConfig) return;
-    void runEngineOp("apply", () => postConfig(buildApplyBody(family, draft)), {
+    void runEngineOp("apply", () => postConfig(buildApplyBody(family, draft, serverConfig)), {
       label: selected?.name ?? "engine",
       selectModelId: selected?.id,
     });

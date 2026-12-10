@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { kvTooLargeForLongContext } from "../src/lib/models.ts";
+import {
+  buildApplyBody,
+  kvTooLargeForLongContext,
+  normalizeProxyConfig,
+  qwen4From,
+} from "../src/lib/models.ts";
 
 test("only f16 is too large for a 128K or longer context", () => {
   assert.equal(kvTooLargeForLongContext("f16", 131072), true);
@@ -18,4 +23,31 @@ test("q8_0, k8v4, q4_0 and fp8 are safe at 500K", () => {
 test("f16 is fine below 128K", () => {
   assert.equal(kvTooLargeForLongContext("f16", 65536), false);
   assert.equal(kvTooLargeForLongContext("f16", 131071), false);
+});
+
+test("apply body sends empty deletions for env keys the form removed", () => {
+  const server = normalizeProxyConfig({
+    engine: "qwen4",
+    qwen4: { env: { KEEP_ME: "1", DELETE_ME: "1" } },
+  });
+  const draft = { qwen4: qwen4From(server), inkling: {} as never };
+  delete draft.qwen4.env.DELETE_ME;
+  const body = buildApplyBody("qwen4", draft, server) as {
+    qwen4: { env: Record<string, string> };
+  };
+  assert.equal(body.qwen4.env.KEEP_ME, "1");
+  assert.equal(body.qwen4.env.DELETE_ME, ""); // proxy merge reads "" as delete
+});
+
+test("apply body without a config sends no deletions", () => {
+  const server = normalizeProxyConfig({
+    engine: "qwen4",
+    qwen4: { env: { ONLY: "1" } },
+  });
+  const draft = { qwen4: qwen4From(server), inkling: {} as never };
+  const body = buildApplyBody("qwen4", draft) as {
+    qwen4: { env: Record<string, string> };
+  };
+  assert.equal(body.qwen4.env.ONLY, "1");
+  assert.equal("DELETE_ME" in body.qwen4.env, false);
 });
