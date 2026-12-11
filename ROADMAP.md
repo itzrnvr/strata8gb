@@ -21,6 +21,14 @@ The first run with both fixes under the live-tuned 4 GB / 12 GB profile started 
 
 The audit also found that selecting DFlash2 allocated the native MTP layer and an MTP expert pool even though the two draft engines were mutually exclusive. The corrected planner allocates target verification snapshots independently. The Windows release built successfully and the Windows-target check compiled the regression test. The follow-up GPU run stayed gated at 79 °C against the 72 °C start limit. Studio remained available on its existing release. The next Windows run checks effective MTP slots, expert slots, layer-major dispatch, and one- and two-draft decode with the same fixture. The next source experiment is batching the five target-tap reads to remove per-tap synchronization. DMTP follows DFlash2 validation.
 
+### MTP comparison with the Antigravity session
+
+The Antigravity engine logs show 35.7 tok/s for 192 output tokens (82/110 drafts accepted), 33.6 tok/s for 328 (146/182), and 31.0 tok/s for 1,398 (606/792). These were Studio requests with 21K–42K total input tokens and prefix reuse. The 39.9 tok/s verification run generated 16 tokens after a 25-token input and accepted 8/8 drafts. The 30.47 tok/s verification run used a 3,063-token prompt, 32 output tokens, and temperature 0.7. They establish the older engine's observed performance on those inputs.
+
+The December 12 fixture explicitly disables thinking and uses a fixed 4,008-token input, no reused prefix, and a 96-token output budget. The retained production binary ran the identical request body at 21.51 tok/s and the first candidate ran it at 26.80 tok/s, both at 4 GB VRAM / 14 GB RAM, 10 threads, and BELL off. Actual startup expert locking was 6.6 GB versus 12.1 GB, so this pair does not isolate a binary change. A later candidate with BELL on reached 28.96 tok/s at 14 GB RAM (10 threads, second request) and 28.99 tok/s at 12 GB (12 threads, first request). Available measurements do not identify the RAM cap as the cause of the gap to the historical Studio turns. Next GPU comparison uses the archived baseline and candidate at the same profile, with the same sampled workload and cache state, and logs actual locked memory and verification timing.
+
+On the 12 GB fixture, Q4 DFlash2 took 4.67 s versus MTP's 3.31 s for 96 tokens. Its verification cost was 3.80 s (63 passes) versus 2.70 s (56 passes), and draft computation took 0.65 s versus 0.34 s. Acceptance was 32/63 versus 40/56. Higher verification time accounts for about 1.10 s of the 1.36 s decode gap. The guard read 82–85 °C during this follow-up, above the 72 °C GPU start threshold.
+
 State lives in three places, this file is the durable truth:
 - Layer B (this file) = what is done / blocked / ready
 - Layer A (GitHub)    = execution: labels `status/*`, Milestones `Phase-*`
