@@ -139,7 +139,17 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     placeholder: "16",
     unsetBehavior: "Unset: 16 GB. Anything that is not a number also falls back to 16 GB.",
     explanation:
-      "The most disk space, in gigabytes, the prompt cache folder may use. Old checkpoints are dropped when the folder grows past this.",
+      "The most disk space, in gigabytes, the prompt cache folder may use. Least-recently-used checkpoints are dropped when the folder grows past this.",
+  },
+  {
+    key: "QWEN4_KV_DISK_MIN_TOKENS",
+    label: "Disk prompt cache minimum tokens",
+    kind: "number",
+    group: EVERYDAY,
+    placeholder: "2048",
+    unsetBehavior: "Unset: 2048 tokens. Shorter prompts skip SSD persistence.",
+    explanation:
+      "Minimum prompt or turn length (in tokens) before the engine saves a whole-state checkpoint to the SSD cache.",
   },
   {
     key: "QWEN4_PLE_CACHE_ROWS",

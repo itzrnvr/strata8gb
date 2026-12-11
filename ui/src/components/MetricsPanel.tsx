@@ -456,6 +456,14 @@ export function MetricsPanel() {
           <Card title="KV cache" icon={<Layers />}>
             <Meter value={engine?.pos} max={engine?.max_context} label="Context used"
               detail={engine?.pos != null && engine.max_context != null ? `${n(engine.pos)} / ${n(engine.max_context)}` : null} />
+            {engine?.kv_disk_budget_bytes && engine.kv_disk_budget_bytes > 0 ? (
+              <Meter
+                value={engine.kv_disk_bytes ?? 0}
+                max={engine.kv_disk_budget_bytes}
+                label="SSD session cache"
+                detail={`${gib(engine.kv_disk_bytes ?? 0)} / ${gib(engine.kv_disk_budget_bytes)} · ${n(engine.kv_disk_entries ?? 0)} sessions`}
+              />
+            ) : null}
             {memRows.kvLocation ? (
               <p className="text-[12px] leading-5 text-[var(--ds-text-secondary)]">{memRows.kvLocation}</p>
             ) : null}
@@ -463,7 +471,11 @@ export function MetricsPanel() {
               <Stat label="Host allocation" value={gib(engine?.kv_host_bytes, 3)} />
               <Stat label="VRAM allocation" value={gib(engine?.kv_vram_bytes, 3)} />
               <Stat label="Format" value={info.kvFormat ?? "—"} />
-              {timings?.promptTokens != null && <Stat label="Last chat cache hit" value={`${n(timings.cached)} / ${n(timings.promptTokens)}`} />}
+              {engine?.prefix_hits != null && engine.prefix_hits > 0 ? (
+                <Stat label="Prefix hits" value={n(engine.prefix_hits)} sub={engine.prefix_tokens_saved ? `${compact(engine.prefix_tokens_saved)} tok saved` : undefined} />
+              ) : timings?.promptTokens != null ? (
+                <Stat label="Last chat cache hit" value={`${n(timings.cached)} / ${n(timings.promptTokens)}`} />
+              ) : null}
             </div>
           </Card>
 

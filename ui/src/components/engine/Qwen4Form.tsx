@@ -379,6 +379,59 @@ export function Qwen4Form({
             Frees locked RAM first, then stops the engine to give 100% of VRAM &amp; RAM back. Wakes automatically when you send a message.
           </p>
         </div>
+
+        {/* Visual SSD Session Cache */}
+        <div className="flex flex-col gap-3 border-t border-border pt-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-[13px] font-normal text-foreground">Persist KV cache on SSD</span>
+              <span className="text-[11px] text-muted-foreground">
+                Keep agentic sessions cached across turns and sleep
+              </span>
+            </div>
+            <Switch
+              aria-label="Persist KV cache on SSD"
+              checked={value.kv_disk_dir.trim() !== ""}
+              disabled={disabled}
+              onCheckedChange={(on) =>
+                onChange({
+                  kv_disk_dir: on ? (value.kv_disk_dir.trim() || "C:\\Users\\babys\\qwen4-issue81\\kv-cache") : "",
+                  kv_disk_gb: value.kv_disk_gb > 0 ? value.kv_disk_gb : 100,
+                })
+              }
+            />
+          </div>
+
+          {value.kv_disk_dir.trim() !== "" ? (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] text-muted-foreground">SSD cache size cap</span>
+                <span className="metric text-xs text-foreground">{value.kv_disk_gb || 100} GB cap · LRU eviction</span>
+              </div>
+              <Slider
+                aria-label="SSD cache size cap in GB"
+                min={16}
+                max={256}
+                step={16}
+                value={[Math.min(256, Math.max(16, value.kv_disk_gb || 100))]}
+                disabled={disabled}
+                onValueChange={(v) => onChange({ kv_disk_gb: firstNumber(v) })}
+              />
+              <Input
+                aria-label="SSD cache folder path"
+                value={value.kv_disk_dir}
+                disabled={disabled}
+                spellCheck={false}
+                placeholder="C:\Users\babys\qwen4-issue81\kv-cache"
+                onChange={(e) => onChange({ kv_disk_dir: e.target.value })}
+                className="metric h-7 text-xs md:text-xs"
+              />
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                Sessions stay cached on SSD until this cap is reached (least-recently-used evicted first) and auto-save before sleep for instant resume.
+              </p>
+            </div>
+          ) : null}
+        </div>
       </div>
 
       <Fold

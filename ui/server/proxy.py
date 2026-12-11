@@ -61,6 +61,8 @@ QWEN4_DEFAULTS = {
     "ram_keep_free_gb": 4,    # minimum system RAM headroom kept free while locking experts
     "idle_ram_release_s": 120, # Level 1: unlock experts & shrink host KV after N idle seconds (0 = off)
     "idle_sleep_s": 300,       # Level 2: stop engine to free 100% VRAM+RAM after N idle seconds (0 = off)
+    "kv_disk_dir": "",         # SSD session cache folder (empty = off)
+    "kv_disk_gb": 100,         # SSD session cache LRU budget in GB
     "env": {"QWEN4_NO_KVSTAGE": "1"},
 }
 
@@ -676,8 +678,13 @@ def engine_env(c):
     """The child environment: os.environ plus qwen4.env (None = inherit, for the Inkling family)."""
     if family_of(c) != "qwen4":
         return None
+    q = qwen4_config(c)
     env = dict(os.environ)
-    env.update({str(k): str(v) for k, v in (qwen4_config(c).get("env") or {}).items()})
+    kv_dir = str(q.get("kv_disk_dir") or "").strip()
+    if kv_dir:
+        env["QWEN4_KV_DISK_DIR"] = kv_dir
+        env["QWEN4_KV_DISK_GB"] = str(max(1, int(q.get("kv_disk_gb") or 100)))
+    env.update({str(k): str(v) for k, v in (q.get("env") or {}).items()})
     return env
 
 
@@ -805,6 +812,12 @@ def engine_stop(manual=True, for_idle_sleep=False):
     global _proc, _want_running, _adopted, _idle_sleeping
     if EXTERNAL:
         return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
+    if for_idle_sleep and engine_running():
+        try:
+            req = urllib.request.Request(ENGINE + "/v1/kv/flush", data=b"{}", method="POST")
+            urllib.request.urlopen(req, timeout=8).read()
+        except Exception:
+            pass
     with _lock:
         _want_running = False
         _idle_sleeping = bool(for_idle_sleep)

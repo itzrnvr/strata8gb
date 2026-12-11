@@ -999,6 +999,33 @@ class StatsTests(unittest.TestCase):
             proxy._want_running = old_want
             proxy._proc = old_proc
 
+    def test_kv_disk_env_and_flush_before_idle_sleep(self):
+        cfg = {
+            "engine": "qwen4",
+            "qwen4": {"kv_disk_dir": r"D:\kv-cache", "kv_disk_gb": 128, "env": {"QWEN4_NO_KVSTAGE": "1"}},
+        }
+        env = proxy.engine_env(cfg)
+        self.assertEqual(env["QWEN4_KV_DISK_DIR"], r"D:\kv-cache")
+        self.assertEqual(env["QWEN4_KV_DISK_GB"], "128")
+
+        old_sleep = proxy._idle_sleeping
+        old_want = proxy._want_running
+        old_proc = proxy._proc
+        try:
+            proxy._proc = None
+            with mock.patch.object(proxy, "engine_running", return_value=True), \
+                 mock.patch.object(proxy.urllib.request, "urlopen") as url_mock, \
+                 mock.patch.object(proxy.subprocess, "run"):
+                url_mock.return_value.read.return_value = b'{"ok":true}'
+                res = proxy.engine_stop(manual=True, for_idle_sleep=True)
+            self.assertIs(res["ok"], True)
+            req = url_mock.call_args[0][0]
+            self.assertTrue(req.full_url.endswith("/v1/kv/flush"))
+        finally:
+            proxy._idle_sleeping = old_sleep
+            proxy._want_running = old_want
+            proxy._proc = old_proc
+
 
 class ExternalModeTests(unittest.TestCase):
     def setUp(self):

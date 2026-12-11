@@ -52,6 +52,11 @@ export interface EngineKv {
   vram_limit_bytes?: number;
   ram_limit_bytes?: number;
   ram_keep_free_bytes?: number;
+  idle_ram_release_s?: number;
+  idle_sleep_s?: number;
+  kv_disk_entries?: number;
+  kv_disk_bytes?: number;
+  kv_disk_budget_bytes?: number;
   idle_ram_released?: boolean;
   /** Engine process working set and private commit bytes, added by the proxy (null when unknown). */
   process_ws_bytes?: number | null;
@@ -267,6 +272,10 @@ export interface Qwen4Config {
   idle_ram_release_s: number;
   /** Level 2 deep idle sleep: stop engine to free all VRAM+RAM after N idle seconds (0 = off). */
   idle_sleep_s: number;
+  /** SSD session cache folder (empty = off). */
+  kv_disk_dir: string;
+  /** SSD session cache LRU budget in GB. */
+  kv_disk_gb: number;
   env: Record<string, string>;
 }
 
