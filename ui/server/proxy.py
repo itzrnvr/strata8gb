@@ -61,10 +61,11 @@ QWEN4_DEFAULTS = {
     "env": {"QWEN4_NO_KVSTAGE": "1"},
 }
 
-# VRAM the Qwen4 engine always spends before the expert cache: dense weights (2.50 GB) +
-# KV/indexer at 500K context on q4_0 (0.49 GB) + runtime workspace (~0.3 GB). The expert
-# cache gets whatever of vram_limit_gb remains above this.
-_VRAM_FIXED_GB = 3.3
+# VRAM the Qwen4 engine always spends before the expert cache, so vram_limit_gb is a TOTAL
+# driver-used budget: dense weights (2.50 GB) + indexer (0.76 GB) + VRAM KV cells (0.12 GB)
+# at 1M context on nvfp4c + CUDA context/workspace/driver remainder (~1.0 GB, measured:
+# driver total minus the itemized buffers). The expert cache gets the rest above this.
+_VRAM_FIXED_GB = 4.4
 
 # The flat Inkling keys are unchanged: the current UI reads them and sends them back.
 DEFAULT_CONFIG = {

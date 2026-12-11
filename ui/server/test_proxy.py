@@ -131,7 +131,7 @@ class CommandLineTests(unittest.TestCase):
         cfg = dict(self.cfg, engine="qwen4")
         cfg["qwen4"] = dict(cfg["qwen4"], vram_limit_gb=6.0, expert_cache_gb=0)
         a = proxy.build_args(cfg)
-        self.assertEqual(a[a.index("--expert-cache-gb") + 1], "2.7")   # 6.0 - fixed 3.3 GB
+        self.assertEqual(a[a.index("--expert-cache-gb") + 1], "1.6")   # 6.0 - fixed 4.4 GB
         orig = proxy._total_ram_gb
         proxy._total_ram_gb = lambda: 33.5
         try:
