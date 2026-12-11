@@ -216,7 +216,21 @@ export function MetricsPanel() {
   const lastRequest = engine?.last_request?.match(/prefill [\d.]+s \(([\d.]+) tok\/s\).*?\(([\d.]+) tok\/s\)/);
   const lastPrefill = lastRequest ? Number(lastRequest[1]) : timings?.prefillTps;
   const lastDecode = lastRequest ? Number(lastRequest[2]) : timings?.tps;
-  const phaseLabel = phase === "prefill" ? "Prefill" : phase === "decode" ? "Decode" : engine?.busy ? "Busy" : stats.engine_up ? "Idle" : "Offline";
+  const phaseLabel = stats.waking
+    ? "Waking"
+    : stats.idle_sleeping
+      ? "Sleeping"
+      : phase === "prefill"
+        ? "Prefill"
+        : phase === "decode"
+          ? "Decode"
+          : engine?.busy
+            ? "Busy"
+            : stats.engine_up
+              ? engine?.idle_ram_released
+                ? "Idle (RAM released)"
+                : "Idle"
+              : "Offline";
   const updated = new Date(stats.ts * 1000).toLocaleTimeString();
   const ramPct = memory && memory.total_bytes > 0 ? (memory.used_bytes / memory.total_bytes) * 100 : null;
   const memRows = buildMemoryRows({
@@ -231,6 +245,7 @@ export function MetricsPanel() {
     hostKvNowBytes: engine?.host_kv_now_bytes,
     hostKvCapacityBytes: engine?.host_kv_capacity_bytes,
     hostKvCellsNow: engine?.host_kv_cells_now,
+    pkHostBytes: engine?.pk_host_bytes,
     pfStageBytes: engine?.pf_stage_bytes,
     pleCacheBytes: engine?.ple_cache_bytes,
     gpuUsedBytes: gpu ? gpu.mem_used_mib * 1024 ** 2 : null,
@@ -387,6 +402,14 @@ export function MetricsPanel() {
               <Stat label="Temperature" value={gpu ? `${Math.round(gpu.temp_c)} °C` : "—"} />
               <Stat label="VRAM used" value={gib(gpu ? gpu.mem_used_mib * 1024 ** 2 : null)} sub={gpu ? `${gib(gpu.mem_free_mib * 1024 ** 2)} free` : undefined} />
             </div>
+            {engine?.vram_limit_bytes && engine.vram_limit_bytes > 0 ? (
+              <Meter
+                value={gpu ? gpu.mem_used_mib * 1024 ** 2 : null}
+                max={engine.vram_limit_bytes}
+                label="GPU VRAM vs budget"
+                detail={gpu ? `${gib(gpu.mem_used_mib * 1024 ** 2)} / ${gib(engine.vram_limit_bytes)}` : null}
+              />
+            ) : null}
             <MemoryBreakdown rows={memRows.vramRows} totalBytes={gpu ? gpu.mem_used_mib * 1024 ** 2 : null} />
             <MiniArea data={points} dataKey="gpu" unit="%" height={56} />
           </Card>
@@ -404,6 +427,14 @@ export function MetricsPanel() {
 
           {memRows.ramHeadlineBytes != null || memRows.ramRows.length > 0 ? (
             <Card title="Engine RAM" icon={<MemoryStick />}>
+              {engine?.ram_limit_bytes && engine.ram_limit_bytes > 0 && memRows.ramHeadlineBytes != null ? (
+                <Meter
+                  value={memRows.ramHeadlineBytes}
+                  max={engine.ram_limit_bytes}
+                  label="Engine RAM vs budget"
+                  detail={`${gib(memRows.ramHeadlineBytes)} / ${gib(engine.ram_limit_bytes)}`}
+                />
+              ) : null}
               {memRows.ramHeadlineBytes != null ? (
                 <Stat
                   label={engine?.process_ws_bytes != null ? "Process working set" : "Process private memory"}

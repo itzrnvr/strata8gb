@@ -1,8 +1,10 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Info, Plus, Trash2 } from "lucide-react";
+import { AlertTriangle, Info, Plus, Trash2 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -24,20 +26,50 @@ import {
   kvLabel,
   pairsToEnv,
 } from "@/lib/models";
+import {
+  IDLE_RAM_OPTIONS,
+  IDLE_SLEEP_OPTIONS,
+  RESOURCE_PROFILES,
+  estimateQwen4Resources,
+  formatIdleDuration,
+  matchingResourceProfile,
+  type HardwareCapacity,
+} from "@/lib/resourceBudget";
 import type { Qwen4Config } from "@/lib/types";
-import { Chip, FieldLabel, Fold, NumberField, PathField, ToggleRow } from "./Fields";
+import { Chip, FieldLabel, Fold, NumberField, PathField, ToggleRow, firstNumber } from "./Fields";
 
 /** Qwen4 model settings: the fields of the engine's `--ctx`, `--kv`, `--mtp` and cache flags. */
 export function Qwen4Form({
   value,
   onChange,
   disabled,
+  hardware = { totalVramGb: 8, totalRamGb: 32 },
 }: {
   value: Qwen4Config;
   onChange: (patch: Partial<Qwen4Config>) => void;
   disabled?: boolean;
+  hardware?: HardwareCapacity;
 }) {
-  const kvHint = "How the KV cache is stored. At 128K and more, f16 is too large for this PC; q8_0 or k8v4 fit.";
+  const kvHint = "How the KV cache is stored. At 128K and more, f16 is too large for this PC; q8_0, k8v4, or nvfp4c fit.";
+  const est = estimateQwen4Resources(value, hardware);
+  const activeProfile = matchingResourceProfile(value);
+  const activeProfileObj = RESOURCE_PROFILES.find((p) => p.id === activeProfile);
+
+  const vramMax = Math.max(6, Math.floor(hardware.totalVramGb * 2) / 2);
+  const vramSliderVal = Math.min(
+    vramMax,
+    Math.max(3.5, value.vram_limit_gb > 0 ? value.vram_limit_gb : est.effectiveVramGb),
+  );
+  const ramMax = Math.max(12, Math.floor(hardware.totalRamGb - 4));
+  const ramSliderVal = Math.min(
+    ramMax,
+    Math.max(6, value.ram_limit_gb > 0 ? value.ram_limit_gb : Math.round(est.effectiveRamGb)),
+  );
+
+  const vramDensePct = Math.min(100, ((est.denseVramGb + est.workspaceVramGb) / Math.max(1, hardware.totalVramGb)) * 100);
+  const vramExpertsPct = Math.min(Math.max(0, 100 - vramDensePct), (est.vramExpertsGb / Math.max(1, hardware.totalVramGb)) * 100);
+  const ramKvPct = Math.min(100, (est.kvFullGb / Math.max(1, hardware.totalRamGb)) * 100);
+  const ramExpertsPct = Math.min(Math.max(0, 100 - ramKvPct), (est.lockedExpertsFullGb / Math.max(1, hardware.totalRamGb)) * 100);
 
   return (
     <div className="flex flex-col gap-4">
@@ -127,52 +159,266 @@ export function Qwen4Form({
         disabled={disabled}
       />
 
+      <div className="flex flex-col gap-4 rounded-xl border border-border bg-card/50 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-[13px] font-medium text-foreground">Resource budget &amp; sleep</span>
+            <Badge variant="secondary">
+              {activeProfileObj ? activeProfileObj.label : "Custom"}
+            </Badge>
+          </div>
+          <span className="text-[11px] text-muted-foreground">
+            {activeProfileObj
+              ? activeProfileObj.subtitle
+              : `${value.vram_limit_gb > 0 ? `${value.vram_limit_gb} GB VRAM` : "Auto VRAM"} · ${
+                  value.ram_limit_gb > 0 ? `${value.ram_limit_gb} GB RAM` : "Auto RAM"
+                }`}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Hardware budget profiles">
+          {RESOURCE_PROFILES.map((profile) => (
+            <Chip
+              key={profile.id}
+              active={activeProfile === profile.id}
+              onClick={() => onChange(profile.patch)}
+              disabled={disabled}
+              label={`${profile.label}: ${profile.subtitle}`}
+            >
+              {profile.label}
+            </Chip>
+          ))}
+        </div>
+
+        {/* Visual VRAM budget */}
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[13px] font-normal text-foreground">VRAM budget</span>
+              <Chip
+                active={value.vram_limit_gb <= 0}
+                onClick={() => onChange({ vram_limit_gb: 0 })}
+                disabled={disabled}
+                label="Automatic VRAM budget"
+                className="min-h-6 px-2 text-[11px]"
+              >
+                Auto
+              </Chip>
+            </div>
+            <span className="metric text-xs text-foreground">
+              {value.vram_limit_gb > 0
+                ? `≤ ${value.vram_limit_gb.toFixed(1)} GB · ~${est.freeVramGb.toFixed(1)} GB free for PC`
+                : `Automatic (~${est.effectiveVramGb.toFixed(1)} GB)`}
+            </span>
+          </div>
+          <Slider
+            aria-label="VRAM budget in GB"
+            min={3.5}
+            max={vramMax}
+            step={0.5}
+            value={[vramSliderVal]}
+            disabled={disabled}
+            onValueChange={(v) => onChange({ vram_limit_gb: firstNumber(v) })}
+          />
+          <div
+            className="flex h-2.5 overflow-hidden rounded-full bg-[var(--ds-bg-neutral)]"
+            role="img"
+            aria-label="Estimated GPU VRAM allocation"
+          >
+            <div className="bg-link transition-all" style={{ width: `${vramDensePct}%` }} />
+            <div className="bg-[var(--ds-fill-success)] transition-all" style={{ width: `${vramExpertsPct}%` }} />
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-1.5 rounded-full bg-link" aria-hidden />
+              Dense+work ({(est.denseVramGb + est.workspaceVramGb).toFixed(1)} GB)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-1.5 rounded-full bg-[var(--ds-fill-success)]" aria-hidden />
+              VRAM experts (~{est.approxVramSlots} slots)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-1.5 rounded-full bg-[var(--ds-bg-neutral)] ring-1 ring-border" aria-hidden />
+              Free for PC (~{est.freeVramGb.toFixed(1)} GB)
+            </span>
+            {est.pkInHost ? <span className="text-[var(--ds-text-secondary)]">· Indexer in RAM</span> : null}
+          </div>
+          {est.vramWarning ? (
+            <div className="flex items-center gap-2 rounded-lg bg-warning-tint px-3 py-2 text-[12px] text-warning" role="status">
+              <AlertTriangle className="size-3.5 shrink-0" aria-hidden />
+              <span>{est.vramWarning}</span>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Visual RAM budget */}
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[13px] font-normal text-foreground">RAM budget</span>
+              <Chip
+                active={value.ram_limit_gb <= 0}
+                onClick={() => onChange({ ram_limit_gb: 0 })}
+                disabled={disabled}
+                label="Automatic RAM budget"
+                className="min-h-6 px-2 text-[11px]"
+              >
+                Auto
+              </Chip>
+            </div>
+            <span className="metric text-xs text-foreground">
+              {value.ram_limit_gb > 0
+                ? `≤ ${value.ram_limit_gb.toFixed(0)} GB · ~${est.freeRamGb.toFixed(0)} GB free for PC`
+                : `Automatic (~${est.effectiveRamGb.toFixed(0)} GB)`}
+            </span>
+          </div>
+          <Slider
+            aria-label="RAM budget in GB"
+            min={6}
+            max={ramMax}
+            step={1}
+            value={[ramSliderVal]}
+            disabled={disabled}
+            onValueChange={(v) => onChange({ ram_limit_gb: firstNumber(v) })}
+          />
+          <div
+            className="flex h-2.5 overflow-hidden rounded-full bg-[var(--ds-bg-neutral)]"
+            role="img"
+            aria-label="Estimated system RAM allocation at full context"
+          >
+            <div className="bg-[var(--ds-fill-warning)] transition-all" style={{ width: `${ramKvPct}%` }} />
+            <div className="bg-[var(--ds-fill-success)] transition-all" style={{ width: `${ramExpertsPct}%` }} />
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-1.5 rounded-full bg-[var(--ds-fill-warning)]" aria-hidden />
+              KV at {formatContext(value.max_context)} ({est.kvFullGb.toFixed(1)} GB, starts {est.kvStartGb.toFixed(1)} GB)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-1.5 rounded-full bg-[var(--ds-fill-success)]" aria-hidden />
+              Locked experts ({est.lockedExpertsFullGb.toFixed(1)} GB)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="size-1.5 rounded-full bg-[var(--ds-bg-neutral)] ring-1 ring-border" aria-hidden />
+              Free for PC (~{est.freeRamGb.toFixed(0)} GB)
+            </span>
+          </div>
+          {est.ramWarning ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-warning-tint px-3 py-2 text-[12px] text-warning" role="status">
+              <span className="flex min-w-0 items-center gap-2">
+                <AlertTriangle className="size-3.5 shrink-0" aria-hidden />
+                <span>{est.ramWarning}</span>
+              </span>
+              {est.suggestNvfp4c ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={disabled}
+                  onClick={() => onChange({ kv: "nvfp4c" })}
+                  className="h-6 border-[var(--ds-border-warning)] text-[11px] text-warning hover:bg-warning-tint hover:text-warning"
+                >
+                  Switch KV to nvfp4c
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        {/* Visual Idle Auto-Sleep */}
+        <div className="flex flex-col gap-3 border-t border-border pt-3">
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13px] font-normal text-foreground">Release RAM when idle</span>
+              <span className="metric text-xs text-muted-foreground">{formatIdleDuration(value.idle_ram_release_s)}</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Release RAM when idle">
+              {IDLE_RAM_OPTIONS.map((opt) => (
+                <Chip
+                  key={opt.seconds}
+                  active={value.idle_ram_release_s === opt.seconds}
+                  onClick={() => onChange({ idle_ram_release_s: opt.seconds })}
+                  disabled={disabled}
+                >
+                  {opt.label}
+                </Chip>
+              ))}
+              {!IDLE_RAM_OPTIONS.some((opt) => opt.seconds === value.idle_ram_release_s) ? (
+                <Chip active onClick={() => {}} disabled={disabled}>
+                  {formatIdleDuration(value.idle_ram_release_s)}
+                </Chip>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13px] font-normal text-foreground">Full sleep (free 100% VRAM &amp; RAM)</span>
+              <span className="metric text-xs text-muted-foreground">{formatIdleDuration(value.idle_sleep_s)}</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Full sleep idle timeout">
+              {IDLE_SLEEP_OPTIONS.map((opt) => (
+                <Chip
+                  key={opt.seconds}
+                  active={value.idle_sleep_s === opt.seconds}
+                  onClick={() => onChange({ idle_sleep_s: opt.seconds })}
+                  disabled={disabled}
+                >
+                  {opt.label}
+                </Chip>
+              ))}
+              {!IDLE_SLEEP_OPTIONS.some((opt) => opt.seconds === value.idle_sleep_s) ? (
+                <Chip active onClick={() => {}} disabled={disabled}>
+                  {formatIdleDuration(value.idle_sleep_s)}
+                </Chip>
+              ) : null}
+            </div>
+          </div>
+
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            Frees locked RAM first, then stops the engine to give 100% of VRAM &amp; RAM back. Wakes automatically when you send a message.
+          </p>
+        </div>
+      </div>
+
       <Fold
-        title="Memory"
+        title="Advanced memory"
         summary={[
-          value.ram_limit_gb > 0 ? `RAM limit ${value.ram_limit_gb} GB` : null,
-          value.vram_limit_gb > 0 ? `VRAM limit ${value.vram_limit_gb} GB` : null,
-          `expert cache ${value.expert_cache_gb > 0 ? `${value.expert_cache_gb} GB` : "automatic"}`,
+          `keep free ${value.ram_keep_free_gb} GB`,
+          value.vram_limit_gb > 0 ? "expert cache auto (budget)" : `expert cache ${value.expert_cache_gb > 0 ? `${value.expert_cache_gb} GB` : "automatic"}`,
           `host cache ${value.host_cache_gb > 0 ? `${value.host_cache_gb} GB` : "automatic"}`,
-        ]
-          .filter(Boolean)
-          .join(" · ")}
+        ].join(" · ")}
       >
         <div className="grid grid-cols-1 gap-x-4 gap-y-4 @min-[420px]:grid-cols-2">
           <NumberField
-            label="Expert cache (GB)"
+            label="Keep system RAM free (GB)"
+            value={value.ram_keep_free_gb}
+            onChange={(ram_keep_free_gb) => onChange({ ram_keep_free_gb })}
+            min={0}
+            step={0.5}
+            hint="Live OS RAM headroom kept free while locking experts so Windows never swaps other apps to SSD."
+            disabled={disabled}
+          />
+          <NumberField
+            label="Expert cache override (GB)"
             value={value.expert_cache_gb}
             onChange={(expert_cache_gb) => onChange({ expert_cache_gb })}
             min={0}
             step={1}
-            hint="0 lets the engine choose. Larger values keep more experts in memory."
-            disabled={disabled}
+            hint={
+              value.vram_limit_gb > 0
+                ? "Controlled by VRAM budget above while VRAM budget is set."
+                : "0 lets the engine choose. Larger values keep more experts in VRAM."
+            }
+            disabled={disabled || value.vram_limit_gb > 0}
           />
           <NumberField
-            label="Host cache (GB)"
+            label="Host cache override (GB)"
             value={value.host_cache_gb}
             onChange={(host_cache_gb) => onChange({ host_cache_gb })}
             min={0}
             step={1}
             hint="0 lets the engine choose. RAM kept for weights that do not fit in VRAM."
-            disabled={disabled}
-          />
-          <NumberField
-            label="RAM limit (GB)"
-            value={value.ram_limit_gb}
-            onChange={(ram_limit_gb) => onChange({ ram_limit_gb })}
-            min={0}
-            step={0.5}
-            hint="Total RAM the model may pin for experts. 0 = automatic. Lower leaves more room for other apps; long prompts get slower."
-            disabled={disabled}
-          />
-          <NumberField
-            label="VRAM limit (GB)"
-            value={value.vram_limit_gb}
-            onChange={(vram_limit_gb) => onChange({ vram_limit_gb })}
-            min={0}
-            step={0.5}
-            hint="Total model VRAM budget. The expert cache gets what remains after weights and KV (about 3.3 GB). 0 = automatic. Below about 4.5 GB long prompts fail."
             disabled={disabled}
           />
         </div>

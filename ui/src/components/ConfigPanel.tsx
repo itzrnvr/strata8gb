@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Boxes, Download, HardDrive, Play, RotateCw, Square } from "lucide-react";
+import { Boxes, Download, HardDrive, Moon, Play, RotateCw, Square } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -52,6 +52,7 @@ function StatusStrip({
   mtp,
   vram,
   running,
+  statusLabel,
 }: {
   family: ModelFamily | null;
   model: string;
@@ -60,6 +61,7 @@ function StatusStrip({
   mtp: boolean | null;
   vram: number | null;
   running: boolean;
+  statusLabel: string;
 }) {
   const items: { label: string; value: string; title?: string }[] = [
     { label: "Engine", value: family ? familyLabel(family) : "—" },
@@ -75,7 +77,7 @@ function StatusStrip({
         <span className="text-[12px] font-medium text-muted-foreground">Engine status</span>
         <Badge variant={running ? "success" : "secondary"} className="gap-1.5">
           <span className={cn("size-1.5 rounded-full", running ? "bg-success" : "bg-[var(--ds-text-muted)]")} aria-hidden />
-          {running ? "Running" : "Stopped"}
+          {statusLabel}
         </Badge>
       </div>
       <ul className="flex flex-wrap gap-x-4 gap-y-1.5 text-[12px]">
@@ -182,6 +184,24 @@ export function ConfigPanel() {
 
   const proc = stats?.engine_proc ?? null;
   const running = proc?.running ?? stats?.engine_up ?? false;
+  const sleeping = !!stats?.idle_sleeping && !running;
+  const waking = !!stats?.waking;
+  const ramReleased = running && !!stats?.engine?.idle_ram_released;
+  const statusLabel = waking
+    ? "Waking…"
+    : sleeping
+      ? "Sleeping · 0 VRAM"
+      : ramReleased
+        ? "Idle · RAM freed"
+        : running
+          ? "Running"
+          : "Stopped";
+  const hardware = {
+    totalVramGb: stats?.gpu
+      ? Math.max(4, Math.round(((stats.gpu.mem_used_mib + stats.gpu.mem_free_mib) / 1024) * 2) / 2)
+      : 8,
+    totalRamGb: stats?.memory ? Math.max(8, Math.round(stats.memory.total_bytes / 1e9)) : 32,
+  };
   const lastNote = engineOp?.done ? (engineOp.error ? null : engineOp.note) : null;
 
   const updateQwen4 = (patch: Partial<SettingsDraft["qwen4"]>) => {
@@ -255,6 +275,7 @@ export function ConfigPanel() {
             mtp={statusMtp}
             vram={statusVram}
             running={running}
+            statusLabel={statusLabel}
           />
 
           {/* ------------------------------------------------ Engine process */}
@@ -288,7 +309,7 @@ export function ConfigPanel() {
               action={
                 <Badge variant={running ? "success" : "secondary"} className="gap-2">
                   <span className={cn("size-1.5 rounded-full", running ? "bg-success" : "bg-[var(--ds-text-muted)]")} />
-                  {running ? "Running" : "Stopped"}
+                  {statusLabel}
                 </Badge>
               }
             >
@@ -311,7 +332,21 @@ export function ConfigPanel() {
                   className="h-7"
                 >
                   <Play className="size-3.5" />
-                  {busy && engineOp?.kind === "start" ? `Loading… ${elapsed} s` : "Load"}
+                  {busy && engineOp?.kind === "start"
+                    ? `${sleeping ? "Waking" : "Loading"}… ${elapsed} s`
+                    : sleeping
+                      ? "Wake"
+                      : "Load"}
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => void runEngineOp("sleep", () => engineAction("sleep"), { label: "engine" })}
+                  disabled={busy || !running}
+                  title="Free 100% of VRAM and RAM now; wakes automatically on next message"
+                  className="h-7"
+                >
+                  <Moon className="size-3.5" />
+                  {busy && engineOp?.kind === "sleep" ? "Sleeping…" : "Sleep"}
                 </Button>
                 <Button
                   variant="outline"
@@ -332,6 +367,11 @@ export function ConfigPanel() {
                   {busy && engineOp?.kind === "reload" ? `Reloading… ${elapsed} s` : "Reload"}
                 </Button>
               </div>
+              {sleeping ? (
+                <p className="text-xs text-muted-foreground">
+                  Sleeping — VRAM &amp; RAM are free for other apps. Sending any message wakes the engine automatically.
+                </p>
+              ) : null}
 
               {engineOp && engineOp.kind !== "apply" && engineOp.done && engineOp.error ? (
                 <p className="text-xs text-destructive" role="status">
@@ -492,7 +532,7 @@ export function ConfigPanel() {
             </div>
 
             {family === "qwen4" ? (
-              <Qwen4Form value={draft.qwen4} onChange={updateQwen4} disabled={external} />
+              <Qwen4Form value={draft.qwen4} onChange={updateQwen4} disabled={external} hardware={hardware} />
             ) : (
               <InklingForm value={draft.inkling} onChange={updateInkling} disabled={external} />
             )}
