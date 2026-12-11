@@ -575,8 +575,12 @@ fn render_content(v: Option<&Val>) -> Result<String, String> {
                         let ty = item.get("type").and_then(|t| t.as_str());
                         match ty {
                             Some("text") => out.push_str(&text_field(item)),
+                            // The engine has no vision adapter: this model file is text-only and the
+                            // <image_pad> marker is no special token of its vocabulary, so the old
+                            // placeholder string fed the model byte-fallback garbage. The image is
+                            // replaced by a plain marker instead (the owner, 9 Dec 2026).
                             Some("image") | Some("image_url") => {
-                                out.push_str("<|vision_start|><|image_pad|><|vision_end|>")
+                                out.push_str("[IMAGE_REMOVED]")
                             }
                             Some("video") | Some("video_url") => {
                                 out.push_str("<|vision_start|><|video_pad|><|vision_end|>")
@@ -4264,6 +4268,33 @@ mod tests {
         assert!(sent.contains(r#""name":"custom""#) && !sent.contains("strict") && !sent.contains("cache_control"), "{}", sent);
         assert!(!sent.contains("web_search") && !sent.contains("code_execution") && !sent.contains("tool_search"), "{}", sent);
         assert!(!render_request(&req).unwrap().contains("web_search"));
+    }
+
+    #[test]
+    fn an_image_part_renders_as_image_removed_never_as_vision_tokens() {
+        // The owner's rule of 9 Dec 2026: this engine has no vision adapter for the Qwen4 model,
+        // and <image_pad> is no special token of its vocabulary, so an image must never reach the
+        // template as the old vision marker string. Every surface that accepts images (chat
+        // `image`/`image_url`, a Messages image block, an image inside a tool_result) renders it.
+        let img = obj(vec![("type", s("image_url")), ("image_url", obj(vec![("url", s("data:image/png;base64,AAAA"))]))]);
+        let parts = Val::Arr(vec![obj(vec![("type", s("text")), ("text", s("Look "))]), img]);
+        let turn = obj(vec![("role", s("user")), ("content", parts)]);
+        let prompt = render_template(&[turn], None, "high", false).unwrap();
+        assert!(prompt.contains("user\nLook [IMAGE_REMOVED]<|im_end|>"), "{}", prompt);
+        assert!(!prompt.contains("vision_start") && !prompt.contains("image_pad"), "{}", prompt);
+        // a Messages image block and an image inside a tool_result take the same path
+        let body = parse(
+            r#"{"max_tokens":16,"messages":[
+                 {"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"look","input":{}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[
+                     {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}
+               ]}"#,
+        );
+        let req = anthropic_request(&body, "off", &no_turns()).unwrap();
+        let prompt = render_request(&req).unwrap();
+        assert_eq!(prompt.matches("[IMAGE_REMOVED]").count(), 2, "{}", prompt);
+        assert!(!prompt.contains("vision_start"), "{}", prompt);
     }
 
     #[test]
