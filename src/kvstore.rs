@@ -198,17 +198,19 @@ pub struct Manifest {
     pub tokens: usize,
     pub bytes: u64,
     pub created_unix: u64,
+    pub last_used_unix: u64,
 }
 
 impl Manifest {
     /// Serialize in the line format: `v1`, `tokens N`, `bytes N`,
-    /// `created N`, `file NAME`, then one `block HEX` line per block.
+    /// `created N`, `last_used N`, `file NAME`, then one `block HEX` line per block.
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         s.push_str("v1\n");
         s.push_str(&format!("tokens {}\n", self.tokens));
         s.push_str(&format!("bytes {}\n", self.bytes));
         s.push_str(&format!("created {}\n", self.created_unix));
+        s.push_str(&format!("last_used {}\n", self.last_used_unix));
         s.push_str(&format!("file {}\n", self.file));
         for b in &self.blocks {
             s.push_str(&format!("block {}\n", hex32(b)));
@@ -223,6 +225,7 @@ impl Manifest {
         let mut tokens: Option<usize> = None;
         let mut bytes: Option<u64> = None;
         let mut created_unix: Option<u64> = None;
+        let mut last_used_unix: Option<u64> = None;
         let mut file: Option<String> = None;
         let mut blocks: Vec<[u8; 32]> = Vec::new();
         let mut seen_version = false;
@@ -239,6 +242,8 @@ impl Manifest {
                 bytes = Some(v.trim().parse().ok()?);
             } else if let Some(v) = line.strip_prefix("created ") {
                 created_unix = Some(v.trim().parse().ok()?);
+            } else if let Some(v) = line.strip_prefix("last_used ") {
+                last_used_unix = Some(v.trim().parse().ok()?);
             } else if let Some(v) = line.strip_prefix("file ") {
                 let name = v.trim();
                 if name.is_empty() {
@@ -254,12 +259,14 @@ impl Manifest {
         if !seen_version {
             return None;
         }
+        let created = created_unix?;
         Some(Manifest {
             blocks,
             file: file?,
             tokens: tokens?,
             bytes: bytes?,
-            created_unix: created_unix?,
+            created_unix: created,
+            last_used_unix: last_used_unix.unwrap_or(created),
         })
     }
 }
@@ -371,34 +378,50 @@ impl Store {
         fs::write(self.manifest_path(m), m.to_text())
     }
 
+    /// Update `last_used_unix` on a hit so LRU eviction keeps active agentic
+    /// sessions and shared system prompts alive until the budget is exceeded.
+    pub fn touch(&self, m: &Manifest, now_unix: u64) -> io::Result<()> {
+        let mut updated = m.clone();
+        updated.last_used_unix = now_unix.max(m.last_used_unix);
+        self.record(&updated)
+    }
+
+    /// Count of valid manifests and total bytes in the store.
+    pub fn stats(&self) -> (usize, u64) {
+        let all = self.load_all();
+        let bytes = all.iter().map(|l| l.manifest.bytes).sum();
+        (all.len(), bytes)
+    }
+
     /// Sum of `bytes` over all parsable manifests in the store.
     pub fn total_bytes(&self) -> u64 {
         self.load_all().iter().map(|l| l.manifest.bytes).sum()
     }
 
     /// While the total stored bytes exceed `budget_bytes`, evict the
-    /// oldest manifest (by `created_unix`) together with its data file.
-    /// The single newest manifest is never evicted, even if it alone
-    /// exceeds the budget. Returns the freed bytes (sum of the evicted
-    /// manifests' `bytes`).
+    /// least-recently-used manifest (lowest `last_used_unix`, then oldest
+    /// `created_unix`) together with its data file.
+    /// The single most-recently-used manifest is never evicted, even if it
+    /// alone exceeds the budget. Returns the freed bytes.
     pub fn enforce_budget(&self) -> io::Result<u64> {
         let mut loaded = self.load_all();
         let mut total: u64 = loaded.iter().map(|l| l.manifest.bytes).sum();
         let mut freed: u64 = 0;
         while total > self.budget_bytes && loaded.len() > 1 {
-            let mut oldest = 0usize;
+            let mut lru = 0usize;
             for i in 1..loaded.len() {
                 let (cur, old) = (
                     &loaded[i].manifest,
-                    &loaded[oldest].manifest,
+                    &loaded[lru].manifest,
                 );
-                if cur.created_unix < old.created_unix
-                    || (cur.created_unix == old.created_unix && cur.file < old.file)
+                if cur.last_used_unix < old.last_used_unix
+                    || (cur.last_used_unix == old.last_used_unix && cur.created_unix < old.created_unix)
+                    || (cur.last_used_unix == old.last_used_unix && cur.created_unix == old.created_unix && cur.file < old.file)
                 {
-                    oldest = i;
+                    lru = i;
                 }
             }
-            let victim = loaded.remove(oldest);
+            let victim = loaded.remove(lru);
             match fs::remove_file(&victim.path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -454,6 +477,7 @@ mod tests {
             tokens,
             bytes,
             created_unix: created,
+            last_used_unix: created,
         }
     }
 
@@ -527,7 +551,7 @@ mod tests {
             1700000000,
         );
         let text = m.to_text();
-        assert!(text.starts_with("v1\ntokens 40000\nbytes 123456\ncreated 1700000000\nfile data-file.kvdata\n"));
+        assert!(text.starts_with("v1\ntokens 40000\nbytes 123456\ncreated 1700000000\nlast_used 1700000000\nfile data-file.kvdata\n"));
         assert_eq!(Manifest::parse(&text), Some(m.clone()));
         // Empty blocks also round-trip.
         let m0 = manifest(vec![], "partial.kvdata", 12, 34, 56);
@@ -661,6 +685,50 @@ mod tests {
         assert_eq!(store.total_bytes(), 5000);
         assert!(dir.join("only.kvdata").exists());
         assert!(dir.join(manifest_name(&last)).exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn parse_v1_without_last_used_falls_back_to_created() {
+        let legacy = "v1\ntokens 512\nbytes 1024\ncreated 1700000123\nfile old.kvdata\n";
+        let m = Manifest::parse(legacy).expect("legacy manifest parses");
+        assert_eq!(m.created_unix, 1700000123);
+        assert_eq!(m.last_used_unix, 1700000123);
+    }
+
+    #[test]
+    fn enforce_budget_evicts_lru_not_fifo_after_touch() {
+        let dir = test_dir("lru");
+        let store = Store::new(&dir, 2200);
+        let b1 = sha256(b"lru-1");
+        let b2 = sha256(b"lru-2");
+        let b3 = sha256(b"lru-3");
+        for (f, b, ts) in [("f1.kvdata", b1, 100), ("f2.kvdata", b2, 200), ("f3.kvdata", b3, 300)] {
+            fs::write(dir.join(f), vec![0u8; 1000]).unwrap();
+            store.record(&manifest(vec![b], f, BLOCK_TOKENS, 1000, ts)).unwrap();
+        }
+        // Touch the oldest entry (created=100) so it becomes the most recently used.
+        let m1 = manifest(vec![b1], "f1.kvdata", BLOCK_TOKENS, 1000, 100);
+        store.touch(&m1, 500).unwrap();
+
+        let freed = store.enforce_budget().unwrap();
+        assert_eq!(freed, 1000);
+        assert!(dir.join("f1.kvdata").exists(), "touched oldest entry must survive LRU eviction");
+        assert!(!dir.join("f2.kvdata").exists(), "untouched f2 (last_used=200) must be evicted");
+        assert!(dir.join("f3.kvdata").exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn stats_reports_entry_count_and_bytes() {
+        let dir = test_dir("stats");
+        let store = Store::new(&dir, 10_000);
+        assert_eq!(store.stats(), (0, 0));
+        let b1 = sha256(b"s1");
+        let b2 = sha256(b"s2");
+        store.record(&manifest(vec![b1], "s1.kvdata", BLOCK_TOKENS, 1200, 10)).unwrap();
+        store.record(&manifest(vec![b2], "s2.kvdata", BLOCK_TOKENS, 800, 20)).unwrap();
+        assert_eq!(store.stats(), (2, 2000));
         cleanup(&dir);
     }
 }

@@ -129,17 +129,36 @@ class CommandLineTests(unittest.TestCase):
 
     def test_qwen4_ram_and_vram_limits(self):
         cfg = dict(self.cfg, engine="qwen4")
-        cfg["qwen4"] = dict(cfg["qwen4"], vram_limit_gb=6.0, expert_cache_gb=0)
+        cfg["qwen4"] = dict(cfg["qwen4"], vram_limit_gb=4.0, ram_limit_gb=12.0,
+                            ram_keep_free_gb=4.0, idle_ram_release_s=120, expert_cache_gb=2.0)
         a = proxy.build_args(cfg)
-        self.assertEqual(a[a.index("--expert-cache-gb") + 1], "1.6")   # 6.0 - fixed 4.4 GB
-        orig = proxy._total_ram_gb
-        proxy._total_ram_gb = lambda: 33.5
+        self.assertEqual(a[a.index("--vram-limit-gb") + 1], "4")
+        self.assertEqual(a[a.index("--ram-limit-gb") + 1], "12")
+        self.assertEqual(a[a.index("--ram-keep-free-gb") + 1], "4")
+        self.assertEqual(a[a.index("--idle-ram-release-s") + 1], "120")
+        self.assertNotIn("--expert-cache-gb", a)
+        env = proxy.engine_env(cfg)
+        self.assertNotIn("QWEN4_LOCK_FREE_GB", env)
+
+    def test_qwen4_idle_sleep_and_auto_wake(self):
+        orig_start, orig_alive = proxy.engine_start, proxy._port_alive
+        calls = []
         try:
-            cfg["qwen4"] = dict(cfg["qwen4"], ram_limit_gb=8)
-            env = proxy.engine_env(cfg)
-            self.assertEqual(env["QWEN4_LOCK_FREE_GB"], "25.5")          # 33.5 total - 8 limit
+            proxy.engine_start = lambda manual=True, wait=True: (calls.append((manual, wait)) or {"ok": True})
+            proxy._port_alive = lambda: True
+            with proxy._lock:
+                proxy._idle_sleeping = True
+                proxy._waking = False
+            ok, err = proxy._ensure_awake_for_request(timeout_s=2.0)
+            self.assertTrue(ok, err)
+            self.assertEqual(calls, [(True, True)])
+            self.assertFalse(proxy._idle_sleeping)
+            self.assertFalse(proxy._waking)
         finally:
-            proxy._total_ram_gb = orig
+            proxy.engine_start, proxy._port_alive = orig_start, orig_alive
+            with proxy._lock:
+                proxy._idle_sleeping = False
+                proxy._waking = False
 
     def test_changing_the_qwen4_block_changes_the_command_line(self):
         cfg = proxy.default_config()
@@ -954,6 +973,58 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(proxy.family_from_models({"data": [{"id": "Inkling-2-Mini"}]}), "inkling")
         self.assertIsNone(proxy.family_from_models({"data": []}))
         self.assertIsNone(proxy.family_from_models(None))
+
+    def test_manual_sleep_sets_idle_sleeping_and_wakes_on_request(self):
+        old_sleep = proxy._idle_sleeping
+        old_want = proxy._want_running
+        old_proc = proxy._proc
+        try:
+            proxy._proc = None
+            with mock.patch.object(proxy.subprocess, "run"):
+                res = proxy.engine_stop(manual=True, for_idle_sleep=True)
+            self.assertIs(res["ok"], True)
+            self.assertIs(proxy._idle_sleeping, True)
+            self.assertIs(proxy._want_running, False)
+            self.assertIs(proxy._stats()["idle_sleeping"], True)
+
+            with mock.patch.object(proxy, "engine_running", side_effect=[False, True]), \
+                 mock.patch.object(proxy, "engine_start", return_value={"ok": True, "ready": True}) as start_mock, \
+                 mock.patch.object(proxy, "_port_alive", return_value=True):
+                ok, err = proxy._ensure_awake_for_request()
+            self.assertIs(ok, True)
+            self.assertEqual(err, "")
+            start_mock.assert_called_once_with(manual=True, wait=True)
+        finally:
+            proxy._idle_sleeping = old_sleep
+            proxy._want_running = old_want
+            proxy._proc = old_proc
+
+    def test_kv_disk_env_and_flush_before_idle_sleep(self):
+        cfg = {
+            "engine": "qwen4",
+            "qwen4": {"kv_disk_dir": r"D:\kv-cache", "kv_disk_gb": 128, "env": {"QWEN4_NO_KVSTAGE": "1"}},
+        }
+        env = proxy.engine_env(cfg)
+        self.assertEqual(env["QWEN4_KV_DISK_DIR"], r"D:\kv-cache")
+        self.assertEqual(env["QWEN4_KV_DISK_GB"], "128")
+
+        old_sleep = proxy._idle_sleeping
+        old_want = proxy._want_running
+        old_proc = proxy._proc
+        try:
+            proxy._proc = None
+            with mock.patch.object(proxy, "engine_running", return_value=True), \
+                 mock.patch.object(proxy.urllib.request, "urlopen") as url_mock, \
+                 mock.patch.object(proxy.subprocess, "run"):
+                url_mock.return_value.read.return_value = b'{"ok":true}'
+                res = proxy.engine_stop(manual=True, for_idle_sleep=True)
+            self.assertIs(res["ok"], True)
+            req = url_mock.call_args[0][0]
+            self.assertTrue(req.full_url.endswith("/v1/kv/flush"))
+        finally:
+            proxy._idle_sleeping = old_sleep
+            proxy._want_running = old_want
+            proxy._proc = old_proc
 
 
 class ExternalModeTests(unittest.TestCase):

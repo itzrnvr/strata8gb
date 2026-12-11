@@ -56,16 +56,15 @@ QWEN4_DEFAULTS = {
     "expert_cache_gb": 0,
     "host_cache_gb": 0,
     "chunk": 0,
-    "ram_limit_gb": 0,    # total model RAM budget for pinned experts (0 = automatic: QWEN4_LOCK_FREE_GB env)
-    "vram_limit_gb": 0,   # total model VRAM budget (0 = automatic expert cache)
+    "ram_limit_gb": 0,    # hard total model RAM budget in GB (0 = automatic)
+    "vram_limit_gb": 0,   # hard total model VRAM budget in GB (0 = automatic)
+    "ram_keep_free_gb": 4,    # minimum system RAM headroom kept free while locking experts
+    "idle_ram_release_s": 120, # Level 1: unlock experts & shrink host KV after N idle seconds (0 = off)
+    "idle_sleep_s": 300,       # Level 2: stop engine to free 100% VRAM+RAM after N idle seconds (0 = off)
+    "kv_disk_dir": "",         # SSD session cache folder (empty = off)
+    "kv_disk_gb": 100,         # SSD session cache LRU budget in GB
     "env": {"QWEN4_NO_KVSTAGE": "1"},
 }
-
-# VRAM the Qwen4 engine always spends before the expert cache, so vram_limit_gb is a TOTAL
-# driver-used budget: dense weights (2.50 GB) + indexer (0.76 GB) + VRAM KV cells (0.12 GB)
-# at 1M context on nvfp4c + CUDA context/workspace/driver remainder (~1.0 GB, measured:
-# driver total minus the itemized buffers). The expert cache gets the rest above this.
-_VRAM_FIXED_GB = 4.4
 
 # The flat Inkling keys are unchanged: the current UI reads them and sends them back.
 DEFAULT_CONFIG = {
@@ -125,6 +124,10 @@ _counters = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
 _win_lock = threading.RLock()        # serializes the one PDH query and the one NVML handle
 _pdh = {"open": False, "ok": False}  # lazily opened PDH query: thermal zones + processor counters
 _nvml = {"open": False, "ok": False}  # lazily opened NVML handle: GPU temperature
+_last_activity_ts = time.time()
+_idle_sleeping = False
+_waking = False
+_wake_lock = threading.Lock()
 _models_cache = {"key": None, "ts": 0.0, "result": None}
 _models_error = None             # the last model_dirs scan error (managed mode)
 _external_models_error = None    # the live engine's /v1/models error (external mode)
@@ -642,11 +645,20 @@ def build_args_qwen4(c):
     a = [EXE, "--qwen4", str(q["model"]), "--serve", "--host", "127.0.0.1", "--port", str(ENGINE_PORT),
          "--ctx", str(int(q["max_context"])), "--kv", str(q["kv"]),
          "--mtp" if q.get("mtp", True) else "--no-mtp"]
-    ecache = float(q.get("expert_cache_gb") or 0)
     vlim = float(q.get("vram_limit_gb") or 0)
+    rlim = float(q.get("ram_limit_gb") or 0)
+    kf = float(q.get("ram_keep_free_gb") or 0)
+    ir = q.get("idle_ram_release_s")
     if vlim > 0:
-        ecache = max(0.0, vlim - _VRAM_FIXED_GB)
-    if ecache > 0:
+        a += ["--vram-limit-gb", _fmt_num(vlim)]
+    if rlim > 0:
+        a += ["--ram-limit-gb", _fmt_num(rlim)]
+    if kf > 0:
+        a += ["--ram-keep-free-gb", _fmt_num(kf)]
+    if ir is not None and int(ir) >= 0:
+        a += ["--idle-ram-release-s", str(int(ir))]
+    ecache = float(q.get("expert_cache_gb") or 0)
+    if vlim <= 0 and ecache > 0:
         a += ["--expert-cache-gb", _fmt_num(ecache)]
     if float(q.get("host_cache_gb") or 0) > 0:
         a += ["--host-cache-gb", _fmt_num(q["host_cache_gb"])]
@@ -666,13 +678,13 @@ def engine_env(c):
     """The child environment: os.environ plus qwen4.env (None = inherit, for the Inkling family)."""
     if family_of(c) != "qwen4":
         return None
+    q = qwen4_config(c)
     env = dict(os.environ)
-    env.update({str(k): str(v) for k, v in (qwen4_config(c).get("env") or {}).items()})
-    rlim = float(qwen4_config(c).get("ram_limit_gb") or 0)
-    if rlim > 0:
-        tot = _total_ram_gb()
-        if tot > rlim:
-            env["QWEN4_LOCK_FREE_GB"] = "%.1f" % (tot - rlim)
+    env.update({str(k): str(v) for k, v in (q.get("env") or {}).items()})
+    kv_dir = str(q.get("kv_disk_dir") or "").strip()
+    if kv_dir:
+        env["QWEN4_KV_DISK_DIR"] = kv_dir
+        env["QWEN4_KV_DISK_GB"] = str(max(1, int(q.get("kv_disk_gb") or 100)))
     return env
 
 
@@ -740,7 +752,11 @@ def engine_start(manual=True, wait=True):
     start (`manual=True`) is always allowed and lifts a paused auto restart. A missing binary or
     model is refused before anything is spawned or recorded.
     """
-    global _proc, _proc_started, _want_running, _log_from, _adopted
+    global _proc, _proc_started, _want_running, _log_from, _adopted, _last_activity_ts, _idle_sleeping
+    if manual:
+        with _lock:
+            _last_activity_ts = time.time()
+            _idle_sleeping = False
     if EXTERNAL:
         return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
     with _lock:
@@ -791,13 +807,20 @@ def engine_start(manual=True, wait=True):
                      f"pid {pid} is still running, see engine.log"}
 
 
-def engine_stop(manual=True):
+def engine_stop(manual=True, for_idle_sleep=False):
     """End the engine process with its whole tree. `manual=False` is a guard stop (the reason stays)."""
-    global _proc, _want_running, _adopted
+    global _proc, _want_running, _adopted, _idle_sleeping
     if EXTERNAL:
         return {"ok": False, "error": "engine is managed outside the proxy (STRATA_EXTERNAL_ENGINE=1)"}
+    if for_idle_sleep and engine_running():
+        try:
+            req = urllib.request.Request(ENGINE + "/v1/kv/flush", data=b"{}", method="POST")
+            urllib.request.urlopen(req, timeout=8).read()
+        except Exception:
+            pass
     with _lock:
         _want_running = False
+        _idle_sleeping = bool(for_idle_sleep)
         if manual:
             st = _guard
             st.update(stop_reason=None, stop_pending=False, absent_since=None, cool_since=None, run_since=None)
@@ -1423,8 +1446,53 @@ def _guard_loop():
                 if not engine_start(manual=False, wait=False).get("ok"):
                     with _lock:
                         _guard["absent_since"] = time.time()   # a refusal re-arms the 15 s wait
+            elif running:
+                with _lock:
+                    cfg_now = json.loads(json.dumps(_cfg))
+                    last_act = _last_activity_ts
+                    eng_busy = bool((_snap.get("engine") or {}).get("busy"))
+                    req_active = _live.snapshot().get("active") is not None
+                if family_of(cfg_now) == "qwen4":
+                    idle_sleep_s = int(qwen4_config(cfg_now).get("idle_sleep_s") or 0)
+                    if idle_sleep_s > 0 and not eng_busy and not req_active and (time.time() - last_act) >= idle_sleep_s:
+                        engine_stop(manual=True, for_idle_sleep=True)
         except Exception:
             pass
+
+
+def _ensure_awake_for_request(timeout_s=60.0):
+    """Wake an idle-sleeping Qwen4 engine before forwarding an inference request."""
+    global _idle_sleeping, _waking, _last_activity_ts
+    with _lock:
+        if not _idle_sleeping:
+            return True, ""
+    with _wake_lock:
+        with _lock:
+            if not _idle_sleeping:
+                return True, ""
+            g = dict(_guard)
+        if g.get("ac_online") is False:
+            return False, "engine is in idle sleep and AC power is offline"
+        if g.get("cpu_c") is not None and g["cpu_c"] >= 88:
+            return False, f"engine is in idle sleep and CPU is hot ({g['cpu_c']} C)"
+        with _lock:
+            _waking = True
+        try:
+            res = engine_start(manual=True, wait=True)
+            if not res.get("ok"):
+                return False, res.get("error") or "failed to wake engine"
+            deadline = time.time() + timeout_s
+            while time.time() < deadline:
+                if _port_alive():
+                    with _lock:
+                        _idle_sleeping = False
+                        _last_activity_ts = time.time()
+                    return True, ""
+                time.sleep(0.25)
+            return False, "engine did not become ready after wake"
+        finally:
+            with _lock:
+                _waking = False
 
 
 # --------------------------------------------------------------------------- background loops
@@ -1558,6 +1626,8 @@ def _stats():
         family = family_of(cfg)
         models_error = _models_error
         ext_models_error = _external_models_error
+        idle_sleeping = _idle_sleeping
+        waking = _waking
     eng = s.get("engine") or {}
     models = s.get("models")
     saved = eng.get("prefix_tokens_saved", 0)
@@ -1585,6 +1655,8 @@ def _stats():
     s["engine_base"] = ENGINE
     s["config_source"] = "external" if EXTERNAL else "proxy"
     s["guard"] = guard
+    s["idle_sleeping"] = idle_sleeping
+    s["waking"] = waking
     s["gpu_card_source"] = s.get("gpu_card_source") or "none"
     if EXTERNAL:
         s["config"] = None
@@ -1706,6 +1778,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, engine_start())
         if p == "/api/engine/stop":
             return self._send(200, engine_stop())
+        if p == "/api/engine/sleep":
+            return self._send(200, engine_stop(manual=True, for_idle_sleep=True))
         if p == "/api/engine/reload":
             engine_stop()
             time.sleep(1)
@@ -1733,7 +1807,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
     def _proxy(self, method, body=None):
+        global _last_activity_ts
         target = engine_path(self.path)
+        tpath = target.split("?")[0]
+        if method == "POST" and tpath in ("/v1/chat/completions", "/v1/messages", "/v1/completions", "/v1/messages/count_tokens"):
+            ok, err = _ensure_awake_for_request()
+            if not ok:
+                return self._send(503, {"error": "engine waking/unavailable", "detail": err})
+        with _lock:
+            _last_activity_ts = time.time()
         rid = None
         if body and target.startswith("/v1/"):
             try:

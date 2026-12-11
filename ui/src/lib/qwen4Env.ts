@@ -139,7 +139,17 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     placeholder: "16",
     unsetBehavior: "Unset: 16 GB. Anything that is not a number also falls back to 16 GB.",
     explanation:
-      "The most disk space, in gigabytes, the prompt cache folder may use. Old checkpoints are dropped when the folder grows past this.",
+      "The most disk space, in gigabytes, the prompt cache folder may use. Least-recently-used checkpoints are dropped when the folder grows past this.",
+  },
+  {
+    key: "QWEN4_KV_DISK_MIN_TOKENS",
+    label: "Disk prompt cache minimum tokens",
+    kind: "number",
+    group: EVERYDAY,
+    placeholder: "2048",
+    unsetBehavior: "Unset: 2048 tokens. Shorter prompts skip SSD persistence.",
+    explanation:
+      "Minimum prompt or turn length (in tokens) before the engine saves a whole-state checkpoint to the SSD cache.",
   },
   {
     key: "QWEN4_PLE_CACHE_ROWS",
@@ -306,6 +316,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     unsetBehavior: "Unset: model weights are touched once at load so they are resident in RAM.",
     explanation:
       "Pre-touching reads each weight page once at start-up, which brings it into RAM early. Turning this off leaves that cost to whenever the weight is first used.",
+  },
+  {
+    key: "QWEN4_FORCE_PREFAULT",
+    label: "Force weight pre-touching under RAM limit",
+    kind: "toggle",
+    group: MEMORY,
+    exactOnValue: true,
+    unsetBehavior: "Unset: when --ram-limit-gb is set, pre-touching all 18.8 GB of experts is skipped.",
+    explanation:
+      "When a RAM budget is active, only locked experts are faulted in. Setting this to 1 forces the full pre-touch walk anyway.",
   },
   {
     key: "QWEN4_NO_LOCK",
@@ -740,6 +760,15 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     unsetBehavior: "Unset: the KV store starts small and grows as needed. This switch works by setting the value 0, not 1.",
     explanation:
       "Growing means starting small and doubling the locked memory when the conversation outgrows it. Turning this switch on (value 0) locks the whole context size at once instead, as the engine originally did.",
+  },
+  {
+    key: "QWEN4_PK_HOST",
+    label: "Keep pooled indexer keys in host RAM",
+    kind: "toggle",
+    group: ATTENTION,
+    unsetBehavior: "Unset: --vram-limit-gb moves pooled indexer keys to host RAM automatically when VRAM is tight.",
+    explanation:
+      "Moves the pooled sparse-attention indexer keys (~0.74 GB at 1M context) from VRAM into growing pinned host RAM. Value 1 forces host RAM; 0 forces VRAM.",
   },
   {
     key: "QWEN4_ATTN_PER",

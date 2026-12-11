@@ -39,7 +39,23 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
   const lastRequest = engine?.last_request?.match(/prefill [\d.]+s \(([\d.]+) tok\/s\).*?\(([\d.]+) tok\/s\)/);
   const lastPrefill = lastRequest ? Number(lastRequest[1]) : timings?.prefillTps;
   const lastDecode = lastRequest ? Number(lastRequest[2]) : timings?.tps;
-  const phaseLabel = !stats ? "Connecting" : phase === "prefill" ? "Prefill" : phase === "decode" ? "Decode" : engine?.busy ? "Busy" : stats.engine_up ? "Idle" : "Offline";
+  const phaseLabel = !stats
+    ? "Connecting"
+    : stats.waking
+      ? "Waking"
+      : stats.idle_sleeping
+        ? "Sleeping"
+        : phase === "prefill"
+          ? "Prefill"
+          : phase === "decode"
+            ? "Decode"
+            : engine?.busy
+              ? "Busy"
+              : stats.engine_up
+                ? engine?.idle_ram_released
+                  ? "Idle (RAM freed)"
+                  : "Idle"
+                : "Offline";
 
   return (
     <aside className="h-full min-h-0 overflow-y-auto overscroll-contain" aria-label="Settings and metrics">

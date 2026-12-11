@@ -255,7 +255,7 @@ export interface EngineResponse {
   already?: boolean;
 }
 
-/** `POST /api/engine/start|stop|reload`. */
-export function engineAction(action: "start" | "stop" | "reload"): Promise<EngineResponse> {
+/** `POST /api/engine/start|stop|reload|sleep`. */
+export function engineAction(action: "start" | "stop" | "reload" | "sleep"): Promise<EngineResponse> {
   return postJson<EngineResponse>(`/api/engine/${action}`);
 }

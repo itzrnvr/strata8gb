@@ -6,6 +6,13 @@ State lives in three places, this file is the durable truth:
 - Rule: the manager flips labels AND checkboxes in the SAME action.
 - Dependency: `Blocked by: #N` in issue bodies; workers only get `status/ready`.
 
+## STATE at 11 Dec 2026: Qwen4 Production Readiness (Mega Issue #137, `wt/issue134-resource-budget`)
+
+- **Design & Decision Log:** [`docs/QWEN4_ARCHITECTURE_LOG.md`](docs/QWEN4_ARCHITECTURE_LOG.md) (ADR-001 through ADR-005).
+- **Consolidated `master` (`7394856`, PR #136):** includes disk KV Phase 1, `[IMAGE/VIDEO/AUDIO_REMOVED]`, `QWEN4_COMMIT=1`, `QWEN4_MMA8=1`, and small-cache prefill fallback (`#135`).
+- **In PR (`wt/issue134-resource-budget`, `#137`):** configurable hard VRAM/RAM budgets (`1M`-safe with `pk` in host `KvStore`), Level 1/2 idle sleep + flush-before-sleep + auto-wake, 3-tier agentic KV cache (Tier 0 live RAM, Tier 1 prompt-end snapshot, Tier 2 MTP-compatible `Q4PC1` SSD LRU cache), single-buffer `prefill_lm2`, global frequency-ranked hot-expert RAM locking, and visual Studio UI budget/sleep/SSD controls.
+- **Pending:** PC verification window once CPU < 72 °C (4 GB / 14 GB 1M check, `#120` `D=2,3`, `#121` `QWEN4_PPT`), then merge PR into `master`.
+
 ## STATE at 6 Dec 2026: Qwen4-35B-A3B (issue 81), manager-qwen4
 
 The owner uses the Qwen4 engine through Studio (port 8080 -> engine 127.0.0.1:8092: 500K context, `--mtp --kv q8_0`,

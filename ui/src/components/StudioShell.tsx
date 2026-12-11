@@ -5,8 +5,10 @@ import {
   CircleDot,
   FlaskConical,
   MessagesSquare,
+  Moon,
   PanelLeft,
   PanelRight,
+  Play,
   Settings2,
 } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -23,6 +25,7 @@ import { BenchPanel } from "./BenchPanel";
 import { MetricsPanel } from "./MetricsPanel";
 import { ThemeMenu } from "./ThemeMenu";
 import { useStudio } from "@/lib/store";
+import { engineAction } from "@/lib/api";
 import { useEngineInfo } from "@/lib/engineInfo";
 import { samplingKeyFor } from "@/lib/models";
 import { useIsPhone } from "@/hooks/useMediaQuery";
@@ -134,6 +137,12 @@ export function StudioShell() {
   const phase = useStudio((s) => s.phase);
   const liveTps = useStudio((s) => s.liveTps);
   const stats = useStudio((s) => s.stats);
+  const engineOp = useStudio((s) => s.engineOp);
+  const runEngineOp = useStudio((s) => s.runEngineOp);
+  const sleeping = !!stats?.idle_sleeping && !engineUp;
+  const waking = !!stats?.waking;
+  const ramReleased = engineUp && !!stats?.engine?.idle_ram_released;
+  const opBusy = !!engineOp && !engineOp.done;
   const panels = useStudio((s) => s.panels);
   const togglePanel = useStudio((s) => s.togglePanel);
   const leftTab = useStudio((s) => s.leftTab);
@@ -244,16 +253,38 @@ export function StudioShell() {
               render={
                 <div
                   role="status"
-                  aria-label={engineUp ? "Engine online" : "Engine offline"}
+                  aria-label={
+                    waking
+                      ? "Engine waking"
+                      : sleeping
+                        ? "Engine sleeping"
+                        : ramReleased
+                          ? "Engine idle with RAM freed"
+                          : engineUp
+                            ? "Engine online"
+                            : "Engine offline"
+                  }
                   className={cn(
                     "flex items-center gap-1.5 rounded-full px-2 py-1 text-xs max-sm:px-1.5",
-                    engineUp
-                      ? "text-[var(--ds-text-secondary)]"
-                      : "bg-danger-tint text-danger-text",
+                    waking
+                      ? "bg-warning-tint text-warning"
+                      : sleeping
+                        ? "bg-muted text-muted-foreground"
+                        : engineUp
+                          ? "text-[var(--ds-text-secondary)]"
+                          : "bg-danger-tint text-danger-text",
                   )}
                 >
-                  <CircleDot className={cn("size-3.5", engineUp ? "text-success" : "text-danger-text")} />
-                  <span className="hidden lg:inline">{engineUp ? "Online" : "Offline"}</span>
+                  {sleeping ? (
+                    <Moon className="size-3.5 text-muted-foreground" />
+                  ) : waking ? (
+                    <span className="size-1.5 animate-pulse rounded-full bg-warning" />
+                  ) : (
+                    <CircleDot className={cn("size-3.5", engineUp ? "text-success" : "text-danger-text")} />
+                  )}
+                  <span className="hidden lg:inline">
+                    {waking ? "Waking…" : sleeping ? "Sleeping" : ramReleased ? "RAM freed" : engineUp ? "Online" : "Offline"}
+                  </span>
                 </div>
               }
             />
@@ -262,11 +293,41 @@ export function StudioShell() {
                 ? `${engine.displayName ?? "engine"} · external engine${engine.engineBase ? ` · ${engine.engineBase}` : ""}${
                     stats?.engine_proc?.uptime_s ? ` · up ${Math.round(stats.engine_proc.uptime_s)}s` : ""
                   }`
-                : stats?.engine_proc?.running
-                  ? `PID ${stats.engine_proc.pid} · up ${stats.engine_proc.uptime_s}s`
-                  : "engine not running"}
+                : waking
+                  ? "Waking engine for incoming request…"
+                  : sleeping
+                    ? "Sleeping (0 VRAM & RAM used) · auto-wakes on next message"
+                    : stats?.engine_proc?.running
+                      ? `PID ${stats.engine_proc.pid} · up ${stats.engine_proc.uptime_s}s${ramReleased ? " · idle RAM released" : ""}`
+                      : "engine not running"}
             </TooltipContent>
           </Tooltip>
+
+          {!engine.external && engineUp ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={opBusy}
+              onClick={() => void runEngineOp("sleep", () => engineAction("sleep"), { label: "engine" })}
+              title="Sleep now (free 100% VRAM & RAM; wakes automatically on next message)"
+              className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            >
+              <Moon className="size-3.5" />
+              <span className="hidden sm:inline">Sleep</span>
+            </Button>
+          ) : !engine.external && sleeping ? (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={opBusy}
+              onClick={() => void runEngineOp("start", () => engineAction("start"), { label: "engine" })}
+              title="Wake engine now"
+              className="h-7 gap-1 px-2 text-xs"
+            >
+              <Play className="size-3.5" />
+              <span className="hidden sm:inline">Wake</span>
+            </Button>
+          ) : null}
 
               <TabsList variant="line" className="gap-0">
                 <TabsTrigger

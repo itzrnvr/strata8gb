@@ -13,7 +13,7 @@ export interface TpsPoint {
   tps: number;
 }
 
-export type EngineOpKind = "load" | "apply" | "start" | "stop" | "reload";
+export type EngineOpKind = "load" | "apply" | "start" | "stop" | "reload" | "sleep";
 
 /** One engine action in flight (or the last one that finished, so its error stays readable). */
 export interface EngineOp {
@@ -373,11 +373,17 @@ export const useStudio = create<StudioState>()(
             return false;
           }
 
-          if (kind === "stop") {
+          if (kind === "stop" || kind === "sleep") {
             await get().refreshStats();
             await get().refreshConfig();
             await get().loadModels();
-            patchOp({ done: true, note: "Engine unloaded." });
+            patchOp({
+              done: true,
+              note:
+                kind === "sleep"
+                  ? "Engine is sleeping — VRAM & RAM freed. Sends wake it automatically."
+                  : "Engine unloaded.",
+            });
             return true;
           }
 
