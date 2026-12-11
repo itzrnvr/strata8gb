@@ -10047,6 +10047,342 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_mma3s_ldm(int ty, const
     q4_moe_mma3s_body<-1, false, true>(ty, slots, seg_start, seg_cnt, X, AQ, ff, K, tiles, nullptr, 0);
 }
 
+__device__ __forceinline__ void q4_moe_mma8_body(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ,
+        int ff, int N, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) {
+    enum { MIN = TY != 23, G = TY == 23 ? 136 : (TY == 12 ? 144 : 176),
+           HB = TY == 23 ? 8 : (TY == 12 ? 16 : 48),
+           DPS = MIN ? 128 : 64, XBUF = 72 * 16 };   // the min term applies to Q4_K and Q5_K, as in mma3
+    __shared__ __align__(16) Q4M8Sh<DPS, HB> sh;
+    auto& Xs = sh.s.Xs; auto& Ws = sh.s.Ws; auto& dps = sh.s.dps; auto& rh = sh.s.rh;
+    int e, t0;
+    if (tiles != nullptr) { if ((int)blockIdx.y >= tiles[0]) return; e = tiles[2 + 2 * blockIdx.y]; t0 = tiles[3 + 2 * blockIdx.y]; }
+    else { e = blockIdx.z; t0 = blockIdx.y * 64; }
+    int cnt = seg_cnt[e];
+    if (t0 >= cnt) return;
+    const uint8_t* W = (const uint8_t*)(uintptr_t)slots[e];
+    int r0 = seg_start[e];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 2, wn = warp & 3;
+    int nkb = K >> 5, nst = nkb >> 1;
+    size_t rowb = type_row_bytes_dev(TY, K);   // one weight row (G bytes per block group of 256 weights)
+    int n0 = blockIdx.x * (SILU ? 64 : 128);
+    int wr = tid >> 1, wj = tid & 1;            // this thread's weight row, and its k block inside a stage
+    bool wv = SILU ? (n0 + (wr & 63) < ff) : (n0 + wr < N);
+    const uint8_t* wrow = W + (size_t)(wv ? (SILU ? (wr < 64 ? n0 + wr : ff + n0 + wr - 64) : n0 + wr) : 0) * rowb;
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+#ifdef Q4_KBENCH_TIMING
+    unsigned long long tp0 = 0, tp1 = 0, tp2 = 0, tp3 = 0, tp4 = 0, tp5 = 0; int tn = 0;
+#endif
+    // A CTA reuses this tile's token IDs through every K stage (rows past the segment's end read its first row and
+    // are dropped by the zero-fill below).
+    auto source_row = [&](int row) {
+        if (!DIRECT) return r0 + (t0 + row < cnt ? t0 + row : 0);
+        if (t0 + row >= cnt) return 0;
+        int sorted = r0 + t0 + row;
+        return sorted < pairs ? perm[sorted] : sorted - pairs;
+    };
+    // X sources: one pointer per copied word (36-byte Q8_1 blocks, advanced two blocks per stage) and the word's place
+    // in an X slot. Thread i copies word q = tid & 7 of k block j = (tid >> 3) & 1 of row (tid + 256 * i) >> 4:
+    // 16-byte chunk (2 * j + (q >> 2)) of the row, word (q & 3) of the chunk.
+    const Q81Block* xp[5]; bool xv[5]; int xoff[5];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int row = (tid + i * 256) >> 4, j = (tid >> 3) & 1, q = tid & 7;
+        xv[i] = t0 + row < cnt;
+        xp[i] = X + (size_t)source_row(row) * nkb + j;
+        xoff[i] = row * 16 + 4 * ((2 * j + (q >> 2)) ^ ((row >> 1) & 3)) + (q & 3);
+    }
+    int hrow = tid >> 1;
+    xv[4] = tid < 128 && t0 + hrow < cnt;
+    xp[4] = X + (size_t)source_row(hrow) * nkb + (tid & 1);
+    xoff[4] = 1024 + 32 * (hrow >> 4) + 4 * (hrow & 7) + 2 * ((hrow >> 3) & 1) + (tid & 1);
+    int* xdst;                                  // the X slot the next copies go to
+    auto xword = [&](int i) { q4_cpa4(xdst + xoff[i], (const int*)xp[i] + 1 + (tid & 7), xv[i]); xp[i] += 2; };
+    auto xhead = [&] { if (tid < 128) { q4_cpa4(xdst + xoff[4], xp[4], xv[4]); xp[4] += 2; } };
+    auto xload = [&](int* xt) { xdst = xt; xword(0); xword(1); xword(2); xword(3); xhead(); };
+    // The 16 bytes this thread unpacks one stage later: block (2 * st + wj) of row wr. IQ4_XS: the block's own 16
+    // bytes (8-byte aligned only, so two 8-byte loads); Q4_K / Q5_K: this thread's half of the block pair's 32 bytes.
+    // Two registers: `near` holds the bytes of stage st + 1 when stage st starts, `far` those of stage st + 2 (a read
+    // is always two stages ahead of its unpack: one stage is not enough for a read that needs about 2500 cycles).
+    int4 rn, rf;
+    auto wq_load = [&](int st, int4& out) {
+        if (wv) {
+            const uint8_t* q = wrow + (size_t)(st >> 2) * G;
+            if (TY == 23) {
+                q += 8 + ((st * 2 + wj) & 7) * 16;
+                int2 a = *(const int2*)q, c = *(const int2*)(q + 8);
+                out = make_int4(a.x, a.y, c.x, c.y);
+            } else {
+                out = *(const int4*)(q + (TY == 12 ? 16 : 48) + 32 * (st & 3) + 16 * wj);
+            }
+        } else {
+            out = make_int4(0, 0, 0, 0);
+        }
+    };
+    // The header of block group g (its four stages are 4g .. 4g + 3), read by the unpack of those stages: cp.async
+    // into ring slot g & 1, one 8- or 16-byte copy per row by the first thread of the row (Q5_K: three).
+    auto wh_fetch = [&](int g) {
+        if (wv && wj == 0) {
+            const uint8_t* b = wrow + (size_t)g * G;
+            uint8_t* h = &rh[g & 1][wr][0];
+            if (TY == 23) q4_cpa8(h, b, true); else q4_cpa16(h, b, true);
+            if (TY == 13) { q4_cpa16(h + 16, b + 16, true); q4_cpa16(h + 32, b + 32, true); }
+        }
+    };
+    // Unpack the stage whose bytes are in `in` into buffer ss & 1 of the int8 tile and the scale slots.
+    auto wstore = [&](int ss, const int4& in) {
+        int w8[8], r[16], h[4]; float pdw = 0.f, pmw = 0.f;
+        // the other k block of a Q4_K / Q5_K row is in the partner lane's bytes: the even block is the low nibbles of
+        // both halves of the pair, the odd block the high nibbles, so both threads need both halves
+        int4 oth;
+        oth.x = __shfl_xor_sync(0xffffffffu, in.x, 1); oth.y = __shfl_xor_sync(0xffffffffu, in.y, 1);
+        oth.z = __shfl_xor_sync(0xffffffffu, in.z, 1); oth.w = __shfl_xor_sync(0xffffffffu, in.w, 1);
+        if (wv) {
+            const uint8_t* hb = &rh[(ss >> 2) & 1][wr][0];
+            if (TY == 23) {
+                r[0] = in.x; r[1] = in.y; r[2] = in.z; r[3] = in.w;
+                int2 y = *(const int2*)hb; h[0] = y.x; h[1] = y.y;
+            } else {
+                int4 lo = wj ? oth : in, hi = wj ? in : oth;
+                r[0] = lo.x; r[1] = lo.y; r[2] = lo.z; r[3] = lo.w; r[4] = hi.x; r[5] = hi.y; r[6] = hi.z; r[7] = hi.w;
+                int4 y = *(const int4*)hb; h[0] = y.x; h[1] = y.y; h[2] = y.z; h[3] = y.w;
+                if (TY == 13) {
+                    int4 a = *(const int4*)(hb + 16), c = *(const int4*)(hb + 32);
+                    r[8] = a.x; r[9] = a.y; r[10] = a.z; r[11] = a.w; r[12] = c.x; r[13] = c.y; r[14] = c.z; r[15] = c.w;
+                }
+            }
+            kq_unpack8_r<TY>(r, ss * 2 + wj, w8); kq_dm_r<TY>(h, ss * 2 + wj, pdw, pmw);
+        } else {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) w8[q] = 0;
+        }
+        const int swz = (wr >> 1) & 3;           // the row's chunk swizzle
+        int* wsr = Ws[ss & 1][wr];
+        *(int4*)&wsr[4 * ((2 * wj) ^ swz)] = make_int4(w8[0], w8[1], w8[2], w8[3]);
+        *(int4*)&wsr[4 * ((2 * wj + 1) ^ swz)] = make_int4(w8[4], w8[5], w8[6], w8[7]);
+        if (MIN) { dps[ss & 1][wr][wj] = pdw; dps[ss & 1][wr][2 + wj] = pmw; }
+        else dps[ss & 1][wr >> 1][2 * (wr & 1) + wj] = pdw;
+#ifdef Q4_KBENCH_DEBUG
+        if (tid < 2 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && ss == 0)
+            printf("wstore ss %d kb %d tid %d: r %08x %08x %08x %08x h %08x %08x | w8 %08x %08x %08x %08x %08x %08x %08x %08x d %.6g m %.6g\n",
+                   ss, ss * 2 + wj, tid, r[0], r[1], r[2], r[3], h[0], h[1], w8[0], w8[1], w8[2], w8[3], w8[4], w8[5], w8[6], w8[7], pdw, pmw);
+#endif
+    };
+    // Shared addresses of this lane, hoisted. X: its token row (lane & 15) of the warp's 32 rows, the 16-byte chunk of
+    // k block 0 and of k block 1 in that row, and the header quad of its token rows grp and grp + 8 (relative to the
+    // row address). W: its weight row (8 * (lane >> 4) + (lane & 7)) of the warp's 32 columns and the chunk of k block
+    // j in it. Scales: the slot of weight rows (2 * tig, 2 * tig + 1), or of that row pair.
+    const unsigned xbase = (unsigned)__cvta_generic_to_shared(&Xs[0][0][0]);
+    const unsigned wbase = (unsigned)__cvta_generic_to_shared(&Ws[0][0]);
+    const unsigned dbase = (unsigned)__cvta_generic_to_shared(&dps[0][MIN ? (wn * 32 + tig * 2) : ((wn * 32 >> 1) + tig)][0]);
+    const int xrow = 2048 * wm + 64 * (lane & 15), xswz = ((lane & 15) >> 1) & 3;   // a warp covers 32 rows
+    const int ax0 = 16 * ((lane >> 4) ^ xswz), ax1 = 16 * ((2 + (lane >> 4)) ^ xswz);
+    const int xhh = 4096 - 1792 * wm - 64 * (lane & 15) + 16 * grp;               // header quad, relative to xrow
+    const int wrowo = 2048 * wn + 64 * (((lane >> 4) << 3) + (lane & 7)), wswz = ((lane & 7) >> 1) & 3;
+    const int bx0 = 16 * (((lane >> 3) & 1) ^ wswz), bx1 = 16 * ((2 + ((lane >> 3) & 1)) ^ wswz);
+    const int bias = Q4_I2F_BIAS;
+    // Prologue, three commit groups (the first block group's header; X(0); X(1)), and the packed bytes of stages 0, 1
+    // and 2 read into registers (a read's latency is met here once per block). After the first wait everything stage 0
+    // computes with has landed.
+    if (!PW) wh_fetch(0);
+    asm volatile("cp.async.commit_group;\n" ::);
+    if (!PX) xload(&Xs[0][0][0]);
+    asm volatile("cp.async.commit_group;\n" ::);
+    if (!PX) xload(&Xs[1][0][0]);
+    asm volatile("cp.async.commit_group;\n" ::);
+    int4 rfirst;
+    if (!PW) wq_load(0, rfirst);
+    if (!PX || !PW) asm volatile("cp.async.wait_group 1;\n" ::);
+    __syncthreads();
+    if (!PW) { wstore(0, rfirst); if (nst > 1) wq_load(1, rn); if (nst > 2) wq_load(2, rf); }
+    int bi = 0;                                  // X slot of the current stage
+    for (int st = 0; st < nst; ++st) {
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long ta = clock64();
+#endif
+        // X(st) was copied two stages ago and the block header that the unpack below reads was issued at least two
+        // stages ago; the group committed last stage may still be in flight. The barrier releases the X slot that
+        // stage st - 1 has finished reading, and publishes the int8 tile of stage st, written before the previous
+        // barrier.
+        if (!PX || !PW) asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long tb = clock64();
+#endif
+        // The bytes of stage st + 1 (read two stages ago) go to the tile buffer that stage st - 1 has finished
+        // reading. Then the two registers shift: `near` takes the bytes of stage st + 2 it had as `far`, and `far`
+        // reads the bytes of stage st + 3 (two stages ahead of their own unpack, with the compute below in between).
+        if (!PW && st + 1 < nst) wstore(st + 1, rn);
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long tu = clock64();
+#endif
+        if (!PW && st + 2 < nst) rn = rf;
+        if (!PW && st + 3 < nst) wq_load(st + 3, rf);
+        // the int8 tile and its scales of the current stage's buffer
+        const unsigned wb = wbase + (unsigned)(st & 1) * (128 * 16 * 4), db = dbase + (unsigned)(st & 1) * (DPS * 16);
+        const unsigned xb = xbase + bi * (XBUF * 4) + xrow;
+        unsigned h4[2][4];                       // [mt][2 * hb + j]: the (d, s) header word of token row grp + 8 * hb
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) q4_lds128u(xb + xhh + 128 * mt, h4[mt]);
+        int af[2][2][4];                         // A fragments [j][mt]
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) q4_ldm4(xb + 1024 * mt + (j ? ax1 : ax0), af[j][mt]);
+#pragma unroll
+        for (int np = 0; np < 2; ++np) {
+            int bb[2][4];                        // B fragments [j] of the warp's 8-column group np
+#pragma unroll
+            for (int j = 0; j < 2; ++j) q4_ldm4(wb + wrowo + 1024 * np + (j ? bx1 : bx0), bb[j]);
+#pragma unroll
+            for (int nt2 = 0; nt2 < 2; ++nt2) {
+                const int nt = 2 * np + nt2;
+                // weight scales of rows 2 * tig (fd 0, 1) and 2 * tig + 1 (fd 2, 3), k blocks 0 and 1
+                float fd[4], fm[4];
+                if (MIN) {
+                    q4_lds128(db + nt * 128, fd[0], fd[1], fm[0], fm[1]);
+                    q4_lds128(db + nt * 128 + 16, fd[2], fd[3], fm[2], fm[3]);
+                } else {
+                    q4_lds128(db + nt * 64, fd[0], fd[1], fd[2], fd[3]);
+                }
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    float dA[2][2], sA[2][2];    // [mt][hb]: activation scale of token row grp + 8 * hb in k block j
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        if (MIN) { q4_h2f(h4[mt][j], dA[mt][0], sA[mt][0]); q4_h2f(h4[mt][2 + j], dA[mt][1], sA[mt][1]); }
+                        else { dA[mt][0] = q4_hf(h4[mt][j]); dA[mt][1] = q4_hf(h4[mt][2 + j]); }
+                    }
+                    int c[2][4];
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt)
+                        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                            : "=r"(c[mt][0]), "=r"(c[mt][1]), "=r"(c[mt][2]), "=r"(c[mt][3])
+                            : "r"(af[j][mt][0]), "r"(af[j][mt][1]), "r"(af[j][mt][2]), "r"(af[j][mt][3]),
+                              "r"(bb[j][2 * nt2]), "r"(bb[j][2 * nt2 + 1]), "r"(bias));
+#ifdef Q4_KBENCH_DEBUG
+                    if (tid == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && st == 0)
+                        printf("NEW j %d nt %d: c %d %d %d %d | a0 %08x a1 %08x a2 %08x a3 %08x b0 %08x b1 %08x | dB %g %g\n", j, nt,
+                               c[0][0], c[0][1], c[0][2], c[0][3], af[j][0][0], af[j][0][1], af[j][0][2], af[j][0][3], bb[j][2 * nt2], bb[j][2 * nt2 + 1],
+                               fd[2 * (lane & 1)], fd[1 + 2 * (lane & 1)]);
+#endif
+                    // the two updates of mma3, in its order of operations: the scale of output row grp + 8 * (q >> 1)
+                    // in k block j times the scale of weight row 2 * tig + (q & 1) in k block j
+                    if (!NS)
+#pragma unroll
+                        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                acc[mt][nt][q] += q4_b2f(c[mt][q]) * (dA[mt][q >> 1] * fd[2 * (q & 1) + j]);
+                                if (MIN) acc[mt][nt][q] -= sA[mt][q >> 1] * fm[2 * (q & 1) + j];
+                            }
+                }
+            }
+        }
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long tc = clock64();
+#endif
+        // One commit group with the X tile of stage st + 2 (the slot that stage st - 1 has just finished reading)
+        // and the block header of the group that starts at stage st + 4 (its slot held the header of the group before
+        // the previous one, last read by the unpack of stage st - 1).
+        if (!PX && st + 2 < nst) { xdst = &Xs[bi == 0 ? 2 : bi - 1][0][0]; xword(0); xword(1); xword(2); xword(3); xhead(); }
+        if (!PW && st + 4 < nst && (st & 3) == 0) wh_fetch((st + 4) >> 2);
+        asm volatile("cp.async.commit_group;\n" ::);
+        bi = bi == 2 ? 0 : bi + 1;
+#ifdef Q4_KBENCH_TIMING
+        // wait | unpack | compute | issue (the copies of this stage), all per stage; tp5 is the unpack again
+        { unsigned long long td = clock64(); tp0 += tb - ta; tp2 += tu - tb; tp1 += tc - tu; tp4 += td - tc; tp3 += td - ta; tp5 += tu - tb; tn++; }
+#endif
+    }
+    // nothing reads the X slots and the header ring any more, but their copies may still be in flight: let them land before
+    // the epilogue reuses the memory
+    if (!PX || !PW) asm volatile("cp.async.wait_group 0;\n" ::);
+#ifdef Q4_KBENCH_TIMING
+    { int cb = (int)(blockIdx.z * gridDim.y * gridDim.x + blockIdx.y * gridDim.x + blockIdx.x); if (cb < 1024) {
+        unsigned long long* o = q4_tprof[cb][warp]; o[0] = tp0; o[1] = tp1; o[2] = tp2; o[3] = tp3; o[4] = tp4; o[5] = (unsigned long long)nst; o[6] = tp5; } }
+#endif
+    if (SILU) {
+        // epilogue: silu(gate) * up -> Q8_1 (warps 0-1 hold gate columns, 2-3 the matching up columns)
+
+        __syncthreads();
+        float* ub = sh.ub;   // 64 x 64 floats over the arrays of the main loop, all dead now
+        if (wn >= 2) {
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        int row = wm * 32 + mt * 16 + grp + (q >> 1) * 8, c = (wn - 2) * 32 + nt * 8 + tig * 2 + (q & 1);
+                        ub[row * 64 + c] = acc[mt][nt][q];
+                    }
+        }
+        __syncthreads();
+        if (wn < 2) {
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    int row = wm * 32 + mt * 16 + grp + hf * 8;
+                    float hv[8], amax = 0.f, sum = 0.f;
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+                            float gv = acc[mt][nt][hf * 2 + q], uv = ub[row * 64 + wn * 32 + nt * 8 + tig * 2 + q];
+                            float h = gv * q4_sigmoid(gv) * uv;
+                            hv[nt * 2 + q] = h; amax = fmaxf(amax, fabsf(h)); sum += h;
+                        }
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1)); amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    sum += __shfl_xor_sync(0xffffffffu, sum, 1); sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+                    if (t0 + row < cnt) {
+                        float d = q8_1_finite(q8_1_div(amax, 127.0f));
+                        Q81Block* blk = AQ + (size_t)(r0 + t0 + row) * (ff >> 5) + (n0 >> 5) + wn;
+#pragma unroll
+                        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                            for (int q = 0; q < 2; ++q) {
+                                int qi = 0;
+                                if (amax != 0.0f) { float qf = roundf(q8_1_div(hv[nt * 2 + q], d)); qi = (int)(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf)); }
+                                blk->qs[nt * 8 + tig * 2 + q] = (int8_t)qi;
+                            }
+                        if (tig == 0) { blk->d = f32_to_f16(d); blk->s = f32_to_f16(q8_1_finite(sum)); }
+                    }
+                }
+        }
+    } else {
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int ra = t0 + wm * 32 + mt * 16 + grp, rc = ra + 8;
+                int cc = n0 + wn * 32 + nt * 8 + tig * 2;
+                if (ra < cnt) { float* y = Y + (size_t)(r0 + ra) * N + cc; if (cc < N) y[0] = acc[mt][nt][0]; if (cc + 1 < N) y[1] = acc[mt][nt][1]; }
+                if (rc < cnt) { float* y = Y + (size_t)(r0 + rc) * N + cc; if (cc < N) y[0] = acc[mt][nt][2]; if (cc + 1 < N) y[1] = acc[mt][nt][3]; }
+            }
+    }
+}
+#define Q4_MMA8_ENTRY6(NAME, TY, SILU, DIRECT, PX, PW, NS) \
+extern "C" __global__ void __launch_bounds__(256, 2) NAME(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start, \
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ, \
+        int ff, int nn, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) { \
+    q4_moe_mma8_body<TY, SILU, DIRECT, PX, PW, NS>(slots, seg_start, seg_cnt, X, Y, AQ, ff, nn, K, tiles, perm, pairs); }
+#define Q4_MMA8_ENTRY(NAME, TY, SILU, DIRECT) Q4_MMA8_ENTRY6(NAME, TY, SILU, DIRECT, false, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s23, 23, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s12, 12, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s13, 13, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8sd23, 23, true, true)
+Q4_MMA8_ENTRY(q4_moe_mma8sd12, 12, true, true)
+Q4_MMA8_ENTRY(q4_moe_mma8sd13, 13, true, true)
+Q4_MMA8_ENTRY(q4_moe_mma8p23, 23, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8p12, 12, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8p13, 13, false, false)
+
 
 // tiled expert GEMM v4: CTA = 64 sorted token rows x 256 output rows, 8 warps (2 x 4, each 32 x 64: 16 MMAs a warp a
 // k-block), two k-blocks a stage. Activations by cp.async (double-buffered); the weight tile is single-buffered: the next
@@ -10494,6 +10830,7 @@ pub fn resident_ptx_source() -> String {
 }
 
 struct Fns {
+    moe_mma8s23: usize, moe_mma8s12: usize, moe_mma8s13: usize, moe_mma8sd23: usize, moe_mma8sd12: usize, moe_mma8sd13: usize, moe_mma8p23: usize, moe_mma8p12: usize, moe_mma8p13: usize,
     hc_norm: usize, hc_act: usize, hc_mixout: usize, hc_mixout_q8: usize, hc_post: usize,
     gdn_conv: usize, gdn_l2: usize, gdn_rec: usize,
     attn_prep: usize, attn: usize, attn2p: usize, idx_prep: usize, idx_pool: usize, idx_score: usize, idx_select: usize,
@@ -10501,6 +10838,19 @@ struct Fns {
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
     hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize,
+}
+
+impl Fns {
+    fn mma8_silu(&self, ty: i32, direct: bool) -> Option<usize> {
+        match (ty, direct) {
+            (23, false) => Some(self.moe_mma8s23), (12, false) => Some(self.moe_mma8s12), (13, false) => Some(self.moe_mma8s13),
+            (23, true) => Some(self.moe_mma8sd23), (12, true) => Some(self.moe_mma8sd12), (13, true) => Some(self.moe_mma8sd13),
+            _ => None,
+        }
+    }
+    fn mma8_plain(&self, ty: i32) -> Option<usize> {
+        match ty { 23 => Some(self.moe_mma8p23), 12 => Some(self.moe_mma8p12), 13 => Some(self.moe_mma8p13), _ => None }
+    }
 }
 
 struct GdnConvState {
@@ -10725,8 +11075,19 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
         };
+        // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
+        // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
+        {
+            let co = |fh: usize| unsafe { (cu.api.cu_func_set_attribute)(fh as crate::cu::CuFunction, 9, 100) };
+            for fh in [f.moe_mma8s23, f.moe_mma8s12, f.moe_mma8s13, f.moe_mma8sd23, f.moe_mma8sd12, f.moe_mma8sd13, f.moe_mma8p23, f.moe_mma8p12, f.moe_mma8p13] {
+                if envv("QWEN4_NO_CARVEOUT").is_none() { let _ = co(fh); }
+            }
+            if envv("QWEN4_CARVEOUT_OLD").is_some() {
+                for fh in [f.moe_mma3, f.moe_mma3_ldm, f.moe_mma3s, f.moe_mma3s_ldm, f.gemm_q8r_i8v2, f.gemm_q8r_i8v2_ldm] { let _ = co(fh); }
+            }
+        }
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
         let z = |n: usize| GpuAlloc::zero(cu, n);
@@ -13732,6 +14093,7 @@ impl<'a> Model<'a> {
         let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
         let overlap_experts = envv("QWEN4_PREFILL_DMA_OVERLAP").as_deref() == Some("1");
         let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
+        let mma8_on = envv("QWEN4_MMA8").is_some();   // v8 expert GEMM (bit-identical schedule change, opt-in)
         let check_silu = envv("QWEN4_SILU_CHECK").is_some();
         let direct_x = moe_sorted && fuse_silu && !check_silu
             && envv("QWEN4_MMA6").is_none() && envv("QWEN4_MOE_IQ4XS").is_none()
@@ -14218,6 +14580,11 @@ impl<'a> Model<'a> {
                             if mma1 {
                                 self.rl(r.f.moe_mma, ((nn / 64) as u32, ny as u32, nz as u32), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
                             } else {
+                                if mma8_on { if let Some(f8) = r.f.mma8_plain(ty as i32).filter(|_| kk % 128 == 0) {
+                                    let (mut yy, mut ni, mut zq, mut zf, mut z9, mut z10) = (y, nn as i32, 0u64, 0i32, 0u64, 0i32);
+                                    self.rl(f8, (((nn + 127) / 128) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut yy), cp(&mut zq), cp(&mut zf), cp(&mut ni), cp(&mut a7), cp(&mut a8), cp(&mut z9), cp(&mut z10)]);
+                                    return;
+                                } }
                                 let fk = if kk % 64 == 0 && envv("QWEN4_MMA2").is_none() { r.f.moe_mma3 } else { r.f.moe_mma2 };
                                 let fk = if tl != 0 { r.f.moe_mma3 } else { fk };
                                 let fk = if matrix_loads && fk == r.f.moe_mma3 { r.f.moe_mma3_ldm } else { fk };
@@ -14234,6 +14601,11 @@ impl<'a> Model<'a> {
                             // gate|up with silu*up -> Q8_1 in the epilogue (no f32 gate|up round trip)
                             let mma_s = |ty: GgmlType, slots: u64, st_: u64, cn: u64, ny: usize, nz: usize, tl: u64| {
                                 let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty as i32, slots, st_, cn, xg_all, aq_all, ff as i32, ne as i32, tl);
+                                if let Some(f8) = r.f.mma8_silu(ty as i32, direct_x).filter(|_| mma8_on) {
+                                    let (mut a9, mut a10, mut a0z, mut a6z) = (if direct_x { d_perm } else { 0u64 }, if direct_x { pairs as i32 } else { 0i32 }, 0u64, 0i32);
+                                    if direct_x { a4 = mq8_all; }
+                                    self.rl(f8, ((ff / 64) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a0z), cp(&mut a5), cp(&mut a6), cp(&mut a6z), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10)]);
+                                } else
                                 if direct_x {
                                     a4 = mq8_all;
                                     let (mut perm, mut n_routed) = (d_perm, pairs as i32);
@@ -14482,7 +14854,7 @@ impl<'a> Model<'a> {
             unsafe { (api.cu_event_elapsed_time)(&mut ms, e0, e1) };
             ms * 1000.0 / 30.0
         };
-        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("gemm_fp3", r.f.gemm_fp3), ("gdn_rec6", r.f.gdn_rec6), ("moe_mma5", r.f.moe_mma5)] {
+        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("gemm_fp3", r.f.gemm_fp3), ("gdn_rec6", r.f.gdn_rec6), ("moe_mma5", r.f.moe_mma5), ("mma8s23", r.f.moe_mma8s23), ("mma8s12", r.f.moe_mma8s12), ("mma8p23", r.f.moe_mma8p23), ("mma8p12", r.f.moe_mma8p12), ("mma8p13", r.f.moe_mma8p13)] {
             let at = |a: i32| -> i32 { let mut v = 0i32; unsafe { (api.cu_func_get_attribute)(&mut v, a, f as crate::cu::CuFunction) }; v };
             eprintln!("[benchgemm] {:14} regs {:3}  static smem {:6} B  local (spill) {:4} B", name, at(4), at(1), at(3));
         }
@@ -14541,6 +14913,13 @@ impl<'a> Model<'a> {
                 });
                 eprintln!("[benchgemm] experts {} {}x{} M {} ty {}: {} {:8.1} us {:6.1} TOPS", name, nn, kk, m, ty, kn, us, 2.0 * (nn * kk * m) as f64 / (us as f64 * 1e6));
             }
+            if let Some(f8) = r.f.mma8_plain(ty) {
+                let us = time(&|| {
+                    let (mut a1, mut a2, mut a3, mut a4, mut a5, mut zq, mut zf, mut a6, mut a7, mut z8, mut z9, mut z10) = (sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, 0u64, 0i32, nn as i32, kk as i32, 0u64, 0u64, 0i32);
+                    self.rl(f8, (((nn + 127) / 128) as u32, (rows / 64) as u32, ex as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut zq), cp(&mut zf), cp(&mut a6), cp(&mut a7), cp(&mut z8), cp(&mut z9), cp(&mut z10)]);
+                });
+                eprintln!("[benchgemm] experts {} {}x{} M {} ty {}: {:14} {:8.1} us {:6.1} TOPS", name, nn, kk, m, ty, "mma8", us, 2.0 * (nn * kk * m) as f64 / (us as f64 * 1e6));
+            }
             // mma6 against mma3 on the same inputs (random activations)
             {
                 let nb = m * q8b(kk);
@@ -14570,6 +14949,17 @@ impl<'a> Model<'a> {
                 let (mut diff, mut maxa, mut maxd) = (0usize, 0f32, 0f32);
                 for i in 0..y3.len() { if y3[i].to_bits() != y6[i].to_bits() { diff += 1; } maxa = maxa.max(y3[i].abs()); maxd = maxd.max((y3[i] - y6[i]).abs()); }
                 eprintln!("[benchgemm] experts {} mma6 vs mma3: {} of {} values differ, max |diff| {:e} (max |y| {:e})", name, diff, y3.len(), maxd, maxa);
+                if let Some(f8) = r.f.mma8_plain(ty) {
+                    let (mut a1, mut a2, mut a3, mut a4, mut a5, mut zq, mut zf, mut a6, mut a7, mut z8, mut z9, mut z10) = (sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, 0u64, 0i32, nn as i32, kk as i32, 0u64, 0u64, 0i32);
+                    self.rl(f8, (((nn + 127) / 128) as u32, (rows / 64) as u32, ex as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut zq), cp(&mut zf), cp(&mut a6), cp(&mut a7), cp(&mut z8), cp(&mut z9), cp(&mut z10)]);
+                    g.cu.sync()?;
+                    let mut b = vec![0u8; m * nn * 4];
+                    g.cu.dtoh(&mut b, ye.ptr)?;
+                    let y8: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    let (mut diff, mut maxd) = (0usize, 0f32);
+                    for i in 0..y3.len() { if y3[i].to_bits() != y8[i].to_bits() { diff += 1; } maxd = maxd.max((y3[i] - y8[i]).abs()); }
+                    eprintln!("[benchgemm] experts {} mma8 vs mma3: {} of {} values differ, max |diff| {:e}", name, diff, y3.len(), maxd);
+                }
             }
         }
         let uq = carve(ex * 2048 * 2048);
