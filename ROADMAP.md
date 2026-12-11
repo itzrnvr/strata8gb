@@ -1,5 +1,26 @@
 # Roadmap (machine-readable; the manager updates after every merge)
 
+## Qwen4 DFlash2 and memory-budget audit, December 12
+
+The Windows tests used the Mix-33G target, the RTX 3070 Ti Laptop, 1,048,576-token context capacity, nvfp4c KV, 4 GB VRAM, temperature 0.55, top_p 0.95, top_k 20, seed 42, and no CUDA graphs. The fixture submitted 4,008 prompt tokens and requested 96 output tokens.
+
+| MTP profile at 12 GB RAM, 12 threads, BELL on | Request order | Prefill | Decode |
+| --- | --- | ---: | ---: |
+| Lean | 1 draft, first request | 23.48 s | 28.99 tok/s |
+| Live tuned | 1 draft, first request | 22.56 s | 28.65 tok/s |
+| Lean | 2 drafts, second request | 11.06 s | 17.97 tok/s |
+| Live tuned | 2 drafts, second request | 13.95 s | 27.66 tok/s |
+
+The two-draft requests came second in both processes. Compare prefill by request order. The live-tuned profile tested an early-stop threshold of 0.50 and recurrent commit replay. Its two-draft request verified 127 positions in 2.78 s. The lean profile verified 144 positions in 4.53 s. The profiles also differed in prefill flags and memory allocation, so these measurements do not isolate a single toggle. The live-tuned profile requested Direct X while enabling IQ4_XS, which disables Direct X in the layer-major planner. The benchmark verified context capacity, with about 4K used by this request.
+
+The Q4 DFlash2 projection read stale quantized activations after uploading only its floating-point rows. It always ran the full seven-proposal block and transferred hidden states and candidates across PCIe. The patched pipeline quantizes current hidden rows and uses the resident target head and GPU top-k, visiting only the requested causal prefix. In the 4 GB VRAM / 14 GB RAM lean arm with BELL off and width 1, the unchanged head accepted 0/95 drafts at 13.58 tok/s. The head-only fix accepted 31/64 at 16.5 tok/s in the engine log. That request finished just after the benchmark client timed out, so its log is the source for that result.
+
+The tap capture now averages the completed residual streams, matching PolyStrata's verifier and prefill path. The previous implementation captured the next layer's gated attention mixture. The layer-major live prefill rate now credits completed CUDA events and releases the four request-local events through their owning scope.
+
+The first run with both fixes under the live-tuned 4 GB / 12 GB profile started with 252 GPU expert slots. The engine measured 0.48 GB of usable expert storage against a 0.52 GB minimum for layer-major prefill and fell back to chunked prefill. The request exceeded its remaining test window after the cold driver JIT. The lean profile started with 312 slots and completed with 32/63 drafts accepted, 18.52 s prefill, and 20.55 tok/s decode. Its live prefill samples rose from 63.5 to 210.6 tok/s during the request. The final engine average was 216 tok/s.
+
+The audit also found that selecting DFlash2 allocated the native MTP layer and an MTP expert pool even though the two draft engines were mutually exclusive. The corrected planner allocates target verification snapshots independently. The Windows release built successfully and the Windows-target check compiled the regression test. The follow-up GPU run stayed gated at 79 °C against the 72 °C start limit. Studio remained available on its existing release. The next Windows run checks effective MTP slots, expert slots, layer-major dispatch, and one- and two-draft decode with the same fixture. The next source experiment is batching the five target-tap reads to remove per-tap synchronization. DMTP follows DFlash2 validation.
+
 State lives in three places, this file is the durable truth:
 - Layer B (this file) = what is done / blocked / ready
 - Layer A (GitHub)    = execution: labels `status/*`, Milestones `Phase-*`
