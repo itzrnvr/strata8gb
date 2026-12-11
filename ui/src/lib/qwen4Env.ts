@@ -524,6 +524,26 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "This switch turns on the bookkeeping that records how unsure the drafts were, bucketed by margin size. It is for studying draft quality, and only the exact value 1 enables it.",
   },
   {
+    key: "QWEN4_COMMIT",
+    label: "Rollback verify windows by replay",
+    kind: "toggle",
+    group: MTP,
+    exactOnValue: true,
+    unsetBehavior: "Unset, or any value other than 1: each draft row keeps its own recurrent snapshot.",
+    explanation:
+      "Keeps only one snapshot row before the verify window and undoes rejected drafts by replaying the kept rows, saving 66 MB of VRAM per extra draft.",
+  },
+  {
+    key: "QWEN4_COMMIT_CHECK",
+    label: "Verify replay rollback against snapshots",
+    kind: "toggle",
+    group: MTP,
+    exactOnValue: true,
+    unsetBehavior: "Unset, or any value other than 1: replay results are not compared against per-row snapshots.",
+    explanation:
+      "Test switch: keeps both the pre-window snapshot and per-row snapshots, comparing every replayed state word-for-word against the snapshot of the row it kept.",
+  },
+  {
     key: "QWEN4_MTP_CPU",
     label: "Compute draft experts on the CPU",
     kind: "toggle",
@@ -1040,6 +1060,15 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "A hash is a short fingerprint of numbers. Turning this on prints fingerprints of prefill results, so two runs can be checked for giving identical answers.",
   },
   {
+    key: "QWEN4_GEN_IDS",
+    label: "Print generated token IDs and hash",
+    kind: "toggle",
+    group: DIAG,
+    unsetBehavior: "Unset: generated token IDs and their hash are not printed.",
+    explanation:
+      "At the end of a command-line run, prints the generated token IDs and their FNV-1a hash so two runs can be checked for identical greedy output.",
+  },
+  {
     key: "QWEN4_FAKE_HIT",
     label: "Count expert misses as hits (benchmark only)",
     kind: "toggle",
@@ -1256,6 +1285,33 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     unsetBehavior: "Unset: MMA6 is available for aligned prefill shapes.",
     explanation:
       "Internal test switch. MMA6 is a newer expert matrix kernel used in prefill under narrow conditions. Turning this off keeps prefill on the older kernels.",
+  },
+  {
+    key: "QWEN4_MMA8",
+    label: "Enable Expert GEMM v8 prefill kernels",
+    kind: "toggle",
+    group: INTERNAL,
+    unsetBehavior: "Unset: prefill uses the default MMA3/MMA6 expert kernels.",
+    explanation:
+      "Opt-in schedule change for the prefill expert GEMM (bit-exact with MMA3) that loads weights with ordinary loads two stages ahead into registers.",
+  },
+  {
+    key: "QWEN4_NO_CARVEOUT",
+    label: "Leave default shared-memory carveout for MMA8",
+    kind: "toggle",
+    group: INTERNAL,
+    unsetBehavior: "Unset: MMA8 kernels request the maximum shared-memory carveout so two blocks fit per SM.",
+    explanation:
+      "Internal benchmark switch that skips setting the shared-memory carveout attribute on MMA8 kernels.",
+  },
+  {
+    key: "QWEN4_CARVEOUT_OLD",
+    label: "Request 100% shared-memory carveout for MMA3/Q8R",
+    kind: "toggle",
+    group: INTERNAL,
+    unsetBehavior: "Unset: older MMA3 and Q8R kernels keep the driver default shared-memory carveout.",
+    explanation:
+      "Internal benchmark switch that applies the shared-memory carveout attribute to older MMA3 and Q8R prefill kernels.",
   },
   {
     key: "QWEN4_MOE_MMA1",

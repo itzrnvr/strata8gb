@@ -14135,17 +14135,13 @@ impl<'a> Model<'a> {
     /// Returns `None` if the GPU expert cache is large enough for `prefill_lm2` on `n_tok` tokens,
     /// or `Some((have_bytes, need_bytes))` if layer-major prefill must fall back to chunked prefill.
     pub fn can_prefill_lm(&self, n_tok: usize) -> Option<(usize, usize)> {
-        let g = self.gpu.as_ref()?;
-        let cbytes = match g.experts.as_ref() {
+        let Some(g) = self.gpu.as_ref() else { return Some((0, 0)); };
+        let (cbytes, slot) = match g.experts.as_ref() {
             Some(c) => {
                 let c = c.lock().unwrap();
-                c.slot_bytes * c.n_slots
+                (c.slot_bytes * c.n_slots, c.slot_bytes)
             }
             None => return Some((0, 0)),
-        };
-        let slot = match g.experts.as_ref() {
-            Some(c) => c.lock().unwrap().slot_bytes,
-            None => 0,
         };
         let hp = &self.hp;
         let (_, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(hp.n_embd, hp.n_ff_exp);
@@ -14212,7 +14208,10 @@ impl<'a> Model<'a> {
         let min_s = toks.len().min(256).max(1);
         let raw_cap = ((avail / per_tok) / 256 * 256).min(PRE_MAX);
         let s_cap = if raw_cap >= min_s { raw_cap } else { min_s };
-        let s_cap = envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()).map(|v| v.min(s_cap)).unwrap_or(s_cap);
+        let mut s_cap = envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()).map(|v| v.min(s_cap)).unwrap_or(s_cap);
+        while s_cap > min_s && Self::lm_required_cache_bytes(hp.n_layer, nx, slot, ne, ff, k, s_cap, routed_x_bytes, gate_up_bytes) + kv_stage_bytes > cbytes {
+            s_cap = s_cap.saturating_sub(256).max(min_s);
+        }
         let nch = (toks.len() + s_cap - 1) / s_cap;
         let PRE_S = ((toks.len() + nch.max(1) - 1) / nch.max(1)).max(1);
         if envv("QWEN4_PROGRESS").is_some() {
@@ -16441,5 +16440,7 @@ mod lm_cache_tests {
         assert!(1761 * slot >= need, "1761 slots ({}) must satisfy need ({})", 1761 * slot, need);
         // Exact boundary check
         assert!((need - 1) < need && need >= need);
+        // Fixed tables (hot_d + dslots2 + shp) are included beyond the two layer buffers
+        assert!(need > 2 * 256 * slot + 280_000, "fixed tables must be accounted for in need ({})", need);
     }
 }
