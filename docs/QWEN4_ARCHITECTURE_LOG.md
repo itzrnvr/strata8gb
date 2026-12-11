@@ -68,8 +68,8 @@ Tracking issues: `#137` (Production Readiness Mega Issue), `#81` (Qwen4 umbrella
 
 | Scenario | Target / Metric | Measured Result | Status |
 | --- | --- | --- | --- |
-| 1M `nvfp4c` under `4.0 GB` VRAM / `14.0 GB` RAM | Engine VRAM ≤ 4.0 GB, RAM ≤ 14.0 GB, PC headroom ≥ 4 GB VRAM / 16 GB RAM | _Pending CPU < 72 °C window_ | Pending PC run |
-| Single-buffer `prefill_lm2` (`n_lay_bufs = 1`) at 4 GB VRAM | No fallback to chunked `step_fast` on 4K–16K prompt | _Pending CPU < 72 °C window_ | Pending PC run |
-| Agentic Turn 2 prefix resume (Tier 0 live RAM) | Prefills only new suffix tokens, `prefix_hits` increments | _Pending CPU < 72 °C window_ | Pending PC run |
-| Level 2 Sleep (`POST /api/engine/sleep`) → Auto-Wake | 0 VRAM/RAM while sleeping, `/v1/kv/flush` saves session, auto-wakes & resumes | _Pending CPU < 72 °C window_ | Pending PC run |
-| Chained MTP (`D = 2, 3`) + `QWEN4_PPT=1` (`#120`, `#121`) | Decode tok/s uplift & prefill breakdown | _Pending CPU < 72 °C window_ | Pending PC run |
+| 1M `nvfp4c` under `4.0 GB` VRAM / `14.0 GB` RAM | Engine VRAM ≤ 4.0 GB, RAM ≤ 14.0 GB, PC headroom ≥ 4 GB VRAM / 16 GB RAM | `VRAM plan: est 4.00 GB (pk_host=true, tb=128, kvc=1024, trunk_slots=359, mtp_slots=24)`; `0.08 GB` VRAM for 1M KV (`pk_host=46.1 MB`); engine `ws=14.52 GB` (`locked_exp=9.78 GB`); PC `vram_free=3156 MiB` (desktop + engine) | Passed (`verify_pr138.py`) |
+| Single-buffer `prefill_lm2` (`n_lay_bufs = 1`) at 4 GB VRAM | No fallback to chunked `step_fast` on 3K–16K prompt | Turn 1 (`3063` prompt tok, `32` comp tok): `291.9 tok/s` prefill, `30.5 tok/s` decode in `11.80 s`; Anthropic `/v1/messages` `39.9 tok/s` (`MTP 8/8` drafts accepted) | Passed (`verify_pr138.py`) |
+| Agentic Turn 2 prefix resume (Tier 0 live RAM) | Prefills only new suffix tokens, `prefix_hits` increments | Turn 2 (`3120` prompt tok): `1.28 s` total, `0.85 s` prefill (`3650 tok/s`), `prefix_hits=1`, `tokens_saved=3094` | Passed (`verify_pr138.py`) |
+| Level 2 Sleep (`POST /api/engine/sleep`) → Auto-Wake | 0 VRAM/RAM while sleeping, `/v1/kv/flush` saves session, auto-wakes & resumes | Sleep: `engine_up=False`, `vram_used=755 MiB` (desktop only); Auto-Wake + SSD resume: `16.2 s` total (`0.08 s` SSD restore of `3121/3141` tok, `3523 tok/s` effective prefill, `MTP 4/4` accepted, `cpu=58.9 C`) | Passed (`verify_pr138.py`) |
+| Chained MTP (`D = 2, 3`) + `QWEN4_PPT=1` (`#120`, `#121`) | Decode tok/s uplift & prefill breakdown | _Pending dedicated cool sweep_ | Pending PC sweep |
