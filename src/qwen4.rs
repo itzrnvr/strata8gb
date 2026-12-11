@@ -2707,7 +2707,9 @@ impl<'a> Model<'a> {
         // Keep them there. The prefault only maps the pages; under memory pressure the file cache drops them again
         // and a decode step reads its experts from the SSD (measured on the 32 GB PC: 1 to 2.7 GB/s, 20 tok/s
         // instead of 43). Locked pages stay. Whole tensors in layer order while they fit in the budget.
-        if cpu_on && envv("QWEN4_NO_PREFAULT").is_none() && envv("QWEN4_NO_LOCK").is_none() {
+        // Locking is independent of the prefault: NO_PREFAULT skips touching every page, but the budgeted
+        // locked subset still pins (and faults in) only its own tensors.
+        if cpu_on && envv("QWEN4_NO_LOCK").is_none() {
             let tl = Instant::now();
             let mut spans: Vec<(usize, usize)> = Vec::new();
             for l in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)) {
