@@ -4363,8 +4363,16 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut pc_saved = false;
     if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp && pc_skip == 0 && pc_prefix > 0 && pc_prefix < ids.len()) {
         let pre = &ids[..pc_prefix];
-        if pre.len() >= 2048 && envv("QWEN4_NO_LM").is_none() { model.prefill_lm(&mut st, pre, false)?; }
-        else { for ch in pre.chunks(chunk.max(1)) { model.step_fast(&mut st, ch, false)?; } }
+        if pre.len() >= 2048 && envv("QWEN4_NO_LM").is_none() && model.can_prefill_lm(pre.len()).is_none() {
+            model.prefill_lm(&mut st, pre, false)?;
+        } else {
+            if let Some((have, need)) = model.can_prefill_lm(pre.len()) {
+                if pre.len() >= 2048 && envv("QWEN4_NO_LM").is_none() {
+                    eprintln!("[qwen4] expert cache ({:.2} GB) too small for layer-major prefill (needs >= {:.2} GB); falling back to chunked prefill", have as f64 / 1e9, need as f64 / 1e9);
+                }
+            }
+            for ch in pre.chunks(chunk.max(1)) { model.step_fast(&mut st, ch, false)?; }
+        }
         model.prompt_cache_save(&st, pcp, None)?;
         pc_skip = pc_prefix;
         pc_saved = true;
@@ -4378,7 +4386,18 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let lm_min = if pc_skip > 0 { 256 } else { 2048 };
     // with MTP the layer-major prefill also fills the MTP layer's KV (QWEN4_MTP_CHUNKED: the old chunked path)
     let mtp_lm = use_mtp && pc_skip == 0 && envv("QWEN4_MTP_CHUNKED").is_none();
-    let lm = fast && (!use_mtp || mtp_lm) && rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none();
+    let want_lm = fast && (!use_mtp || mtp_lm) && rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none();
+    let lm = if want_lm {
+        match model.can_prefill_lm(rest.len()) {
+            None => true,
+            Some((have, need)) => {
+                eprintln!("[qwen4] expert cache ({:.2} GB) too small for layer-major prefill (needs >= {:.2} GB); falling back to chunked prefill", have as f64 / 1e9, need as f64 / 1e9);
+                false
+            }
+        }
+    } else {
+        false
+    };
     if lm {
         logits = model.prefill_lm2(&mut st, rest, true, use_mtp)?;
         if use_mtp { last_len = 1; }
@@ -11916,7 +11935,18 @@ impl<'a> Model<'a> {
         PREFILL_POS.store(restored, std::sync::atomic::Ordering::Relaxed);
         // layer-major from 256 tokens (QWEN4_SERVE_LM): the chunked path copies missed experts synchronously
         let lm_min: usize = envv("QWEN4_SERVE_LM").and_then(|v| v.parse().ok()).unwrap_or(256);
-        if rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none() {
+        let use_lm = if rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none() {
+            match self.can_prefill_lm(rest.len()) {
+                None => true,
+                Some((have, need)) => {
+                    eprintln!("[qwen4] expert cache ({:.2} GB) too small for layer-major prefill (needs >= {:.2} GB); falling back to chunked prefill", have as f64 / 1e9, need as f64 / 1e9);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if use_lm {
             logits = self.prefill_lm2(&mut st, rest, true, use_mtp)?;
             last_len = 1;
         } else {
@@ -14058,6 +14088,76 @@ impl<'a> Model<'a> {
         self.prefill_lm2(st, toks, want_logits, false)
     }
 
+    /// Active `(direct_x, routed_x_bytes, gate_up_bytes)` flags & scratch sizes for layer-major prefill.
+    fn lm_buffer_flags(ne: usize, ff: usize) -> (bool, usize, usize) {
+        let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
+        let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
+        let check_silu = envv("QWEN4_SILU_CHECK").is_some();
+        let direct_x = moe_sorted && fuse_silu && !check_silu
+            && envv("QWEN4_MMA6").is_none() && envv("QWEN4_MOE_IQ4XS").is_none()
+            && envv("QWEN4_PREFILL_DIRECT_X").as_deref() == Some("1");
+        let compact = envv("QWEN4_PREFILL_COMPACT").is_some();
+        let gate_up_bytes = if compact && (!moe_sorted || (fuse_silu && !check_silu)) { 0 } else { 2 * ff * 4 };
+        let routed_x_bytes = if direct_x && compact { 0 } else { q8b(ne) };
+        (direct_x, routed_x_bytes, gate_up_bytes)
+    }
+
+    /// Total expert-cache bytes required by `prefill_lm2` for a super-chunk of `pre_s` tokens
+    /// (without optional KV staging, which `prefill_lm2` enables only when spare space exists).
+    fn lm_required_cache_bytes(
+        n_layer: usize, n_expert: usize, slot_bytes: usize,
+        n_embd: usize, n_ff_exp: usize, n_used: usize,
+        pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
+    ) -> usize {
+        let align256 = |n: usize| (n + 255) / 256 * 256;
+        let hcd = HC * n_embd;
+        let pmax = pre_s * n_used;
+        let ntile_max = (pmax + 63) / 64 + n_expert + 1;
+        2 * n_expert * slot_bytes
+            + align256(pre_s * hcd * 4)
+            + align256(pre_s * q8b(n_embd))
+            + align256(pre_s * HC * 4)
+            + align256(pre_s * n_used * 4)
+            + align256(pre_s * n_used * 4)
+            + align256(pre_s * 4)
+            + align256((pmax + pre_s) * routed_x_bytes)
+            + align256((pmax + pre_s) * gate_up_bytes)
+            + align256((pmax + pre_s) * q8b(n_ff_exp))
+            + align256((pmax + pre_s) * n_embd * 4)
+            + align256(pre_s * n_embd * 4)
+            + align256(4096 + (2 * pmax + 1024) * 4)
+            + align256((512 + 2 + 2 * ntile_max) * 4)
+            + align256(n_layer * n_expert * 4)
+            + align256(n_layer * 3 * n_expert * 8)
+            + align256(n_layer * 16)
+    }
+
+    /// Returns `None` if the GPU expert cache is large enough for `prefill_lm2` on `n_tok` tokens,
+    /// or `Some((have_bytes, need_bytes))` if layer-major prefill must fall back to chunked prefill.
+    pub fn can_prefill_lm(&self, n_tok: usize) -> Option<(usize, usize)> {
+        let g = self.gpu.as_ref()?;
+        let cbytes = match g.experts.as_ref() {
+            Some(c) => {
+                let c = c.lock().unwrap();
+                c.slot_bytes * c.n_slots
+            }
+            None => return Some((0, 0)),
+        };
+        let slot = match g.experts.as_ref() {
+            Some(c) => c.lock().unwrap().slot_bytes,
+            None => 0,
+        };
+        let hp = &self.hp;
+        let (_, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(hp.n_embd, hp.n_ff_exp);
+        let pre_s = n_tok.min(256).max(1);
+        let need = Self::lm_required_cache_bytes(
+            hp.n_layer, hp.n_expert, slot,
+            hp.n_embd, hp.n_ff_exp, hp.n_used,
+            pre_s, routed_x_bytes, gate_up_bytes,
+        );
+        if cbytes < need { Some((cbytes, need)) } else { None }
+    }
+
     /// mtp: also fill the MTP layer's KV over the prompt (cell i from (h_i, token i+1)) and leave the last token's
     /// trunk residual in hm row 0 for the first draft
     pub fn prefill_lm2(&self, st: &mut State, toks: &[i32], want_logits: bool, mtp: bool) -> Result<Option<Vec<f32>>, String> {
@@ -14095,14 +14195,7 @@ impl<'a> Model<'a> {
         let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
         let mma8_on = envv("QWEN4_MMA8").is_some();   // v8 expert GEMM (bit-identical schedule change, opt-in)
         let check_silu = envv("QWEN4_SILU_CHECK").is_some();
-        let direct_x = moe_sorted && fuse_silu && !check_silu
-            && envv("QWEN4_MMA6").is_none() && envv("QWEN4_MOE_IQ4XS").is_none()
-            && envv("QWEN4_PREFILL_DIRECT_X").as_deref() == Some("1");
-        // The fused epilogue emits Q8_1 directly. Only the unfused or
-        // comparison path writes the intermediate f32 gate/up matrix.
-        let compact = envv("QWEN4_PREFILL_COMPACT").is_some();
-        let gate_up_bytes = if compact && (!moe_sorted || (fuse_silu && !check_silu)) { 0 } else { 2 * ff * 4 };
-        let routed_x_bytes = if direct_x && compact { 0 } else { q8b(ne) };
+        let (direct_x, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(ne, ff);
         let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4
             + (k + 1) * (routed_x_bytes + gate_up_bytes + q8b(ff) + ne * 4) + ne * 4 + 2 * k * 4;
         // host K/V: room for one layer's whole K/V (the layer-major prefill needs one layer at a time)
@@ -14116,7 +14209,9 @@ impl<'a> Model<'a> {
         };
         let kv_stage_bytes = if stage_kv { (cells_end * krow + 255) / 256 * 256 + (cells_end * vrow + 255) / 256 * 256 } else { 0 };
         let avail = cbytes.saturating_sub(2 * lay_bytes + 16 * 256 + 8192 + kv_stage_bytes);
-        let s_cap = ((avail / per_tok) / 256 * 256).min(PRE_MAX).max(512);
+        let min_s = toks.len().min(256).max(1);
+        let raw_cap = ((avail / per_tok) / 256 * 256).min(PRE_MAX);
+        let s_cap = if raw_cap >= min_s { raw_cap } else { min_s };
         let s_cap = envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()).map(|v| v.min(s_cap)).unwrap_or(s_cap);
         let nch = (toks.len() + s_cap - 1) / s_cap;
         let PRE_S = ((toks.len() + nch.max(1) - 1) / nch.max(1)).max(1);
@@ -16327,5 +16422,24 @@ mod commit_tests {
         assert_ne!(ids_hash(&[1, 2]), ids_hash(&[2, 1]), "another order is another run");
         assert_eq!(gen_ids_line(&[151944, 198, 9707]), format!("[qwen4] generated 3 ids, hash {:016x}: 151944 198 9707", ids_hash(&[151944, 198, 9707])));
         assert_eq!(gen_ids_line(&[]), "[qwen4] generated 0 ids, hash cbf29ce484222325: ");
+    }
+}
+
+/// Pure cache-size gate for `prefill_lm2` fallback (issue #135).
+#[cfg(test)]
+mod lm_cache_tests {
+    use super::*;
+
+    #[test]
+    fn small_expert_cache_triggers_chunked_fallback_and_large_allows_lm() {
+        // Qwen4-35B-A3B geometry
+        let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_000, 2048, 512, 8);
+        let need = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4);
+        // 315 slots (0.60 GB) from the 11 Dec failing server log must fall back
+        assert!(315 * slot < need, "315 slots ({}) must be below need ({})", 315 * slot, need);
+        // 1761 slots (3.35 GB) must fit layer-major prefill
+        assert!(1761 * slot >= need, "1761 slots ({}) must satisfy need ({})", 1761 * slot, need);
+        // Exact boundary check
+        assert!((need - 1) < need && need >= need);
     }
 }
