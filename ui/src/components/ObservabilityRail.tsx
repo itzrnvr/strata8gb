@@ -7,7 +7,13 @@ import { useStudio } from "../lib/store";
 import { useEngineInfo } from "../lib/engineInfo";
 
 const gib = (value?: number | null, decimals = 2) => value == null ? "—" : `${(value / 1024 ** 3).toFixed(decimals)} GiB`;
-const rate = (value?: number | null) => value == null ? "—" : `${value.toFixed(1)} tok/s`;
+const rate = (value?: number | null) => {
+  if (value == null || !Number.isFinite(value) || value <= 0) return "—";
+  if (value > 1_000_000) return "Cached";
+  if (value >= 100_000) return `${(value / 1000).toFixed(0)}k tok/s`;
+  if (value >= 10_000) return `${(value / 1000).toFixed(1)}k tok/s`;
+  return `${value.toFixed(1)} tok/s`;
+};
 const io = (value?: number | null) => value == null ? "—" : `${(value / 1024 ** 2).toFixed(1)} MiB/s`;
 const rpm = (value?: number | null) => value == null ? "—" : `${value.toLocaleString()} rpm`;
 
@@ -43,12 +49,19 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
   const effPhase =
     phase !== "idle"
       ? phase
-      : bl?.state === "prefill"
-        ? "prefill"
-        : bl?.state === "decode"
-          ? "decode"
+      : bl?.state === "decode" || (engine?.busy && (engine.phase === "decode" || (engine.decode_pos ?? 0) > 0))
+        ? "decode"
+        : bl?.state === "prefill" || (engine?.busy && engine.phase === "prefill")
+          ? "prefill"
           : "idle";
-  const effLiveTps = phase === "decode" ? liveTps : (bl?.state === "decode" ? (bl.decode_tok_s ?? 0) : 0);
+  const effLivePrefill =
+    effPhase === "prefill"
+      ? ((engine?.busy && (engine.prefill_tok_s ?? 0) > 0 ? engine.prefill_tok_s : null) ?? bl?.prefill_tok_s ?? null)
+      : null;
+  const effLiveTps =
+    phase === "decode"
+      ? liveTps
+      : (engine?.busy && (engine.decode_tok_s ?? 0) > 0 ? engine.decode_tok_s! : (bl?.state === "decode" ? (bl.decode_tok_s ?? 0) : 0));
   const phaseLabel = !stats
     ? "Connecting"
     : stats.waking
@@ -103,6 +116,7 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
             <div className="grid grid-cols-2 gap-2">
               <Stat label="Last prefill" value={rate(lastPrefill)} />
               <Stat label="Last decode" value={rate(lastDecode)} />
+              {effPhase === "prefill" && effLivePrefill != null && effLivePrefill > 0 && <Stat label="Live prefill" value={rate(effLivePrefill)} />}
               {effPhase === "decode" && effLiveTps > 0 && <Stat label="Live decode" value={rate(effLiveTps)} />}
               <Stat label="Requests" value={n(engine?.requests ?? stats?.counters?.requests)} />
               <Stat label="Tokens out" value={compact(engine?.total_completion_tokens ?? stats?.counters?.completion_tokens)} />

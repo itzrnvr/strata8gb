@@ -28,9 +28,12 @@ export interface EngineKv {
   status?: string;
   model?: string;
   busy?: boolean;
+  phase?: "idle" | "prefill" | "decode";
   prefill_pos?: number;
   prefill_total?: number;
+  prefill_tok_s?: number;
   decode_pos?: number;
+  decode_tok_s?: number;
   mtp?: boolean;
   requests?: number;
   total_prompt_tokens?: number;

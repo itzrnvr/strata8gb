@@ -10,15 +10,23 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
-    const poll = async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const loop = async () => {
       if (!alive) return;
-      await refreshStats();
+      try {
+        await refreshStats();
+      } finally {
+        if (alive) {
+          const st = useStudio.getState().stats;
+          const active = !!(st?.engine?.busy || st?.live_requests?.active);
+          timer = setTimeout(loop, active ? 750 : 1500);
+        }
+      }
     };
-    void poll();
-    const id = setInterval(poll, 1500);
+    void loop();
     return () => {
       alive = false;
-      clearInterval(id);
+      if (timer !== undefined) clearTimeout(timer);
     };
   }, [refreshStats]);
 

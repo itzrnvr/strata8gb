@@ -1118,6 +1118,71 @@ class RealtimeMetricsTests(unittest.TestCase):
         self.assertNotIn("/v1/kv/flush", proxy.INFERENCE_PATHS)
         self.assertNotIn("/v1/messages/count_tokens", proxy.INFERENCE_PATHS)
 
+    def test_error_request_never_computes_prefill_or_decode_rate(self):
+        lr = proxy.LiveRequests()
+        rid = lr.start("/v1/chat/completions", prompt_tokens_est=20000, prompt_chars=80000, stream=True, now=10.0)
+        fin = lr.finish(rid, http_status=502, error="connection refused", now=12.0)
+        self.assertEqual(fin["state"], "error")
+        self.assertIsNone(fin["prefill_tok_s"])
+        self.assertIsNone(fin["decode_tok_s"])
+
+    def test_stats_promotes_active_request_from_engine_decode_phase(self):
+        old_snap = dict(proxy._snap)
+        old_live_inflight = dict(proxy._live._inflight)
+        old_proc = proxy._proc
+        try:
+            class LiveProc:
+                pid = 4242
+                def poll(self): return None
+            proxy._proc = LiveProc()
+            rid = proxy._live.start("/v1/chat/completions", prompt_tokens_est=1000, prompt_chars=4000, stream=True, now=time.time() - 5.0)
+            proxy._snap.update(
+                ts=time.time(),
+                engine_up=True,
+                engine={"busy": True, "phase": "decode", "prefill_tok_s": 420.5, "decode_pos": 48, "decode_tok_s": 31.4},
+            )
+            with mock.patch.object(proxy, "_proc_memory", return_value=None), \
+                 mock.patch.object(proxy, "nvml_process_vram", return_value=None):
+                s = proxy._stats()
+            act = s["live_requests"]["active"]
+            self.assertEqual(act["state"], "decode")
+            self.assertEqual(act["prefill_tok_s"], 420.5)
+            self.assertEqual(act["gen_tokens_est"], 48)
+            self.assertEqual(act["decode_tok_s"], 31.4)
+        finally:
+            proxy._proc = old_proc
+            proxy._live.reset()
+            proxy._live._inflight.update(old_live_inflight)
+            proxy._snap.clear()
+            proxy._snap.update(old_snap)
+
+    def test_stats_uses_engine_prefill_tok_s_during_prefill(self):
+        old_snap = dict(proxy._snap)
+        old_proc = proxy._proc
+        try:
+            class LiveProc:
+                pid = 4242
+                def poll(self): return None
+            proxy._proc = LiveProc()
+            proxy._live.start("/v1/chat/completions", prompt_tokens_est=1000, prompt_chars=4000, stream=True, now=time.time() - 5.0)
+            proxy._snap.update(
+                ts=time.time(),
+                engine_up=True,
+                engine={"busy": True, "phase": "prefill", "prefill_pos": 2500, "prefill_total": 5000, "prefill_tok_s": 512.3, "decode_pos": 0},
+            )
+            with mock.patch.object(proxy, "_proc_memory", return_value=None), \
+                 mock.patch.object(proxy, "nvml_process_vram", return_value=None):
+                s = proxy._stats()
+            act = s["live_requests"]["active"]
+            self.assertEqual(act["state"], "prefill")
+            self.assertEqual(act["prefill_tok_s"], 512.3)
+            self.assertEqual(act["prefill_done_tokens"], 2500)
+        finally:
+            proxy._proc = old_proc
+            proxy._live.reset()
+            proxy._snap.clear()
+            proxy._snap.update(old_snap)
+
 
 if __name__ == "__main__":
     unittest.main()

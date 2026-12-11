@@ -8,7 +8,13 @@ import { buildMemoryRows, type MemoryRow } from "../lib/memoryRows";
 
 const gib = (value?: number | null, decimals = 2) => (value == null ? "—" : `${(value / 1024 ** 3).toFixed(decimals)} GiB`);
 const gb = (value?: number | null, decimals = 2) => (value == null ? "—" : `${(value / 1e9).toFixed(decimals)} GB`);
-const rate = (value?: number | null) => (value == null ? "—" : `${value.toFixed(1)} tok/s`);
+const rate = (value?: number | null) => {
+  if (value == null || !Number.isFinite(value) || value <= 0) return "—";
+  if (value > 1_000_000) return "Cached";
+  if (value >= 100_000) return `${(value / 1000).toFixed(0)}k tok/s`;
+  if (value >= 10_000) return `${(value / 1000).toFixed(1)}k tok/s`;
+  return `${value.toFixed(1)} tok/s`;
+};
 const io = (value?: number | null) => (value == null ? "—" : `${(value / 1024 ** 2).toFixed(1)} MiB/s`);
 const rpm = (value?: number | null) => (value == null ? "—" : `${value.toLocaleString()} rpm`);
 
@@ -123,10 +129,17 @@ export function MetricsPanel() {
       return next.slice(-120);
     });
     const act = stats.live_requests?.active;
-    if (act?.state === "decode" && act.decode_tok_s != null && Number.isFinite(act.decode_tok_s)) {
+    const eng = stats.engine;
+    const decRate =
+      act?.state === "decode"
+        ? act.decode_tok_s
+        : eng?.busy && (eng.phase === "decode" || (eng.decode_pos ?? 0) > 0) && (eng.decode_tok_s ?? 0) > 0
+          ? eng.decode_tok_s
+          : null;
+    if (decRate != null && Number.isFinite(decRate) && decRate > 0) {
       setLiveDecodePoints((prev) => {
         if (prev.length > 0 && prev[prev.length - 1].t === ts * 1000) return prev;
-        return [...prev, { t: ts * 1000, tps: act.decode_tok_s! }].slice(-120);
+        return [...prev, { t: ts * 1000, tps: decRate }].slice(-120);
       });
     }
   }, [stats, ts]);
@@ -237,13 +250,17 @@ export function MetricsPanel() {
         ? "Prefill"
         : phase === "decode"
           ? "Decode"
-          : engine?.busy
-            ? "Busy"
-            : stats.engine_up
-              ? engine?.idle_ram_released
-                ? "Idle (RAM released)"
-                : "Idle"
-              : "Offline";
+          : stats.live_requests?.active?.state === "decode" || (engine?.busy && (engine.phase === "decode" || (engine.decode_pos ?? 0) > 0))
+            ? "Decode"
+            : stats.live_requests?.active?.state === "prefill" || (engine?.busy && engine.phase === "prefill")
+              ? "Prefill"
+              : engine?.busy
+                ? "Busy"
+                : stats.engine_up
+                  ? engine?.idle_ram_released
+                    ? "Idle (RAM released)"
+                    : "Idle"
+                  : "Offline";
   const updated = new Date(stats.ts * 1000).toLocaleTimeString();
   const ramPct = memory && memory.total_bytes > 0 ? (memory.used_bytes / memory.total_bytes) * 100 : null;
   const memRows = buildMemoryRows({
@@ -268,7 +285,18 @@ export function MetricsPanel() {
   });
   const bl = stats.live_requests?.active ?? null;
   const backendRecent = stats.live_requests?.recent ?? [];
-  const liveState = bl ? (bl.state === "queued" ? "Queued" : bl.state === "decode" ? "Decode" : "Prefill") : live ? (live.phase === "decode" ? "Decode" : "Prefill") : null;
+  const engDecoding = !!engine?.busy && (engine.phase === "decode" || (engine.decode_pos ?? 0) > 0);
+  const liveState = bl
+    ? bl.state === "queued"
+      ? "Queued"
+      : bl.state === "decode" || engDecoding
+        ? "Decode"
+        : "Prefill"
+    : live
+      ? live.phase === "decode" || engDecoding
+        ? "Decode"
+        : "Prefill"
+      : null;
   const liveElapsedMs = bl ? bl.elapsed_s * 1000 + Math.max(0, nowMs - pollAtRef.current) : live ? Math.max(0, nowMs - live.startedAt) : 0;
   const exactPrompt =
     engine?.busy && (engine.prefill_total ?? 0) > 0
@@ -293,11 +321,13 @@ export function MetricsPanel() {
   const liveGen = liveState === "Decode" && liveGenCount != null ? n(liveGenCount) : "—";
   const liveFirst = bl?.first_token_s != null ? `${bl.first_token_s.toFixed(1)} s` : "—";
   const liveDecodeRateVal =
-    bl?.state === "decode"
-      ? bl.decode_tok_s ?? (phase === "decode" && liveTps > 0 ? liveTps : null)
-      : live?.phase === "decode"
-        ? live.rate
-        : null;
+    engine?.busy && (engine.decode_tok_s ?? 0) > 0
+      ? engine.decode_tok_s!
+      : bl?.state === "decode"
+        ? bl.decode_tok_s ?? (phase === "decode" && liveTps > 0 ? liveTps : null)
+        : live?.phase === "decode"
+          ? live.rate
+          : null;
   const liveRate = liveState === "Decode" ? rate(liveDecodeRateVal) : "—";
   const livePrefillTotal =
     engine?.busy && (engine.prefill_total ?? 0) > 0
@@ -314,8 +344,14 @@ export function MetricsPanel() {
       ? Math.min(100, Math.round((livePrefillDone / livePrefillTotal) * 100))
       : null;
   const livePrefillTps =
-    bl?.prefill_tok_s ??
-    (livePrefillDone && liveElapsedMs > 0 ? livePrefillDone / (liveElapsedMs / 1000) : null);
+    engine?.busy && (engine.prefill_tok_s ?? 0) > 0
+      ? engine.prefill_tok_s!
+      : bl?.prefill_tok_s ??
+        (livePrefillDone && liveElapsedMs > 0 && liveState === "Prefill"
+          ? livePrefillDone / (liveElapsedMs / 1000)
+          : bl?.first_token_s && bl.first_token_s >= 0.01 && livePrefillTotal > 0
+            ? livePrefillTotal / bl.first_token_s
+            : null);
 
   return (
     <ScrollArea className="min-h-0 flex-1">
@@ -342,11 +378,11 @@ export function MetricsPanel() {
                 <>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
                     <Stat label="State" value={liveState} />
-                    <Stat label="Elapsed" value={fmtElapsed(liveElapsedMs)} />
-                    <Stat label="First token" value={liveFirst} />
+                    <Stat label="Elapsed" value={fmtElapsed(liveElapsedMs)} sub={liveFirst !== "—" ? `TTFT ${liveFirst}` : undefined} />
                     <Stat label="Prompt tokens" value={livePrompt} />
+                    <Stat label="Prefill speed" value={rate(livePrefillTps)} />
                     <Stat label="Generated tokens" value={liveGen} />
-                    <Stat label="Live decode rate" value={liveRate} />
+                    <Stat label="Decode speed" value={liveRate} />
                   </div>
                   {liveState === "Prefill" ? (
                     <div className="flex flex-col gap-1.5">
@@ -387,24 +423,27 @@ export function MetricsPanel() {
               {backendRecent.length > 0 ? (
                 <ul className="flex flex-col divide-y divide-border">
                   {backendRecent.map((rec) => {
+                    const isErr = rec.state === "error";
                     const prompt = rec.prompt_tokens ?? rec.prompt_tokens_est;
                     const gen = rec.completion_tokens ?? rec.completion_tokens_est ?? rec.gen_tokens_est;
-                    const prefillTps =
-                      rec.prefill_tok_s ??
-                      (rec.stream && rec.first_token_s && prompt > 0 ? prompt / rec.first_token_s : null);
-                    const decodeTps =
-                      rec.decode_tok_s ??
-                      (rec.stream && rec.wall_s != null && rec.first_token_s != null && rec.wall_s > rec.first_token_s && gen > 0
-                        ? gen / (rec.wall_s - rec.first_token_s)
-                        : null);
+                    const prefillTps = isErr
+                      ? null
+                      : rec.prefill_tok_s ??
+                        (rec.stream && rec.first_token_s && rec.first_token_s >= 0.01 && prompt > 0 ? prompt / rec.first_token_s : null);
+                    const decodeTps = isErr
+                      ? null
+                      : rec.decode_tok_s ??
+                        (rec.stream && rec.wall_s != null && rec.first_token_s != null && rec.wall_s > rec.first_token_s && gen > 0
+                          ? gen / (rec.wall_s - rec.first_token_s)
+                          : null);
                     return (
                       <li key={rec.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 py-1.5 text-[12px]">
                         <span className="metric text-[var(--ds-text-secondary)]">{new Date((rec.ended_at ?? rec.started_at) * 1000).toLocaleTimeString()}</span>
                         <span>prompt <span className="metric text-foreground">{n(prompt)}</span> tok</span>
-                        <span>prefill <span className="metric text-foreground">{prefillTps != null ? `${prefillTps.toFixed(0)} tok/s` : "—"}</span></span>
+                        <span>prefill <span className="metric text-foreground">{rate(prefillTps)}</span></span>
                         <span>generated <span className="metric text-foreground">{n(gen)}</span> tok</span>
                         <span>decode <span className="metric text-foreground">{decodeTps != null ? `${decodeTps.toFixed(1)} tok/s` : "—"}</span></span>
-                        {rec.state === "error" ? <span className="text-danger">error</span> : null}
+                        {isErr ? <span className="text-danger">error</span> : null}
                       </li>
                     );
                   })}
@@ -433,7 +472,10 @@ export function MetricsPanel() {
             <div className="grid grid-cols-2 gap-2">
               <Stat label="Last prefill" value={rate(lastPrefill)} />
               <Stat label="Last decode" value={rate(lastDecode)} />
-              {(phase === "decode" || (bl?.state === "decode" && bl.decode_tok_s != null)) && (
+              {liveState === "Prefill" && livePrefillTps != null && livePrefillTps > 0 && (
+                <Stat label="Live prefill" value={rate(livePrefillTps)} />
+              )}
+              {liveState === "Decode" && liveDecodeRateVal != null && liveDecodeRateVal > 0 && (
                 <Stat label="Live decode" value={rate(liveDecodeRateVal)} />
               )}
               <Stat label="Engine requests" value={n(engine?.requests)} />

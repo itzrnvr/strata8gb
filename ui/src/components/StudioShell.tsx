@@ -236,26 +236,31 @@ export function StudioShell() {
         <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
           {(() => {
             const bl = stats?.live_requests?.active;
+            const eng = stats?.engine;
             const hdrPhase =
               phase !== "idle"
                 ? phase
-                : bl?.state === "prefill"
-                  ? "prefill"
-                  : bl?.state === "decode"
-                    ? "decode"
+                : bl?.state === "decode" || (eng?.busy && (eng.phase === "decode" || (eng.decode_pos ?? 0) > 0))
+                  ? "decode"
+                  : bl?.state === "prefill" || (eng?.busy && eng.phase === "prefill")
+                    ? "prefill"
                     : "idle";
             if (hdrPhase === "idle") return null;
-            const hdrTps = phase === "decode" ? liveTps : (bl?.decode_tok_s ?? 0);
-            const pfDone = bl?.prefill_done_tokens ?? (stats?.engine?.busy ? (stats.engine.prefill_pos ?? 0) : 0);
-            const pfTot = stats?.engine?.busy && (stats.engine.prefill_total ?? 0) > 0
-              ? stats.engine.prefill_total!
+            const hdrTps = phase === "decode" ? liveTps : (eng?.busy && (eng.decode_tok_s ?? 0) > 0 ? eng.decode_tok_s! : (bl?.decode_tok_s ?? 0));
+            const pfRate = eng?.busy && (eng.prefill_tok_s ?? 0) > 0 ? eng.prefill_tok_s! : (bl?.prefill_tok_s ?? 0);
+            const pfDone = bl?.prefill_done_tokens ?? (eng?.busy ? (eng.prefill_pos ?? 0) : 0);
+            const pfTot = eng?.busy && (eng.prefill_total ?? 0) > 0
+              ? eng.prefill_total!
               : (bl?.prompt_tokens ?? bl?.prompt_tokens_est ?? 0);
             const pfPct = pfDone > 0 && pfTot > 0 ? Math.min(100, Math.round((pfDone / pfTot) * 100)) : null;
             return (
               <span className="hidden items-center gap-1.5 text-xs text-[var(--ds-text-secondary)] sm:flex" aria-live="off">
                 <span className="size-1.5 animate-pulse rounded-full bg-link" />
                 {hdrPhase === "prefill" ? (
-                  <span>{pfPct != null ? `Prefill ${pfPct}%` : "Prefill"}</span>
+                  <span>
+                    {pfPct != null ? `Prefill ${pfPct}%` : "Prefill"}
+                    {pfRate > 0 ? ` · ${Math.round(pfRate)} tok/s` : ""}
+                  </span>
                 ) : hdrTps > 0 ? (
                   <>
                     <span className="metric text-foreground">{hdrTps.toFixed(1)}</span>

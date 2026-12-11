@@ -452,13 +452,14 @@ class LiveRequests:
             ft_s = rec["first_token_at"] - rec["started_at"]
             dc_s = ended - rec["first_token_at"]
             gen = rec["completion_tokens"] if rec["completion_tokens"] is not None else rec["gen_tokens_est"]
-            if prefill_tok_s is not None:
+            if prefill_tok_s is not None and float(prefill_tok_s) <= 1_000_000:
                 rec["prefill_tok_s"] = round(float(prefill_tok_s), 1)
-            elif rec["stream"] and had_first and ft_s > 0 and pt > 0:
-                rec["prefill_tok_s"] = round(pt / ft_s, 1)
+            elif ok and rec["stream"] and had_first and ft_s > 0 and pt > 0:
+                val = pt / ft_s
+                rec["prefill_tok_s"] = round(val, 1) if val <= 1_000_000 else None
             if decode_tok_s is not None:
                 rec["decode_tok_s"] = round(float(decode_tok_s), 1)
-            elif rec["stream"] and had_first and dc_s > 0 and gen > 0:
+            elif ok and rec["stream"] and had_first and dc_s > 0 and gen > 0:
                 rec["decode_tok_s"] = round(gen / dc_s, 1)
             self._recent.insert(0, rec)
             del self._recent[self._cap:]
@@ -1850,17 +1851,36 @@ def _stats():
     s["counters"] = c
     s["live_requests"] = _live.snapshot()
     _act = s["live_requests"].get("active")
-    if _act and _act["state"] == "prefill":
-        _done = _prefill_done_tokens(_act["started_at"])
-        _pos, _tot = _engine_prefill(eng)
-        if eng.get("busy"):
-            # the engine's own counter advances every chunk, ahead of the next disk checkpoint
+    if running and (eng.get("busy") or _act is not None) and (time.time() - s.get("ts", 0) > 0.35):
+        try:
+            eng_live = _get(ENGINE + "/v1/kv/status", timeout=0.8)
+            eng = eng_live
+            s["engine"] = eng_live
+            s["ts"] = time.time()
+        except Exception:
+            pass
+    if _act and eng.get("busy"):
+        if (eng.get("prefill_tok_s") or 0) > 0:
+            _act["prefill_tok_s"] = round(float(eng["prefill_tok_s"]), 1)
+        if eng.get("phase") == "decode" or (eng.get("decode_pos") or 0) > 0:
+            _act["state"] = "decode"
+            _act["gen_tokens_est"] = max(_act["gen_tokens_est"], int(eng.get("decode_pos") or 0))
+            if (eng.get("decode_tok_s") or 0) > 0:
+                _act["decode_tok_s"] = round(float(eng["decode_tok_s"]), 1)
+        elif _act["state"] == "prefill":
+            _done = _prefill_done_tokens(_act["started_at"])
+            _pos, _tot = _engine_prefill(eng)
             if _pos > _done:
                 _done = _pos
             if _tot > 0:
                 _act["prompt_tokens_est"] = _tot
                 _act["prompt_tokens"] = _tot
                 _live.set_prompt_tokens(_act["id"], _tot)
+            _act["prefill_done_tokens"] = _done
+            if not _act.get("prefill_tok_s"):
+                _act["prefill_tok_s"] = round(_done / _act["elapsed_s"], 1) if _done > 0 and _act["elapsed_s"] > 0 else None
+    elif _act and _act["state"] == "prefill":
+        _done = _prefill_done_tokens(_act["started_at"])
         _act["prefill_done_tokens"] = _done
         _act["prefill_tok_s"] = round(_done / _act["elapsed_s"], 1) if _done > 0 and _act["elapsed_s"] > 0 else None
     s["engine_proc"] = {"running": running, "pid": pid, "uptime_s": uptime, "managed": managed}

@@ -34,6 +34,7 @@ static FPTC_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// report a true prefill percent and speed while prefill is still running.
 pub static PREFILL_POS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static PREFILL_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static PREFILL_TOK_S_X10: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Live RAM/idle accounting updated across dynamic KV growth, rebalancing, and idle sleep.
 pub static LIVE_LOCKED_EXPERT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static LIVE_HOST_KV_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -12522,6 +12523,7 @@ impl<'a> Model<'a> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         PREFILL_TOTAL.store(ids.len(), std::sync::atomic::Ordering::Relaxed);
         PREFILL_POS.store(0, std::sync::atomic::Ordering::Relaxed);
+        PREFILL_TOK_S_X10.store(0, std::sync::atomic::Ordering::Relaxed);
         // the routing trace (QWEN4_TRACE) is this request, prompt chunks (`p`) and decode steps (`d`)
         if let Some(tr) = crate::qwen4_trace::get() { tr.begin(ids.len()); }
         // a penalty reaches tokens the compact top-K row does not carry, and a top_k above TOPK needs more candidates
@@ -12607,6 +12609,11 @@ impl<'a> Model<'a> {
                 }
                 c0 += ch.len();
                 PREFILL_POS.store(c0, std::sync::atomic::Ordering::Relaxed);
+                let done_new = c0.saturating_sub(restored);
+                let dt_s = tp.elapsed().as_secs_f64();
+                if dt_s >= 0.05 && done_new > 0 {
+                    PREFILL_TOK_S_X10.store(((done_new as f64 / dt_s) * 10.0) as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 last_len = ch.len();
                 // same boundary rule as the layer-major loop; never fails the prefill
                 if let Some(dir) = &kv_dir {
@@ -15301,6 +15308,7 @@ impl<'a> Model<'a> {
     pub fn prefill_lm2(&self, st: &mut State, toks: &[i32], want_logits: bool, mtp: bool) -> Result<Option<Vec<f32>>, String> {
         const PRE_MAX: usize = 32768;
         let t_pf = Instant::now();
+        let start_pos = st.pos;
         let pft = envv("QWEN4_PFT").is_some();
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
@@ -15982,6 +15990,13 @@ impl<'a> Model<'a> {
                     }
                     unsafe { api.ck((api.cu_event_record)(ev_used[b], g.cu.st_main), "used rec")? };
                     if let Some(t) = tp_moe { g.cu.sync()?; ppt_add(PPT_MOE, t, Some(hp.recr[il])); }
+                    let frac_pos = st.pos + (n * (il + 1)) / hp.n_layer.max(1);
+                    PREFILL_POS.store(frac_pos, std::sync::atomic::Ordering::Relaxed);
+                    let done_new = frac_pos.saturating_sub(start_pos);
+                    let dt_s = t_pf.elapsed().as_secs_f64();
+                    if dt_s >= 0.05 && done_new > 0 {
+                        PREFILL_TOK_S_X10.store(((done_new as f64 / dt_s) * 10.0) as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 st.pos += n;
                 PREFILL_POS.store(st.pos, std::sync::atomic::Ordering::Relaxed);

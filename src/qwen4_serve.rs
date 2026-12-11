@@ -18,12 +18,12 @@ use crate::json::{self, Val};
 use crate::qwen4::Model;
 use crate::qwen4_api as api;
 use crate::tok::Tokenizer;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MODEL_ID: &str = "qwen4-35b-a3b";
 
@@ -83,10 +83,12 @@ struct Shared {
     drafts: AtomicU64,
     accepted: AtomicU64,
     busy: AtomicBool,
+    phase: AtomicU8, // 0 = idle, 1 = prefill, 2 = decode
     requests: AtomicU64,
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
     decode_pos: AtomicU64, // generated tokens in the active request
+    decode_tok_s_x10: AtomicU64,
     last_pos: AtomicU64, // tokens in the last conversation (prompt + reply)
     last: std::sync::Mutex<String>, // last request's timing line
     /// The assistant turns this process produced with thinking on, a non-empty reasoning and no tool call (issue
@@ -440,7 +442,9 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     // and prefills only the suffix; `kv_save_prompt` and end-of-turn flush persist the session.
     let mut kv_restore: Option<(crate::qwen4::State, usize, Option<Vec<f32>>)> = None;
     let mut kv_ids_u32: Vec<u32> = Vec::new();
+    let mut restore_s: f32 = 0.0;
     if let Some(store) = kv_store {
+        let t_restore = Instant::now();
         kv_ids_u32 = ids.iter().map(|&t| t as u32).collect();
         let hashes = crate::kvstore::chain_hashes(&kv_ids_u32);
         match store.find_longest(&hashes) {
@@ -448,6 +452,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
                 kv_restore = kv_try_restore(model, store, &m, &ids);
                 match &kv_restore {
                     Some((_, restored, _)) => {
+                        restore_s = t_restore.elapsed().as_secs_f32();
                         let _ = store.touch(&m, now_unix());
                         crate::qwen4::LIVE_PREFIX_HITS.fetch_add(1, Ordering::Relaxed);
                         crate::qwen4::LIVE_PREFIX_TOKENS_SAVED.fetch_add(*restored as u64, Ordering::Relaxed);
@@ -550,8 +555,33 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         }
         ok
     };
+    let mut decode_t0: Option<Instant> = None;
+    let mut tok_ts: VecDeque<Instant> = VecDeque::with_capacity(24);
+    let mut n_dec = 0u64;
     let mut on_tok = |t: i32| -> bool {
-        sh.decode_pos.fetch_add(1, Ordering::Relaxed);
+        let now_t = Instant::now();
+        if decode_t0.is_none() {
+            decode_t0 = Some(now_t);
+            sh.phase.store(2, Ordering::Relaxed);
+        }
+        n_dec += 1;
+        sh.decode_pos.store(n_dec, Ordering::Relaxed);
+        tok_ts.push_back(now_t);
+        while tok_ts.len() > 20 {
+            tok_ts.pop_front();
+        }
+        let rate = if tok_ts.len() >= 3 {
+            let span = now_t.duration_since(*tok_ts.front().unwrap()).as_secs_f64();
+            if span >= 0.10 { (tok_ts.len() - 1) as f64 / span } else { 0.0 }
+        } else if n_dec >= 2 {
+            let span = now_t.duration_since(decode_t0.unwrap()).as_secs_f64();
+            if span >= 0.05 { (n_dec - 1) as f64 / span } else { 0.0 }
+        } else {
+            0.0
+        };
+        if rate > 0.0 {
+            sh.decode_tok_s_x10.store((rate * 10.0) as u64, Ordering::Relaxed);
+        }
         if scan.in_reasoning() {
             reasoning_tokens += 1;
         }
@@ -575,10 +605,13 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
             refresh_kv_disk_stats(sh, store);
         }
     };
+    sh.phase.store(1, Ordering::Relaxed);
     sh.decode_pos.store(0, Ordering::Relaxed);
+    sh.decode_tok_s_x10.store(0, Ordering::Relaxed);
     sh.busy.store(true, Ordering::Relaxed);
     let res = model.serve_generate(&ids, max_new, &sp, seed, use_mtp, drafts, chunk, kv_restore, &mut on_prompt_end, &stop_tokens, &mut on_tok);
     sh.busy.store(false, Ordering::Relaxed);
+    sh.phase.store(0, Ordering::Relaxed);
     let (np, ng, pf, dt, acc, dr) = match res {
         Ok(v) => v,
         Err(e) => {
@@ -626,12 +659,18 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     sh.accepted.fetch_add(acc as u64, Ordering::Relaxed);
     let hit_length = ng >= max_new && !scan.should_stop();
     let finish = api::finish_of(scan.stop(), hit_length, scan.calls());
+    let pf_eff = pf + restore_s;
+    let pf_tps = if pf_eff >= 0.01 { np as f32 / pf_eff } else { 0.0 };
+    let pf_desc = if pf_tps > 0.0 {
+        format!("prefill {:.2}s ({:.0} tok/s)", pf_eff, pf_tps)
+    } else {
+        "prefill 0.00s (cached)".to_string()
+    };
     let line = format!(
-        "request {}: prompt {} tok, prefill {:.2}s ({:.0} tok/s); {} tok in {:.2}s ({:.1} tok/s){}{}",
+        "request {}: prompt {} tok, {}; {} tok in {:.2}s ({:.1} tok/s){}{}",
         n,
         np,
-        pf,
-        np as f32 / pf.max(1e-6),
+        pf_desc,
         ng,
         dt,
         ng as f32 / dt.max(1e-6),
@@ -649,7 +688,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     }
     *sh.last.lock().unwrap() = line;
     let timings = obj(vec![
-        ("prefill_ms", Val::Num(pf as f64 * 1e3)),
+        ("prefill_ms", Val::Num(pf_eff as f64 * 1e3)),
         ("decode_ms", Val::Num(dt as f64 * 1e3)),
         ("dflash2_drafted", Val::Num(dr as f64)),
         ("dflash2_accepted", Val::Num(acc as f64)),
@@ -660,19 +699,19 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
             ("prompt_tokens", Val::Num(np as f64)),
             ("completion_tokens", Val::Num(ng as f64)),
             ("total_tokens", Val::Num((np + ng) as f64)),
-            ("prefill_seconds", Val::Num(pf as f64)),
+            ("prefill_seconds", Val::Num(pf_eff as f64)),
             ("decode_seconds", Val::Num(dt as f64)),
             ("decode_tokens_per_second", Val::Num((ng as f32 / dt.max(1e-6)) as f64)),
-            ("prefill_tokens_per_second", Val::Num((np as f32 / pf.max(1e-6)) as f64)),
+            ("prefill_tokens_per_second", Val::Num(pf_tps as f64)),
         ])
     } else {
         let mut u = api::openai_usage(np, ng, reasoning_tokens);
         api::add_usage_timings(
             &mut u,
-            pf as f64,
+            pf_eff as f64,
             dt as f64,
             (ng as f32 / dt.max(1e-6)) as f64,
-            (np as f32 / pf.max(1e-6)) as f64,
+            pf_tps as f64,
         );
         u
     };
@@ -761,10 +800,12 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
         drafts: AtomicU64::new(0),
         accepted: AtomicU64::new(0),
         busy: AtomicBool::new(false),
+        phase: AtomicU8::new(0),
         requests: AtomicU64::new(0),
         prompt_tokens: AtomicU64::new(0),
         completion_tokens: AtomicU64::new(0),
         decode_pos: AtomicU64::new(0),
+        decode_tok_s_x10: AtomicU64::new(0),
         last_pos: AtomicU64::new(0),
         last: std::sync::Mutex::new(String::new()),
         // issue #115, decision 4: at most 4096 remembered turns, the oldest leaving first
@@ -840,10 +881,13 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                         ("status", Val::Str("ok".into())),
                         ("model", Val::Str(MODEL_ID.into())),
                         ("busy", Val::Bool(sh2.busy.load(Ordering::Relaxed))),
+                        ("phase", Val::Str(match sh2.phase.load(Ordering::Relaxed) { 1 => "prefill", 2 => "decode", _ => "idle" }.into())),
                         ("pos", n(pos)),
                         ("prefill_pos", n(crate::qwen4::PREFILL_POS.load(Ordering::Relaxed) as u64)),
                         ("prefill_total", n(crate::qwen4::PREFILL_TOTAL.load(Ordering::Relaxed) as u64)),
+                        ("prefill_tok_s", Val::Num(crate::qwen4::PREFILL_TOK_S_X10.load(Ordering::Relaxed) as f64 / 10.0)),
                         ("decode_pos", n(sh2.decode_pos.load(Ordering::Relaxed))),
+                        ("decode_tok_s", Val::Num(sh2.decode_tok_s_x10.load(Ordering::Relaxed) as f64 / 10.0)),
                         ("max_context", n(max_ctx as u64)),
                         ("kv_format", Val::Str(info.kv_format.clone())),
                         ("kv_vram_bytes", n(info.kv_vram_bytes)),
