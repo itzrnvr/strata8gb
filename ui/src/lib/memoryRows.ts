@@ -26,6 +26,7 @@ export interface MemoryRowsInput {
   hostKvNowBytes?: number | null;
   hostKvCapacityBytes?: number | null;
   hostKvCellsNow?: number | null;
+  pkHostBytes?: number | null;
   pfStageBytes?: number | null;
   pleCacheBytes?: number | null;
   /** Driver-reported VRAM in use (the GPU card's mem_used), the bar and remainder denominator. */
@@ -107,6 +108,7 @@ export function buildMemoryRows(input: MemoryRowsInput): MemoryRows {
       pinned("hostkv", "Host KV cache now", now, cap != null ? `(${fmtGiB(cap)} max)` : undefined);
     }
   }
+  pinned("pkhost", "Host indexer now", input.pkHostBytes, "pinned");
   pinned("staging", "Pinned staging", input.pfStageBytes, "pinned");
   {
     const b = positive(input.prefaultBytes);

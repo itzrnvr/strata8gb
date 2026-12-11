@@ -5,6 +5,7 @@ import {
   kvTooLargeForLongContext,
   normalizeProxyConfig,
   qwen4From,
+  settingsDiff,
 } from "../src/lib/models.ts";
 
 test("only f16 is too large for a 128K or longer context", () => {
@@ -50,4 +51,20 @@ test("apply body without a config sends no deletions", () => {
   };
   assert.equal(body.qwen4.env.ONLY, "1");
   assert.equal("DELETE_ME" in body.qwen4.env, false);
+});
+
+test("resource budget & idle sleep fields normalize and diff cleanly", () => {
+  const server = normalizeProxyConfig({ engine: "qwen4", qwen4: {} });
+  assert.equal(server.qwen4.ram_keep_free_gb, 4);
+  assert.equal(server.qwen4.idle_ram_release_s, 120);
+  assert.equal(server.qwen4.idle_sleep_s, 300);
+
+  const draft = { qwen4: qwen4From(server), inkling: {} as never };
+  assert.deepEqual(settingsDiff("qwen4", draft, server), []);
+
+  draft.qwen4.vram_limit_gb = 4;
+  draft.qwen4.ram_limit_gb = 14;
+  draft.qwen4.idle_sleep_s = 600;
+  const changed = settingsDiff("qwen4", draft, server).sort();
+  assert.deepEqual(changed, ["idle_sleep_s", "ram_limit_gb", "vram_limit_gb"]);
 });

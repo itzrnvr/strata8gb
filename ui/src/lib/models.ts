@@ -23,6 +23,9 @@ export const QWEN4_DEFAULTS: Qwen4Config = {
   host_cache_gb: 0,
   ram_limit_gb: 0,
   vram_limit_gb: 0,
+  ram_keep_free_gb: 4,
+  idle_ram_release_s: 120,
+  idle_sleep_s: 300,
   env: { QWEN4_NO_KVSTAGE: "1" },
 };
 
@@ -198,6 +201,9 @@ export function normalizeProxyConfig(raw: unknown): ProxyConfig {
       host_cache_gb: asNumber(q.host_cache_gb, QWEN4_DEFAULTS.host_cache_gb),
       ram_limit_gb: asNumber(q.ram_limit_gb, QWEN4_DEFAULTS.ram_limit_gb),
       vram_limit_gb: asNumber(q.vram_limit_gb, QWEN4_DEFAULTS.vram_limit_gb),
+      ram_keep_free_gb: asNumber(q.ram_keep_free_gb, QWEN4_DEFAULTS.ram_keep_free_gb),
+      idle_ram_release_s: asNumber(q.idle_ram_release_s, QWEN4_DEFAULTS.idle_ram_release_s),
+      idle_sleep_s: asNumber(q.idle_sleep_s, QWEN4_DEFAULTS.idle_sleep_s),
       // An absent env gets the proxy's default; an explicitly empty one stays empty.
       env: envPresent ? env : { ...QWEN4_DEFAULTS.env },
     },

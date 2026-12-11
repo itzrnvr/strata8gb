@@ -308,6 +308,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "Pre-touching reads each weight page once at start-up, which brings it into RAM early. Turning this off leaves that cost to whenever the weight is first used.",
   },
   {
+    key: "QWEN4_FORCE_PREFAULT",
+    label: "Force weight pre-touching under RAM limit",
+    kind: "toggle",
+    group: MEMORY,
+    exactOnValue: true,
+    unsetBehavior: "Unset: when --ram-limit-gb is set, pre-touching all 18.8 GB of experts is skipped.",
+    explanation:
+      "When a RAM budget is active, only locked experts are faulted in. Setting this to 1 forces the full pre-touch walk anyway.",
+  },
+  {
     key: "QWEN4_NO_LOCK",
     label: "Turn off memory locking",
     kind: "toggle",
@@ -740,6 +750,15 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     unsetBehavior: "Unset: the KV store starts small and grows as needed. This switch works by setting the value 0, not 1.",
     explanation:
       "Growing means starting small and doubling the locked memory when the conversation outgrows it. Turning this switch on (value 0) locks the whole context size at once instead, as the engine originally did.",
+  },
+  {
+    key: "QWEN4_PK_HOST",
+    label: "Keep pooled indexer keys in host RAM",
+    kind: "toggle",
+    group: ATTENTION,
+    unsetBehavior: "Unset: --vram-limit-gb moves pooled indexer keys to host RAM automatically when VRAM is tight.",
+    explanation:
+      "Moves the pooled sparse-attention indexer keys (~0.74 GB at 1M context) from VRAM into growing pinned host RAM. Value 1 forces host RAM; 0 forces VRAM.",
   },
   {
     key: "QWEN4_ATTN_PER",

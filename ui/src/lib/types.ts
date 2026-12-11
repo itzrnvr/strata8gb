@@ -48,6 +48,11 @@ export interface EngineKv {
   host_kv_cells_now?: number;
   pf_stage_bytes?: number;
   ple_cache_bytes?: number;
+  pk_host_bytes?: number;
+  vram_limit_bytes?: number;
+  ram_limit_bytes?: number;
+  ram_keep_free_bytes?: number;
+  idle_ram_released?: boolean;
   /** Engine process working set and private commit bytes, added by the proxy (null when unknown). */
   process_ws_bytes?: number | null;
   process_private_bytes?: number | null;
@@ -132,6 +137,10 @@ export interface Stats {
   engine_family?: ModelFamily | null;
   /** The proxy's temperature / power guard (managed mode only). */
   guard?: GuardState | null;
+  /** True when Level 2 idle sleep stopped the engine to free 100% of VRAM and RAM. */
+  idle_sleeping?: boolean;
+  /** True while an incoming request is waking an idle-sleeping engine. */
+  waking?: boolean;
   /** Why `GET /api/models` failed (unreadable folder, no config), or null. */
   models_error?: string | null;
   engine_port?: number;
@@ -248,10 +257,16 @@ export interface Qwen4Config {
   expert_cache_gb: number;
   /** 0 = the engine's own default. */
   host_cache_gb: number;
-  /** Total model RAM budget in GB for pinned experts (0 = automatic from the free-RAM target). */
+  /** Hard total model RAM budget in GB (0 = automatic). */
   ram_limit_gb: number;
-  /** Total model VRAM budget in GB (0 = automatic expert cache). */
+  /** Hard total model VRAM budget in GB (0 = automatic). */
   vram_limit_gb: number;
+  /** Minimum system RAM headroom (GB) kept free while locking experts. */
+  ram_keep_free_gb: number;
+  /** Level 1 idle soft-sleep: release locked experts & shrink host KV after N idle seconds (0 = off). */
+  idle_ram_release_s: number;
+  /** Level 2 deep idle sleep: stop engine to free all VRAM+RAM after N idle seconds (0 = off). */
+  idle_sleep_s: number;
   env: Record<string, string>;
 }
 
