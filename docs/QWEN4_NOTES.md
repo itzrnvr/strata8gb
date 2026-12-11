@@ -32,10 +32,19 @@ strata8gb --qwen4 <model.gguf> --serve [--host 127.0.0.1] [--port 8092] [--api-k
 - `--mtp` turns the block on and drafts one token a step (the default, unchanged). `--mtp-drafts N` (1 to 7, default 1;
   `QWEN4_MTP_DRAFTS` overrides the flag, `QWEN4_MTP_PMIN` stops the chain at a low draft probability) chains the block's
   own output for up to N drafts and verifies them in one window of N + 1 rows (issue #120). A draft beyond the first takes
-  about 79 MB of recurrent snapshots out of the MTP share of the VRAM budget; with 2 or more the `MTP:` line also prints
-  the drafts a step, the acceptance of each draft position and the rollback time. `QWEN4_MTP_MARGIN` applies to the
-  one-draft path only. On the server a chat or Messages request lowers the count for itself with `"spec": {"drafts": N}`
-  (1 to the process value; more is a 400), so one binary can be swept (`docs/qwen4-api-format.md`).
+  one snapshot row (65.9 MB of recurrent state and 0.3 MB of PLE history) out of the MTP share of the VRAM budget; with 2
+  or more the `MTP:` line also prints the drafts a step, the acceptance of each draft position and the rollback time.
+  `QWEN4_MTP_MARGIN` applies to the one-draft path only. On the server a chat or Messages request lowers the count for
+  itself with `"spec": {"drafts": N}` (1 to the process value; more is a 400), so one binary can be swept
+  (`docs/qwen4-api-format.md`).
+- `QWEN4_COMMIT=1` (off by default; issue #81): a verify window keeps the state before its first row only, and a rejected
+  draft is undone by running the kept rows again, so every draft count takes one snapshot row in all and about 1.5 MB a
+  window row for the replay's inputs (11.9 MB at 8 rows). The `MTP:` line then ends with `commit replayed N steps (M rows)`,
+  and its rollback time holds the replay. `QWEN4_GEN_IDS` makes a command-line run print the ids it generated with a hash.
+- `QWEN4_COMMIT_CHECK=1` is the commit with its check on the card: the window keeps the snapshots as well (slot 0 the state
+  before the window, one slot a row above it), and every commit compares the state it replayed with the snapshot of the row it
+  kept. A command-line run ends with `[qwen4] QWEN4_COMMIT_CHECK: N commits compared ..., D of them differ`. A test setting: it
+  takes a snapshot row more than before issue #81 and gives none back.
 - `QWEN4_TRACE=<file>` (the command line and the server) appends the routing trace of the expert store: one line a
   row, a layer and a pass, `<kind> <pos> <layer> <row> <8 expert ids> <8 hit flags>` (a flag is 1 when the expert was
   in VRAM when the layer looked the pair up). `kind` is `p` for the row of a prompt chunk (`pos`: its first token) and
