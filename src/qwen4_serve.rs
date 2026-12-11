@@ -34,6 +34,7 @@ enum Job {
     Chat,
     Messages,
     CountTokens,
+    KvFlush,
 }
 
 impl Job {
@@ -90,10 +91,27 @@ struct Shared {
     /// The assistant turns this process produced with thinking on, a non-empty reasoning and no tool call (issue
     /// #115, section A): the request builders refuse a turn of theirs whose reasoning is dropped, by its key.
     remembered: std::sync::Mutex<api::Remembered>,
+    kv_disk_entries: AtomicU64,
+    kv_disk_bytes: AtomicU64,
+    kv_disk_budget_bytes: u64,
 }
 
 fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Minimum prompt/turn tokens before saving to SSD (`QWEN4_KV_DISK_MIN_TOKENS`, default 2048).
+fn kv_disk_min_tokens() -> usize {
+    std::env::var("QWEN4_KV_DISK_MIN_TOKENS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048)
+}
+
+fn refresh_kv_disk_stats(sh: &Shared, store: &crate::kvstore::Store) {
+    let (cnt, bytes) = store.stats();
+    sh.kv_disk_entries.store(cnt as u64, Ordering::Relaxed);
+    sh.kv_disk_bytes.store(bytes, Ordering::Relaxed);
 }
 
 /// The disk prompt-cache store from the env, read once at startup (the `QWEN4_EFFORT_DEFAULT` pattern in `run`).
@@ -145,7 +163,7 @@ fn kv_save_prompt(model: &Model<'_>, st: &crate::qwen4::State, logits: Option<&V
         return;
     }
     let blocks = crate::kvstore::chain_hashes(ids_u32);
-    if blocks.is_empty() || prompt_len < 16384 {
+    if blocks.is_empty() || prompt_len < kv_disk_min_tokens() {
         return;
     }
     let full = prompt_len / crate::kvstore::BLOCK_TOKENS;
@@ -181,7 +199,8 @@ fn kv_save_prompt(model: &Model<'_>, st: &crate::qwen4::State, logits: Option<&V
         return;
     }
     let bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
-    let manifest = crate::kvstore::Manifest { blocks, file: data_name, tokens: prompt_len, bytes, created_unix: now_unix() };
+    let now = now_unix();
+    let manifest = crate::kvstore::Manifest { blocks, file: data_name, tokens: prompt_len, bytes, created_unix: now, last_used_unix: now };
     if let Err(e) = store.record(&manifest) {
         eprintln!("[qwen4-serve] disk cache save failed: record manifest: {}", e);
         return;
@@ -289,6 +308,18 @@ fn is_anthropic_path(path: &str) -> bool {
 /// `raw`: POST /v1/completions (the prompt as given, a text_completion reply); otherwise chat completions or the
 /// Anthropic Messages API, which share one prompt and one stream of events.
 fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8], max_ctx: usize, use_mtp: bool, chunk: usize, sh: &Shared, job: Job, effort_default: &str, kv_store: &Option<crate::kvstore::Store>) {
+    if job == Job::KvFlush {
+        let flushed = match kv_store {
+            Some(store) => {
+                let res = model.flush_live_session_to_disk(store, kv_disk_min_tokens(), now_unix()).unwrap_or(false);
+                refresh_kv_disk_stats(sh, store);
+                res
+            }
+            None => false,
+        };
+        respond_json(s, "200 OK", &obj(vec![("ok", Val::Bool(true)), ("flushed", Val::Bool(flushed))]));
+        return;
+    }
     let anthropic = job.anthropic();
     let req = match std::str::from_utf8(body).map_err(|_| "body is not UTF-8".to_string()).and_then(json::parse) {
         Ok(v) => v,
@@ -403,28 +434,28 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     let n = sh.requests.fetch_add(1, Ordering::Relaxed) + 1;
     let id = if anthropic { format!("msg_qwen4_{}", n) } else { format!("chatcmpl-qwen4-{}", n) };
     let created = now_unix();
-    // Disk prompt cache lookup (env off = this block never runs). The engine's cache gate is `fast && !use_mtp`
-    // (serve always runs fast), so with MTP on there is no whole-state restore and no save (chunk resume inside
-    // `serve_generate` may still apply). A hit restores through `kv_try_restore` and the seam prefill only the
-    // suffix; `kv_save_prompt` runs at the prompt-end point via the callback below.
+    // Disk prompt cache lookup (env off = this block never runs). Whole-state restore & save now work
+    // with MTP ON as well (Q4PC1 stores hm_last). A hit restores through `kv_try_restore`, updates LRU,
+    // and prefills only the suffix; `kv_save_prompt` and end-of-turn flush persist the session.
     let mut kv_restore: Option<(crate::qwen4::State, usize, Option<Vec<f32>>)> = None;
     let mut kv_ids_u32: Vec<u32> = Vec::new();
     if let Some(store) = kv_store {
-        if use_mtp {
-            eprintln!("[qwen4-serve] request {}: disk cache whole-state skipped: MTP on (chunk resume may still apply)", n);
-        } else {
-            kv_ids_u32 = ids.iter().map(|&t| t as u32).collect();
-            let hashes = crate::kvstore::chain_hashes(&kv_ids_u32);
-            match store.find_longest(&hashes) {
-                Some(m) if m.tokens >= crate::kvstore::BLOCK_TOKENS => {
-                    kv_restore = kv_try_restore(model, store, &m, &ids);
-                    match &kv_restore {
-                        Some((_, restored, _)) => eprintln!("[qwen4-serve] request {}: disk cache hit: restored {} tokens from {}", n, restored, store.dir.join(&m.file).display()),
-                        None => eprintln!("[qwen4-serve] request {}: disk cache hit in index but restore skipped (prefix mismatch)", n),
+        kv_ids_u32 = ids.iter().map(|&t| t as u32).collect();
+        let hashes = crate::kvstore::chain_hashes(&kv_ids_u32);
+        match store.find_longest(&hashes) {
+            Some(m) if m.tokens >= crate::kvstore::BLOCK_TOKENS => {
+                kv_restore = kv_try_restore(model, store, &m, &ids);
+                match &kv_restore {
+                    Some((_, restored, _)) => {
+                        let _ = store.touch(&m, now_unix());
+                        crate::qwen4::LIVE_PREFIX_HITS.fetch_add(1, Ordering::Relaxed);
+                        crate::qwen4::LIVE_PREFIX_TOKENS_SAVED.fetch_add(*restored as u64, Ordering::Relaxed);
+                        eprintln!("[qwen4-serve] request {}: disk cache hit: restored {} tokens from {}", n, restored, store.dir.join(&m.file).display());
                     }
+                    None => eprintln!("[qwen4-serve] request {}: disk cache hit in index but restore skipped (prefix mismatch)", n),
                 }
-                _ => eprintln!("[qwen4-serve] request {}: disk cache miss ({} prompt tokens)", n, ids.len()),
             }
+            _ => eprintln!("[qwen4-serve] request {}: disk cache miss ({} prompt tokens)", n, ids.len()),
         }
     }
     let stop_tokens = [tok.eos_id, tok.eot_id, 248044];
@@ -538,9 +569,8 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     };
     let mut on_prompt_end = |st: &crate::qwen4::State, logits: Option<&Vec<f32>>| {
         if let Some(store) = kv_store {
-            if !use_mtp {
-                kv_save_prompt(model, st, logits, store, &kv_ids_u32);
-            }
+            kv_save_prompt(model, st, logits, store, &kv_ids_u32);
+            refresh_kv_disk_stats(sh, store);
         }
     };
     sh.busy.store(true, Ordering::Relaxed);
@@ -583,6 +613,12 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     sh.prompt_tokens.fetch_add(np as u64, Ordering::Relaxed);
     sh.completion_tokens.fetch_add(ng as u64, Ordering::Relaxed);
     sh.last_pos.store((np + ng) as u64, Ordering::Relaxed);
+    if let Some(store) = kv_store {
+        if np + ng >= kv_disk_min_tokens() {
+            let _ = model.flush_live_session_to_disk(store, kv_disk_min_tokens(), now_unix());
+            refresh_kv_disk_stats(sh, store);
+        }
+    }
     sh.drafts.fetch_add(dr as u64, Ordering::Relaxed);
     sh.accepted.fetch_add(acc as u64, Ordering::Relaxed);
     let hit_length = ng >= max_new && !scan.should_stop();
@@ -711,6 +747,13 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
     }
     let addr = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {}: {}", addr, e))?;
+    let (init_entries, init_bytes, init_budget) = match &kv_store {
+        Some(store) => {
+            let (cnt, bytes) = store.stats();
+            (cnt as u64, bytes, store.budget_bytes)
+        }
+        None => (0, 0, 0),
+    };
     let sh = Arc::new(Shared {
         drafts: AtomicU64::new(0),
         accepted: AtomicU64::new(0),
@@ -722,6 +765,9 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
         last: std::sync::Mutex::new(String::new()),
         // issue #115, decision 4: at most 4096 remembered turns, the oldest leaving first
         remembered: std::sync::Mutex::new(api::Remembered::new(4096)),
+        kv_disk_entries: AtomicU64::new(init_entries),
+        kv_disk_bytes: AtomicU64::new(init_bytes),
+        kv_disk_budget_bytes: init_budget,
     });
     let (tx, rx) = mpsc::channel::<(TcpStream, Vec<u8>, Job)>();
     let key = api_key.to_string();
@@ -816,13 +862,16 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                         ("ple_cache_bytes", n(info.ple_cache_bytes)),
                         ("zha_enabled", Val::Bool(false)),
                         ("zha_chunks_built", n(0)),
-                        ("session_reuse", Val::Bool(false)),
+                        ("session_reuse", Val::Bool(true)),
                         ("active_tokens", n(pos)),
                         ("checkpoints", Val::Arr(vec![])),
                         ("parked_sessions", Val::Arr(vec![])),
                         ("park_budget_bytes", n(0)),
-                        ("prefix_hits", n(0)),
-                        ("prefix_tokens_saved", n(0)),
+                        ("prefix_hits", n(crate::qwen4::LIVE_PREFIX_HITS.load(Ordering::Relaxed))),
+                        ("prefix_tokens_saved", n(crate::qwen4::LIVE_PREFIX_TOKENS_SAVED.load(Ordering::Relaxed))),
+                        ("kv_disk_entries", n(sh2.kv_disk_entries.load(Ordering::Relaxed))),
+                        ("kv_disk_bytes", n(sh2.kv_disk_bytes.load(Ordering::Relaxed))),
+                        ("kv_disk_budget_bytes", n(sh2.kv_disk_budget_bytes)),
                         ("moe_gpu_slots", n(info.expert_slots as u64)),
                         ("moe_total_experts", n(info.total_experts as u64)),
                         ("moe_swaps", n(0)),
@@ -890,6 +939,11 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                 }
                 ("POST", "/v1/completions") => {
                     if tx.send((s, req.body, Job::Raw)).is_err() {
+                        break;
+                    }
+                }
+                ("POST", "/v1/kv/flush") => {
+                    if tx.send((s, req.body, Job::KvFlush)).is_err() {
                         break;
                     }
                 }

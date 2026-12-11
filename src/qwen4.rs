@@ -40,6 +40,8 @@ pub static LIVE_HOST_KV_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 pub static LIVE_HOST_PK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static LIVE_HOST_KV_CELLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static LIVE_IDLE_SLEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static LIVE_PREFIX_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LIVE_PREFIX_TOKENS_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 thread_local! { static FPTC_REF: std::cell::RefCell<Option<(Vec<u8>, usize, usize)>> = std::cell::RefCell::new(None); }
 const PF_PRE_MAX: usize = 32768;
 // pinned host buffers of the layer-major prefill (tables; two halves of one layer's experts). Pinning ~0.8 GB takes
@@ -891,6 +893,51 @@ fn cp<T>(v: &mut T) -> *mut c_void {
     v as *mut T as *mut c_void
 }
 
+#[derive(Clone, Debug)]
+struct ExpertMemSpan {
+    layer: usize,
+    expert: usize,
+    is_mtp: bool,
+    spans: [(usize, usize); 3],
+    bytes: usize,
+}
+
+/// Pure global frequency-ranked expert selection for RAM locking.
+/// Prioritizes MTP experts, then globally hottest experts across all layers
+/// (falling back to round-robin `(expert, layer)` on initial boot when `hot` is empty).
+fn rank_experts_for_budget(spans: &[ExpertMemSpan], hot: &[u32], n_expert: usize, budget: usize) -> Vec<usize> {
+    if spans.is_empty() || budget == 0 {
+        return Vec::new();
+    }
+    let has_hot = hot.iter().any(|&v| v > 0);
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (sa, sb) = (&spans[a], &spans[b]);
+        sb.is_mtp.cmp(&sa.is_mtp).then_with(|| {
+            if has_hot && !sa.is_mtp && !sb.is_mtp {
+                let ha = hot.get(sa.layer * n_expert + sa.expert).copied().unwrap_or(0);
+                let hb = hot.get(sb.layer * n_expert + sb.expert).copied().unwrap_or(0);
+                hb.cmp(&ha)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| sa.expert.cmp(&sb.expert))
+        .then_with(|| sa.layer.cmp(&sb.layer))
+    });
+    let mut selected = Vec::new();
+    let mut used = 0usize;
+    for idx in order {
+        let sz = spans[idx].bytes;
+        if used + sz > budget {
+            continue;
+        }
+        used += sz;
+        selected.push(idx);
+    }
+    selected
+}
+
 pub struct Gpu {
     cu: CuContextState,
     k: CudaKernels,
@@ -907,6 +954,8 @@ pub struct Gpu {
     ram_keep_free_bytes: usize,
     fixed_ram_bytes: std::sync::atomic::AtomicUsize,
     all_expert_spans: Vec<(usize, usize)>,
+    expert_mem_spans: Vec<ExpertMemSpan>,
+    locked_expert_indices: Mutex<Vec<usize>>,
     locked_spans: Mutex<Vec<(usize, usize)>>,
     locked_bytes_live: std::sync::atomic::AtomicUsize,
     experts: Option<Mutex<ExpertCache>>,
@@ -1630,7 +1679,7 @@ impl Gpu {
         let (hs, _) = cu.alloc_pinned(STAGE_BYTES)?;
         Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, prefault_bytes: 0, locked_bytes: 0,
                   ram_limit_bytes: 0, ram_keep_free_bytes: 0, fixed_ram_bytes: std::sync::atomic::AtomicUsize::new(0),
-                  all_expert_spans: Vec::new(), locked_spans: Mutex::new(Vec::new()), locked_bytes_live: std::sync::atomic::AtomicUsize::new(0),
+                  all_expert_spans: Vec::new(), expert_mem_spans: Vec::new(), locked_expert_indices: Mutex::new(Vec::new()), locked_spans: Mutex::new(Vec::new()), locked_bytes_live: std::sync::atomic::AtomicUsize::new(0),
                   experts: None, mtp_experts: None, host_tier: None,
                   hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize, files: Vec::new(), map_base: 0, cpu: None })
     }
@@ -1956,6 +2005,23 @@ struct Mtp<'a> {
     head: HcW<'a>,
 }
 
+struct PromptEndSnap {
+    tokens: Vec<i32>,
+    pos: usize,
+    mtp_pos: usize,
+    hm_last: Vec<u8>,
+    fixed_bufs: Vec<Vec<u8>>,
+}
+
+struct LiveSession {
+    tokens: Vec<i32>,
+    pos: usize,
+    mtp_pos: usize,
+    hm_last: Vec<u8>,
+    prompt_snap: Option<PromptEndSnap>,
+    flushed_to_disk: bool,
+}
+
 pub struct Model<'a> {
     mtp: Option<Mtp<'a>>,
     hp: Hp,
@@ -1973,6 +2039,7 @@ pub struct Model<'a> {
     last_hot: Mutex<Option<Vec<u32>>>,
     trace: Mutex<Option<Vec<(String, Vec<f32>)>>>,
     vram_plan: Option<VramBudgetPlan>,
+    live_session: Mutex<Option<LiveSession>>,
 }
 
 fn meta_i(g: &GgufFile, k: &str) -> Result<usize, String> {
@@ -2150,7 +2217,7 @@ impl<'a> Model<'a> {
                 })
             }
         };
-        Ok(Self { mtp, hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), last_hot: Mutex::new(None), trace: Mutex::new(None), vram_plan: None })
+        Ok(Self { mtp, hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), last_hot: Mutex::new(None), trace: Mutex::new(None), vram_plan: None, live_session: Mutex::new(None) })
     }
 }
 
@@ -3002,7 +3069,37 @@ impl<'a> Model<'a> {
         // Locking is independent of the prefault: NO_PREFAULT skips touching every page, but the budgeted
         // locked subset still pins (and faults in) only its own tensors.
         if cpu_on && envv("QWEN4_NO_LOCK").is_none() {
-            for l in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)) {
+            for (il, l) in self.layers.iter().enumerate() {
+                for e in 0..self.hp.n_expert {
+                    let g_sp = l.gate_exps.expert(e, ff).data;
+                    let u_sp = l.up_exps.expert(e, ff).data;
+                    let d_sp = l.down_exps.expert(e, ne).data;
+                    let spans = [
+                        (g_sp.as_ptr() as usize, g_sp.len()),
+                        (u_sp.as_ptr() as usize, u_sp.len()),
+                        (d_sp.as_ptr() as usize, d_sp.len()),
+                    ];
+                    let bytes = g_sp.len() + u_sp.len() + d_sp.len();
+                    g.expert_mem_spans.push(ExpertMemSpan { layer: il, expert: e, is_mtp: false, spans, bytes });
+                }
+                for mt in [&l.gate_exps, &l.up_exps, &l.down_exps] {
+                    g.all_expert_spans.push((mt.data.as_ptr() as usize, mt.data.len()));
+                }
+            }
+            if let Some(m) = self.mtp.as_ref() {
+                let l = &m.layer;
+                for e in 0..self.hp.n_expert {
+                    let g_sp = l.gate_exps.expert(e, ff).data;
+                    let u_sp = l.up_exps.expert(e, ff).data;
+                    let d_sp = l.down_exps.expert(e, ne).data;
+                    let spans = [
+                        (g_sp.as_ptr() as usize, g_sp.len()),
+                        (u_sp.as_ptr() as usize, u_sp.len()),
+                        (d_sp.as_ptr() as usize, d_sp.len()),
+                    ];
+                    let bytes = g_sp.len() + u_sp.len() + d_sp.len();
+                    g.expert_mem_spans.push(ExpertMemSpan { layer: self.hp.n_layer, expert: e, is_mtp: true, spans, bytes });
+                }
                 for mt in [&l.gate_exps, &l.up_exps, &l.down_exps] {
                     g.all_expert_spans.push((mt.data.as_ptr() as usize, mt.data.len()));
                 }
@@ -11581,11 +11678,13 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// Lock routed experts in RAM up to the remaining RAM budget (after fixed pinned, staging, PLE cache, and host KV/pk).
+    /// Lock routed experts in RAM up to the remaining RAM budget (after fixed pinned, staging, PLE cache, and host KV/pk),
+    /// prioritizing MTP experts and globally hottest / round-robin balanced experts across layers.
     pub fn lock_experts_budgeted(&mut self) {
         let ple_c = self.ple_cache_bytes() as usize;
+        let n_expert = self.hp.n_expert;
         let Some(g) = self.gpu.as_mut() else { return };
-        if g.all_expert_spans.is_empty() { return; }
+        if g.expert_mem_spans.is_empty() && g.all_expert_spans.is_empty() { return; }
         let tot: usize = g.all_expert_spans.iter().map(|x| x.1).sum();
         let tl = Instant::now();
         let budget = if g.ram_limit_bytes > 0 {
@@ -11598,18 +11697,125 @@ impl<'a> Model<'a> {
             let keep = envv("QWEN4_LOCK_FREE_GB").and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
             ((crate::win::total_ram_bytes() as f64 / 1e9 - keep).max(0.0) * 1e9) as usize
         };
+        let ranked_indices = if !g.expert_mem_spans.is_empty() {
+            rank_experts_for_budget(&g.expert_mem_spans, &[], n_expert, budget)
+        } else {
+            Vec::new()
+        };
+        let ordered_spans: Vec<(usize, usize)> = if !ranked_indices.is_empty() {
+            ranked_indices.iter().flat_map(|&idx| g.expert_mem_spans[idx].spans).collect()
+        } else {
+            g.all_expert_spans.clone()
+        };
         let (done, locked, refused, err) = crate::win::lock_in_ram_budgeted(
-            &g.all_expert_spans, budget, g.ram_keep_free_bytes, g.ram_limit_bytes,
+            &ordered_spans, budget, g.ram_keep_free_bytes, g.ram_limit_bytes,
         );
         let nt = locked.len();
         g.locked_bytes = done;
         g.locked_bytes_live.store(done, std::sync::atomic::Ordering::Relaxed);
+        *g.locked_expert_indices.lock().unwrap() = ranked_indices.into_iter().take(nt / 3).collect();
         *g.locked_spans.lock().unwrap() = locked;
         LIVE_LOCKED_EXPERT_BYTES.store(done as u64, std::sync::atomic::Ordering::Relaxed);
         eprintln!("[qwen4] locked {:.1} GB of routed experts in RAM: {} of {} tensors (budget {:.1} GB){}, in {:.1}s",
             done as f64 / 1e9, nt, g.all_expert_spans.len(), budget as f64 / 1e9,
             if refused { format!(", stopped where the system refused (error {})", err) } else if done < tot { ", the rest does not fit the budget".to_string() } else { String::new() },
             tl.elapsed().as_secs_f64());
+    }
+
+    /// Ensure locked experts + live fixed/staging/KV/pk stay inside `ram_limit_bytes` (e.g. after `pf_stage` allocates).
+    fn enforce_ram_budget_live(&self) {
+        let Some(g) = self.gpu.as_ref() else { return; };
+        if g.ram_limit_bytes == 0 { return; }
+        let non_expert = g.fixed_ram_bytes.load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed))
+            .saturating_add(self.ple_cache_bytes() as usize)
+            .saturating_add(LIVE_HOST_KV_BYTES.load(std::sync::atomic::Ordering::Relaxed) as usize)
+            .saturating_add(LIVE_HOST_PK_BYTES.load(std::sync::atomic::Ordering::Relaxed) as usize);
+        let max_locked = g.ram_limit_bytes.saturating_sub(non_expert);
+        let cur_locked = g.locked_bytes_live.load(std::sync::atomic::Ordering::Relaxed);
+        if cur_locked <= max_locked { return; }
+        let mut spans = g.locked_spans.lock().unwrap();
+        let mut cur_b = cur_locked;
+        let mut to_unlock = Vec::new();
+        while cur_b > max_locked {
+            let Some(sp) = spans.pop() else { break };
+            cur_b = cur_b.saturating_sub(sp.1);
+            to_unlock.push(sp);
+        }
+        let rem_len = spans.len();
+        drop(spans);
+        if !to_unlock.is_empty() {
+            let freed = crate::win::unlock_in_ram(&to_unlock);
+            crate::win::trim_working_set();
+            let rem = cur_locked.saturating_sub(freed);
+            g.locked_bytes_live.store(rem, std::sync::atomic::Ordering::Relaxed);
+            LIVE_LOCKED_EXPERT_BYTES.store(rem as u64, std::sync::atomic::Ordering::Relaxed);
+            let mut idxs = g.locked_expert_indices.lock().unwrap();
+            idxs.truncate(rem_len / 3);
+            eprintln!("[qwen4] RAM budget: unlocked {:.2} GB cold experts to fit staging ({:.2} GB locked left)",
+                freed as f64 / 1e9, rem as f64 / 1e9);
+        }
+    }
+
+    /// Rebalance RAM expert locks toward the globally hottest experts from `last_hot` when
+    /// running under `--ram-limit-gb` (unlocking cold experts first, then locking hot ones).
+    fn rebalance_hot_expert_locks(&self) {
+        let Some(g) = self.gpu.as_ref() else { return; };
+        if g.ram_limit_bytes == 0 || g.expert_mem_spans.is_empty() { return; }
+        let Some(hot) = self.last_hot.lock().unwrap().clone() else { return; };
+        let tot: usize = g.expert_mem_spans.iter().map(|s| s.bytes).sum();
+        let fixed = g.fixed_ram_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let pf_st = PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let ple_c = self.ple_cache_bytes() as usize;
+        let hkv = LIVE_HOST_KV_BYTES.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let hpk = LIVE_HOST_PK_BYTES.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let budget = ram_expert_lock_budget(g.ram_limit_bytes, fixed, pf_st, ple_c, hkv, hpk);
+        if budget >= tot { return; }
+
+        let target = rank_experts_for_budget(&g.expert_mem_spans, &hot, self.hp.n_expert, budget);
+        let target_set: std::collections::HashSet<usize> = target.iter().copied().collect();
+        let cur_indices = g.locked_expert_indices.lock().unwrap().clone();
+        let cur_set: std::collections::HashSet<usize> = cur_indices.iter().copied().collect();
+        let newly_hot: Vec<usize> = target.iter().copied().filter(|idx| !cur_set.contains(idx)).collect();
+        if newly_hot.len() < (cur_indices.len() / 10).max(64) {
+            return;
+        }
+        let cold_spans: Vec<(usize, usize)> = cur_indices.iter()
+            .filter(|idx| !target_set.contains(idx))
+            .flat_map(|&idx| g.expert_mem_spans[idx].spans)
+            .collect();
+        let freed = if cold_spans.is_empty() { 0 } else { crate::win::unlock_in_ram(&cold_spans) };
+        let prev_locked = g.locked_bytes_live.load(std::sync::atomic::Ordering::Relaxed);
+        let kept_bytes = prev_locked.saturating_sub(freed);
+
+        let add_spans: Vec<(usize, usize)> = newly_hot.iter()
+            .flat_map(|&idx| g.expert_mem_spans[idx].spans)
+            .collect();
+        let add_budget = budget.saturating_sub(kept_bytes);
+        let (added_bytes, added_locked, _, _) = crate::win::lock_in_ram_budgeted(
+            &add_spans, add_budget, g.ram_keep_free_bytes, g.ram_limit_bytes,
+        );
+        let added_count = added_locked.len() / 3;
+        let mut final_indices = Vec::with_capacity(target.len());
+        let mut final_spans = Vec::with_capacity(target.len() * 3);
+        let mut added_used = 0usize;
+        for idx in target {
+            if cur_set.contains(&idx) {
+                final_indices.push(idx);
+                final_spans.extend_from_slice(&g.expert_mem_spans[idx].spans);
+            } else if added_used < added_count {
+                final_indices.push(idx);
+                final_spans.extend_from_slice(&g.expert_mem_spans[idx].spans);
+                added_used += 1;
+            }
+        }
+        let total_now = kept_bytes + added_bytes;
+        g.locked_bytes_live.store(total_now, std::sync::atomic::Ordering::Relaxed);
+        LIVE_LOCKED_EXPERT_BYTES.store(total_now as u64, std::sync::atomic::Ordering::Relaxed);
+        *g.locked_expert_indices.lock().unwrap() = final_indices;
+        *g.locked_spans.lock().unwrap() = final_spans;
+        eprintln!("[qwen4] hot-expert RAM rebalance: unlocked {:.2} GB cold, locked {:.2} GB hot ({:.2} GB total locked)",
+            freed as f64 / 1e9, added_bytes as f64 / 1e9, total_now as f64 / 1e9);
     }
 
     /// launch with dynamic shared memory (opts the function in above 48 KB when needed)
@@ -12021,6 +12227,7 @@ impl<'a> Model<'a> {
     /// Forget the previous conversation (server mode): recurrent and convolution states, PLE history, indexer
     /// working buffers and the VRAM block-cache tables. K/V cells are overwritten from position 0 by the next prefill.
     pub fn reset_state(&self) -> Result<(), String> {
+        self.clear_live_session();
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
         let api = &g.cu.api;
@@ -12172,7 +12379,7 @@ impl<'a> Model<'a> {
     /// the server). Returns the tokens `on_tok` saw and the counters, and prints the `MTP:` line of the run.
     fn mtp_chain_generate(&self, st: &mut State, logits: &[f32], last_len: usize, n_prompt: usize, n_gen: usize,
                           stop: &[i32], p_min: f32, dmax: usize, sp: &Sampling, cnt: &mut Option<Counts>, rng: &mut Rng,
-                          on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, MtpStats), String> {
+                          on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, MtpStats, usize), String> {
         // a request can only lower the count: the snapshot rows of a step are allocated at load for the process value
         // (`--mtp-drafts`), and a longer draft would write past them. The server refuses more; this holds for every caller.
         let dmax = dmax.min(mtp_drafts_n());
@@ -12182,6 +12389,7 @@ impl<'a> Model<'a> {
         let dl = self.mtp_forward_seed(st, &[x], last_len - 1, n_prompt - 1, true, true)?.ok_or("the first MTP draft gave no logits")?;
         let mut d = cands(&dl, 1).0[0] as i32;
         let mut n = 0usize;
+        let mut last_hm_row = last_len.saturating_sub(1);
         while n < n_gen {
             if stop.contains(&x) {
                 break;
@@ -12193,6 +12401,7 @@ impl<'a> Model<'a> {
                 break;
             }
             let step = self.mtp_step(st, x, d, dmax, n_gen - n, p_min, sp, cnt, rng, &mut stats)?;
+            let mut emitted_in_step = 0usize;
             let mut done = false;
             for &t in &step.emit {
                 if stop.contains(&t) {
@@ -12200,10 +12409,14 @@ impl<'a> Model<'a> {
                     break;
                 }
                 n += 1;
+                emitted_in_step += 1;
                 if !on_tok(t) || n >= n_gen {
                     done = true;
                     break;
                 }
+            }
+            if emitted_in_step > 0 {
+                last_hm_row = emitted_in_step - 1;
             }
             if done || step.stop {
                 break;
@@ -12216,7 +12429,7 @@ impl<'a> Model<'a> {
             1e3 * stats.t_verify / stats.steps.max(1) as f64, 1e3 * stats.t_draft / stats.steps.max(1) as f64,
             dmax, mtp_pos_line(&stats.by_pos), 1e3 * stats.t_rollback / stats.steps.max(1) as f64,
             if p_min > 0.0 { format!("; early stop p_min {:.2}", p_min) } else { String::new() }, mtp_commit_line(commit_on(), &stats));
-        Ok((n, stats))
+        Ok((n, stats, last_hm_row))
     }
 
     /// One server request: fresh state, prefill `ids`, then up to `n_gen` tokens (MTP speculative decoding when
@@ -12248,31 +12461,45 @@ impl<'a> Model<'a> {
         let kv_dir = kv_disk_dir();
         let mut restored = 0usize;
         let mut restored_logits: Option<Vec<f32>> = None;
-        let mut st = match kv_restore {
-            Some((rst, nrest, rlog)) if nrest > 0 && nrest <= ids.len() && (nrest < ids.len() || rlog.is_some()) => {
-                restored = nrest;
-                restored_logits = rlog;
-                rst
-            }
-            _ => {
-                self.reset_state()?;
-                let mut fresh = State::new(self);
-                if let Some(dir) = &kv_dir {
-                    // load against the prompt minus its last token: chunks carry no logits, so a
-                    // whole-prompt restore must leave a tail to prefill (discarding a full restore
-                    // re-prefills everything — minutes of identical chunk rewrites on a 400K prompt)
-                    let upto = if ids.len() > 1 { ids.len() - 1 } else { ids.len() };
-                    restored = self.prompt_cache_load_chunks(&mut fresh, dir, &ids[..upto]);
-                    if restored == ids.len() && restored > 0 {
-                        fresh = State::new(self);
-                        restored = 0;
-                    }
+        let disk_restored = kv_restore.as_ref().map(|(_, n, _)| *n).unwrap_or(0);
+        let live_hit = self.try_live_prefix_resume(ids, disk_restored)?;
+        let mut st = if let Some((rst, nrest, tier)) = live_hit {
+            restored = nrest;
+            LIVE_PREFIX_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            LIVE_PREFIX_TOKENS_SAVED.fetch_add(nrest as u64, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[qwen4] {} prefix hit: reused {} of {} prompt tokens (prefill {} new)", tier, nrest, ids.len(), ids.len() - nrest);
+            rst
+        } else {
+            match kv_restore {
+                Some((rst, nrest, rlog)) if nrest > 0 && nrest <= ids.len() && (nrest < ids.len() || rlog.is_some()) => {
+                    restored = nrest;
+                    restored_logits = rlog;
+                    rst
                 }
-                fresh
+                _ => {
+                    self.reset_state()?;
+                    let mut fresh = State::new(self);
+                    if let Some(dir) = &kv_dir {
+                        // load against the prompt minus its last token: chunks carry no logits, so a
+                        // whole-prompt restore must leave a tail to prefill (discarding a full restore
+                        // re-prefills everything — minutes of identical chunk rewrites on a 400K prompt)
+                        let upto = if ids.len() > 1 { ids.len() - 1 } else { ids.len() };
+                        restored = self.prompt_cache_load_chunks(&mut fresh, dir, &ids[..upto]);
+                        if restored == ids.len() && restored > 0 {
+                            fresh = State::new(self);
+                            restored = 0;
+                        }
+                    }
+                    fresh
+                }
             }
         };
         let rest: &[i32] = &ids[restored..];
         PREFILL_POS.store(restored, std::sync::atomic::Ordering::Relaxed);
+        if use_mtp && restored > 0 && !rest.is_empty() {
+            // Fill the single seam MTP cell (h_{restored - 1}, ids[restored]) before prefilling the suffix.
+            self.mtp_forward(&mut st, &[rest[0]], 0, restored - 1, false)?;
+        }
         // layer-major from 256 tokens (QWEN4_SERVE_LM): the chunked path copies missed experts synchronously
         let lm_min: usize = envv("QWEN4_SERVE_LM").and_then(|v| v.parse().ok()).unwrap_or(256);
         let use_lm = if rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none() {
@@ -12322,6 +12549,15 @@ impl<'a> Model<'a> {
         if rest.is_empty() { last_len = 1; }
         let mut logits = logits.or(restored_logits.take()).ok_or("prefill gave no logits")?;
         let prefill_s = tp.elapsed().as_secs_f32();
+        if last_len > 1 && self.mtp.is_some() {
+            self.copy_hm_row_to0(last_len - 1)?;
+            last_len = 1;
+        }
+        let prompt_snap = if st.pos >= 256 && self.gpu.as_ref().map(|g| g.ram_limit_bytes == 0 || g.ram_limit_bytes >= 8_000_000_000).unwrap_or(false) {
+            self.capture_prompt_snap(&st).ok()
+        } else {
+            None
+        };
         if restored < ids.len() {
             on_prompt_end(&st, Some(&logits));
         }
@@ -12332,12 +12568,14 @@ impl<'a> Model<'a> {
         // the request's penalty counts; built on the first penalised token, so nothing is allocated at the defaults
         let mut cnt: Option<Counts> = None;
         let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
+        let mut last_hm_row = 0usize;
         if use_mtp && drafts >= 2 {
             // issue #120: chained drafts, the same method the command line calls; one step is `mtp_step`
-            let (nn, stt) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, mtp_pmin(), drafts, sp, &mut cnt, &mut rng, on_tok)?;
+            let (nn, stt, lhm) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, mtp_pmin(), drafts, sp, &mut cnt, &mut rng, on_tok)?;
             n = nn;
             accepted = stt.accepted;
             drafted = stt.drafted;
+            last_hm_row = lhm;
         } else if use_mtp {
             let mut x = sample(&logits, sp, &st.tokens, &mut cnt, &mut rng);
             let dl = self.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
@@ -12352,6 +12590,7 @@ impl<'a> Model<'a> {
                 let (ok, y) = spec_accept(l0, d, sp, &st.tokens[..st.tokens.len() - 1], &mut cnt, &mut rng);
                 drafted += 1;
                 if ok {
+                    last_hm_row = 1;
                     accepted += 1;
                     if stop.contains(&d) { break; }
                     n += 1;
@@ -12362,6 +12601,7 @@ impl<'a> Model<'a> {
                     x = x2;
                     d = argmax(&dl);
                 } else {
+                    last_hm_row = 0;
                     self.rollback1(&mut st)?;
                     let p1 = st.pos - 1;
                     let dl = self.mtp_forward(&mut st, &[y], 0, p1, true)?.unwrap();
@@ -12376,7 +12616,22 @@ impl<'a> Model<'a> {
                 n += 1;
                 if !on_tok(id) || n >= n_gen { break; }
                 logits = self.step_fast(&mut st, &[id], true)?.unwrap();
+                last_hm_row = 0;
             }
+        }
+        if st.pos > 0 {
+            if last_hm_row > 0 && self.mtp.is_some() {
+                let _ = self.copy_hm_row_to0(last_hm_row);
+            }
+            let hm_last = self.read_hm_row(0).unwrap_or_default();
+            *self.live_session.lock().unwrap() = Some(LiveSession {
+                tokens: st.tokens.clone(),
+                pos: st.pos,
+                mtp_pos: st.mtp_pos,
+                hm_last,
+                prompt_snap,
+                flushed_to_disk: false,
+            });
         }
         gt_report();
         let dt = td.elapsed().as_secs_f32();
@@ -12889,6 +13144,7 @@ impl<'a> Model<'a> {
                     cur_b = cur_b.saturating_sub(sp.1);
                     to_unlock.push(sp);
                 }
+                let rem_len = spans.len();
                 drop(spans);
                 if !to_unlock.is_empty() {
                     let freed = crate::win::unlock_in_ram(&to_unlock);
@@ -12896,6 +13152,7 @@ impl<'a> Model<'a> {
                     let rem = cur_locked.saturating_sub(freed);
                     g.locked_bytes_live.store(rem, std::sync::atomic::Ordering::Relaxed);
                     LIVE_LOCKED_EXPERT_BYTES.store(rem as u64, std::sync::atomic::Ordering::Relaxed);
+                    g.locked_expert_indices.lock().unwrap().truncate(rem_len / 3);
                     eprintln!("[qwen4] RAM budget: unlocked {:.2} GB of experts to fit {} KV cells ({:.2} GB locked left)",
                         freed as f64 / 1e9, new, rem as f64 / 1e9);
                 }
@@ -13004,11 +13261,13 @@ impl<'a> Model<'a> {
     /// Level 1 soft idle release: unlock routed experts and shrink host KV/pk down to 4096 cells so Windows
     /// can reclaim RAM for other apps while the engine stays resident in VRAM.
     pub fn idle_release_ram(&self) -> Result<(), String> {
+        self.clear_live_session();
         let Some(g) = self.gpu.as_ref() else { return Ok(()); };
         let to_unlock = {
             let mut spans = g.locked_spans.lock().unwrap();
             std::mem::take(&mut *spans)
         };
+        g.locked_expert_indices.lock().unwrap().clear();
         let freed = if to_unlock.is_empty() { 0 } else { crate::win::unlock_in_ram(&to_unlock) };
         g.locked_bytes_live.store(0, std::sync::atomic::Ordering::Relaxed);
         LIVE_LOCKED_EXPERT_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -13038,10 +13297,23 @@ impl<'a> Model<'a> {
             let keep = envv("QWEN4_LOCK_FREE_GB").and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
             ((crate::win::total_ram_bytes() as f64 / 1e9 - keep).max(0.0) * 1e9) as usize
         };
+        let hot = self.last_hot.lock().unwrap().clone().unwrap_or_default();
+        let ranked_indices = if !g.expert_mem_spans.is_empty() {
+            rank_experts_for_budget(&g.expert_mem_spans, &hot, self.hp.n_expert, budget)
+        } else {
+            Vec::new()
+        };
+        let ordered_spans: Vec<(usize, usize)> = if !ranked_indices.is_empty() {
+            ranked_indices.iter().flat_map(|&idx| g.expert_mem_spans[idx].spans).collect()
+        } else {
+            g.all_expert_spans.clone()
+        };
         let (done, locked, _refused, _err) = crate::win::lock_in_ram_budgeted(
-            &g.all_expert_spans, budget, g.ram_keep_free_bytes, g.ram_limit_bytes,
+            &ordered_spans, budget, g.ram_keep_free_bytes, g.ram_limit_bytes,
         );
+        let nt = locked.len();
         g.locked_bytes_live.store(done, std::sync::atomic::Ordering::Relaxed);
+        *g.locked_expert_indices.lock().unwrap() = ranked_indices.into_iter().take(nt / 3).collect();
         *g.locked_spans.lock().unwrap() = locked;
         LIVE_LOCKED_EXPERT_BYTES.store(done as u64, std::sync::atomic::Ordering::Relaxed);
         eprintln!("[qwen4] wake: gracefully locked {:.2} GB / {:.2} GB budget (avail RAM {:.2} GB)",
@@ -14230,6 +14502,255 @@ impl<'a> Model<'a> {
         v
     }
 
+    fn read_hm_row(&self, row: usize) -> Result<Vec<u8>, String> {
+        if self.mtp.is_none() {
+            return Ok(Vec::new());
+        }
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let g = self.gpu.as_ref().ok_or("no GPU")?;
+        let row_bytes = HC * self.hp.n_embd * 4;
+        if r.hm.bytes < (row + 1) * row_bytes {
+            return Ok(Vec::new());
+        }
+        g.cu.sync()?;
+        let mut buf = vec![0u8; row_bytes];
+        g.cu.dtoh(&mut buf, r.hm.ptr + (row * row_bytes) as u64)?;
+        Ok(buf)
+    }
+
+    fn write_hm_row0(&self, bytes: &[u8]) -> Result<(), String> {
+        if self.mtp.is_none() || bytes.is_empty() {
+            return Ok(());
+        }
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let g = self.gpu.as_ref().ok_or("no GPU")?;
+        let row_bytes = HC * self.hp.n_embd * 4;
+        if bytes.len() != row_bytes || r.hm.bytes < row_bytes {
+            return Ok(());
+        }
+        g.cu.htod(r.hm.ptr, bytes)
+    }
+
+    fn copy_hm_row_to0(&self, row: usize) -> Result<(), String> {
+        if row == 0 || self.mtp.is_none() {
+            return Ok(());
+        }
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let g = self.gpu.as_ref().ok_or("no GPU")?;
+        let row_bytes = HC * self.hp.n_embd * 4;
+        if r.hm.bytes < (row + 1) * row_bytes {
+            return Ok(());
+        }
+        g.cu.dtod_async(r.hm.ptr, r.hm.ptr + (row * row_bytes) as u64, row_bytes, g.cu.st_main)
+    }
+
+    pub fn clear_live_session(&self) {
+        *self.live_session.lock().unwrap() = None;
+    }
+
+    /// Captures the non-KV recurrent/ring state (~86 MB) at prompt end so Tier 1 RAM resume
+    /// can rewind past generated tokens without re-prefilling the prompt.
+    fn capture_fixed_state(&self) -> Result<Vec<Vec<u8>>, String> {
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let g = self.gpu.as_ref().ok_or("no GPU")?;
+        g.cu.sync()?;
+        let mut out = Vec::new();
+        for gl in &r.layers {
+            match &gl.mix {
+                GMix::Gdn { st, s, .. } => {
+                    let conv = st.current();
+                    let mut b0 = vec![0u8; conv.bytes];
+                    g.cu.dtoh(&mut b0, conv.ptr)?;
+                    out.push(b0);
+                    let mut b1 = vec![0u8; s.bytes];
+                    g.cu.dtoh(&mut b1, s.ptr)?;
+                    out.push(b1);
+                }
+                GMix::Attn { rk, .. } => {
+                    let mut b = vec![0u8; rk.bytes];
+                    g.cu.dtoh(&mut b, rk.ptr)?;
+                    out.push(b);
+                }
+            }
+        }
+        if let Some(t) = r.ple.as_ref() {
+            let mut b = vec![0u8; t.9.bytes];
+            g.cu.dtoh(&mut b, t.9.ptr)?;
+            out.push(b);
+        }
+        Ok(out)
+    }
+
+    fn restore_fixed_state(&self, bufs: &[Vec<u8>], snap_pos: usize) -> Result<(), String> {
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let g = self.gpu.as_ref().ok_or("no GPU")?;
+        g.cu.sync()?;
+        let mut idx = 0usize;
+        let hp = &self.hp;
+        for gl in &r.layers {
+            match &gl.mix {
+                GMix::Gdn { st, s, .. } => {
+                    let conv = st.current();
+                    let b0 = bufs.get(idx).ok_or("snapshot missing GDN conv")?;
+                    if b0.len() != conv.bytes { return Err("snapshot GDN conv size mismatch".into()); }
+                    g.cu.htod(conv.ptr, b0)?;
+                    idx += 1;
+                    let b1 = bufs.get(idx).ok_or("snapshot missing GDN state")?;
+                    if b1.len() != s.bytes { return Err("snapshot GDN state size mismatch".into()); }
+                    g.cu.htod(s.ptr, b1)?;
+                    idx += 1;
+                }
+                GMix::Attn { rk, pk, kvc, .. } => {
+                    let b = bufs.get(idx).ok_or("snapshot missing rk")?;
+                    if b.len() != rk.bytes { return Err("snapshot rk size mismatch".into()); }
+                    g.cu.htod(rk.ptr, b)?;
+                    idx += 1;
+                    // Zero pooled-key blocks past snap_pos so old turn's generated tail cannot bleed into attention.
+                    let keep_pk = ((snap_pos / hp.kpool.max(1)) + 1) * hp.idx_dim * 2;
+                    match pk {
+                        KvStore::Vram(gv) if gv.bytes > keep_pk => {
+                            let api = &g.cu.api;
+                            unsafe { api.ck((api.cu_memset_d8_async)(gv.ptr + keep_pk as u64, 0, gv.bytes - keep_pk, g.cu.st_main), "zero pk tail")? };
+                        }
+                        KvStore::Host { bytes, pinned, .. } => {
+                            let nb = bytes.load(std::sync::atomic::Ordering::Relaxed);
+                            if nb > keep_pk {
+                                let p = *pinned.lock().unwrap();
+                                unsafe { std::ptr::write_bytes((p as *mut u8).add(keep_pk), 0, nb - keep_pk); }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(kv) = kvc {
+                        let neg = vec![0xFFu8; kv.btab.bytes.max(kv.sown.bytes)];
+                        g.cu.htod(kv.btab.ptr, &neg[..kv.btab.bytes])?;
+                        g.cu.htod(kv.sown.ptr, &neg[..kv.sown.bytes])?;
+                        g.cu.htod(kv.ctr.ptr, &vec![0u8; kv.ctr.bytes])?;
+                    }
+                }
+            }
+        }
+        if let Some(t) = r.ple.as_ref() {
+            let b = bufs.get(idx).ok_or("snapshot missing PLE hist")?;
+            if b.len() != t.9.bytes { return Err("snapshot PLE size mismatch".into()); }
+            g.cu.htod(t.9.ptr, b)?;
+        }
+        g.cu.sync()?;
+        Ok(())
+    }
+
+    fn capture_prompt_snap(&self, st: &State) -> Result<PromptEndSnap, String> {
+        let fixed_bufs = self.capture_fixed_state()?;
+        let hm_last = self.read_hm_row(0)?;
+        Ok(PromptEndSnap {
+            tokens: st.tokens.clone(),
+            pos: st.pos,
+            mtp_pos: st.mtp_pos,
+            hm_last,
+            fixed_bufs,
+        })
+    }
+
+    fn try_live_prefix_resume(&self, ids: &[i32], min_restored: usize) -> Result<Option<(State, usize, &'static str)>, String> {
+        let mut guard = self.live_session.lock().unwrap();
+        let Some(live) = guard.as_ref() else { return Ok(None); };
+        let tier0_ok = live.pos > 0
+            && live.pos < ids.len()
+            && live.pos >= min_restored
+            && live.tokens.len() >= live.pos
+            && ids[..live.pos] == live.tokens[..live.pos];
+        let tier1_ok = !tier0_ok
+            && live.prompt_snap.as_ref().map(|s| {
+                s.pos > 0 && s.pos < ids.len() && s.pos >= min_restored && s.tokens.len() >= s.pos && ids[..s.pos] == s.tokens[..s.pos]
+            }).unwrap_or(false);
+        if !tier0_ok && !tier1_ok {
+            return Ok(None);
+        }
+        let live = guard.take().unwrap();
+        drop(guard);
+        if tier0_ok {
+            let mut st = State::new(self);
+            st.tokens = live.tokens[..live.pos].to_vec();
+            st.pos = live.pos;
+            st.mtp_pos = live.mtp_pos;
+            self.write_hm_row0(&live.hm_last)?;
+            return Ok(Some((st, live.pos, "live-ram")));
+        }
+        let snap = live.prompt_snap.unwrap();
+        self.restore_fixed_state(&snap.fixed_bufs, snap.pos)?;
+        let mut st = State::new(self);
+        st.tokens = snap.tokens[..snap.pos].to_vec();
+        st.pos = snap.pos;
+        st.mtp_pos = snap.mtp_pos;
+        self.write_hm_row0(&snap.hm_last)?;
+        Ok(Some((st, snap.pos, "ram-snap")))
+    }
+
+    /// Flush the current live session to SSD if it hasn't been persisted yet (called at end of turn
+    /// and before Level 2 idle sleep). Returns `true` if a new SSD entry was written.
+    pub fn flush_live_session_to_disk(&self, store: &crate::kvstore::Store, min_tokens: usize, now_unix: u64) -> Result<bool, String> {
+        let (tokens, pos, mtp_pos, hm_last) = {
+            let guard = self.live_session.lock().unwrap();
+            let Some(live) = guard.as_ref() else { return Ok(false); };
+            if live.flushed_to_disk || live.pos < min_tokens || live.tokens.len() < live.pos {
+                return Ok(false);
+            }
+            (live.tokens[..live.pos].to_vec(), live.pos, live.mtp_pos, live.hm_last.clone())
+        };
+        let ids_u32: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
+        let blocks = crate::kvstore::chain_hashes(&ids_u32);
+        let full = pos / crate::kvstore::BLOCK_TOKENS;
+        let last = if pos % crate::kvstore::BLOCK_TOKENS == 0 && full > 0 {
+            blocks[full - 1]
+        } else {
+            let prev = if full == 0 { [0u8; 32] } else { blocks[full - 1] };
+            crate::kvstore::partial_hash(&prev, &ids_u32[full * crate::kvstore::BLOCK_TOKENS..])
+        };
+        let name = crate::kvstore::manifest_name(&last);
+        let stem = name.strip_suffix(".kvmanifest").unwrap_or(&name);
+        let data_name = format!("{}.kvdata", stem);
+        std::fs::create_dir_all(&store.dir).map_err(|e| format!("disk cache mkdir: {}", e))?;
+        let final_path = store.dir.join(&data_name);
+        if final_path.exists() {
+            let bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+            let m = crate::kvstore::Manifest { blocks, file: data_name, tokens: pos, bytes, created_unix: now_unix, last_used_unix: now_unix };
+            let _ = store.touch(&m, now_unix);
+            if let Some(live) = self.live_session.lock().unwrap().as_mut() {
+                if live.pos == pos { live.flushed_to_disk = true; }
+            }
+            return Ok(false);
+        }
+        let tmp_path = store.dir.join(format!("{}.tmp", data_name));
+        let mut st = State::new(self);
+        st.tokens = tokens;
+        st.pos = pos;
+        st.mtp_pos = mtp_pos;
+        if !hm_last.is_empty() {
+            let _ = self.write_hm_row0(&hm_last);
+        }
+        self.prompt_cache_save(&st, &tmp_path.to_string_lossy(), None)?;
+        if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&tmp_path) {
+            let _ = f.sync_all();
+        }
+        std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("disk cache rename: {}", e))?;
+        let bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        let manifest = crate::kvstore::Manifest {
+            blocks,
+            file: data_name,
+            tokens: pos,
+            bytes,
+            created_unix: now_unix,
+            last_used_unix: now_unix,
+        };
+        store.record(&manifest).map_err(|e| format!("disk cache manifest: {}", e))?;
+        let freed = store.enforce_budget().map_err(|e| format!("disk cache budget: {}", e))?;
+        if let Some(live) = self.live_session.lock().unwrap().as_mut() {
+            if live.pos == pos { live.flushed_to_disk = true; }
+        }
+        eprintln!("[qwen4] disk cache: flushed turn ({} tokens, {:.1} MB) to {}, LRU freed {} bytes", pos, bytes as f64 / 1e6, final_path.display(), freed);
+        Ok(true)
+    }
+
     pub fn prompt_cache_save(&self, st: &State, path: &str, logits: Option<&Vec<f32>>) -> Result<(), String> {
         use std::io::Write;
         let g = self.gpu.as_ref().ok_or("no GPU")?;
@@ -14270,6 +14791,10 @@ impl<'a> Model<'a> {
         let hot = self.last_hot.lock().unwrap().clone().unwrap_or_default();
         tail.extend_from_slice(&(hot.len() as u64).to_le_bytes());
         for x in &hot { tail.extend_from_slice(&x.to_le_bytes()); }
+        // MTP seed residual row 0 so whole-state SSD restore works seamlessly with --mtp ON
+        let hm_last = self.read_hm_row(0).unwrap_or_default();
+        tail.extend_from_slice(&(hm_last.len() as u64).to_le_bytes());
+        tail.extend_from_slice(&hm_last);
         w.write_all(&tail).map_err(we)?;
         w.flush().map_err(we)?;
         drop(w);
@@ -14336,10 +14861,23 @@ impl<'a> Model<'a> {
         o += 4 * nl;
         let hot: Vec<u32> = if o + 8 <= b.len() {
             let nh = u(&b, o); o += 8;
-            if o + 4 * nh <= b.len() { (0..nh).map(|i| u32::from_le_bytes(b[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect() } else { Vec::new() }
+            if o + 4 * nh <= b.len() {
+                let v = (0..nh).map(|i| u32::from_le_bytes(b[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect();
+                o += 4 * nh;
+                v
+            } else { Vec::new() }
         } else { Vec::new() };
+        if o + 8 <= b.len() {
+            let nhm = u(&b, o); o += 8;
+            if nhm > 0 && o + nhm <= b.len() && self.mtp.is_some() {
+                self.write_hm_row0(&b[o..o + nhm])?;
+            }
+        }
         st.tokens = toks;
         st.pos = pos;
+        if self.mtp.is_some() {
+            st.mtp_pos = pos.saturating_sub(1);
+        }
         if hot.len() == self.hp.n_layer * self.hp.n_expert && envv("QWEN4_NO_WARM").is_none() {
             // the same warm start a prefill would have done: clear the cache, stream the hot experts back
             {
@@ -14615,17 +15153,18 @@ impl<'a> Model<'a> {
     }
 
     /// Total expert-cache bytes required by `prefill_lm2` for a super-chunk of `pre_s` tokens
-    /// (without optional KV staging, which `prefill_lm2` enables only when spare space exists).
-    fn lm_required_cache_bytes(
+    /// with `n_lay_bufs` (1 or 2) GPU layer buffers (without optional KV staging).
+    fn lm_required_cache_bytes_nbufs(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
         pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
+        n_lay_bufs: usize,
     ) -> usize {
         let align256 = |n: usize| (n + 255) / 256 * 256;
         let hcd = HC * n_embd;
         let pmax = pre_s * n_used;
         let ntile_max = (pmax + 63) / 64 + n_expert + 1;
-        2 * n_expert * slot_bytes
+        n_lay_bufs * n_expert * slot_bytes
             + align256(pre_s * hcd * 4)
             + align256(pre_s * q8b(n_embd))
             + align256(pre_s * HC * 4)
@@ -14644,7 +15183,20 @@ impl<'a> Model<'a> {
             + align256(n_layer * 16)
     }
 
-    /// Returns `None` if the GPU expert cache is large enough for `prefill_lm2` on `n_tok` tokens,
+    /// Total expert-cache bytes required by `prefill_lm2` for 2 layer buffers (kept for tests/compat).
+    fn lm_required_cache_bytes(
+        n_layer: usize, n_expert: usize, slot_bytes: usize,
+        n_embd: usize, n_ff_exp: usize, n_used: usize,
+        pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
+    ) -> usize {
+        Self::lm_required_cache_bytes_nbufs(
+            n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
+            pre_s, routed_x_bytes, gate_up_bytes, 2,
+        )
+    }
+
+    /// Returns `None` if the GPU expert cache is large enough for `prefill_lm2` on `n_tok` tokens
+    /// (2 layer buffers when large, or 1 layer buffer under a 4 GB VRAM budget),
     /// or `Some((have_bytes, need_bytes))` if layer-major prefill must fall back to chunked prefill.
     pub fn can_prefill_lm(&self, n_tok: usize) -> Option<(usize, usize)> {
         let Some(g) = self.gpu.as_ref() else { return Some((0, 0)); };
@@ -14658,10 +15210,10 @@ impl<'a> Model<'a> {
         let hp = &self.hp;
         let (_, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(hp.n_embd, hp.n_ff_exp);
         let pre_s = n_tok.min(256).max(1);
-        let need = Self::lm_required_cache_bytes(
+        let need = Self::lm_required_cache_bytes_nbufs(
             hp.n_layer, hp.n_expert, slot,
             hp.n_embd, hp.n_ff_exp, hp.n_used,
-            pre_s, routed_x_bytes, gate_up_bytes,
+            pre_s, routed_x_bytes, gate_up_bytes, 1,
         );
         if cbytes < need { Some((cbytes, need)) } else { None }
     }
@@ -14696,14 +15248,19 @@ impl<'a> Model<'a> {
             (c.base, c.slot_bytes, c.slot_bytes * c.n_slots)
         };
         let lay_bytes = nx * slot;
-        // super-chunk size: as many tokens as the cache memory left after two layer buffers holds (every super-chunk
-        // streams all experts over PCIe once), balanced so the last chunk is not a short one
+        // super-chunk size: 2 GPU layer buffers when VRAM allows, else 1 GPU layer buffer (4 GB budget mode).
         let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
-        let overlap_experts = envv("QWEN4_PREFILL_DMA_OVERLAP").as_deref() == Some("1");
         let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
         let mma8_on = envv("QWEN4_MMA8").is_some();   // v8 expert GEMM (bit-identical schedule change, opt-in)
         let check_silu = envv("QWEN4_SILU_CHECK").is_some();
         let (direct_x, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(ne, ff);
+        let min_s = toks.len().min(256).max(1);
+        let n_lay_bufs = if Self::lm_required_cache_bytes_nbufs(hp.n_layer, nx, slot, ne, ff, k, min_s, routed_x_bytes, gate_up_bytes, 2) <= cbytes { 2 } else { 1 };
+        let overlap_experts = match envv("QWEN4_PREFILL_DMA_OVERLAP").as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => n_lay_bufs == 1,
+        };
         let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4
             + (k + 1) * (routed_x_bytes + gate_up_bytes + q8b(ff) + ne * 4) + ne * 4 + 2 * k * 4;
         // host K/V: room for one layer's whole K/V (the layer-major prefill needs one layer at a time)
@@ -14713,24 +15270,23 @@ impl<'a> Model<'a> {
         self.kv_grow(cells_end + 64)?;           // before the host K/V is staged and written
         let stage_kv = r.kv_host && envv("QWEN4_NO_KVSTAGE").is_none() && {
             let need = cells_end * (krow + vrow) + 4096;
-            cbytes.saturating_sub(2 * lay_bytes + 16 * 256 + 8192) >= need + 4096 * per_tok
+            cbytes.saturating_sub(n_lay_bufs * lay_bytes + 16 * 256 + 8192) >= need + 4096 * per_tok
         };
         let kv_stage_bytes = if stage_kv { (cells_end * krow + 255) / 256 * 256 + (cells_end * vrow + 255) / 256 * 256 } else { 0 };
-        let avail = cbytes.saturating_sub(2 * lay_bytes + 16 * 256 + 8192 + kv_stage_bytes);
-        let min_s = toks.len().min(256).max(1);
+        let avail = cbytes.saturating_sub(n_lay_bufs * lay_bytes + 16 * 256 + 8192 + kv_stage_bytes);
         let raw_cap = ((avail / per_tok) / 256 * 256).min(PRE_MAX);
         let s_cap = if raw_cap >= min_s { raw_cap } else { min_s };
         let mut s_cap = envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()).map(|v| v.min(s_cap)).unwrap_or(s_cap);
-        while s_cap > min_s && Self::lm_required_cache_bytes(hp.n_layer, nx, slot, ne, ff, k, s_cap, routed_x_bytes, gate_up_bytes) + kv_stage_bytes > cbytes {
+        while s_cap > min_s && Self::lm_required_cache_bytes_nbufs(hp.n_layer, nx, slot, ne, ff, k, s_cap, routed_x_bytes, gate_up_bytes, n_lay_bufs) + kv_stage_bytes > cbytes {
             s_cap = s_cap.saturating_sub(256).max(min_s);
         }
         let nch = (toks.len() + s_cap - 1) / s_cap;
         let PRE_S = ((toks.len() + nch.max(1) - 1) / nch.max(1)).max(1);
         if envv("QWEN4_PROGRESS").is_some() {
-            eprintln!("[qwen4] layer-major prefill: {} tokens in {} super-chunk(s) of <= {} (cap {})", toks.len(), nch, PRE_S, s_cap);
+            eprintln!("[qwen4] layer-major prefill: {} tokens in {} super-chunk(s) of <= {} (cap {}, {} GPU layer buf)", toks.len(), nch, PRE_S, s_cap, n_lay_bufs);
         }
         ppt_tiles(nch, PRE_S);
-        let mut off = 2 * lay_bytes;
+        let mut off = n_lay_bufs * lay_bytes;
         let mut carve = |n: usize| { let p = cbase + off as u64; off += (n + 255) / 256 * 256; p };
         let res_all = carve(PRE_S * hcd * 4);
         let mq8_all = carve(PRE_S * q8b(ne));
@@ -14758,6 +15314,7 @@ impl<'a> Model<'a> {
         // pinned staging for one layer of experts, two halves
         let tabh = *PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
         let (hst, _) = pf_stage(g, lay_bytes);
+        self.enforce_ram_budget_live();
         let parts = |il: usize, e: usize| -> [&[u8]; 3] {
             let l = &self.layers[il];
             [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]
@@ -14768,7 +15325,7 @@ impl<'a> Model<'a> {
         if gpu_sort {
             let mut t2 = vec![0u64; hp.n_layer * 3 * nx];
             for il in 0..hp.n_layer {
-                let vb = cbase + ((il % 2) * lay_bytes) as u64;
+                let vb = cbase + ((il % n_lay_bufs) * lay_bytes) as u64;
                 for e in 0..nx {
                     let pr = parts(il, e);
                     t2[il * 3 * nx + e] = vb + (e * slot) as u64;
@@ -14945,7 +15502,8 @@ impl<'a> Model<'a> {
                         tb_ += tl.elapsed().as_secs_f64();
                         tl = Instant::now();
                     }
-                    let b = il % 2;
+                    let b = il % n_lay_bufs;
+                    let hb_idx = il % 2;
                     let vb = cbase + (b * lay_bytes) as u64;
                     let submit_experts = || -> Result<(), String> {
                         // moe_miss_cpu: the host gather of this layer's experts into the pinned staging was not done yet
@@ -14954,11 +15512,11 @@ impl<'a> Model<'a> {
                         if let Some(t) = tp { ppt_add(PPT_MOE_MISS, t, Some(hp.recr[il])); }
                         assert_eq!(got, il);
                         unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_swap, ev_used[b], 0), "buffer free")? };
-                        let hb = hst + b * lay_bytes;
+                        let hb = hst + hb_idx * lay_bytes;
                         // moe_upload: this layer's experts to VRAM
                         let tp = if ppt { Some(Instant::now()) } else { None };
                         g.cu.htod_async(vb, unsafe { std::slice::from_raw_parts(hb as *const u8, lay_bytes) }, g.cu.st_swap)?;
-                        unsafe { api.ck((api.cu_event_record)(ev_dma[b], g.cu.st_swap), "dma rec")? };
+                        unsafe { api.ck((api.cu_event_record)(ev_dma[hb_idx], g.cu.st_swap), "dma rec")? };
                         if let Some(t) = tp { ppt_add(PPT_MOE_UP, t, Some(hp.recr[il])); }
                         // the staging half is free again once this DMA ran: ask for the next layer now (other half)
                         if il + 1 < hp.n_layer && !(early1 && il == 0) {
@@ -15072,7 +15630,7 @@ impl<'a> Model<'a> {
                     // moe_upload: the wait of the main stream for this layer's experts to land in VRAM (the H2D above)
                     let tu = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                     let tw0 = Instant::now();
-                    unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, ev_dma[b], 0), "dma join")? };
+                    unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, ev_dma[hb_idx], 0), "dma join")? };
                     if prog { g.cu.sync()?; tw_ += tw0.elapsed().as_secs_f64(); }
                     if let Some(t) = tu { g.cu.sync()?; ppt_add(PPT_MOE_UP, t, Some(hp.recr[il])); }
                     // ---- phase B: MoE for the whole super-chunk on tensor cores, rows sorted by expert
@@ -15430,6 +15988,7 @@ impl<'a> Model<'a> {
             *self.last_hot.lock().unwrap() = Some(h.clone());
             drop(c);
             self.warm_experts(h, toks.len(), tw)?;
+            self.rebalance_hot_expert_locks();
         }
         let warm = match tp_warm { Some(t) => { g.cu.sync()?; Some(t.elapsed().as_secs_f64() * 1e3) }, None => None };
         if pft { eprintln!("[pft] {:7.1} ms: return", t_pf.elapsed().as_secs_f64() * 1e3); }
@@ -16945,15 +17504,18 @@ mod lm_cache_tests {
     fn small_expert_cache_triggers_chunked_fallback_and_large_allows_lm() {
         // Qwen4-35B-A3B geometry
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_000, 2048, 512, 8);
-        let need = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4);
-        // 315 slots (0.60 GB) from the 11 Dec failing server log must fall back
-        assert!(315 * slot < need, "315 slots ({}) must be below need ({})", 315 * slot, need);
-        // 1761 slots (3.35 GB) must fit layer-major prefill
-        assert!(1761 * slot >= need, "1761 slots ({}) must satisfy need ({})", 1761 * slot, need);
-        // Exact boundary check
-        assert!((need - 1) < need && need >= need);
+        let need_2buf = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4);
+        let need_1buf = Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 1);
+        // 250 slots (0.475 GB) is below 1-buffer minimum and falls back to chunked
+        assert!(250 * slot < need_1buf, "250 slots ({}) must be below 1-buf need ({})", 250 * slot, need_1buf);
+        // 360 slots (0.684 GB, 4.0 GB VRAM budget!) fits 1-buffer layer-major prefill
+        assert!(360 * slot >= need_1buf, "360 slots ({}) must satisfy 1-buf need ({})", 360 * slot, need_1buf);
+        // 315 slots (0.60 GB) is still below 2-buffer need
+        assert!(315 * slot < need_2buf, "315 slots ({}) must be below 2-buf need ({})", 315 * slot, need_2buf);
+        // 1761 slots (3.35 GB) fits 2-buffer layer-major prefill
+        assert!(1761 * slot >= need_2buf, "1761 slots ({}) must satisfy 2-buf need ({})", 1761 * slot, need_2buf);
         // Fixed tables (hot_d + dslots2 + shp) are included beyond the two layer buffers
-        assert!(need > 2 * 256 * slot + 280_000, "fixed tables must be accounted for in need ({})", need);
+        assert!(need_2buf > 2 * 256 * slot + 280_000, "fixed tables must be accounted for in need ({})", need_2buf);
     }
 }
 
@@ -17048,5 +17610,33 @@ mod budget_tests {
         assert!(b1m > 5_300_000_000 && b1m < 5_500_000_000, "b1m={b1m}");
         // Oversubscribed 6 GB limit at 1M saturates cleanly to 0
         assert_eq!(ram_expert_lock_budget(6_000_000_000, fixed, 0, ple, 7_380_000_000, 740_000_000), 0);
+    }
+
+    #[test]
+    fn rank_experts_prioritizes_mtp_and_global_hot_counts() {
+        let mut spans = Vec::new();
+        for il in 0..4usize {
+            for e in 0..4usize {
+                spans.push(ExpertMemSpan { layer: il, expert: e, is_mtp: false, spans: [(0, 100); 3], bytes: 100 });
+            }
+        }
+        spans.push(ExpertMemSpan { layer: 4, expert: 0, is_mtp: true, spans: [(0, 100); 3], bytes: 100 });
+
+        // With empty hot counts: MTP first, then round-robin expert 0 across all 4 layers
+        let boot = rank_experts_for_budget(&spans, &[], 4, 500);
+        assert_eq!(boot.len(), 5);
+        assert!(spans[boot[0]].is_mtp);
+        let boot_layers: Vec<usize> = boot[1..].iter().map(|&i| spans[i].layer).collect();
+        assert_eq!(boot_layers, vec![0, 1, 2, 3]);
+
+        // With hot counts: MTP first, then globally hottest (layer 2 expert 3, layer 0 expert 2)
+        let mut hot = vec![0u32; 4 * 4];
+        hot[2 * 4 + 3] = 900;
+        hot[0 * 4 + 2] = 500;
+        let ranked = rank_experts_for_budget(&spans, &hot, 4, 300);
+        assert_eq!(ranked.len(), 3);
+        assert!(spans[ranked[0]].is_mtp);
+        assert_eq!((spans[ranked[1]].layer, spans[ranked[1]].expert), (2, 3));
+        assert_eq!((spans[ranked[2]].layer, spans[ranked[2]].expert), (0, 2));
     }
 }
