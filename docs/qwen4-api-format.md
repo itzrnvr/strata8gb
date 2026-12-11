@@ -63,6 +63,19 @@ blocks skipped) becomes a system turn at its place; tools with no `type` or `typ
 server cannot render (`tool_reference`, a document, ...) is skipped; unknown top-level fields (`metadata`,
 `context_management`, `container`, `service_tier`, ...) are ignored.
 
+## `spec.drafts`: the drafts a step of this request (this server's addition, issue #120)
+Both `/v1/chat/completions` and `/v1/messages` take `"spec": {"drafts": N}`: how many MTP drafts a step of this request
+chains, when the server runs with `--mtp`. N goes from 1 to the process's `--mtp-drafts` (or `QWEN4_MTP_DRAFTS`), and the
+field can only lower that: the snapshot rows of a step are VRAM allocated when the model loads. Absent, null or equal to
+the process value: the process value, as before. `1` is the one-draft path. A value above the process value, below 1, or
+not an integer is a 400, `invalid_request_error`, in the error shape of the API the request belongs to:
+- `spec.drafts 8: above the 4 this process drafts a step (--mtp-drafts at load); a request can only lower it`
+- `spec.drafts 0: must be 1 or more`
+- `spec.drafts 2: MTP is off for this request (the server was started without --mtp, or the request's "mtp" is false)`
+
+Any other key of `spec` is ignored. No response changes: nothing of the field is echoed back, and the engine log's
+request line gets `; spec.drafts N a step` when the field lowered the count. `POST /v1/completions` ignores the field.
+
 ## The reasoning of every earlier assistant turn is passed back, or the turn is refused
 DeepSeek answers 400 when a request in thinking mode passes back an assistant turn without its reasoning: the omission
 changes the prompt of every later turn, so a prefix cache breaks and context the model was trained to keep is lost (the

@@ -138,9 +138,11 @@ export function Meter({
 function ChartTip({
   active,
   payload,
+  unit = " tok/s",
 }: {
   active?: boolean;
   payload?: ReadonlyArray<{ value?: unknown }>;
+  unit?: string;
 }) {
   if (!active || !payload || payload.length === 0) return null;
   const raw = payload[0]?.value;
@@ -148,7 +150,8 @@ function ChartTip({
   if (!Number.isFinite(value)) return null;
   return (
     <div className="rounded-sm bg-popover px-2 py-1 text-[12px] text-[var(--ds-text-secondary)] shadow-popover ring-1 ring-border">
-      <span className="metric text-foreground">{value.toFixed(1)}</span> tok/s
+      <span className="metric text-foreground">{value.toFixed(1)}</span>
+      {unit}
     </div>
   );
 }
@@ -158,7 +161,17 @@ function ChartTip({
  * ResizeObserver instead of Recharts' `ResponsiveContainer`, whose `width(-1)` phase logged a
  * warning on every stats poll while the rail was hidden or still laying out.
  */
-export function MiniArea({ data, height = 64 }: { data: { t: number; tps: number }[]; height?: number }) {
+export function MiniArea({
+  data,
+  height = 64,
+  dataKey = "tps",
+  unit = " tok/s",
+}: {
+  data: ({ t: number; tps?: number } | { t: number; [key: string]: number })[];
+  height?: number;
+  dataKey?: string;
+  unit?: string;
+}) {
   const wrapRef = React.useRef<HTMLDivElement>(null);
   const [width, setWidth] = React.useState(0);
   const gradientId = React.useId().replace(/[^a-zA-Z0-9]/g, "");
@@ -176,8 +189,8 @@ export function MiniArea({ data, height = 64 }: { data: { t: number; tps: number
   }, []);
 
   const points = React.useMemo(
-    () => data.filter((d) => Number.isFinite(d.tps) && Number.isFinite(d.t)),
-    [data],
+    () => data.filter((d) => Number.isFinite((d as { [key: string]: number })[dataKey]) && Number.isFinite(d.t)),
+    [data, dataKey],
   );
 
   return (
@@ -194,11 +207,11 @@ export function MiniArea({ data, height = 64 }: { data: { t: number; tps: number
           <YAxis hide domain={[0, "auto"]} />
           <RechartsTooltip
             cursor={{ stroke: "var(--ds-border-strong)", strokeWidth: 1 }}
-            content={<ChartTip />}
+            content={<ChartTip unit={unit} />}
           />
           <Area
             type="monotone"
-            dataKey="tps"
+            dataKey={dataKey}
             stroke="var(--ds-fill-accent)"
             strokeWidth={1.5}
             fill={`url(#${gradientId})`}

@@ -359,6 +359,39 @@ pub fn default_max_tokens(thinking: bool) -> usize {
     }
 }
 
+/// `spec.drafts` of a chat or Messages request (issue #120): how many MTP drafts a step of this request chains.
+/// `max` is what the process can do: `--mtp-drafts` (or `QWEN4_MTP_DRAFTS`), and 0 when MTP cannot run for the
+/// request (no `--mtp` on the server, or the request's `"mtp": false`). The field can only lower it, never raise it:
+/// the snapshot rows of a step are VRAM allocated when the model loads. Absent or null is `max`, the behaviour without
+/// the field; any other key of `spec` is ignored, as unknown fields are. A value that is not an integer from 1 to `max`
+/// is a 400.
+pub fn spec_drafts(body: &Val, max: usize) -> Result<usize, ApiError> {
+    let bad = |what: String| Err(ApiError::bad("invalid_request_error", what));
+    let spec = match body.get("spec") {
+        None | Some(Val::Null) => return Ok(max),
+        Some(spec @ Val::Obj(_)) => spec,
+        Some(other) => return bad(format!("'spec' must be an object with a `drafts` field, not {}", tojson(other))),
+    };
+    let n = match spec.get("drafts") {
+        None | Some(Val::Null) => return Ok(max),
+        Some(v) => match v.as_f64().filter(|x| x.is_finite() && x.fract() == 0.0) {
+            Some(x) => x as i64,
+            None => return bad(format!("spec.drafts: must be an integer, not {}", tojson(v))),
+        },
+    };
+    if n < 1 {
+        return bad(format!("spec.drafts {}: must be 1 or more", n));
+    }
+    if n as usize > max {
+        return bad(if max == 0 {
+            format!("spec.drafts {}: MTP is off for this request (the server was started without --mtp, or the request's \"mtp\" is false)", n)
+        } else {
+            format!("spec.drafts {}: above the {} this process drafts a step (--mtp-drafts at load); a request can only lower it", n, max)
+        });
+    }
+    Ok(n as usize)
+}
+
 /// The sampling values of the Qwen4-35B-A3B model card ("Best Practices"), resolved for one request (issue #110,
 /// section B). `src/qwen4_serve.rs` builds `crate::qwen4::Sampling` from it for chat completions and Messages.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -550,10 +583,10 @@ fn render_content(v: Option<&Val>) -> Result<String, String> {
                                 out.push_str("[IMAGE_REMOVED]")
                             }
                             Some("video") | Some("video_url") => {
-                                out.push_str("<|vision_start|><|video_pad|><|vision_end|>")
+                                out.push_str("[VIDEO_REMOVED]")
                             }
                             Some("audio") | Some("audio_url") => {
-                                out.push_str("<|audio_start|><|audio_pad|><|audio_end|>")
+                                out.push_str("[AUDIO_REMOVED]")
                             }
                             other => {
                                 let shown = other.map(|t| t.to_string()).unwrap_or_else(|| "None".to_string());
@@ -4517,6 +4550,93 @@ mod tests {
         let list = anthropic_model_list("qwen4-35b-a3b", "2026-01-01T00:00:00Z");
         assert_eq!(compact(list.get("first_id").unwrap()), r#""qwen4-35b-a3b""#);
         assert_eq!(compact(&list).contains(r#""type":"model""#), true);
+    }
+
+    // ---------- 5e. issue #120: the drafts of a step as a request field ----------
+
+    #[test]
+    fn spec_drafts_absent_is_the_process_value() {
+        // no field, a null, an empty object, a null inside it, another key inside it: the request said nothing
+        for body in [
+            r#"{"messages":[{"role":"user","content":"Hi"}]}"#,
+            r#"{"messages":[{"role":"user","content":"Hi"}],"spec":null}"#,
+            r#"{"messages":[{"role":"user","content":"Hi"}],"spec":{}}"#,
+            r#"{"messages":[{"role":"user","content":"Hi"}],"spec":{"drafts":null,"speed":2},"metadata":{"a":1}}"#,
+        ] {
+            assert_eq!(spec_drafts(&parse(body), 4).unwrap(), 4, "body {}", body);
+            assert_eq!(spec_drafts(&parse(body), 1).unwrap(), 1, "body {}", body);
+            assert_eq!(spec_drafts(&parse(body), 0).unwrap(), 0, "MTP off, body {}", body);
+        }
+        // the field is a setting of the generation, like "mtp": what the parsers build does not change with it
+        let plain = parse(r#"{"messages":[{"role":"user","content":"Hi"}]}"#);
+        let with = parse(r#"{"messages":[{"role":"user","content":"Hi"}],"spec":{"drafts":2}}"#);
+        assert_eq!(openai_request(&with, "high", &no_turns()).unwrap(), openai_request(&plain, "high", &no_turns()).unwrap());
+        assert_eq!(anthropic_request(&with, "high", &no_turns()).unwrap(), anthropic_request(&plain, "high", &no_turns()).unwrap());
+        assert!(render_request(&openai_request(&with, "off", &no_turns()).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn spec_drafts_a_lower_value_is_taken() {
+        // the field lowers the count of a step for this request only: 1 is the one-draft path, 2 and more the chain
+        assert_eq!(spec_drafts(&parse(r#"{"spec":{"drafts":2}}"#), 4).unwrap(), 2);
+        assert_eq!(spec_drafts(&parse(r#"{"spec":{"drafts":1}}"#), 4).unwrap(), 1);
+        // equal to the process value is the behaviour without the field
+        assert_eq!(spec_drafts(&parse(r#"{"spec":{"drafts":4}}"#), 4).unwrap(), 4);
+        assert_eq!(spec_drafts(&parse(r#"{"spec":{"drafts":1}}"#), 1).unwrap(), 1);
+        assert_eq!(spec_drafts(&parse(r#"{"spec":{"drafts":7}}"#), 7).unwrap(), 7);
+        // the same field on a Messages body
+        let e = anthropic_request(&parse(r#"{"max_tokens":16,"spec":{"drafts":3},"messages":[{"role":"user","content":"Hi"}]}"#), "off", &no_turns()).unwrap();
+        assert_eq!(e.max_tokens, 16);
+    }
+
+    #[test]
+    fn spec_drafts_above_the_process_value_is_a_400() {
+        // --mtp-drafts 4 was set at load: 5 asks for snapshot rows that were never allocated
+        for n in [5, 8, 100] {
+            let e = spec_drafts(&parse(&format!(r#"{{"spec":{{"drafts":{}}}}}"#, n)), 4).unwrap_err();
+            assert_eq!((e.status, e.kind.as_str()), (400, "invalid_request_error"), "drafts {}", n);
+            assert_eq!(
+                e.message,
+                format!("spec.drafts {n}: above the 4 this process drafts a step (--mtp-drafts at load); a request can only lower it")
+            );
+        }
+        // a process at the default of 1
+        let e = spec_drafts(&parse(r#"{"spec":{"drafts":2}}"#), 1).unwrap_err();
+        assert_eq!(e.message, "spec.drafts 2: above the 1 this process drafts a step (--mtp-drafts at load); a request can only lower it");
+        // MTP cannot run for the request (no --mtp on the server, or "mtp": false): whatever --mtp-drafts said
+        for n in [1, 2] {
+            let e = spec_drafts(&parse(&format!(r#"{{"mtp":false,"spec":{{"drafts":{}}}}}"#, n)), 0).unwrap_err();
+            assert_eq!(e.status, 400, "drafts {}", n);
+            assert_eq!(
+                e.message,
+                format!("spec.drafts {n}: MTP is off for this request (the server was started without --mtp, or the request's \"mtp\" is false)")
+            );
+        }
+        // the 400 has the shape of the API the request belongs to
+        let e = spec_drafts(&parse(r#"{"spec":{"drafts":9}}"#), 2).unwrap_err();
+        assert!(compact(&openai_error_body(&e)).starts_with(r#"{"error":{"message":"spec.drafts 9"#));
+        assert!(compact(&anthropic_error_body(&e)).starts_with(r#"{"type":"error","error":{"type":"invalid_request_error","message":"spec.drafts 9"#));
+    }
+
+    #[test]
+    fn spec_drafts_below_one_is_a_400() {
+        for n in [0, -1, -7] {
+            let e = spec_drafts(&parse(&format!(r#"{{"spec":{{"drafts":{}}}}}"#, n)), 4).unwrap_err();
+            assert_eq!((e.status, e.kind.as_str(), e.message.as_str()), (400, "invalid_request_error", format!("spec.drafts {n}: must be 1 or more").as_str()));
+        }
+        // not an integer, or the field in a shape this server cannot read
+        let table: &[(&str, &str)] = &[
+            (r#"{"spec":{"drafts":2.5}}"#, "spec.drafts: must be an integer, not 2.5"),
+            (r#"{"spec":{"drafts":"2"}}"#, "spec.drafts: must be an integer, not \"2\""),
+            (r#"{"spec":{"drafts":true}}"#, "spec.drafts: must be an integer, not true"),
+            (r#"{"spec":{"drafts":[2]}}"#, "spec.drafts: must be an integer, not [2]"),
+            (r#"{"spec":2}"#, "'spec' must be an object with a `drafts` field, not 2"),
+            (r#"{"spec":"fast"}"#, "'spec' must be an object with a `drafts` field, not \"fast\""),
+        ];
+        for (body, want) in table {
+            let e = spec_drafts(&parse(body), 4).unwrap_err();
+            assert_eq!((e.status, e.kind.as_str(), e.message.as_str()), (400, "invalid_request_error", *want), "body {}", body);
+        }
     }
 
     // ---------- 6. issue #106: the response, stream and scanner rules ----------

@@ -384,7 +384,7 @@ pub fn dot_a(t: GgmlType, row: &[u8], y: &[BlockQ8K], ya: &[[i8; QK]]) -> f32 {
     dot(t, row, y)
 }
 
-fn abs_blocks(y: &[BlockQ8K], out: &mut Vec<[i8; QK]>) {
+pub(crate) fn abs_blocks(y: &[BlockQ8K], out: &mut Vec<[i8; QK]>) {
     out.clear();
     for b in y {
         let mut a = [0i8; QK];
@@ -579,13 +579,13 @@ struct P(*mut f32);
 unsafe impl Send for P {}
 unsafe impl Sync for P {}
 
-/// Scratch for `moe`: activations in Q8_K, gate|up results, hidden in Q8_K.
+/// Scratch for `moe`: activations in Q8_K, gate|up results, hidden in Q8_K. The fields are for `qwen4_cpu_dot`.
 pub struct Scratch {
-    xq: Vec<BlockQ8K>,
-    xa: Vec<[i8; QK]>,
-    gu: Vec<f32>,
-    hq: Vec<BlockQ8K>,
-    ha: Vec<[i8; QK]>,
+    pub(crate) xq: Vec<BlockQ8K>,
+    pub(crate) xa: Vec<[i8; QK]>,
+    pub(crate) gu: Vec<f32>,
+    pub(crate) hq: Vec<BlockQ8K>,
+    pub(crate) ha: Vec<[i8; QK]>,
 }
 
 impl Scratch {
@@ -596,10 +596,21 @@ impl Scratch {
 
 const CHUNK: usize = 16; // rows a work item (dynamic: fast threads take more)
 
-/// out_e = down_e(silu(gate_e x) * up_e x) for every listed expert; x has `nx` rows of `ne` floats.
-pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) {
+/// out_e = down_e(silu(gate_e x) * up_e x) for every listed expert; x has `nx` rows of `ne` floats. Returns the units
+/// it computed: one for each expert whose weights it read once (its pairs share the read), which is what a call
+/// costs, not the number of pairs.
+pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) -> usize {
+    // QWEN4_CPU_DOT (issue 81): one branch a call. Unset, empty or unknown keeps the engine's kernel and its loops.
+    if let Some(k) = crate::qwen4_cpu_dot::selected() {
+        return crate::qwen4_cpu_dot::moe(k, pool, sc, x, ne, ff, ex);
+    }
+    moe_engine(pool, sc, x, ne, ff, ex)
+}
+
+/// The engine's kernel: the body of `moe` as it was before `QWEN4_CPU_DOT`, unchanged. Returns the units, as `moe` does.
+pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) -> usize {
     if ex.is_empty() {
-        return;
+        return 0;
     }
     let nx = x.len() / ne;
     let (bx, bh) = (ne / QK, ff / QK);
@@ -699,6 +710,7 @@ pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, e
             }
         });
     }
+    nu
 }
 
 #[cfg(test)]
@@ -710,6 +722,35 @@ mod tests {
         *s ^= *s >> 7;
         *s ^= *s << 17;
         (*s >> 16) as u32
+    }
+
+    #[test]
+    fn moe_returns_one_unit_for_every_expert_it_read() {
+        // the cost of a call is per expert, not per pair: 8 pairs over 3 experts read 3 weight sets. (With
+        // QWEN4_NO_CPUSHARE every pair is its own unit.)
+        let (ne, ff) = (256usize, 256usize);
+        let (tg, td) = (GgmlType::IQ4_XS, GgmlType::Q4_K);
+        let gsz = ff * tg.row_bytes(ne);
+        let dsz = ne * td.row_bytes(ff);
+        let mut s = 4242u64;
+        let mut buf = vec![0u8; 3 * (2 * gsz + dsz)];
+        for b in buf.iter_mut() { *b = rng(&mut s) as u8; }
+        let x: Vec<f32> = (0..2 * ne).map(|i| (i as f32 * 0.37).sin()).collect();
+        let mut out = vec![0.0f32; 8 * ne];
+        let pool = SpinPool::new(2);
+        let mut sc = Scratch::new();
+        assert_eq!(moe(&pool, &mut sc, &x, ne, ff, &[]), 0, "nothing to compute");
+        // (row of x, expert) of the 8 pairs
+        let pairs = [(0usize, 0usize), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 1), (1, 0)];
+        let mut list = |pairs: &[(usize, usize)]| -> Vec<CpuExpert> {
+            pairs.iter().enumerate().map(|(p, &(row, e))| {
+                let b = e * (2 * gsz + dsz);
+                CpuExpert { gate: &buf[b..b + gsz], up: &buf[b + gsz..b + 2 * gsz], down: &buf[b + 2 * gsz..b + 2 * gsz + dsz], tg, tu: tg, td, x: row, out: unsafe { out.as_mut_ptr().add(p * ne) } }
+            }).collect()
+        };
+        assert_eq!(moe(&pool, &mut sc, &x, ne, ff, &list(&pairs)), 3, "8 pairs, 3 experts");
+        let rev: Vec<(usize, usize)> = pairs.iter().rev().copied().collect();
+        assert_eq!(moe(&pool, &mut sc, &x, ne, ff, &list(&rev)), 3, "the same pairs in the other order");
     }
 
     fn make_row(t: GgmlType, n: usize, s: &mut u64) -> Vec<u8> {
@@ -794,7 +835,7 @@ mod tests {
                         CpuExpert { gate: &buf[b..b + gsz], up: &buf[b + gsz..b + 2 * gsz], down: &buf[b + 2 * gsz..b + 2 * gsz + dsz],
                             tg, tu: tg, td, x: 0, out: unsafe { out.as_mut_ptr().add(k * ne) } }
                     }).collect();
-                    moe(&pool, &mut sc, &x[..ne], ne, ff, &ex);
+                    assert_eq!(moe(&pool, &mut sc, &x[..ne], ne, ff, &ex), m, "m distinct experts: one unit each");
                 }
                 let us = t0.elapsed().as_secs_f64() * 1e6 / reps as f64;
                 let gbs = (m * (2 * gsz + dsz)) as f64 / (us * 1e-6) / 1e9;

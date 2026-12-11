@@ -127,6 +127,20 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(a[-8:], ["--expert-cache-gb", "4.2", "--host-cache-gb", "8",
                                   "--chunk", "512", "--threads", "12"])
 
+    def test_qwen4_ram_and_vram_limits(self):
+        cfg = dict(self.cfg, engine="qwen4")
+        cfg["qwen4"] = dict(cfg["qwen4"], vram_limit_gb=6.0, expert_cache_gb=0)
+        a = proxy.build_args(cfg)
+        self.assertEqual(a[a.index("--expert-cache-gb") + 1], "1.6")   # 6.0 - fixed 4.4 GB
+        orig = proxy._total_ram_gb
+        proxy._total_ram_gb = lambda: 33.5
+        try:
+            cfg["qwen4"] = dict(cfg["qwen4"], ram_limit_gb=8)
+            env = proxy.engine_env(cfg)
+            self.assertEqual(env["QWEN4_LOCK_FREE_GB"], "25.5")          # 33.5 total - 8 limit
+        finally:
+            proxy._total_ram_gb = orig
+
     def test_changing_the_qwen4_block_changes_the_command_line(self):
         cfg = proxy.default_config()
         cfg["engine"] = "qwen4"
@@ -539,6 +553,16 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["qwen4"]["model"], proxy.QWEN4_DEFAULTS["model"])   # not wiped
         self.assertEqual(cfg["qwen4"]["env"], {"QWEN4_NO_KVSTAGE": "1"})
 
+    def test_env_merges_key_wise(self):
+        cfg = proxy.default_config()
+        cfg["qwen4"]["env"] = {"QWEN4_NO_KVSTAGE": "1", "QWEN4_KV_DISK_DIR": r"D:\kv",
+                               "QWEN4_PLE_CACHE_ROWS": "0"}
+        proxy.merge_config(cfg, {"qwen4": {"env": {"QWEN4_NO_KVSTAGE": "1"}}})
+        self.assertEqual(cfg["qwen4"]["env"]["QWEN4_KV_DISK_DIR"], r"D:\kv")   # a partial save must not wipe it
+        self.assertEqual(cfg["qwen4"]["env"]["QWEN4_PLE_CACHE_ROWS"], "0")
+        proxy.merge_config(cfg, {"qwen4": {"env": {"QWEN4_KV_DISK_DIR": ""}}})
+        self.assertNotIn("QWEN4_KV_DISK_DIR", cfg["qwen4"]["env"])              # empty deletes
+
     def test_unknown_keys_are_ignored(self):
         cfg = proxy.default_config()
         proxy.merge_config(cfg, {"nope": 1, "qwen4": {"nope": 2}, "engine": "llama"})
@@ -550,6 +574,12 @@ class ConfigTests(unittest.TestCase):
         cfg = proxy.default_config()
         proxy.merge_config(cfg, {"model_dirs": [r"D:\a", "  ", r"E:\b"]})
         self.assertEqual(cfg["model_dirs"], [r"D:\a", r"E:\b"])
+
+    def test_engine_prefill_sanitizes_status_values(self):
+        self.assertEqual(proxy._engine_prefill({"prefill_pos": 9412, "prefill_total": 18823}), (9412, 18823))
+        self.assertEqual(proxy._engine_prefill({}), (0, 0))
+        self.assertEqual(proxy._engine_prefill({"prefill_pos": -5, "prefill_total": "x"}), (0, 0))
+        self.assertEqual(proxy._engine_prefill({"prefill_pos": "123", "prefill_total": 456.9}), (123, 456))
 
 
 class DefaultsTests(unittest.TestCase):
@@ -885,6 +915,39 @@ class StatsTests(unittest.TestCase):
         finally:
             proxy._snap.clear()
             proxy._snap.update(old)
+
+    def test_proc_memory_is_none_without_a_pid(self):
+        self.assertIsNone(proxy._proc_memory(None))
+        self.assertIsNone(proxy._proc_memory(0))
+        if proxy.os.name != "nt":
+            self.assertIsNone(proxy._proc_memory(4242))   # off Windows it never opens a handle
+
+    def test_stats_carry_the_engine_process_memory(self):
+        class LiveProc:
+            pid = 4242
+
+            def poll(self):
+                return None
+
+        old = (proxy._proc, proxy._proc_started, dict(proxy._snap))
+        try:
+            proxy._proc, proxy._proc_started = LiveProc(), 1.0
+            proxy._snap.update(engine={"pos": 10})
+            with mock.patch.object(proxy, "_proc_memory", return_value=(111, 222)) as pm:
+                s = proxy._stats()
+            pm.assert_called_once_with(4242)
+            self.assertEqual(s["engine"]["process_ws_bytes"], 111)
+            self.assertEqual(s["engine"]["process_private_bytes"], 222)
+            self.assertEqual(s["engine"]["pos"], 10)
+            self.assertNotIn("process_ws_bytes", proxy._snap["engine"])   # snapshot untouched
+            with mock.patch.object(proxy, "_proc_memory", return_value=None):
+                s = proxy._stats()
+            self.assertIsNone(s["engine"]["process_ws_bytes"])
+            self.assertIsNone(s["engine"]["process_private_bytes"])
+        finally:
+            proxy._proc, proxy._proc_started, snap = old
+            proxy._snap.clear()
+            proxy._snap.update(snap)
 
     def test_family_from_the_live_engine_models(self):
         self.assertEqual(proxy.family_from_models({"data": [{"id": "qwen4-35b-a3b"}]}), "qwen4")

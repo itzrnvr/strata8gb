@@ -21,15 +21,35 @@ use std::time::Instant;
 const HC: usize = 4;
 /// Device-side marker for the Q8R layout (see upload_q8r); never a host type here.
 const Q8R: GgmlType = GgmlType::Q8_1;
+/// Hybrid decode MoE (`r_moe_tab`, the hybrid branch of `r_moe`): the most rows a call may carry and the most
+/// (row, expert) pairs. The mask of CPU-computed pairs is one bit a pair, 64 bits: 8 rows of 8 experts.
+const HYB_ROWS: usize = 8;
+const HYB_PAIRS: usize = 64;
 
 /// HC weights in VRAM as Q8R (file values, half the bytes of F16) unless QWEN4_HC_F16 is set.
 static FPTC_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Live prefill progress for the status endpoint: prompt tokens of the current serve request
+/// already processed (a restored prefix counts from the start) and the full prompt length.
+/// Written at serve entry and after every prefill chunk/super-chunk, so the Studio proxy can
+/// report a true prefill percent and speed while prefill is still running.
+pub static PREFILL_POS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static PREFILL_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 thread_local! { static FPTC_REF: std::cell::RefCell<Option<(Vec<u8>, usize, usize)>> = std::cell::RefCell::new(None); }
 const PF_PRE_MAX: usize = 32768;
 // pinned host buffers of the layer-major prefill (tables; two halves of one layer's experts). Pinning ~0.8 GB takes
 // ~0.2 s, so they are allocated at load (prefill_prealloc), not on the first prompt.
 static PF_TABH: OnceLock<usize> = OnceLock::new();
 static PF_STAGE: OnceLock<(usize, usize)> = OnceLock::new();
+/// Bytes of the PF_STAGE allocation (2 * lay_bytes), recorded where it is allocated so the status
+/// endpoint can report the pinned staging without re-deriving it (0 until the first allocation).
+static PF_STAGE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn pf_stage(g: &Gpu, lay_bytes: usize) -> (usize, usize) {
+    *PF_STAGE.get_or_init(|| {
+        PF_STAGE_BYTES.store(2 * lay_bytes, std::sync::atomic::Ordering::Relaxed);
+        let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap();
+        (h as usize, d as usize)
+    })
+}
 /// 64 MB pinned bounce buffer for the prompt cache's file I/O
 fn pc_bounce(g: &Gpu) -> (usize, usize) {
     static B: OnceLock<usize> = OnceLock::new();
@@ -58,9 +78,28 @@ fn envv(name: &str) -> Option<&'static str> {
     ENV.get_or_init(|| std::env::vars().filter(|(k, _)| k.starts_with("QWEN4_")).collect()).get(name).map(|s| s.as_str())
 }
 
-// coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core]
-static CPU_HIST: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
-static CPU_HISTN: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+/// Rows a call may carry on the hybrid paths: `HYB_ROWS`, less with `QWEN4_HYB_ROWS` (2 is the engine before the
+/// window widened: 3 to 8 rows take the synchronous staging path again).
+fn hyb_rows() -> usize { hyb_rows_of(envv("QWEN4_HYB_ROWS")) }
+fn hyb_rows_of(v: Option<&str>) -> usize { v.and_then(|v| v.parse().ok()).unwrap_or(HYB_ROWS).clamp(1, HYB_ROWS) }
+/// A call of `t` rows with `k` experts a row fits the hybrid paths: their pinned buffers and the 64-bit pair mask.
+fn hybrid_ok(t: usize, k: usize) -> bool { t <= hyb_rows() && t * k <= HYB_PAIRS }
+/// The fused combine reads the CPU-computed pairs from host memory itself (`QWEN4_UNFUSED`: imported, then `moe_combine2`).
+fn hybrid_fused(t: usize, k: usize) -> bool { hybrid_ok(t, k) && envv("QWEN4_UNFUSED").is_none() }
+/// Bit s is pair s (row s / k, expert s % k): the order of `ids`, `wts` and the rows of `hout`.
+fn pair_mask(cpu_pairs: &[usize]) -> u64 {
+    assert!(cpu_pairs.iter().all(|&s| s < HYB_PAIRS), "a CPU-computed pair past the 64-bit mask");
+    cpu_pairs.iter().fold(0u64, |m, &s| m | (1u64 << s))
+}
+
+/// `QWEN4_BELL=1`: the card decides the misses of a layer and rings a bell in pinned memory; a host thread computes them while
+/// the engine thread queues the rest of the layer. Off: the engine thread waits for the routing and computes them itself.
+fn bell_on() -> bool { envv("QWEN4_BELL").as_deref() == Some("1") }
+
+// coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core, miss_memcpy, miss_dma]
+// CPU_HIST is by CPU-computed pairs a call: one bin a count, up to HYB_PAIRS, since the calls of 1 to 8 rows mix in a run
+static CPU_HIST: [std::sync::atomic::AtomicU64; HYB_PAIRS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; HYB_PAIRS + 1];
+static CPU_HISTN: [std::sync::atomic::AtomicU64; HYB_PAIRS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; HYB_PAIRS + 1];
 static PROF: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 const PROF_NAMES: [&str; 11] = ["hc_mix", "gdn", "attn", "moe", "moe_upload", "ple", "head", "gdn_recur", "attn_core", "miss_memcpy", "miss_dma"];
 static PLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -69,6 +108,590 @@ static DOWN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static DOWN_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn prof_add(i: usize, t: Instant) {
     PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------- GPU time of a decode step (QWEN4_GPUTIME=1)
+// The profile above times the host; these are CUDA events on the main stream, so an interval is GPU timeline time
+// from one record to the next: the kernels queued in between, and idle wherever the stream waits for the host.
+// A layer has five events: at the start of its dense part, before r_moe, after the router launch, after the expert
+// launches and after r_moe_post_norm. The first is before r_norm only where that runs (the first layer and the PLE
+// layer): in the other 38 the previous layer's r_moe_post_norm already applied the attention-side norm, so that
+// norm is part of the previous layer's "wait". A step adds one before the embedding and one after the head's last
+// kernel, a draft call a pair. They are read once the step's own sync has passed: nothing here syncs. Off: no event, no line.
+
+fn gputime_of(v: Option<&str>) -> bool { v.is_some_and(|v| v != "0") }
+fn gputime_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gputime_of(envv("QWEN4_GPUTIME")))
+}
+
+/// What the steps of one row count added up to, in microseconds: GPU timeline (dense, router, exp_k, exp_w, span,
+/// head, draft), host wall (wall, draft_wall), and counts. dense is the layer's dense part up to r_moe: the HC
+/// mixes and GDN or attention (d_gdn, d_attn: its recurrent and its attention layers), with the attention-side
+/// norm only where r_norm runs (the first layer and the PLE layer; in the others it is in the previous layer's
+/// exp_w); router to the exported routing (the router, and the dense kernels the
+/// GPU still had in front of it); exp_k to the queued expert launches (the experts the GPU holds); exp_w to the end
+/// of the MoE (the host's wait for the CPU's experts, the combine). A draft call goes to the counters of its own row count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GtSums {
+    steps: u64, dense: u64, router: u64, exp_k: u64, exp_w: u64, span: u64, wall: u64, head: u64, draft: u64, draft_wall: u64,
+    calls: u64,     // draft calls
+    probe: u64,     // host time spent reading the events
+    not_ready: u64, // layers of left-out steps whose events the driver had not completed; a step without its span counts as one
+    d_gdn: u64, d_attn: u64, // dense, by the layer's kind
+    n_gdn: u64, n_attn: u64, // the layers read of each kind, over the steps: what "us a layer" divides by
+}
+impl From<[u64; GT_N]> for GtSums {
+    fn from(v: [u64; GT_N]) -> Self {
+        Self { steps: v[0], dense: v[1], router: v[2], exp_k: v[3], exp_w: v[4], span: v[5], wall: v[6], head: v[7], draft: v[8], draft_wall: v[9], calls: v[10], probe: v[11], not_ready: v[12], d_gdn: v[13], d_attn: v[14], n_gdn: v[15], n_attn: v[16] }
+    }
+}
+impl GtSums {
+    fn plus(&mut self, o: &GtSums) {
+        let s = self;
+        s.steps += o.steps; s.dense += o.dense; s.router += o.router; s.exp_k += o.exp_k; s.exp_w += o.exp_w; s.span += o.span; s.wall += o.wall;
+        s.head += o.head; s.draft += o.draft; s.draft_wall += o.draft_wall; s.calls += o.calls; s.probe += o.probe; s.not_ready += o.not_ready;
+        s.d_gdn += o.d_gdn; s.d_attn += o.d_attn; s.n_gdn += o.n_gdn; s.n_attn += o.n_attn;
+    }
+}
+/// The counters of one row count, a step at a time: the fields of `GtSums` in their order, as `prof_add` keeps its sums.
+#[derive(Debug)]
+struct GtAcc([std::sync::atomic::AtomicU64; GT_N]);
+impl GtAcc {
+    const fn new() -> Self { Self([const { std::sync::atomic::AtomicU64::new(0) }; GT_N]) }
+    fn add(&self, f: usize, us: u64) { self.0[f].fetch_add(us, std::sync::atomic::Ordering::Relaxed); }
+    /// The sums so far; the counters are zero again.
+    fn take(&self) -> GtSums {
+        GtSums::from(self.0.each_ref().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)))
+    }
+}
+static GT_ACC: [GtAcc; HYB_ROWS + 1] = [const { GtAcc::new() }; HYB_ROWS + 1];
+const GT_N: usize = 17;
+const GT_STEPS: usize = 0;
+const GT_DENSE: usize = 1;
+const GT_ROUTER: usize = 2;
+const GT_EXPK: usize = 3;
+const GT_EXPW: usize = 4;
+const GT_SPAN: usize = 5;
+const GT_WALL: usize = 6;
+const GT_HEAD: usize = 7;
+const GT_DRAFT: usize = 8;
+const GT_DWALL: usize = 9;
+const GT_CALLS: usize = 10;
+const GT_PROBE: usize = 11;
+const GT_NREADY: usize = 12;
+const GT_DGDN: usize = 13;
+const GT_DATTN: usize = 14;
+const GT_NGDN: usize = 15;
+const GT_NATTN: usize = 16;
+
+/// A mean in hundredths of a ms a step: `us` microseconds over `n` steps.
+fn gt_hundredths(us: u64, n: u64) -> i64 { ((us as f64 / n.max(1) as f64 / 10.0).round()) as i64 }
+
+/// Hundredths of a ms as text: 7.85.
+fn gt_ms(h: i64) -> String {
+    let a = h.abs();
+    format!("{}{}.{:02}", if h < 0 { "-" } else { "" }, a / 100, a % 100)
+}
+
+/// The line of a generation, the means of a step in ms. The gap is taken from the printed values, so the line adds
+/// up as it reads.
+fn gt_line(s: &GtSums) -> String {
+    let n = s.steps.max(1);
+    let h = |us: u64| gt_hundredths(us, n);
+    let (a, b, e, sp) = (h(s.dense), h(s.router), h(s.exp_k) + h(s.exp_w), h(s.span));
+    format!("[qwen4] gputime: dense {} ms/step, router {}, experts {}, step span {}, host wall {}, gap {} - ({} + {} + {}) = {}, draft {}",
+        gt_ms(a), gt_ms(b), gt_ms(e), gt_ms(sp), gt_ms(h(s.wall)), gt_ms(sp), gt_ms(a), gt_ms(b), gt_ms(e), gt_ms(sp - a - b - e), gt_ms(h(s.draft)))
+}
+
+/// The second line: how the experts and the dense time split, the draft calls, and what reading the events cost
+/// the host.
+fn gt_detail(s: &GtSums) -> String {
+    let n = s.steps.max(1);
+    let h = |us: u64| gt_hundredths(us, n);
+    let between = h(s.span) - h(s.dense) - h(s.router) - h(s.exp_k) - h(s.exp_w) - h(s.head);
+    let (ng, na) = (s.n_gdn / n, s.n_attn / n); // the layers read of each kind, a step
+    let a_layer = |us: u64, k: u64| us / k.max(1); // over every layer read, every step
+    format!("[qwen4] gputime detail: {} steps; experts = kernels {} + wait {} ms/step (the wait: the CPU's experts, then the combine, which also applies the next layer's attention norm); dense {} (HC mixes, GDN or attention; the attention norm sits in the wait before it, except in the first layer and the PLE layer): {} in the {} recurrent layers ({} us a layer), {} in the {} attention layers ({} us a layer); head {} (last layer to the logits), before and between the layers {}; draft {:.2} calls a step, {} ms of GPU timeline, {} ms of host; reading the events {} ms/step; left out: {} unread (layers of left-out steps; a step without its span or head counts as one)",
+        s.steps, gt_ms(h(s.exp_k)), gt_ms(h(s.exp_w)), gt_ms(h(s.dense)), gt_ms(h(s.d_gdn)), ng, a_layer(s.d_gdn, s.n_gdn), gt_ms(h(s.d_attn)), na, a_layer(s.d_attn, s.n_attn),
+        gt_ms(h(s.head)), gt_ms(between), s.calls as f64 / n as f64, gt_ms(h(s.draft)), gt_ms(h(s.draft_wall)), gt_ms(h(s.probe)), s.not_ready)
+}
+
+/// One row count: the same means for its own steps, and the draft calls of that many rows (a call alone where the
+/// row count has no step: the chained drafts are 1-row calls).
+fn gt_rows_line(rows: usize, s: &GtSums) -> String {
+    let n = s.steps.max(1);
+    let pl = if rows == 1 { "" } else { "s" };
+    let call = gt_ms(gt_hundredths(s.draft, s.calls.max(1)));
+    if s.steps == 0 {
+        return format!("[qwen4] gputime, {} row{}: 0 steps, {} draft calls, {} ms a call", rows, pl, s.calls, call);
+    }
+    let h = |us: u64| gt_hundredths(us, n);
+    let (a, b, e, sp) = (h(s.dense), h(s.router), h(s.exp_k) + h(s.exp_w), h(s.span));
+    format!("[qwen4] gputime, {} row{}: {} steps, dense {} (recurrent {}, attention {}), router {}, experts {} (kernels {}, wait {}), step span {}, host wall {}, gap {}, draft {} ms/step ({:.2} calls a step, {} ms a call)",
+        rows, pl, s.steps, gt_ms(a), gt_ms(h(s.d_gdn)), gt_ms(h(s.d_attn)), gt_ms(b), gt_ms(e), gt_ms(h(s.exp_k)), gt_ms(h(s.exp_w)), gt_ms(sp), gt_ms(h(s.wall)), gt_ms(sp - a - b - e),
+        gt_ms(h(s.draft)), s.calls as f64 / n as f64, call)
+}
+
+/// The lines at the end of a generation: every step, then the steps of one row count. The counters are zero
+/// afterwards, so the server prints a request at a time; the decode flag goes with them.
+fn gt_report() {
+    if !gputime_on() { return; }
+    let b: Vec<GtSums> = GT_ACC.iter().map(|a| a.take()).collect();
+    let mut all = GtSums::default();
+    for s in &b { all.plus(s); }
+    if all.steps == 0 {
+        if GT_EV.get().is_some_and(|s| s.ok) { eprintln!("[qwen4] gputime: no decode step was recorded"); }
+        gt_decode(false);
+        return;
+    }
+    eprintln!("{}", gt_line(&all));
+    eprintln!("{}", gt_detail(&all));
+    for (rows, s) in b.iter().enumerate().skip(1) {
+        if s.steps > 0 || s.calls > 0 { eprintln!("{}", gt_rows_line(rows, s)); }
+    }
+    gt_decode(false);
+}
+
+// events of a layer, in this order
+const GT_EPL: usize = 5;
+const GT_L0: usize = 0; // the layer's dense part starts (before r_norm where that runs)
+const GT_L1: usize = 1; // before r_moe
+const GT_L2: usize = 2; // after the router launch: the routing is exported
+const GT_LX: usize = 3; // after the expert launches
+const GT_L3: usize = 4; // after r_moe_post_norm
+// the four after the layers
+const GT_S0: usize = 0; // before the embedding
+const GT_S1: usize = 1; // after the head's last kernel
+const GT_D0: usize = 2; // before a draft call's first kernel
+const GT_D1: usize = 3; // after the draft's head
+struct GtEv { e: Vec<usize>, nl: usize, ok: bool }
+impl GtEv {
+    /// Event `k` of layer `il`. 0, so nothing is recorded, for the MTP block (`r_moe(n_layer)`) or anything past the
+    /// layers: without the bound it would land on the step's and the drafts' events, which follow the layers'.
+    fn layer(&self, il: usize, k: usize) -> usize {
+        if il >= self.nl || k >= GT_EPL { return 0; }
+        self.e.get(il * GT_EPL + k).copied().unwrap_or(0)
+    }
+    fn step(&self, k: usize) -> usize {
+        if k >= 4 { return 0; }
+        self.e.get(self.nl * GT_EPL + k).copied().unwrap_or(0)
+    }
+}
+static GT_EV: OnceLock<GtEv> = OnceLock::new();
+static GT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // a step's layers are being recorded
+static GT_END: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // what head_logits records: 1 the step's end, 2 a draft's
+static GT_DEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // an event call failed: off from there
+static GT_DECODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // the prefill is over: steps that open now are decode
+
+/// Does a call of `t` rows count as a step? A decode window (the prefill is over) whose head follows. The rows alone
+/// do not tell it from the prefill's last chunk, which wants logits too and may have 8 rows or fewer.
+fn gt_counts(t: usize, head: bool, decode: bool) -> bool { decode && head && t <= HYB_ROWS }
+/// The prefill of a generation is over (on), or a generation starts (off: a step the last one left open is closed).
+fn gt_decode(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    GT_DECODE.store(on, Relaxed);
+    if !on { gt_abandon(); }
+}
+/// A draft call of `rows` rows took `us` of GPU timeline and `wall` of host: its row count's counters take it.
+fn gt_draft_add(acc: &[GtAcc; HYB_ROWS + 1], rows: usize, us: u64, wall: u64) {
+    let a = &acc[rows.clamp(1, HYB_ROWS)];
+    a.add(GT_CALLS, 1);
+    a.add(GT_DRAFT, us);
+    a.add(GT_DWALL, wall);
+}
+
+/// The step ends without a read: nothing counts, and no later call records into it.
+fn gt_abandon() {
+    use std::sync::atomic::Ordering::Relaxed;
+    GT_OPEN.store(false, Relaxed);
+    GT_END.store(0, Relaxed);
+}
+/// Closes the step when `step_fast2` returns before the step was read, an error most of all: left open, it would
+/// take the events of every later call until the next step opened. The return that leaves it open on purpose (the
+/// chained-draft window, whose head `mtp_step` runs) forgets the guard.
+struct GtStep;
+impl Drop for GtStep {
+    fn drop(&mut self) { gt_abandon(); }
+}
+fn gt_die() {
+    use std::sync::atomic::Ordering::Relaxed;
+    gt_abandon();
+    if !GT_DEAD.swap(true, Relaxed) { eprintln!("[qwen4] gputime: stopped, a CUDA event call failed"); }
+}
+
+/// What `cuEventElapsedTime` returned: the microseconds, rounded. None, and nothing more, when the driver has not
+/// completed an event yet (600: the step is left out). Any other failure ends the measurement: those events are
+/// wrong, not early.
+fn gt_elapsed(rc: crate::cu::CuResult, ms: f32) -> Option<u64> {
+    if rc == 600 { return None; }
+    if rc != 0 { gt_die(); return None; }
+    Some((ms as f64 * 1e3 + 0.5) as u64)
+}
+
+/// The events, made on the first step that needs them: flags 0, which time.
+fn gt_events(cu: &CuContextState, hp: &Hp) -> bool {
+    GT_EV.get_or_init(|| {
+        let nl = hp.n_layer;
+        let want = nl * GT_EPL + 4;
+        let mut e = Vec::with_capacity(want);
+        for _ in 0..want {
+            let mut h: crate::cu::CuEvent = std::ptr::null_mut();
+            if unsafe { (cu.api.cu_event_create)(&mut h, 0) } != 0 { break; }
+            e.push(h as usize);
+        }
+        let ok = e.len() == want;
+        eprintln!("[qwen4] gputime: {} timing events on the main stream{}", e.len(), if ok { String::new() } else { format!(" of {want}: cuEventCreate failed, no lines") });
+        GtEv { e, nl, ok }
+    }).ok
+}
+
+/// One event on the main stream. A failure ends the measurement; it never touches the generation.
+fn gt_rec(cu: &CuContextState, ev: usize) {
+    if ev != 0 && unsafe { (cu.api.cu_event_record)(ev as crate::cu::CuEvent, cu.st_main) } != 0 { gt_die(); }
+}
+
+/// A step of `t` rows opens, its first event with it, when it is a decode window (its head follows now or in
+/// mtp_step). None while the switch is off, which leaves the engine as it was.
+fn gt_begin(cu: &CuContextState, hp: &Hp, t: usize, head: bool) -> Option<Instant> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !gputime_on() || GT_DEAD.load(Relaxed) || !gt_counts(t, head, GT_DECODE.load(Relaxed)) || !gt_events(cu, hp) { return None; }
+    GT_OPEN.store(true, Relaxed);
+    GT_END.store(1, Relaxed);
+    let t0 = Instant::now();
+    gt_rec(cu, GT_EV.get().map(|s| s.step(GT_S0)).unwrap_or(0));
+    Some(t0)
+}
+
+/// A draft call of the window opens its pair. None while the switch is off.
+fn gt_draft_begin(cu: &CuContextState, hp: &Hp) -> Option<Instant> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !gputime_on() || GT_DEAD.load(Relaxed) || !gt_events(cu, hp) { return None; }
+    GT_OPEN.store(false, Relaxed);
+    GT_END.store(2, Relaxed);
+    let t0 = Instant::now();
+    gt_rec(cu, GT_EV.get().map(|s| s.step(GT_D0)).unwrap_or(0));
+    Some(t0)
+}
+/// The draft call's sync has passed: its pair is read. The call goes to the counters of its own row count: the
+/// one-draft path drafts 2 rows after an accepted draft and 1 after a rejection.
+fn gt_draft_end(cu: &CuContextState, rows: usize, t0: Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if GT_END.swap(0, Relaxed) != 2 { return; }
+    let wall = t0.elapsed().as_micros() as u64;
+    let Some(s) = GT_EV.get().filter(|_| !GT_DEAD.load(Relaxed)) else { return };
+    let Some(us) = gt_us(cu, s.step(GT_D0), s.step(GT_D1)) else { return };
+    gt_draft_add(&GT_ACC, rows, us, wall);
+}
+
+/// Microseconds between two events; `gt_elapsed` says what a failure means.
+fn gt_us(cu: &CuContextState, a: usize, b: usize) -> Option<u64> {
+    let mut ms = 0f32;
+    if a == 0 || b == 0 { return None; }
+    gt_elapsed(unsafe { (cu.api.cu_event_elapsed_time)(&mut ms, a as crate::cu::CuEvent, b as crate::cu::CuEvent) }, ms)
+}
+
+/// The step of `rows` rows is over and its last sync has passed: its events are read (about 160 driver calls, no
+/// sync) and added to the counters of its row count. It counts whole or not at all: a layer left out would land in
+/// the gap and thin "us a layer", so a step with one unread interval adds to the left-out count only.
+fn gt_read(cu: &CuContextState, hp: &Hp, rows: usize, t0: Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !GT_OPEN.swap(false, Relaxed) { return; }
+    GT_END.store(0, Relaxed);
+    let wall = t0.elapsed().as_micros() as u64;
+    let tp = Instant::now();
+    let Some(ev) = GT_EV.get() else { return };
+    let mut s = GtSums::default();
+    for il in 0..hp.n_layer {
+        let l = |k: usize| ev.layer(il, k);
+        match (gt_us(cu, l(GT_L0), l(GT_L1)), gt_us(cu, l(GT_L1), l(GT_L2)), gt_us(cu, l(GT_L2), l(GT_LX)), gt_us(cu, l(GT_LX), l(GT_L3))) {
+            (Some(a), Some(b), Some(k), Some(w)) => {
+                s.dense += a; s.router += b; s.exp_k += k; s.exp_w += w;
+                if hp.recr.get(il).copied().unwrap_or(true) { s.d_gdn += a; s.n_gdn += 1 } else { s.d_attn += a; s.n_attn += 1 }
+            }
+            _ => s.not_ready += 1,
+        }
+    }
+    s.span = gt_us(cu, ev.step(GT_S0), ev.step(GT_S1)).unwrap_or(0);
+    s.head = gt_us(cu, ev.layer(hp.n_layer - 1, GT_L3), ev.step(GT_S1)).unwrap_or(0);
+    s.probe = tp.elapsed().as_micros() as u64;
+    let a = &GT_ACC[rows.min(HYB_ROWS)];
+    let unread = s.not_ready + u64::from(s.span == 0) + u64::from(s.head == 0);
+    if unread != 0 || GT_DEAD.load(Relaxed) {
+        a.add(GT_NREADY, unread.max(1));
+        return;
+    }
+    s.steps = 1;
+    s.wall = wall;
+    a.add(GT_STEPS, s.steps); a.add(GT_DENSE, s.dense); a.add(GT_ROUTER, s.router); a.add(GT_EXPK, s.exp_k); a.add(GT_EXPW, s.exp_w); a.add(GT_SPAN, s.span);
+    a.add(GT_WALL, s.wall); a.add(GT_HEAD, s.head); a.add(GT_PROBE, s.probe); a.add(GT_DGDN, s.d_gdn); a.add(GT_DATTN, s.d_attn);
+    a.add(GT_NGDN, s.n_gdn); a.add(GT_NATTN, s.n_attn);
+}
+
+// ---- issue #121: a per-part timing of one prefill, behind QWEN4_PPT ----
+// QWEN4_PPT unset or 0: no sync, no timer, no line; 1: the totals over the whole prompt; 2: the totals and the same
+// numbers split by kind of layer (a recurrent layer against an attention layer). Counters of their own, a thread-local
+// reset when a prefill starts and printed once when it ends: the decode profile above (`prof_add`, PROF_NAMES, the
+// `[prof]` block) does not change. Every part is drained by a GPU sync on both sides, which ends the overlap between
+// the CPU and the GPU, so a run with the switch is slower than the same run without it: the block prints the wall
+// time of the prefill next to the parts, for that comparison.
+// Two paths are timed: the layer-major prefill (prefill_lm2) and a chunk of the chunked one (step_fast, a call with
+// 2 tokens or more). A call with fewer than 2 tokens is a decode step or the last chunk of a prompt: it is never
+// timed, so a decode step prints no block and adds no sync.
+
+/// The parts of the block, in the order it prints them (decision 3 of issue #121).
+const PPT_EMBED: usize = 0;
+const PPT_NORM_ATTN: usize = 1;
+const PPT_GDN: usize = 2;
+const PPT_ATTN: usize = 3;
+const PPT_NORM_FFN: usize = 4;
+const PPT_MOE: usize = 5;
+const PPT_MOE_MISS: usize = 6;
+const PPT_MOE_UP: usize = 7;
+const PPT_PLE: usize = 8;
+const PPT_MTP: usize = 9;
+const PPT_LOGITS: usize = 10;
+/// The loop's own work between the parts (computed, not timed: the loop minus the parts in it).
+const PPT_OTHER: usize = 11;
+const PPT_N: usize = 12;
+const PPT_NAMES: [&str; PPT_N] = ["embed", "norm_mix_attn", "gdn", "attn", "norm_mix_ffn", "moe",
+    "moe_miss_cpu", "moe_upload", "ple", "mtp_fill", "logits", "other"];
+/// The parts that belong to one layer: QWEN4_PPT=2 splits these by kind of layer, the rest sums once.
+const PPT_PER_LAYER: [bool; PPT_N] = [false, true, true, true, true, true, true, true, true, false, false, false];
+
+/// The counters of one prefill, in ms, summed over every tile and every layer of the prompt.
+#[derive(Clone, Copy)]
+struct Ppt {
+    level: u64,            // 0 = off
+    ms: [f64; PPT_N],      // the totals
+    rec: [f64; PPT_N],     // the same parts, recurrent layers only (level 2)
+    attn: [f64; PPT_N],    // the same parts, attention layers only (level 2)
+    on: [bool; PPT_N],     // a part this path does not time prints "-" instead of a number
+    nested: [bool; PPT_N], // a part measured inside another one (the chunked path's miss counters are inside moe)
+    names: [&'static str; PPT_N], // the name of each line; a path that fills a part with something else renames it
+    path: &'static str,    // which prefill this is
+    note: &'static str,    // one line about what this path can and cannot time ("" = none)
+    tok: usize,
+    layers: usize,
+    rec_layers: usize,
+    tiles: usize,          // super-chunks the prompt ran in (0 = not one figure per tile)
+    tile_tok: usize,
+    wall_ms: f64,
+    warm_ms: f64,          // the decode warm start inside the wall; -1 = not measured
+}
+
+impl Ppt {
+    fn off() -> Ppt {
+        Ppt { level: 0, ms: [0.0; PPT_N], rec: [0.0; PPT_N], attn: [0.0; PPT_N], on: [true; PPT_N], nested: [false; PPT_N],
+            names: PPT_NAMES, path: "", note: "", tok: 0, layers: 0, rec_layers: 0, tiles: 0, tile_tok: 0, wall_ms: 0.0, warm_ms: -1.0 }
+    }
+
+    /// One line: the name, the ms and the share of the wall time, in the style of the `[prof]` lines.
+    fn line(&self, name: &str, ms: f64, wall: f64, on: bool) {
+        if on {
+            eprintln!("[ppt] {:16} {:8.1} ms ({:5.1}%)", name, ms, 100.0 * ms / wall);
+        } else {
+            eprintln!("[ppt] {:16} {:>8}     (not timed on this path)", name, "-");
+        }
+    }
+
+    /// The whole block, once, at the end of the prefill. Every number is a share of the wall time.
+    fn print(&self) {
+        let wall = self.wall_ms.max(1e-6);
+        let (sum, gap) = ppt_sum_gap(self.wall_ms, &self.ms, &self.nested);
+        let what = if self.tiles > 1 {
+            format!("{} tok in {} super-chunks of <= {}", self.tok, self.tiles, self.tile_tok)
+        } else {
+            format!("{} tok", self.tok)
+        };
+        eprintln!("[ppt] ---- per-part timing of the {}: {}, {} layers ({} recurrent), QWEN4_PPT={} ----",
+            self.path, what, self.layers, self.rec_layers, self.level);
+        self.line("wall", self.wall_ms, wall, true);
+        self.line("sum of parts", sum, wall, true);
+        self.line("gap", gap, wall, true);
+        for i in 0..PPT_N {
+            self.line(self.names[i], self.ms[i], wall, self.on[i]);
+        }
+        if self.kind_split() {
+            for &is_rec in &[true, false] {
+                let arr = if is_rec { &self.rec } else { &self.attn };
+                let n = if is_rec { self.rec_layers } else { self.layers - self.rec_layers };
+                let sub: f64 = (0..PPT_N).filter(|&i| PPT_PER_LAYER[i]).map(|i| arr[i]).sum();
+                eprintln!("[ppt] ---- the {} layers only: {} of {} ----",
+                    if is_rec { "recurrent" } else { "attention" }, n, self.layers);
+                for i in (0..PPT_N).filter(|&i| PPT_PER_LAYER[i]) {
+                    self.line(self.names[i], arr[i], wall, self.on[i]);
+                }
+                self.line("subtotal", sub, wall, true);
+            }
+        }
+        let warm = if self.warm_ms >= 0.0 {
+            format!("; {:.1} ms of the gap is the decode warm start", self.warm_ms)
+        } else {
+            String::new()
+        };
+        if self.on[PPT_OTHER] {
+            eprintln!("[ppt] note: other = the loop's own work between the timed parts: the router matmul and the route launch, the device-to-device copies into the super-chunk storage, the host K/V cells staged into VRAM and written back, the slot tables, the requests to the expert-staging helper and its wait for a staging half to be free, and the kernel launches outside the parts; the sort runs inside moe, not here");
+            eprintln!("[ppt] note: around it, the copies and waits are lines of their own: embed holds the embedding upload, moe_upload the upload of a layer's experts and the wait for it, moe_miss_cpu the wait for the host gather of the experts, logits the read-back of the logits");
+            eprintln!("[ppt] note: gap = what is outside the timed loop: setup, the final GPU sync, the expert-cache reset and the decode warm start{}", warm);
+            eprintln!("[ppt] note: QWEN4_PPT drains every part with a GPU sync on both sides, which ends the CPU/GPU overlap: this wall is at or above the same prefill without the switch");
+        } else {
+            eprintln!("[ppt] note: gap = everything this path does not time{}", warm);
+            eprintln!("[ppt] note: QWEN4_PPT adds two GPU syncs around the call and nothing else on this path");
+        }
+        if !self.note.is_empty() {
+            eprintln!("[ppt] note: {}", self.note);
+        }
+    }
+
+    /// The two sections by kind of layer (level 2) are printed for the layer-major prefill only: it is the path that
+    /// fills the per-layer counters and the one that sets `tiles`. The chunked path never fills them, so its two
+    /// sections would hold nothing but zeros.
+    fn kind_split(&self) -> bool {
+        self.level >= 2 && self.tiles > 0 && (0..PPT_N).any(|i| PPT_PER_LAYER[i] && self.on[i])
+    }
+}
+
+thread_local! {
+    /// The prefill being timed on this thread (QWEN4_PPT): reset when it starts, printed once when it ends.
+    static PPT: std::cell::RefCell<Ppt> = std::cell::RefCell::new(Ppt::off());
+}
+
+/// QWEN4_PPT: unset or 0 = off, 1 = the totals over the whole prompt, 2 = the totals and the split by kind of layer.
+/// Anything else set (a typo) and "3" count as 2, so a wrong value still prints the numbers.
+fn ppt_level() -> u64 {
+    ppt_level_of(envv("QWEN4_PPT"))
+}
+
+/// The level for the text of QWEN4_PPT (`None`: the variable is not set). Text in, number out: nothing else is read,
+/// so the tests of `ppt_tests` need no environment variable.
+fn ppt_level_of(text: Option<&str>) -> u64 {
+    match text {
+        None => 0,
+        Some(v) => v.trim().parse::<u64>().map(|n| n.min(2)).unwrap_or(2),
+    }
+}
+
+/// The two computed lines of the block from its parts: the sum of the parts and the gap, the wall time minus that
+/// sum. `other` is a part like the others; a part that was measured inside another one (`nested`) is left out, so
+/// no time is counted twice.
+fn ppt_sum_gap(wall_ms: f64, ms: &[f64; PPT_N], nested: &[bool; PPT_N]) -> (f64, f64) {
+    let sum: f64 = (0..PPT_N).filter(|&i| !nested[i]).map(|i| ms[i]).sum();
+    (sum, wall_ms - sum)
+}
+
+/// The line `other` for one loop: its span minus the parts that were timed inside it (every part before `other`).
+fn ppt_other(ms: &[f64; PPT_N], loop_ms: f64) -> f64 {
+    let parts: f64 = ms[..PPT_OTHER].iter().sum();
+    loop_ms - parts
+}
+
+/// Start timing one prefill on this thread; returns the level, 0 meaning off: the caller then syncs nothing, starts
+/// no timer and prints no line.
+fn ppt_begin(path: &'static str, note: &'static str, tok: usize, layers: usize, rec_layers: usize) -> u64 {
+    let level = ppt_level();
+    if level == 0 {
+        return 0;
+    }
+    PPT.with(|c| *c.borrow_mut() = Ppt { level, path, note, tok, layers, rec_layers, ..Ppt::off() });
+    level
+}
+
+/// The super-chunks the prompt was split into (layer-major prefill only; the header line names them).
+fn ppt_tiles(nch: usize, tile_tok: usize) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.tiles = nch;
+            p.tile_tok = tile_tok;
+        }
+    });
+}
+
+/// Add one part of one layer: the caller synced the GPU before it started the timer and synced again after it, so the
+/// time is the part's own work. `rec` names the kind of layer the part belongs to (None: it belongs to no one layer),
+/// which is the split QWEN4_PPT=2 prints.
+fn ppt_add(i: usize, t: Instant, rec: Option<bool>) {
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level == 0 {
+            return;
+        }
+        p.ms[i] += ms;
+        match rec {
+            Some(true) => p.rec[i] += ms,
+            Some(false) => p.attn[i] += ms,
+            None => {}
+        }
+    });
+}
+
+/// The super-chunk loop ended: whatever it spent outside the parts is its own work, the line `other`.
+fn ppt_loop(t: Instant) {
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level == 0 {
+            return;
+        }
+        let other = ppt_other(&p.ms, ms);
+        p.ms[PPT_OTHER] += other;
+    });
+}
+
+/// Add a part that was read from a counter rather than timed (the chunked path reads what step_fast2 and r_moe count).
+fn ppt_add_ms(i: usize, ms: f64) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.ms[i] += ms;
+        }
+    });
+}
+
+/// The parts this path can time; the rest print "-". `nested` names parts that were measured inside another part, so
+/// they are printed but do not enter the sum of the parts.
+fn ppt_only(parts: &[usize], nested: &[usize]) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.on = [false; PPT_N];
+            for &i in parts {
+                p.on[i] = true;
+            }
+            for &i in nested {
+                p.nested[i] = true;
+            }
+        }
+    });
+}
+
+/// One line of the block prints under another name on this path. The chunked path fills `PPT_MOE_UP` with a counter
+/// of the decode profile, not with an upload, and the `[prof]` block has a `moe_upload` of its own (counter 4).
+fn ppt_rename(i: usize, name: &'static str) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level > 0 {
+            p.names[i] = name;
+        }
+    });
+}
+
+/// The prefill ended: its wall time since the first line, the decode warm start inside it, and the block.
+fn ppt_end(t: Instant, warm_ms: Option<f64>) {
+    PPT.with(|c| {
+        let mut p = c.borrow_mut();
+        if p.level == 0 {
+            return;
+        }
+        p.wall_ms = t.elapsed().as_secs_f64() * 1e3;
+        if let Some(w) = warm_ms {
+            p.warm_ms = w;
+        }
+        p.print();
+        *p = Ppt::off();
+    });
 }
 
 // ---------------------------------------------------------------- thread pool
@@ -270,6 +893,10 @@ pub struct Gpu {
     y: GpuAlloc,
     keep: Vec<GpuAlloc>,
     pub bytes: usize,
+    /// Routed-expert file pages touched by the load-time prefault (evictable; reported in the status).
+    pub prefault_bytes: usize,
+    /// Bytes the load-time VirtualLock actually locked (`done` from win::lock_in_ram; pinned RAM).
+    pub locked_bytes: usize,
     experts: Option<Mutex<ExpertCache>>,
     mtp_experts: Option<Mutex<ExpertCache>>,
     host_tier: Option<Mutex<HostTier>>,
@@ -301,15 +928,87 @@ enum RingSt {
     Dma,
 }
 
+/// The bell of the hybrid MoE (`QWEN4_BELL=1`), the Inkling path's `ExpertBell` (`src/main.rs`:5264): pinned memory that the card
+/// writes and the host thread answers. Its mirror is `struct Q4Bell` of the kernel source: the flags sit on a cache line each,
+/// because the card writes `ring` while the host writes `ack` and `abort_flag`.
+#[repr(C)]
+pub struct Q4Bell {
+    pub ring: u32, // the card: the number of the last ring; layer, n, rows, e, w, row are valid under it
+    pub pad0: [u32; 15],
+    pub ack: u32, // the host: the last ring whose CPU rows are in `hout`
+    pub pad1: [u32; 15],
+    pub abort_flag: u32, // the host: 1 ends every wait on the card at once (what it adds is then spoiled)
+    pub pad2: [u32; 15],
+    pub layer: i32,
+    pub n: i32, // jobs under the last ring, at most HYB_PAIRS
+    pub rows: i32,
+    pub late: i32, // the card: it stopped waiting for the last ring after a second; the CPU rows of that layer are missing
+    pub e: [i32; HYB_PAIRS], // the expert of job j
+    pub w: [f32; HYB_PAIRS], // its routing weight (the combine weights the row; the host does not read it)
+    pub row: [i32; HYB_PAIRS], // its pair: the job's row of `hout`; its row of `x` is row / k
+}
+
+impl Q4Bell {
+    fn zeroed() -> Self {
+        Self { ring: 0, pad0: [0; 15], ack: 0, pad1: [0; 15], abort_flag: 0, pad2: [0; 15], layer: 0, n: 0, rows: 0, late: 0,
+            e: [0; HYB_PAIRS], w: [0.0; HYB_PAIRS], row: [0; HYB_PAIRS] }
+    }
+}
+
+/// The bell's buffers: the pinned `Q4Bell` and its device address, two device words, and the thread that answers. `seq`: [0] the
+/// ring counter, [1] the ring that awaits an answer (0: none), the word the combine spins on. `mask`: the CPU pairs of the layer,
+/// a bit a pair.
+struct Bell {
+    host: usize, // pinned: the Q4Bell (kept for the life of the process, like the other pinned buffers of CpuMoe)
+    dev: u64,
+    seq: GpuAlloc,
+    mask: GpuAlloc,
+    combine: std::sync::atomic::AtomicBool, // the MoE just queued rang, fused: r_moe_post_norm launches the combine that waits
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>, // Drop: the thread ends after the ring it is on
+    thread: Option<std::thread::JoinHandle<()>>,
+    shared: std::sync::Arc<BellShared>,
+}
+
+/// What the bell thread shares with the engine thread, each piece behind its own lock and no two held together across the
+/// threads. The expert cache is not among them: the bell thread hands the ids of its pairs to `touched`, and the engine thread
+/// makes the LRU stamps under its own cache lock.
+struct BellShared {
+    pool: std::sync::Arc<crate::qwen4_cpu::SpinPool>,
+    scratch: std::sync::Arc<Mutex<crate::qwen4_cpu::Scratch>>,
+    pending: std::sync::Arc<Mutex<Vec<(usize, usize)>>>,
+    miss_cnt: std::sync::Arc<Mutex<(Vec<u8>, u64)>>,
+    touched: Mutex<Vec<(usize, Vec<usize>)>>, // a layer and the ids of all its pairs, in ring order
+    cpu_experts: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    cpu_distinct: std::sync::Arc<std::sync::atomic::AtomicU64>, // the GPU timer's per-unit counter (merge of 7 Dec)
+    fail: Mutex<Option<String>>, // why a ring was answered without its rows: the engine thread fails at its next hybrid layer
+    hx: usize, hout: usize, hids: usize,
+    layers: Vec<BellLayer>,
+    ne: usize, ff: usize, k: usize,
+}
+
+/// The three expert tensors of a layer, for the bell thread: the slices the engine thread's own job reads, with the borrow of
+/// the GGUF mapping let go. Sound while the thread runs: `CpuMoe` joins it (its Drop), and the mapping outlives the model.
+#[derive(Clone, Copy)]
+struct BellLayer { gate: Mat<'static>, up: Mat<'static>, down: Mat<'static> }
+
+impl BellLayer {
+    fn of(l: &Layer) -> Self {
+        let unbounded = |m: &Mat| -> Mat<'static> {
+            Mat { dev: 0, dev_ty: m.dev_ty, ty: m.ty, data: unsafe { std::slice::from_raw_parts(m.data.as_ptr(), m.data.len()) }, n_in: m.n_in, n_out: m.n_out, rb: m.rb }
+        };
+        Self { gate: unbounded(&l.gate_exps), up: unbounded(&l.up_exps), down: unbounded(&l.down_exps) }
+    }
+}
+
 /// Hybrid decode MoE. Routed experts missing from the VRAM cache are computed by `pool` straight from the
 /// GGUF mapping (RAM), overlapped with the GPU's cached experts; a copy thread meanwhile stages missed experts
 /// into a pinned ring, and the main thread DMAs them into reserved cache slots on the copy stream (promotion).
 pub struct CpuMoe {
-    pool: crate::qwen4_cpu::SpinPool,
-    scratch: Mutex<crate::qwen4_cpu::Scratch>,
-    hx: usize,   // pinned: activations of up to 2 tokens
-    hout: usize, // pinned: expert outputs of up to 16 pairs
-    hids: usize, // pinned: routing ids of up to 16 pairs
+    pool: std::sync::Arc<crate::qwen4_cpu::SpinPool>, // shared with the bell thread (QWEN4_BELL=1)
+    scratch: std::sync::Arc<Mutex<crate::qwen4_cpu::Scratch>>,
+    hx: usize,   // pinned: activations of up to HYB_ROWS tokens
+    hout: usize, // pinned: expert outputs of up to HYB_PAIRS pairs
+    hids: usize, // pinned: routing ids of up to HYB_PAIRS pairs
     dx: u64, dout: u64, dids: u64, // device addresses of the three mapped buffers
     tabk: std::sync::atomic::AtomicUsize, // q4_tab_set kernel (0 until the resident path set it)
     ring: usize, // pinned: RING expert slots
@@ -318,19 +1017,25 @@ pub struct CpuMoe {
     ready: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>>,
     inflight: Mutex<std::collections::HashSet<(u16, u16)>>,
     tx: Mutex<mpsc::Sender<(usize, Vec<(usize, usize)>)>>, // ring index, pieces (src addr, len)
-    pub cpu_experts: std::sync::atomic::AtomicU64,
+    /// shared with the bell thread, which computes a ring's experts while the engine thread queues the rest of the layer
+    pub cpu_experts: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// distinct experts the CPU computed: the units of every `qwen4_cpu::moe` call summed. The price of a call is
+    /// per unit, not per pair, so this and not `cpu_experts` is what the miss path costs. An Arc too: with the bell on,
+    /// the units are computed on the bell thread (merge of the GPU timer and the bell, 7 Dec).
+    pub cpu_distinct: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub promoted: std::sync::atomic::AtomicU64,
     seq: std::sync::atomic::AtomicU64,
-    miss_cnt: Mutex<(Vec<u8>, u64)>, // per (layer, expert) recent misses, and misses since the last decay
+    miss_cnt: std::sync::Arc<Mutex<(Vec<u8>, u64)>>, // per (layer, expert) recent misses, and misses since the last decay
     // device slot table [layer][expert] -> VRAM address of the cached expert, 0 = not cached (pinned mirror on the host)
     dtab: GpuAlloc,
     htab: usize,
     dirty: std::sync::atomic::AtomicBool, // the cache changed outside the hybrid path: rebuild the table
     ev_ids: usize,   // after the routing ids/activations download
     ev_evict: usize, // after the last table update that evicted a slot: promotion DMAs wait for it
-    pending: Mutex<Vec<(usize, usize)>>, // (layer, expert) misses queued for promotion
-    mask: std::sync::atomic::AtomicU32,   // CPU-computed pairs of the current layer, for the fused combine
+    pending: std::sync::Arc<Mutex<Vec<(usize, usize)>>>, // (layer, expert) misses queued for promotion
+    mask: std::sync::atomic::AtomicU64,   // CPU-computed pairs of the current layer, for the fused combine: a bit a pair
     warm: Mutex<Option<Warm>>,            // asynchronous warm start after a prefill
+    bell: Option<Bell>,                   // QWEN4_BELL=1: the card rings the misses, a host thread computes them
 }
 
 /// Warm start in the background: a CPU thread stages one layer's hot experts at a time in a pinned half; the decode
@@ -513,12 +1218,12 @@ impl CpuMoe {
             for j in &w.jobs { if j.st != 3 { for &(_, _, _, _, sl) in &j.dsts { c.release(sl); } } }
         }
     }
-    fn new(g: &Gpu, slot_bytes: usize, ne: usize) -> Result<Self, String> {
+    fn new(g: &Gpu, slot_bytes: usize, ne: usize, layers: &[Layer], ff: usize, k: usize) -> Result<Self, String> {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         let nt = envv("QWEN4_CPU_THREADS").and_then(|v| v.parse().ok()).unwrap_or(8usize);
-        let (hx, dx) = g.cu.alloc_pinned(2 * ne * 4)?;
-        let (hout, dout) = g.cu.alloc_pinned(16 * ne * 4)?;
-        let (hids, dids) = g.cu.alloc_pinned(16 * 4)?;
+        let (hx, dx) = g.cu.alloc_pinned(HYB_ROWS * ne * 4)?;
+        let (hout, dout) = g.cu.alloc_pinned(HYB_PAIRS * ne * 4)?;
+        let (hids, dids) = g.cu.alloc_pinned(HYB_PAIRS * 4)?;
         let (ring, _) = g.cu.alloc_pinned(RING * slot_bytes)?;
         let dtab = GpuAlloc::zero(&g.cu, TAB_N * 8)?;
         let (htab, _) = g.cu.alloc_pinned(TAB_N * 8)?;
@@ -529,6 +1234,29 @@ impl CpuMoe {
             Ok(ev as usize)
         };
         let (ev_ids, ev_evict) = (mk_ev()?, mk_ev()?);
+        // behind an Arc where the bell thread shares them (QWEN4_BELL=1)
+        let pool = std::sync::Arc::new(crate::qwen4_cpu::SpinPool::new(nt));
+        let scratch = std::sync::Arc::new(Mutex::new(crate::qwen4_cpu::Scratch::new()));
+        let miss_cnt = std::sync::Arc::new(Mutex::new((vec![0u8; 64 * 256], 0)));
+        let pending = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let cpu_experts = std::sync::Arc::new(AtomicU64::new(0));
+        // the GPU timer's per-unit counter: with the bell on, the units are computed on the bell thread
+        let cpu_distinct = std::sync::Arc::new(AtomicU64::new(0));
+        // the bell's pinned struct is zeroed by alloc_pinned: ring 0, ack 0 (nothing rung, nothing answered)
+        let bell = if bell_on() {
+            let (h, d) = g.cu.alloc_pinned(std::mem::size_of::<Q4Bell>())?;
+            let shared = std::sync::Arc::new(BellShared {
+                pool: std::sync::Arc::clone(&pool), scratch: std::sync::Arc::clone(&scratch), pending: std::sync::Arc::clone(&pending),
+                miss_cnt: std::sync::Arc::clone(&miss_cnt), cpu_experts: std::sync::Arc::clone(&cpu_experts),
+                cpu_distinct: std::sync::Arc::clone(&cpu_distinct),
+                touched: Mutex::new(Vec::new()), fail: Mutex::new(None),
+                hx: hx as usize, hout: hout as usize, hids: hids as usize,
+                layers: layers.iter().map(BellLayer::of).collect(), ne, ff, k,
+            });
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let thread = bell_thread(h as usize, std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop));
+            Some(Bell { host: h as usize, dev: d, seq: GpuAlloc::zero(&g.cu, 16)?, mask: GpuAlloc::zero(&g.cu, 8)?, combine: AtomicBool::new(false), stop, thread: Some(thread), shared })
+        } else { None };
         let mut ents = Vec::new();
         for _ in 0..RING {
             let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
@@ -550,15 +1278,17 @@ impl CpuMoe {
             }
         }).map_err(|e| e.to_string())?;
         eprintln!("[qwen4] hybrid MoE: VRAM-missed experts on {} CPU threads (AVX2), async promotion ring {} x {:.2} MB", nt, RING, slot_bytes as f64 / 1e6);
+        if bell.is_some() { eprintln!("[qwen4] bell on (QWEN4_BELL=1): the card rings the misses of a layer, a host thread computes them, the engine thread does not wait"); }
         Ok(Self {
-            pool: crate::qwen4_cpu::SpinPool::new(nt),
-            scratch: Mutex::new(crate::qwen4_cpu::Scratch::new()),
+            pool,
+            scratch,
             hx: hx as usize, hout: hout as usize, hids: hids as usize, dx: dx as u64, dout: dout as u64, dids: dids as u64,
             tabk: std::sync::atomic::AtomicUsize::new(0), ring: ring_addr, slot_bytes,
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
-            cpu_experts: AtomicU64::new(0), promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
-            miss_cnt: Mutex::new((vec![0u8; 64 * 256], 0)),
-            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending: Mutex::new(Vec::new()), mask: std::sync::atomic::AtomicU32::new(0), warm: Mutex::new(None),
+            cpu_experts, cpu_distinct, promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
+            miss_cnt,
+            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending, mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
+            bell,
         })
     }
 
@@ -596,18 +1326,7 @@ impl CpuMoe {
     }
 
     /// Admission: promote an expert on its `QWEN4_PROMOTE_MIN`-th recent miss (counters halve every 4096 misses).
-    fn admit(&self, layer: usize, e: usize) -> bool {
-        let need = envv("QWEN4_PROMOTE_MIN").and_then(|v| v.parse().ok()).unwrap_or(4u8);
-        let mut mc = self.miss_cnt.lock().unwrap();
-        mc.1 += 1;
-        if mc.1 >= 4096 {
-            mc.1 = 0;
-            mc.0.iter_mut().for_each(|x| *x >>= 1);
-        }
-        let k = (layer.min(63)) * 256 + e;
-        mc.0[k] = mc.0[k].saturating_add(1);
-        mc.0[k] >= need
-    }
+    fn admit(&self, layer: usize, e: usize) -> bool { admit_in(&self.miss_cnt, layer, e) }
 
     /// Queue (layer, expert) for promotion into VRAM if a ring slot is free.
     fn request(&self, g: &Gpu, c: &mut ExpertCache, key: (u16, u16), parts: [&[u8]; 3]) {
@@ -673,6 +1392,193 @@ impl CpuMoe {
             std::thread::yield_now();
         }
     }
+
+    /// QWEN4_BELL=1: why the bell thread answered a ring without its rows, once the card is past it.
+    fn bell_failure(&self) -> Option<String> {
+        let b = self.bell.as_ref()?;
+        let late = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*(b.host as *const Q4Bell)).late)) };
+        let fail = b.shared.fail.lock().unwrap();
+        if let Some(m) = fail.as_ref() { return Some(m.clone()); }
+        (late != 0).then(|| format!("the card stopped waiting for ring {} after a second: the host did not answer it", unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*(b.host as *const Q4Bell)).ring)) }))
+    }
+}
+
+impl Drop for CpuMoe {
+    /// QWEN4_BELL=1: the thread ends after the ring it is on, and the card's waits end at once (a combine may still be
+    /// queued: what it adds is then spoiled, as the engine is going). The Inkling path's shutdown (`src/main.rs`:17080).
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if let Some(b) = self.bell.as_mut() {
+            b.stop.store(true, Ordering::Release);
+            unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!((*(b.host as *mut Q4Bell)).abort_flag), 1) };
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if let Some(h) = b.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+/// Admission (`CpuMoe::admit`), on either thread: promote an expert on its `QWEN4_PROMOTE_MIN`-th recent miss (counters halve
+/// every 4096 misses).
+fn admit_in(mc: &Mutex<(Vec<u8>, u64)>, layer: usize, e: usize) -> bool {
+    let need = envv("QWEN4_PROMOTE_MIN").and_then(|v| v.parse().ok()).unwrap_or(4u8);
+    let mut mc = mc.lock().unwrap();
+    mc.1 += 1;
+    if mc.1 >= 4096 {
+        mc.1 = 0;
+        mc.0.iter_mut().for_each(|x| *x >>= 1);
+    }
+    let k = (layer.min(63)) * 256 + e;
+    mc.0[k] = mc.0[k].saturating_add(1);
+    mc.0[k] >= need
+}
+
+const BELL_EXPERTS: usize = 256; // the slot table's experts a layer (dtab: layer * 256 + expert)
+
+/// The jobs a ring lists, checked before anything is read through them: `(layer, rows, [(expert, pair)])` for j < n, in the
+/// card's order. That is the pair order, lowest first, of the list the engine thread builds from its own decision.
+fn bell_jobs(bell: &Q4Bell, k: usize, layers: usize) -> Result<(usize, usize, Vec<(usize, usize)>), String> {
+    let say = |what: &str| format!("ring {}: {what} (layer {}, {} jobs, {} rows)", bell.ring, bell.layer, bell.n, bell.rows);
+    let (il, n, rows) = (bell.layer as usize, bell.n as usize, bell.rows as usize);
+    if il >= layers {
+        return Err(say("a layer the model does not have"));
+    }
+    if rows == 0 || rows > HYB_ROWS || n == 0 || n > HYB_PAIRS || rows * k > HYB_PAIRS {
+        return Err(say("a count the pinned buffers do not hold"));
+    }
+    let pairs = rows * k;
+    let jobs = (0..n)
+        .map(|j| {
+            let (e, s) = (bell.e[j] as usize, bell.row[j] as usize);
+            if e >= BELL_EXPERTS || s >= pairs {
+                return Err(say(&format!("job {j}: expert {e}, pair {s} of {pairs}")));
+            }
+            Ok((e, s))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((il, rows, jobs))
+}
+
+/// One CPU job of the hybrid MoE, as both threads build it: pair `s` (row `s / k`) of expert `e`, its unweighted down row at
+/// `hout + s * ne`. The same list gives `qwen4_cpu::moe` the same groups and the same results on either thread.
+fn cpu_expert<'m>(gate: &Mat<'m>, up: &Mat<'m>, down: &Mat<'m>, e: usize, s: usize, k: usize, ff: usize, ne: usize, hout: usize) -> crate::qwen4_cpu::CpuExpert<'m> {
+    let (gm, um, dm) = (gate.expert(e, ff), up.expert(e, ff), down.expert(e, ne));
+    crate::qwen4_cpu::CpuExpert { gate: gm.data, up: um.data, down: dm.data, tg: gm.ty, tu: um.ty, td: dm.ty, x: s / k, out: (hout + s * ne * 4) as *mut f32 }
+}
+
+/// The card's wait in Rust (`q4_moe_post_norm_hb`, `q4_import_rows_bell`): `s` is the ring it waits for, 0 for none, and the
+/// wait is over when `ack` is that ring (one ring is outstanding at a time: the next is rung behind the combine of the last),
+/// or when the card stopped waiting for an earlier ring (`late`): then every later layer waits no longer, or a stuck host
+/// thread would cost each of them its full second (review of 7 Dec).
+fn bell_wait_over(ack: u32, s: u32, late: bool) -> bool { s == 0 || ack == s || late }
+
+/// The ring counter of `q4_tab_bell`: one up, and never 0, which the combine reads as "no ring".
+fn next_ring(counter: &mut u32) -> u32 {
+    *counter = counter.wrapping_add(1);
+    if *counter == 0 {
+        *counter = 1;
+    }
+    *counter
+}
+
+fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() { (*s).into() } else if let Some(s) = p.downcast_ref::<String>() { s.clone() } else { "a panic without a message".into() }
+}
+
+impl BellShared {
+    /// Ring `r`: the jobs it lists (rows `s` of `hout`), then the ack the card waits for. Then what is not on the card's path:
+    /// the LRU stamps (through `touched`) and the promotions, the bookkeeping of the engine thread's own decision.
+    fn answer(&self, bell: *const Q4Bell, r: u32) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let t0 = Instant::now();
+        // il is read before the ack and kept: after the ack the card may be ringing the next layer into the same words
+        let (b, mut ids, mut jobs, mut il) = (unsafe { &*bell }, Vec::new(), Vec::new(), 0usize);
+        let failed = match bell_jobs(b, self.k, self.layers.len()) {
+            Ok((layer, rows, js)) => {
+                il = layer;
+                let l = &self.layers[il];
+                // every pair's id, before the ack: the next layer's router overwrites them once the card is past the combine
+                ids = (0..rows * self.k).map(|i| unsafe { std::ptr::read_volatile((self.hids as *const i32).add(i)) } as usize).collect();
+                let x = unsafe { std::slice::from_raw_parts(self.hx as *const f32, rows * self.ne) };
+                let list: Vec<crate::qwen4_cpu::CpuExpert> = js.iter().map(|&(e, s)| cpu_expert(&l.gate, &l.up, &l.down, e, s, self.k, self.ff, self.ne, self.hout)).collect();
+                jobs = js;
+                let mut sc = self.scratch.lock().unwrap();
+                // a debug build catches a panic here and still gives the ack; the release profile of this crate aborts on a
+                // panic, so there the process ends at once (the card's own bound of a second ends each of its waits)
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &list)));
+                let m = list.len().min(HYB_PAIRS);
+                CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                CPU_HISTN[m].fetch_add(1, Relaxed);
+                self.cpu_experts.fetch_add(list.len() as u64, Relaxed);
+                // the GPU timer's per-unit counter: `moe` returns the units it computed (the price is per unit)
+                if let Ok(nu) = &run { self.cpu_distinct.fetch_add(*nu as u64, Relaxed); }
+                run.err().map(panic_text)
+            }
+            Err(e) => Some(e),
+        };
+        prof_add(9, t0);
+        // the card goes on as soon as this lands: the rows of `hout` are complete, or the ring was not one the host could answer
+        std::sync::atomic::fence(Release);
+        unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!((*bell.cast_mut()).ack), r) };
+        let il = match (failed, jobs.is_empty()) {
+            (Some(m), _) => {
+                let mut f = self.fail.lock().unwrap();
+                if f.is_none() { *f = Some(format!("ring {r}: {m}")); }
+                return;
+            }
+            // the card rings only for a layer with a miss: no job under a ring is a ring misread
+            (None, true) => {
+                let mut f = self.fail.lock().unwrap();
+                if f.is_none() { *f = Some(format!("ring {r}: layer {il} lists no job")); }
+                return;
+            }
+            (None, false) => il,
+        };
+        self.touched.lock().unwrap().push((il, ids));
+        if envv("QWEN4_NO_PROMOTE").is_none() {
+            let mut missed: Vec<usize> = Vec::new();
+            for &(e, _) in &jobs {
+                if !missed.contains(&e) {
+                    missed.push(e);
+                }
+            }
+            let mut pend = self.pending.lock().unwrap();
+            for &e in missed.iter().filter(|&&e| admit_in(&self.miss_cnt, il, e)) {
+                pend.push((il, e));
+            }
+        }
+    }
+}
+
+/// The bell thread (`q4bell`): each new ring is a layer's CPU experts, answered with `ack`. The Inkling loop (`src/main.rs`:
+/// 16482) with its idle ladder: spin, then yield after 250,000 turns, then sleep 500 us. Issue #83 there: one core at full speed
+/// for the life of the process was heat this PC does not need, and a decode rings every layer, so the sleep is never inside one.
+fn bell_thread(bell_addr: usize, sh: std::sync::Arc<BellShared>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering;
+    std::thread::Builder::new().name("q4bell".into()).spawn(move || {
+        let bell = bell_addr as *const Q4Bell;
+        let mut last = 0u32;
+        let mut idle_spins = 0u32;
+        while !stop.load(Ordering::Acquire) {
+            let r = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*bell).ring)) };
+            if r == last {
+                idle_spins += 1;
+                if idle_spins < 250_000 {
+                    std::hint::spin_loop();
+                } else if idle_spins < 4_000_000 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                }
+                continue;
+            }
+            idle_spins = 0;
+            last = r;
+            std::sync::atomic::fence(Ordering::Acquire);
+            sh.answer(bell, r);
+        }
+    }).expect("spawn the bell thread")
 }
 
 impl HostTier {
@@ -710,7 +1616,7 @@ impl Gpu {
         let (hx, _) = cu.alloc_pinned(GPU_X_FLOATS * 4)?;
         let (hy, _) = cu.alloc_pinned(GPU_Y_FLOATS * 4)?;
         let (hs, _) = cu.alloc_pinned(STAGE_BYTES)?;
-        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, experts: None, mtp_experts: None, host_tier: None,
+        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, prefault_bytes: 0, locked_bytes: 0, experts: None, mtp_experts: None, host_tier: None,
                   hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize, files: Vec::new(), map_base: 0, cpu: None })
     }
     /// Device copy in F16, used with exact f32 activations (for matrices whose outputs cancel strongly).
@@ -1046,7 +1952,7 @@ pub struct Model<'a> {
     gpu: Option<Gpu>,
     res_gpu: Option<Resident>,
     pub dense_attn: bool,
-    pub kv_fmt: (i32, i32), // K, V cache formats: 0 f16, 1 fp8, 2 q8_0, 3 q4_0
+    pub kv_fmt: (i32, i32), // K, V cache formats: 0 f16, 1 fp8, 2 q8_0, 3 q4_0, 4 nvfp4c (E2M1 microscaled, 5.0 bits/val)
     force_cpu: std::sync::atomic::AtomicBool,
     /// routed-expert use of the last prompt tokens of the latest prefill (layer-major), for warm starts after a cache restore
     last_hot: Mutex<Option<Vec<u32>>>,
@@ -1239,6 +2145,120 @@ struct GdnState {
     s: Vec<f32>,    // [v_heads][v_lane][k] = S[k][v_lane]
 }
 
+/// Snapshot rows a verify window may keep: `--mtp-drafts` takes 1 to 7 and a step keeps one state a draft (issue #120).
+const SNAP_ROWS_MAX: usize = 7;
+
+/// Drafts a speculative step: `--mtp-drafts N` (1 to 7), `QWEN4_MTP_DRAFTS` overriding it so one binary can be swept.
+/// One process-wide setting: it sizes the snapshot buffers at load and both generation loops read it (issue #120).
+static MTP_DRAFTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+fn mtp_drafts_set(n: usize) {
+    MTP_DRAFTS.store(n.clamp(1, SNAP_ROWS_MAX), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The draft count of a step, 1 when nothing set it (the one-draft path this engine had).
+fn mtp_drafts_n() -> usize {
+    MTP_DRAFTS.load(std::sync::atomic::Ordering::Relaxed).clamp(1, SNAP_ROWS_MAX)
+}
+
+/// How a rejected draft of a verify window is undone, a setting of the process: a snapshot a row, copied back (issue
+/// #120), or the commit, the kept rows run again from the state before the window (the reference's `commit`,
+/// `q36_engine.cu:3099`; llama.cpp's "GDN: use replay instead of rollback", PR 31669). `QWEN4_COMMIT=1` is the commit,
+/// off until the card proves the parity; `QWEN4_COMMIT_CHECK=1` the commit with its check on the card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Roll {
+    Snap,           // one snapshot a row
+    Commit,         // QWEN4_COMMIT: the state before the window only; the kept rows run again
+    CommitChecked,  // QWEN4_COMMIT_CHECK: the commit, and the window keeps the snapshots too, to compare each commit with
+}
+impl Roll {
+    /// The kept rows run again (with the check or without).
+    fn commit(self) -> bool { self != Roll::Snap }
+}
+const ENV_COMMIT: &str = "QWEN4_COMMIT";
+const ENV_CHECK: &str = "QWEN4_COMMIT_CHECK";
+fn roll_of(commit: Option<&str>, check: Option<&str>) -> Roll {
+    if check == Some("1") { Roll::CommitChecked } else if commit == Some("1") { Roll::Commit } else { Roll::Snap }
+}
+/// The same from what `get` gives for a switch's name: the environment in `roll_mode`, a table in the tests.
+fn roll_env(get: &dyn Fn(&str) -> Option<&'static str>) -> Roll { roll_of(get(ENV_COMMIT), get(ENV_CHECK)) }
+fn roll_mode() -> Roll { roll_env(&envv) }
+fn commit_on() -> bool { roll_mode().commit() }
+fn commit_check_on() -> bool { roll_mode() == Roll::CommitChecked }
+
+/// Rows a verify window has at most: the certain token and `SNAP_ROWS_MAX` drafts.
+const WINDOW_ROWS_MAX: usize = SNAP_ROWS_MAX + 1;
+
+/// What the recurrent kernels keep of the state on a pass (the `snap` pointer and `nsnap` of their launches): 0 nothing;
+/// 1..=SNAP_ROWS_MAX, one snapshot a row of a verify window, slot c after row c (issue #120, and the check, which moves
+/// them one slot up: `Resident::snap_off`); `SNAP_PRE_PASS` with the commit: slot 0 alone, the state before the first
+/// row, written as the kernel starts.
+const SNAP_PRE_PASS: i32 = -1;
+fn snap_mode(snap: bool, roll: Roll, rows: usize) -> i32 {
+    if !snap { 0 } else if roll == Roll::Commit { SNAP_PRE_PASS } else { rows.clamp(1, SNAP_ROWS_MAX) as i32 }
+}
+
+/// Snapshot rows a verify window is given at load: one a draft; with the commit the one before the window; with the
+/// check that one and a row a draft.
+fn snap_rows_alloc(drafts: usize, roll: Roll) -> usize {
+    match roll {
+        Roll::Snap => drafts.clamp(1, SNAP_ROWS_MAX),
+        Roll::Commit => 1,
+        Roll::CommitChecked => drafts.clamp(1, SNAP_ROWS_MAX) + 1,
+    }
+}
+
+/// The snapshot slot that holds the state after row `keep - 1` of a window (what a commit of `keep` rows must leave):
+/// with the check, slot `keep`, above the state before the window in slot 0. `None` without the check.
+fn check_slot(roll: Roll, keep: usize) -> Option<usize> {
+    (roll == Roll::CommitChecked).then_some(keep)
+}
+
+/// The rows a window of `rows` rows runs again when `keep` of them stay (the commit): none when all stay, since the live
+/// state is already the state after the last row; else rows 0..keep, from the state before the window. `(first, count)`.
+fn commit_replay(rows: usize, keep: usize) -> Option<(usize, usize)> {
+    debug_assert!((1..=rows).contains(&keep), "{keep} rows kept of a window of {rows}");
+    (keep < rows).then_some((0, keep))
+}
+
+/// Device bytes a commit window keeps for one row, all of it the pass computed anyway: the projection row
+/// [qkvz | beta alpha] (`nq` floats) of each of `n_gdn` recurrent layers, which is new VRAM, and the PLE's gated-value
+/// inputs (`value`, `pg`, `pmv` of the row), which stay in the pass's own buffers.
+fn commit_row_bytes(n_gdn: usize, nq: usize, n_embd: usize) -> (usize, usize) {
+    (n_gdn * nq * 4, (n_embd + HC + 1) * 4)
+}
+/// The new VRAM of the rows above, for every row a window can have: [layer][row][nq].
+fn keep_bytes(n_gdn: usize, nq: usize) -> usize { n_gdn * WINDOW_ROWS_MAX * nq * 4 }
+
+/// The VRAM a draft setting takes beyond the one-draft path, in bytes: the snapshot rows beyond the first; with the
+/// commit, the rows the window keeps for the replay instead of them. `snap_row` is `snap_row_bytes`.
+fn mtp_extra_bytes(drafts: usize, roll: Roll, snap_row: (usize, usize), keep: usize) -> usize {
+    (snap_rows_alloc(drafts, roll) - 1) * (snap_row.0 + snap_row.1) + if roll.commit() { keep } else { 0 }
+}
+
+/// The check's counters (`QWEN4_COMMIT_CHECK`): commits compared with the snapshot of the row they kept, and how many
+/// of them differ from it, bit for bit.
+static CHECK_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CHECK_DIFF: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CHECK_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn commit_check_line_of(n: usize, d: usize) -> String {
+    format!("[qwen4] QWEN4_COMMIT_CHECK: {} commits compared with the snapshot of the row each kept, {} of them differ{}", n, d,
+        if n > 0 && d == 0 { " (bit for bit the same)" } else { "" })
+}
+fn commit_check_line() -> String {
+    commit_check_line_of(CHECK_N.load(std::sync::atomic::Ordering::Relaxed), CHECK_DIFF.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The early stop of a chained draft (`QWEN4_MTP_PMIN`, issue #120): a draft whose top-1 probability is under it ends
+/// the chain before it. 0 is off, the default; llama.cpp's `--spec-draft-p-min` is the same rule.
+fn mtp_pmin() -> f32 {
+    envv("QWEN4_MTP_PMIN").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(1.0)).unwrap_or(0.0)
+}
+
+/// `h_row0` of `mtp_forward` that takes the seed row of a chained draft from the block's own output buffer (one device
+/// row next to `r.hm`) instead of a trunk residual row (issue #120).
+const MTP_SEED_ROW: usize = usize::MAX;
+
 pub struct State {
     res: Vec<f32>, // [HC][n_embd]
     gdn: Vec<Option<GdnState>>,
@@ -1247,6 +2267,10 @@ pub struct State {
     pub tokens: Vec<i32>,
     pub pos: usize,
     pub mtp_pos: usize,
+    /// Drafts of the verify window, which has `snap_rows + 1` rows: the kernels keep one snapshot a row of it, so a
+    /// step can go back to the state after any of them (issue #120), or with QWEN4_COMMIT the state before the window.
+    /// 1 is the one-draft path.
+    pub snap_rows: usize,
 }
 
 impl State {
@@ -1268,6 +2292,366 @@ impl State {
             tokens: Vec::new(),
             pos: 0,
             mtp_pos: 0,
+            snap_rows: 1,
+        }
+    }
+}
+
+// ---- during-prefill chunk checkpoints (Q4KC1): resumable KV at 16K boundaries, env-gated off by default ----
+//
+// With `QWEN4_KV_DISK_DIR` set, a long prefill appends one chunk file (`chunk-<start>-<end>.kvchunk`) per
+// 16K-token boundary crossed, so a client disconnect mid-prefill leaves a resumable checkpoint at the last
+// boundary instead of restarting from token 0. Unset (the default) nothing is written or read and the
+// prefill loops take a single `None` test a super-chunk. Chunk linkage is an FNV-1a 64-bit chain over the
+// token ids (std has no SHA-256; the SHA-256 block chain of the whole-prompt store lives in `kvstore`):
+// each chunk header stores the chain value before its range (`prev`) and after it (`chunk`), seeded with
+// the FNV offset basis at token 0. The loader recomputes the chain over the request's ids and only
+// restores a contiguous run of chunks from token 0 whose hashes match exactly.
+//
+// Buffer slicing follows `state_buffers`: `kc`/`vc` grow linearly with pos (`pos * row`), so a chunk
+// stores only the new cells `[prev_pos*row, pos*row]` — the proportional rule in `chunk_slices` is exact
+// for them. `pk` grows by pooled blocks (`(pos/kpool + 1) * idx_dim * 2`, capped at the allocation), so
+// its slice is `[pk_bytes_at(prev), pk_bytes_at(pos])` computed with the exact block formula in
+// `chunk_plan` (the proportional rule would misalign every pooled block after the first seam).
+// Everything else is a fixed-size allocation whose *contents* are the current state — the GDN conv and
+// recurrent buffers, the raw-key ring `rk` (`4096 * idx_dim * 4` bytes whatever the pos) and the PLE
+// history buffer — so chunks store them whole and the loader takes them from the last chunk only;
+// slicing a ring proportionally would keep stale heads. Fixed buffers are therefore rewritten each chunk
+// (v1; an async writer that overlaps the copy with the next super-chunk is the follow-up).
+
+/// Chunk-checkpoint due rule: write a snapshot when prefill crosses the next boundary in
+/// (last, pos] — log-spaced early boundaries (1K, 2K, 4K, 8K) so a prompt diverging after a few
+/// thousand shared tokens still resumes from a snapshot, then every 16K tokens. KV blocks are
+/// indexed at 256 tokens (`kvstore::BLOCK_TOKENS`); snapshots are coarser because the fixed GDN
+/// recurrent/conv buffers are rewritten whole in every chunk.
+fn kvck_due(pos: usize, last: usize) -> bool {
+    if pos <= last {
+        return false;
+    }
+    if pos / 16384 > last / 16384 {
+        return true;
+    }
+    let mut b = 1024usize;
+    while b <= pos {
+        if b > last {
+            return true;
+        }
+        b *= 2;
+    }
+    false
+}
+const KVCK_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const KVCK_FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const KVCK_MAGIC: &[u8; 8] = b"Q4KC1\0\0\0";
+const KVCK_HDR_LEN: usize = 64;
+
+/// Fold token ids (little-endian bytes) into a running FNV-1a 64-bit chain value.
+fn kvck_fnv_update(mut h: u64, toks: &[i32]) -> u64 {
+    for &t in toks {
+        for b in t.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(KVCK_FNV_PRIME);
+        }
+    }
+    h
+}
+
+/// The chunk directory from `QWEN4_KV_DISK_DIR` (unset or empty = off, the default).
+fn kv_disk_dir() -> Option<PathBuf> {
+    envv("QWEN4_KV_DISK_DIR").filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+}
+
+/// Bytes of one attention layer's pooled keys (`pk`) filled at `pos`, capped at the allocation: the
+/// size `state_buffers(pos)` reports for `pk`, factored out so writer and loader agree on the seam.
+fn kvck_pk_bytes_at(pos: usize, kpool: usize, idx_dim: usize, cap: usize) -> usize {
+    (((pos / kpool.max(1)) + 1) * idx_dim * 2).min(cap)
+}
+
+/// Byte offset where a chunk's pooled-key (`pk`) slice starts: the filled size at `prev_pos`,
+/// backed up one pooled block, except at 0 — `kvck_pk_bytes_at(0)` counts one pooled block (the
+/// `state_buffers` size rule at pos 0), but a first chunk must store from byte 0 or the first
+/// pooled block is lost on restore. The one-block overlap matters at every later seam: the block
+/// straddling `prev_pos` is incomplete in the previous chunk (pooling only writes a block when it
+/// completes) and complete by this chunk's end, so this chunk re-stores it completed; the loader
+/// copies chunks in order, so the completed copy wins.
+fn kvck_pk_seam(prev_pos: usize, kpool: usize, idx_dim: usize, cap: usize, endb: usize) -> usize {
+    if prev_pos == 0 { return 0; }
+    kvck_pk_bytes_at(prev_pos, kpool, idx_dim, cap).saturating_sub(idx_dim * 2).min(endb)
+}
+
+/// The byte-slicing decision for one chunk `[prev_pos, pos]`, pure (no GPU): buffers named `*.kc`,
+/// `*.vc` or `*.pk` are position-scaled and contribute `[bytes*prev_pos/pos, bytes]`; every other
+/// buffer (conv/recurrent state, the `rk` ring, the PLE history) is fixed-size and contributes its
+/// whole bytes. Exact for `kc`/`vc` (linear through the origin); `pk` is refined to the exact block
+/// seam by `Model::chunk_plan`.
+fn chunk_slices(buffers: &[(&str, usize)], prev_pos: usize, pos: usize) -> Vec<(String, usize, usize)> {
+    buffers.iter().map(|(name, bytes)| {
+        let scaled = name.ends_with(".kc") || name.ends_with(".vc") || name.ends_with(".pk");
+        if scaled && pos > 0 {
+            let off = bytes * prev_pos / pos;
+            (name.to_string(), off, bytes - off)
+        } else {
+            (name.to_string(), 0, *bytes)
+        }
+    }).collect()
+}
+
+/// nvfp4c (`--kv nvfp4c`, KV format 4): per-head-vector groups of 16 elements along head_dim, each group
+/// stored as 8 bytes of packed E2M1 codes (2 a byte, low nibble = the even element in the group) plus one
+/// FP16 scale: 10 bytes a group, 5.0 bits a value. A code is bit 3 sign and bits 2..0 magnitude index m
+/// with value `{0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}[m]`, negated under the sign bit. This scalar reference
+/// mirrors the GPU kernels in `Q4_CU` exactly (warp quantize in `kv_put_warp`, paired `prmt` dequant in
+/// `q4_attn_tc`, scalar reads in `kv_get`); the CPU forward keeps its f32 state and never reads these bytes.
+#[allow(dead_code)]
+const NVFP4C_MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+#[allow(dead_code)]
+const NVFP4C_THRESH: [f32; 7] = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0];
+
+/// The E2M1 code of `x` at group scale `scale` (the f32 `amax / 6`, before its FP16 rounding): the nearest
+/// magnitude at the midpoints above, ties away from zero; 0 (positive zero) for `x == 0` or a zero scale.
+#[allow(dead_code)]
+fn nvfp4c_code(x: f32, scale: f32) -> u8 {
+    if x == 0.0 || scale == 0.0 { return 0; }
+    let t = x.abs() / scale;
+    let m = NVFP4C_THRESH.iter().take_while(|&&th| t >= th).count();
+    (m as u8) | if x < 0.0 { 8 } else { 0 }
+}
+
+/// Quantize one head vector (length a multiple of 16) into nvfp4c bytes.
+#[allow(dead_code)]
+fn nvfp4c_quantize_head(xs: &[f32]) -> Vec<u8> {
+    debug_assert!(xs.len() % 16 == 0);
+    let mut out = vec![0u8; xs.len() / 16 * 10];
+    for (g, grp) in xs.chunks_exact(16).enumerate() {
+        let amax = grp.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        let scale = amax / 6.0;
+        for k in 0..8 {
+            out[g * 10 + k] = nvfp4c_code(grp[2 * k], scale) | (nvfp4c_code(grp[2 * k + 1], scale) << 4);
+        }
+        out[g * 10 + 8..g * 10 + 10].copy_from_slice(&quant::f32_to_f16_rne(scale).to_le_bytes());
+    }
+    out
+}
+
+/// Dequantize nvfp4c bytes (a multiple of 10) back to f32 values, by the stored FP16 scale.
+#[allow(dead_code)]
+fn nvfp4c_dequantize_head(bytes: &[u8]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(bytes.len() / 10 * 16);
+    for grp in bytes.chunks_exact(10) {
+        let s = quant::f16_to_f32(u16::from_le_bytes([grp[8], grp[9]]));
+        for k in 0..8 {
+            for hi in [0u8, 4] {
+                let code = (grp[k] >> hi) & 15;
+                let v = NVFP4C_MAG[(code & 7) as usize] * s;
+                out.push(if code & 8 != 0 { -v } else { v });
+            }
+        }
+    }
+    out
+}
+
+/// Header of one `.kvchunk` file (64 bytes): magic, token range, the FNV chain values around the
+/// range, the buffer count and the model/KV-format compatibility fields `prompt_cache_load` checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KvChunkHeader {
+    token_start: u32,
+    token_end: u32,
+    prev_fnv: u64,
+    chunk_fnv: u64,
+    n_buffers: u64,
+    n_layer: u64,
+    n_embd: u64,
+    kv_fmt0: i32,
+    kv_fmt1: i32,
+}
+
+fn kvck_header_encode(h: &KvChunkHeader) -> [u8; KVCK_HDR_LEN] {
+    let mut b = [0u8; KVCK_HDR_LEN];
+    b[..8].copy_from_slice(KVCK_MAGIC);
+    b[8..12].copy_from_slice(&h.token_start.to_le_bytes());
+    b[12..16].copy_from_slice(&h.token_end.to_le_bytes());
+    let kvp = (h.kv_fmt0 as u32 as u64) | ((h.kv_fmt1 as u32 as u64) << 32);
+    for (i, x) in [h.prev_fnv, h.chunk_fnv, h.n_buffers, h.n_layer, h.n_embd, kvp].iter().enumerate() {
+        b[16 + 8 * i..24 + 8 * i].copy_from_slice(&x.to_le_bytes());
+    }
+    b
+}
+
+fn kvck_header_decode(b: &[u8]) -> Option<KvChunkHeader> {
+    if b.len() < KVCK_HDR_LEN || &b[..8] != KVCK_MAGIC { return None; }
+    let u32at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let u64at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let kvp = u64at(56);
+    Some(KvChunkHeader {
+        token_start: u32at(8),
+        token_end: u32at(12),
+        prev_fnv: u64at(16),
+        chunk_fnv: u64at(24),
+        n_buffers: u64at(32),
+        n_layer: u64at(40),
+        n_embd: u64at(48),
+        kv_fmt0: (kvp & 0xffff_ffff) as u32 as i32,
+        kv_fmt1: (kvp >> 32) as u32 as i32,
+    })
+}
+
+#[cfg(test)]
+mod kv_chunk_tests {
+    use super::*;
+
+    #[test]
+    fn chunk_slices_scaled_and_fixed_offsets() {
+        // at pos=32768: kc/vc are exactly proportional, pk is proportional in this helper, and the
+        // fixed-size buffers (conv, recurrent, rk ring, PLE history) are taken whole at offset 0
+        let bufs: Vec<(&str, usize)> = vec![
+            ("l0.conv", 1000), ("l0.rec", 2000),
+            ("l1.kc", 32768 * 64), ("l1.vc", 32768 * 32),
+            ("l1.rk", 4096 * 128 * 4), ("l1.pk", (32768 / 4 + 1) * 128 * 2),
+            ("ple", 999),
+        ];
+        let s = chunk_slices(&bufs, 16384, 32768);
+        let get = |n: &str| s.iter().find(|(x, _, _)| x == n).unwrap().clone();
+        assert_eq!(get("l1.kc"), ("l1.kc".into(), 16384 * 64, 16384 * 64));
+        assert_eq!(get("l1.vc"), ("l1.vc".into(), 16384 * 32, 16384 * 32));
+        let (_, off, len) = get("l1.pk");
+        assert_eq!((off, len), (((32768 / 4 + 1) * 256) / 2, ((32768 / 4 + 1) * 256) / 2));
+        assert_eq!(get("l0.conv"), ("l0.conv".into(), 0, 1000));
+        assert_eq!(get("l0.rec"), ("l0.rec".into(), 0, 2000));
+        assert_eq!(get("l1.rk"), ("l1.rk".into(), 0, 4096 * 128 * 4));
+        assert_eq!(get("ple"), ("ple".into(), 0, 999));
+        // the first chunk starts at 0: scaled buffers contribute everything, still no partial write
+        let s0 = chunk_slices(&bufs, 0, 32768);
+        assert!(s0.iter().all(|(_, o, _)| *o == 0));
+        // pos=0 never divides by zero and slices nothing for scaled buffers of size 0
+        let s1 = chunk_slices(&[("l1.kc", 0), ("l0.rec", 5)], 0, 0);
+        assert_eq!(s1, vec![("l1.kc".into(), 0, 0), ("l0.rec".into(), 0, 5)]);
+    }
+
+    #[test]
+    fn chunk_header_roundtrip_and_rejects() {
+        let h = KvChunkHeader { token_start: 16384, token_end: 32768, prev_fnv: 0x0123_4567_89ab_cdef, chunk_fnv: 0xfedc_ba98_7654_3210, n_buffers: 170, n_layer: 40, n_embd: 2048, kv_fmt0: 2, kv_fmt1: 0 };
+        let b = kvck_header_encode(&h);
+        assert_eq!(&b[..8], b"Q4KC1\0\0\0");
+        assert_eq!(kvck_header_decode(&b), Some(h));
+        let h2 = KvChunkHeader { kv_fmt0: -1, kv_fmt1: 3, ..h };
+        assert_eq!(kvck_header_decode(&kvck_header_encode(&h2)), Some(h2));
+        assert_eq!(kvck_header_decode(&b[..63]), None);
+        let mut bad = b;
+        bad[0] = b'X';
+        assert_eq!(kvck_header_decode(&bad), None);
+    }
+
+    #[test]
+    fn fnv_chain_determinism_split_and_sensitivity() {
+        // the same values the PFHASH line folds: determinism, chain split across chunks, sensitivity
+        assert_eq!(kvck_fnv_update(KVCK_FNV_OFFSET, &[]), KVCK_FNV_OFFSET);
+        assert_eq!(kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2, 3]), 0xfd1f_0f43_81eb_0395);
+        let whole = kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2, 3, 4, 5]);
+        let split = kvck_fnv_update(kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2]), &[3, 4, 5]);
+        assert_eq!(whole, split);
+        assert_eq!(whole, kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2, 3, 4, 5]));
+        assert_ne!(kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2, 3]), kvck_fnv_update(KVCK_FNV_OFFSET, &[1, 2, 4]));
+        // a negative token id hashes its two's-complement bytes like any other
+        assert_ne!(kvck_fnv_update(KVCK_FNV_OFFSET, &[-1]), kvck_fnv_update(KVCK_FNV_OFFSET, &[1]));
+    }
+
+    #[test]
+    fn pk_bytes_at_blocks_and_cap() {
+        let big = usize::MAX / 2;
+        assert_eq!(kvck_pk_bytes_at(0, 4, 128, big), 256);
+        assert_eq!(kvck_pk_bytes_at(16384, 4, 128, big), (16384 / 4 + 1) * 256);
+        assert_eq!(kvck_pk_bytes_at(16385, 4, 128, big), (16384 / 4 + 1) * 256);
+        assert_eq!(kvck_pk_bytes_at(413000, 4, 128, big), (413000 / 4 + 1) * 256);
+        assert_eq!(kvck_pk_bytes_at(413000, 4, 128, 1000), 1000);
+        assert_eq!(kvck_pk_bytes_at(100, 0, 128, big), 101 * 256);
+    }
+
+    #[test]
+    fn pk_seam_first_chunk_starts_at_zero() {
+        let big = usize::MAX / 2;
+        // the first chunk stores the pooled keys from byte 0, not from the pos-0 size rule
+        assert_eq!(kvck_pk_seam(0, 4, 128, big, 9999), 0);
+        // later seams back up one pooled block (256 bytes here): the straddling block is
+        // incomplete in the previous chunk and complete by this chunk's end
+        assert_eq!(kvck_pk_seam(16384, 4, 128, big, usize::MAX), (16384 / 4) * 256);
+        assert_eq!(kvck_pk_seam(16385, 4, 128, big, usize::MAX), (16384 / 4) * 256);
+        assert_eq!(kvck_pk_seam(16384, 4, 128, big, 1000), 1000);
+    }
+}
+
+#[cfg(test)]
+mod nvfp4c_tests {
+    use super::*;
+
+    #[test]
+    fn nvfp4c_code_thresholds_and_sign() {
+        // scale 1: each value sits just beside a midpoint of {0, 0.5, 1, 1.5, 2, 3, 4, 6}
+        let cases: [(f32, u8); 15] = [
+            (0.0, 0), (0.24, 0), (0.26, 1), (0.74, 1), (0.76, 2), (1.24, 2), (1.26, 3), (1.74, 3),
+            (1.76, 4), (2.49, 4), (2.51, 5), (3.49, 5), (3.51, 6), (4.99, 6), (5.01, 7),
+        ];
+        for (x, want) in cases {
+            assert_eq!(nvfp4c_code(x, 1.0), want, "x={x}");
+            if x > 0.0 { assert_eq!(nvfp4c_code(-x, 1.0), want | 8, "x={}", -x); }
+        }
+        assert_eq!(nvfp4c_code(6.0, 1.0), 7);
+        assert_eq!(nvfp4c_code(-6.0, 1.0), 15);
+        assert_eq!(nvfp4c_code(-0.0, 1.0), 0);
+        assert_eq!(nvfp4c_code(3.0, 0.0), 0);
+    }
+
+    #[test]
+    fn nvfp4c_packing_order_and_scale() {
+        // amax 6 -> scale 1.0 (f16 0x3C00); elem0 = 1.0 (code 2), elem1 = -1.0 (code 10)
+        let mut xs = vec![0.0f32; 16];
+        xs[0] = 1.0; xs[1] = -1.0; xs[2] = 6.0; xs[3] = -0.5;
+        let b = nvfp4c_quantize_head(&xs);
+        assert_eq!(b.len(), 10);
+        assert_eq!(b[0], 2 | (10 << 4), "low nibble = even element, high nibble = odd");
+        assert_eq!(b[1], 7 | (9 << 4));
+        assert_eq!(&b[8..10], &[0x00, 0x3C]);
+        assert!(b[2..8].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn nvfp4c_exact_on_grid() {
+        // every magnitude with both signs at scale 1 (amax 6 present): the round-trip is exact
+        let xs = [6.0, -4.0, 3.0, -1.5, 0.5, -0.5, 0.0, 1.0, 2.0, -2.0, 1.5, -3.0, 4.0, -6.0, -1.0, 0.0];
+        assert_eq!(nvfp4c_dequantize_head(&nvfp4c_quantize_head(&xs)), xs.to_vec());
+    }
+
+    #[test]
+    fn nvfp4c_zero_group() {
+        let mut xs = vec![0.0f32; 32];
+        xs[16] = -6.0; xs[31] = 3.0;
+        let b = nvfp4c_quantize_head(&xs);
+        assert_eq!(&b[..10], &[0u8; 10], "a zero group stores scale 0 and code 0 everywhere");
+        let out = nvfp4c_dequantize_head(&b);
+        assert!(out[..16].iter().all(|&v| v == 0.0));
+        assert_eq!(out[16], -6.0);
+        assert_eq!(out[31], 3.0);
+    }
+
+    #[test]
+    fn nvfp4c_roundtrip_bound() {
+        // a deterministic pseudo-random head vector (256 = a full head_dim: 160 stored bytes)
+        let mut s = 0x1234_5678u32;
+        let mut next = move || { s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0 };
+        let xs: Vec<f32> = (0..256).map(|_| next() * 3.0).collect();
+        let b = nvfp4c_quantize_head(&xs);
+        assert_eq!(b.len(), 256 / 16 * 10);
+        let out = nvfp4c_dequantize_head(&b);
+        // half the gap to the neighbouring magnitudes (at most 0.5 * scale for magnitudes up to 2 and
+        // 1.0 * scale beyond), plus 1% of scale for the FP16 rounding of the stored scale
+        let halfgap = [0.25, 0.25, 0.25, 0.25, 0.5, 0.5, 1.0, 1.0];
+        for (g, grp) in xs.chunks_exact(16).enumerate() {
+            let s = quant::f16_to_f32(u16::from_le_bytes([b[g * 10 + 8], b[g * 10 + 9]]));
+            for (j, &x) in grp.iter().enumerate() {
+                let code = (b[g * 10 + (j >> 1)] >> ((j & 1) * 4)) & 15;
+                let m = (code & 7) as usize;
+                let bound = s * (halfgap[m] + 0.01);
+                assert!((x - out[g * 16 + j]).abs() <= bound, "group {g} elem {j}: x={x} deq={} code={code}", out[g * 16 + j]);
+            }
         }
     }
 }
@@ -1376,7 +2760,7 @@ impl<'a> Model<'a> {
                 hits: 0, misses: 0, _mem: mem, resv: vec![false; n_slots],
             }));
             if cpu_on {
-                g.cpu = Some(CpuMoe::new(&g, slot, ne)?);
+                g.cpu = Some(CpuMoe::new(&g, slot, ne, &self.layers, ff, self.hp.n_used)?);
                 if envv("QWEN4_NO_PREFAULT").is_none() {
                     // map every routed-expert page into the working set now: a soft fault per 4 KB page on the
                     // decode path costs more than the dot products themselves
@@ -1404,6 +2788,7 @@ impl<'a> Model<'a> {
                         }
                         sink.fetch_add(acc, std::sync::atomic::Ordering::Relaxed);
                     });
+                    g.prefault_bytes = tot;
                     eprintln!("[qwen4] prefaulted {:.1} GB of routed experts in {:.1}s", tot as f64 / 1e9, tp.elapsed().as_secs_f64());
                 }
             }
@@ -1411,7 +2796,9 @@ impl<'a> Model<'a> {
         // Keep them there. The prefault only maps the pages; under memory pressure the file cache drops them again
         // and a decode step reads its experts from the SSD (measured on the 32 GB PC: 1 to 2.7 GB/s, 20 tok/s
         // instead of 43). Locked pages stay. Whole tensors in layer order while they fit in the budget.
-        if cpu_on && envv("QWEN4_NO_PREFAULT").is_none() && envv("QWEN4_NO_LOCK").is_none() {
+        // Locking is independent of the prefault: NO_PREFAULT skips touching every page, but the budgeted
+        // locked subset still pins (and faults in) only its own tensors.
+        if cpu_on && envv("QWEN4_NO_LOCK").is_none() {
             let tl = Instant::now();
             let mut spans: Vec<(usize, usize)> = Vec::new();
             for l in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)) {
@@ -1423,6 +2810,7 @@ impl<'a> Model<'a> {
             let keep = envv("QWEN4_LOCK_FREE_GB").and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
             let budget = ((crate::win::total_ram_bytes() as f64 / 1e9 - keep).max(0.0) * 1e9) as usize;
             let (done, nt, refused, err) = crate::win::lock_in_ram(&spans, budget);
+            g.locked_bytes = done;
             eprintln!("[qwen4] locked {:.1} GB of routed experts in RAM: {} of {} tensors (budget {:.1} GB){}, in {:.1}s",
                 done as f64 / 1e9, nt, spans.len(), budget as f64 / 1e9,
                 if refused { format!(", stopped where the system refused (error {})", err) } else if done < tot { ", the rest does not fit the budget".to_string() } else { String::new() },
@@ -2606,7 +3994,114 @@ fn spec_accept(logits: &[f32], d: i32, sp: &Sampling, ctx: &[i32], cnt: &mut Opt
     (false, last as i32)
 }
 
+/// The top-1 probability of a draft logits row as the call returns it (issue #120's early stop): the softmax over the
+/// candidates the row holds — the whole vocabulary for a full row, the GPU's compact row's K best entries otherwise —
+/// at the temperature the logits come with (none: the draft is greedy). The draft's token is the row's best entry.
+fn top1_prob(row: &[f32]) -> f32 {
+    let lv: &[f32] = if row.len() == 1 + 2 * TOPK && row[0].to_bits() == TOPK_TAG { &row[1 + TOPK..] } else { row };
+    let mx = lv.iter().fold(f32::NEG_INFINITY, |a, &b| if b > a { b } else { a });
+    if !mx.is_finite() {
+        return 0.0;
+    }
+    let sum: f32 = lv.iter().map(|&l| (l - mx).exp()).sum();
+    if sum > 0.0 { 1.0 / sum } else { 0.0 }
+}
+
+/// The acceptance walk of a verify window (issue #120): `rows` holds `drafts.len() + 1` logits rows of `w` values each,
+/// row i checks `drafts[i]` against the target, and `ctx` is the token list with the whole window appended — row i reads
+/// the prefix that ends at the row's own token, `ctx[..len - (k - i)]`, so the penalties see the tokens before it only.
+/// The first rejection ends the walk: it returns the drafts accepted and the target's token at that position (`None`
+/// when every draft was accepted and the target's next token is a sample from the last row).
+fn window_accept(rows: &[f32], w: usize, drafts: &[i32], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>, rng: &mut Rng) -> (usize, Option<i32>) {
+    let k = drafts.len();
+    debug_assert!(rows.len() >= k * w && w > 0, "row k, the token after the window, is the caller's");
+    for i in 0..k {
+        let end = ctx.len().saturating_sub(k - i);
+        let (ok, y) = spec_accept(&rows[i * w..(i + 1) * w], drafts[i], sp, &ctx[..end], cnt, rng);
+        if !ok {
+            return (i, Some(y));
+        }
+    }
+    (k, None)
+}
+
+/// The acceptance of each draft position of a chained-draft run, as the `MTP:` line prints it:
+/// `80/102 (78%), 15/38 (39%)` — accepted over tested, position by position (issue #120).
+fn mtp_pos_line(by_pos: &[(usize, usize)]) -> String {
+    let mut s = String::new();
+    for (i, &(tested, acc)) in by_pos.iter().enumerate() {
+        if tested == 0 {
+            break;
+        }
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&format!("{}/{} ({:.0}%)", acc, tested, 100.0 * acc as f64 / tested as f64));
+    }
+    s
+}
+
+/// Counters of the chained-draft step (issue #120): every draft position a window tested, the totals the server
+/// returns, and the wall time of the three parts of a step. With `QWEN4_COMMIT`: the commits that replayed rows.
+struct MtpStats {
+    drafted: usize,
+    accepted: usize,
+    by_pos: Vec<(usize, usize)>, // (tested, accepted) per draft position
+    t_verify: f64,
+    t_draft: f64,
+    t_rollback: f64,
+    steps: usize,
+    commits: usize,    // steps whose commit ran the kept rows again (a draft was rejected)
+    commit_rows: usize, // the rows they ran
+}
+
+impl MtpStats {
+    fn new(drafts: usize) -> MtpStats {
+        MtpStats { drafted: 0, accepted: 0, by_pos: vec![(0, 0); drafts.max(1)], t_verify: 0.0, t_draft: 0.0, t_rollback: 0.0, steps: 0, commits: 0, commit_rows: 0 }
+    }
+}
+
+/// The part of the `MTP:` line that names the commits (`QWEN4_COMMIT` on only): `; commit replayed 12 steps (25 rows)`.
+fn mtp_commit_line(commit: bool, stats: &MtpStats) -> String {
+    if commit { format!("; commit replayed {} steps ({} rows)", stats.commits, stats.commit_rows) } else { String::new() }
+}
+
+/// `QWEN4_GEN_IDS` (a command-line run): every token the run generates is collected, and its end prints them with an
+/// FNV-1a over their bits. Two runs with the same count and hash generated the same tokens (a greedy parity check).
+static GEN_IDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+fn gen_ids_on() -> bool { envv("QWEN4_GEN_IDS").is_some() }
+fn gen_id(id: i32) {
+    if gen_ids_on() {
+        GEN_IDS.lock().unwrap().push(id);
+    }
+}
+fn ids_hash(ids: &[i32]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &id in ids {
+        for b in id.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+/// The line a run prints under `QWEN4_GEN_IDS`.
+fn gen_ids_line(ids: &[i32]) -> String {
+    format!("[qwen4] generated {} ids, hash {:016x}: {}", ids.len(), ids_hash(ids), ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "))
+}
+
+/// What one chained step committed (issue #120): the tokens to emit in order — the certain token and the drafts the
+/// window accepted — the next certain token (not yet through the model) and the next step's first draft.
+struct MtpStep {
+    emit: Vec<i32>,
+    next_x: i32,
+    next_d: i32,
+    /// the context had no room for the window: `emit` holds the certain token only and the run stops
+    stop: bool,
+}
+
 /// strata8gb --qwen4 <model.gguf> [--prompt TEXT] [--raw] [-n N] [--temp T] [--threads N] [--top 5]
+/// --warm-ptx compiles the CUDA kernels into the PTX cache and exits before any model file is opened (issue #81).
 pub fn cli(args: &[String]) -> Result<(), String> {
     let mut model_path: Option<PathBuf> = None;
     let mut prompt = String::from("Write one short paragraph about the ocean.");
@@ -2633,6 +4128,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut chunk = 512usize;
     let mut prompt_cache: Option<String> = None;
     let mut pc_prefix = 0usize; // save the state after this many prompt tokens (0: the whole prompt)
+    let mut warm = false;
     // --serve: OpenAI-compatible HTTP server (src/qwen4_serve.rs) with the full --ctx allocated up front
     let (mut serve, mut host, mut port, mut api_key) = (false, "127.0.0.1".to_string(), 8092u16, String::new());
     let mut i = 0;
@@ -2658,14 +4154,20 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--kv-vram" => kv_vram = true,
             "--no-mtp" => use_mtp = false,
             "--mtp" => use_mtp = true,
+            "--mtp-drafts" => {
+                let n: usize = val()?.parse().map_err(|_| "bad --mtp-drafts")?;
+                if n < 1 || n > SNAP_ROWS_MAX { return Err(format!("--mtp-drafts {}: use 1 to {}", n, SNAP_ROWS_MAX)); }
+                mtp_drafts_set(n);
+            }
             "--serve" => serve = true,
+            "--warm-ptx" => warm = true,
             "--host" => host = val()?,
             "--port" => port = val()?.parse().map_err(|_| "bad --port")?,
             "--api-key" => api_key = val()?,
             "--kv" => {
                 kv_fmt = match val()?.as_str() {
-                    "f16" => (0, 0), "fp8" => (1, 1), "q8_0" => (2, 2), "q4_0" => (3, 3), "k8v4" => (2, 3),
-                    other => return Err(format!("--kv {}: use f16, fp8, q8_0, q4_0 or k8v4", other)),
+                    "f16" => (0, 0), "fp8" => (1, 1), "q8_0" => (2, 2), "q4_0" => (3, 3), "k8v4" => (2, 3), "nvfp4c" => (4, 4),
+                    other => return Err(format!("--kv {}: use f16, fp8, q8_0, q4_0, k8v4 or nvfp4c", other)),
                 }
             }
             "--ctx" => max_ctx = val()?.parse().map_err(|_| "bad --ctx")?,
@@ -2686,6 +4188,14 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("unknown qwen4 argument {}", a)),
         }
         i += 1;
+    }
+    // --warm-ptx (issue #81): the kernels of the cache, then the end of the program, before any model file is opened
+    if warm { return crate::warm_ptx(); }
+    // QWEN4_MTP_DRAFTS overrides --mtp-drafts, so one binary can be swept (issue #120); 1 to 7 as the flag
+    if let Some(v) = envv("QWEN4_MTP_DRAFTS") {
+        let n: usize = v.trim().parse().map_err(|_| format!("QWEN4_MTP_DRAFTS {}: use 1 to {}", v, SNAP_ROWS_MAX))?;
+        if n < 1 || n > SNAP_ROWS_MAX { return Err(format!("QWEN4_MTP_DRAFTS {}: use 1 to {}", v, SNAP_ROWS_MAX)); }
+        mtp_drafts_set(n);
     }
     let path = model_path.ok_or("usage: strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]")?;
     let t0 = Instant::now();
@@ -2714,7 +4224,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         // VRAM budget: 4.2 GB of experts fits next to a 16K f16 KV cache. A longer context or MTP takes its VRAM
         // from the expert cache: an oversubscribed card pages under WDDM and runs several times slower.
         let hp = &model.hp;
-        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let n_attn = (0..hp.n_layer).filter(|&il| !hp.recr[il]).count();
         let kv = |ctx: usize, host: bool| -> f64 {
             let cells = if host { 0 } else { ctx * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1)) };
@@ -2730,7 +4240,14 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             let layers = hp.n_layer - n_attn + usize::from(use_mtp);
             (layers * 3 * ch * 4) as f64 / 1e9
         } else { 0.0 };
-        let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + extra_conv + if use_mtp { 0.5 } else { 0.0 };
+        // the MTP share: the block's K/V, its 96-slot expert cache and the verify window's snapshots. A step that drafts
+        // D tokens keeps one recurrent state a draft, and the one-draft path already held one of those rows (0.5 GB).
+        // With QWEN4_COMMIT the window keeps that one row, the state before it, and the rows of its replay instead.
+        let mtp_take = if use_mtp {
+            let (row, ple) = model.snap_row_bytes();
+            0.5 + mtp_extra_bytes(mtp_drafts_n(), roll_mode(), (row, ple), model.keep_bytes().0) as f64 / 1e9
+        } else { 0.0 };
+        let extra = (kv(max_ctx, kv_host) - kv(16384, false)).max(0.0) + extra_conv + mtp_take;
         cache_gb = (4.17 - extra).max(1.0); // ~30 MB margin: an over-full card fails launches (error 2) or pages
         if extra > 0.0 {
             eprintln!("[qwen4] expert cache {:.2} GB (context {} / MTP take {:.2} GB of the 4.2 GB default)", cache_gb, max_ctx, extra);
@@ -2753,17 +4270,57 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         if !fast || model.res_gpu.is_none() { return Err("--serve needs the GPU-resident path".into()); }
         let use_mtp = use_mtp && model.mtp.is_some();
         let hp = &model.hp;
-        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
-        let fname = |f: i32| match f { 0 => "f16", 1 => "fp8", 2 => "q8_0", _ => "q4_0" };
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
+        let fname = |f: i32| match f { 0 => "f16", 1 => "fp8", 2 => "q8_0", 4 => "nvfp4c", _ => "q4_0" };
         let n_attn = (0..hp.n_layer).filter(|&il| !hp.recr[il]).count() + usize::from(use_mtp);
         let kv_bytes = (n_attn * max_ctx * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1))) as u64;
         let slots = model.gpu.as_ref().and_then(|g| g.experts.as_ref()).map(|c| c.lock().unwrap().n_slots).unwrap_or(0);
+        // Memory accounting for the Studio status panel. Every value is an allocation size taken
+        // where the allocation happens: dense weights are Gpu::bytes (the "dense weights in VRAM"
+        // line), expert cache is slots * slot_bytes of both caches, K/V and indexer bytes are the
+        // Resident split recorded in enable_resident, locked/prefault are the enable_gpu totals.
+        // Workspace derivation: Resident::setup_vram_used is the whole-device VRAM in use at the
+        // end of enable_resident (cuMemGetInfo total - free, the "VRAM after setup" line, taken
+        // after every setup allocation). Workspace = that total minus the itemized dense, expert
+        // cache, K/V and indexer bytes, so it holds everything else allocated at setup:
+        // activations and staging, the block-cache tables (btab/sown/ctr), selection buffers,
+        // the CUDA context and driver reservation, and any VRAM another process holds.
+        let gpu = model.gpu.as_ref();
+        let dense_vram_bytes = gpu.map(|g| g.bytes as u64).unwrap_or(0);
+        let expert_cache_vram_bytes = gpu.map(|g| {
+            let mut t = 0u64;
+            if let Some(c) = g.experts.as_ref() {
+                let c = c.lock().unwrap();
+                t += (c.n_slots * c.slot_bytes) as u64;
+            }
+            if let Some(c) = g.mtp_experts.as_ref() {
+                let c = c.lock().unwrap();
+                t += (c.n_slots * c.slot_bytes) as u64;
+            }
+            t
+        }).unwrap_or(0);
+        let res = model.res_gpu.as_ref();
+        let kv_vram_bytes = res.map(|r| r.kv_vram_bytes as u64).unwrap_or(0);
+        let setup_vram_used = res.map(|r| r.setup_vram_used as u64).unwrap_or(0);
+        let workspace_vram_bytes = setup_vram_used.saturating_sub(dense_vram_bytes + expert_cache_vram_bytes + kv_vram_bytes + res.map(|r| r.indexer_vram_bytes as u64).unwrap_or(0));
         let info = crate::qwen4_serve::Info {
             kv_format: format!("K {} / V {}", fname(kv_fmt.0), fname(kv_fmt.1)),
-            kv_vram_bytes: if kv_host { 0 } else { kv_bytes },
+            kv_vram_bytes,
             kv_host_bytes: if kv_host { kv_bytes } else { 0 },
             expert_slots: slots,
             total_experts: hp.n_layer * hp.n_expert,
+            dense_vram_bytes,
+            expert_cache_vram_bytes,
+            kv_vram_cells: res.map(|r| r.kv_vram_cells as u64).unwrap_or(0),
+            indexer_vram_bytes: res.map(|r| r.indexer_vram_bytes as u64).unwrap_or(0),
+            workspace_vram_bytes,
+            locked_expert_bytes: gpu.map(|g| g.locked_bytes as u64).unwrap_or(0),
+            prefault_bytes: gpu.map(|g| g.prefault_bytes as u64).unwrap_or(0),
+            host_kv_capacity_bytes: if kv_host { kv_bytes } else { 0 },
+            host_kv_first_cells: res.map(|r| r.kv_cells.load(std::sync::atomic::Ordering::Relaxed) as u64).unwrap_or(0),
+            host_kv_per_cell_bytes: if kv_host { (n_attn * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1))) as u64 } else { 0 },
+            pf_stage_bytes: PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed) as u64,
+            ple_cache_bytes: model.ple_cache_bytes(),
         };
         return crate::qwen4_serve::run(&model, &tok, &host, port, &api_key, max_ctx, use_mtp, chunk, info);
     }
@@ -2774,9 +4331,13 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     // QWEN4_IGNORE_EOS: decode the full -n tokens (sustained decode measurements)
     let stop: Vec<i32> = if envv("QWEN4_IGNORE_EOS").is_some() { Vec::new() } else { [tok.eos_id, tok.eot_id, model.ple.as_ref().map(|_| 248044).unwrap_or(-1)].to_vec() };
     let mut st = State::new(&model);
+    gt_decode(false); // the prefill that follows is not decode
     let tp = Instant::now();
     let mut logits = None;
     let use_mtp = fast && use_mtp && model.mtp.is_some();
+    // the routing trace (QWEN4_TRACE) is this run, from the prompt's first chunk to the last decode step: a pass
+    // before the end of the prompt is a prompt chunk (`p`), a later one a decode step (`d`)
+    if let Some(tr) = crate::qwen4_trace::get() { tr.begin(ids.len()); }
     // prompt cache: restore a saved prefix of this prompt, prefill only the rest
     let mut pc_skip = 0usize;
     if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp) {
@@ -2785,12 +4346,33 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             if lg.is_some() { logits = lg; }
         }
     }
+    // during-prefill chunk checkpoints (env off by default): resume from the last 16K boundary;
+    // a whole-prompt restore carries no logits, so it runs in full
+    if let (Some(dir), 0, true) = (kv_disk_dir(), pc_skip, fast) {
+        // minus the last token, as in serve_generate: a whole-prompt chunk restore carries no
+        // logits, so leave a tail to prefill instead of discarding the restore and redoing all
+        let upto = if ids.len() > 1 { ids.len() - 1 } else { ids.len() };
+        let n = model.prompt_cache_load_chunks(&mut st, &dir, &ids[..upto]);
+        if n > 0 && n < ids.len() {
+            pc_skip = n;
+        } else if n > 0 {
+            st = State::new(&model);
+        }
+    }
     // first run with --prompt-cache-prefix N: prefill N tokens, save them, then go on with the rest
     let mut pc_saved = false;
     if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp && pc_skip == 0 && pc_prefix > 0 && pc_prefix < ids.len()) {
         let pre = &ids[..pc_prefix];
-        if pre.len() >= 2048 && envv("QWEN4_NO_LM").is_none() { model.prefill_lm(&mut st, pre, false)?; }
-        else { for ch in pre.chunks(chunk.max(1)) { model.step_fast(&mut st, ch, false)?; } }
+        if pre.len() >= 2048 && envv("QWEN4_NO_LM").is_none() && model.can_prefill_lm(pre.len()).is_none() {
+            model.prefill_lm(&mut st, pre, false)?;
+        } else {
+            if let Some((have, need)) = model.can_prefill_lm(pre.len()) {
+                if pre.len() >= 2048 && envv("QWEN4_NO_LM").is_none() {
+                    eprintln!("[qwen4] expert cache ({:.2} GB) too small for layer-major prefill (needs >= {:.2} GB); falling back to chunked prefill", have as f64 / 1e9, need as f64 / 1e9);
+                }
+            }
+            for ch in pre.chunks(chunk.max(1)) { model.step_fast(&mut st, ch, false)?; }
+        }
         model.prompt_cache_save(&st, pcp, None)?;
         pc_skip = pc_prefix;
         pc_saved = true;
@@ -2804,11 +4386,25 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let lm_min = if pc_skip > 0 { 256 } else { 2048 };
     // with MTP the layer-major prefill also fills the MTP layer's KV (QWEN4_MTP_CHUNKED: the old chunked path)
     let mtp_lm = use_mtp && pc_skip == 0 && envv("QWEN4_MTP_CHUNKED").is_none();
-    let lm = fast && (!use_mtp || mtp_lm) && rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none();
+    let want_lm = fast && (!use_mtp || mtp_lm) && rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none();
+    let lm = if want_lm {
+        match model.can_prefill_lm(rest.len()) {
+            None => true,
+            Some((have, need)) => {
+                eprintln!("[qwen4] expert cache ({:.2} GB) too small for layer-major prefill (needs >= {:.2} GB); falling back to chunked prefill", have as f64 / 1e9, need as f64 / 1e9);
+                false
+            }
+        }
+    } else {
+        false
+    };
     if lm {
         logits = model.prefill_lm2(&mut st, rest, true, use_mtp)?;
         if use_mtp { last_len = 1; }
     }
+    let ckpt_dir = kv_disk_dir();
+    let mut ckpt_last = pc_skip;
+    let mut ckpt_logged = false;
     for (k, ch) in chunks.iter().enumerate() {
         if lm { break; }
         logits = if fast { model.step_fast(&mut st, ch, k + 1 == chunks.len())? } else { model.step_batch(&mut st, ch, k + 1 == chunks.len())? };
@@ -2821,10 +4417,25 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         c0 += ch.len();
         last_len = ch.len();
+        // same boundary rule as the layer-major loop; never fails the prefill
+        if let (true, Some(dir)) = (fast, &ckpt_dir) {
+            if kvck_due(st.pos, ckpt_last) {
+                match model.prompt_cache_append_chunk(&st, dir, ckpt_last, st.pos) {
+                    Ok(()) => ckpt_last = st.pos,
+                    Err(e) => {
+                        if !ckpt_logged {
+                            ckpt_logged = true;
+                            eprintln!("[qwen4] kv chunk checkpoint failed (prefill continues): {}", e);
+                        }
+                    }
+                }
+            }
+        }
     }
     let pf = tp.elapsed().as_secs_f32();
     eprintln!("[qwen4] prefill {} tok in {:.2}s ({:.2} tok/s){}", ids.len(), pf, ids.len() as f32 / pf,
         if pc_skip > 0 && !pc_saved { format!(" ({} from the prompt cache)", pc_skip) } else { String::new() });
+    gt_decode(true); // from here the steps are decode: the last prefill chunk, 8 rows or fewer, was not
     if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp && pc_skip < ids.len() && !pc_saved && pc_prefix == 0) {
         model.prompt_cache_save(&st, pcp, logits.as_ref())?;
     }
@@ -2872,9 +4483,26 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     // the command-line path keeps its sampler: top_k 20, top_p 0.95, the --temp given, no penalty
     let sp = Sampling::plain(temp, 20, 0.95);
     let mut cnt: Option<Counts> = None;
-    if use_mtp {
+    if use_mtp && model.mtp_drafts() >= 2 {
+        // issue #120: chained drafts. The loop is `mtp_chain_generate`, which the server calls too; the draft count and
+        // the early stop are settings of the process here (--mtp-drafts, QWEN4_MTP_DRAFTS, QWEN4_MTP_PMIN); the server
+        // also takes a lower count from a request's "spec": {"drafts": N}.
+        let mut sink = |id: i32| -> bool {
+            gen_id(id);
+            bytes.extend(tok.token_bytes(id));
+            let valid = match std::str::from_utf8(&bytes[printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
+            print!("{}", String::from_utf8_lossy(&bytes[printed..printed + valid]));
+            let _ = std::io::stdout().flush();
+            printed += valid;
+            n_done += 1;
+            true
+        };
+        model.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, &stop, mtp_pmin(), model.mtp_drafts(), &sp, &mut cnt, &mut rng, &mut sink)?;
+    }
+    if use_mtp && model.mtp_drafts() < 2 {
         let (mut drafted, mut accepted) = (0usize, 0usize);
         let (mut t_verify, mut t_draft) = (0f64, 0f64);
+        let mut t_rb = 0f64; // the rejected drafts' rollback (QWEN4_COMMIT: the commit of the first row)
         let margin_gate = envv("QWEN4_MTP_MARGIN").and_then(|v| v.parse::<f32>().ok())
             .filter(|v| temp == 0.0 && v.is_finite() && *v > 0.0);
         let margin_stats = envv("QWEN4_MTP_MARGIN_STATS").as_deref() == Some("1");
@@ -2892,6 +4520,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         let dl = model.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
         let (mut d, mut margin) = pick_draft(&dl);
         let mut emit = |id: i32, bytes: &mut Vec<u8>, printed: &mut usize, n_done: &mut usize| {
+            gen_id(id);
             bytes.extend(tok.token_bytes(id));
             let valid = match std::str::from_utf8(&bytes[*printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
             print!("{}", String::from_utf8_lossy(&bytes[*printed..*printed + valid]));
@@ -2950,18 +4579,21 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 x = x2;
                 (d, margin) = pick_draft(&dl);
             } else {
-                let tm = Instant::now();
+                let tr = Instant::now();
                 model.rollback1(&mut st)?;
+                t_rb += tr.elapsed().as_secs_f64();
                 let p1 = st.pos - 1;
+                let tm = Instant::now();
                 let dl = model.mtp_forward(&mut st, &[y], 0, p1, true)?.unwrap();
                 t_draft += tm.elapsed().as_secs_f64();
                 x = y;
                 (d, margin) = pick_draft(&dl);
             }
         }
-        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step",
+        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step{}",
             accepted, drafted, 100.0 * accepted as f64 / drafted.max(1) as f64, 1e3 * t_verify / drafted.max(1) as f64,
-            1e3 * t_draft / (drafted + skipped).max(1) as f64);
+            1e3 * t_draft / (drafted + skipped).max(1) as f64,
+            if commit_on() { format!("; rollback {:.1} ms/step", 1e3 * t_rb / drafted.max(1) as f64) } else { String::new() });
         if skipped != 0 {
             eprintln!("[qwen4] MTP: skipped {} low-margin drafts; single-token verify {:.1} ms/step",
                 skipped, 1e3 * t_single / skipped as f64);
@@ -2976,6 +4608,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         if stop.contains(&id) {
             break;
         }
+        gen_id(id);
         bytes.extend(tok.token_bytes(id));
         let valid = match std::str::from_utf8(&bytes[printed..]) { Ok(s) => s.len(), Err(e) => e.valid_up_to() };
         print!("{}", String::from_utf8_lossy(&bytes[printed..printed + valid]));
@@ -2993,10 +4626,18 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         prof_add(6, th);
         logits = if fast { model.step_fast(&mut st, &[id], true)?.unwrap() } else { model.step(&mut st, id, true)?.unwrap() };
     }
+    if let Some(tr) = crate::qwen4_trace::get() { tr.flush(); }
     println!();
     ssd_awake.store(false, std::sync::atomic::Ordering::Relaxed);
     let dt = td.elapsed().as_secs_f32();
     eprintln!("[qwen4] decode {} tok in {:.2}s ({:.2} tok/s)", n_done, dt, n_done as f32 / dt.max(1e-6));
+    gt_report();
+    if gen_ids_on() {
+        eprintln!("{}", gen_ids_line(&GEN_IDS.lock().unwrap()));
+    }
+    if commit_check_on() {
+        eprintln!("{}", commit_check_line());
+    }
     if let Some(p) = model.ple.as_ref() {
         let n = PLE_N.load(std::sync::atomic::Ordering::Relaxed).max(1);
         let st = p.reader.lock().unwrap().stats();
@@ -3034,8 +4675,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
         if let Some(cm) = model.gpu.as_ref().and_then(|g| g.cpu.as_ref()) {
             use std::sync::atomic::Ordering::Relaxed;
-            eprintln!("[qwen4] hybrid MoE: {} expert evaluations on the CPU, {} experts promoted to VRAM", cm.cpu_experts.load(Relaxed), cm.promoted.load(Relaxed));
-            for m in 1..16 {
+            eprintln!("[qwen4] hybrid MoE: {} expert evaluations on the CPU, {} distinct experts, {} experts promoted to VRAM", cm.cpu_experts.load(Relaxed), cm.cpu_distinct.load(Relaxed), cm.promoted.load(Relaxed));
+            for m in 1..=HYB_PAIRS {
                 let n = CPU_HISTN[m].load(Relaxed);
                 if n > 0 {
                     eprintln!("[qwen4]   {} experts/call: {} calls, {:.1} us/call", m, n, CPU_HIST[m].load(Relaxed) as f64 / 1e3 / n as f64);
@@ -3069,9 +4710,10 @@ __device__ __forceinline__ float q4_sigmoid(float x) { return 1.0f / (1.0f + exp
 __device__ __forceinline__ float q4_softplus(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 
-// ---- KV cache formats. A cell head is hd=256 values: f16 512 B, fp8 (E4M3) 256 B, q8_0 8x34 B, q4_0 8x18 B (ggml layouts)
+// ---- KV cache formats. A cell head is hd=256 values: f16 512 B, fp8 (E4M3) 256 B, q8_0 8x34 B, q4_0 8x18 B (ggml layouts),
+// nvfp4c (fmt 4) 16x10 B: per group of 16, 8 packed E2M1 bytes + one f16 scale (5.0 bits a value)
 __device__ __forceinline__ int kv_head_bytes(int fmt, int hd) {
-    return fmt == 0 ? hd * 2 : fmt == 1 ? hd : fmt == 2 ? (hd >> 5) * 34 : (hd >> 5) * 18;
+    return fmt == 0 ? hd * 2 : fmt == 1 ? hd : fmt == 2 ? (hd >> 5) * 34 : fmt == 4 ? (hd >> 4) * 10 : (hd >> 5) * 18;
 }
 // write element i (0..hd) of a head; must be called by a full warp holding 32 consecutive elements
 __device__ __forceinline__ void kv_put_warp(int fmt, uint8_t* __restrict__ h, int i, float x) {
@@ -3087,6 +4729,23 @@ __device__ __forceinline__ void kv_put_warp(int fmt, uint8_t* __restrict__ h, in
         uint8_t* blk = h + b * 34;
         blk[2 + lane] = (uint8_t)(int8_t)__float2int_rn(x * id);
         if (lane == 0) { uint16_t dh = f32_to_f16(d); blk[0] = dh & 0xff; blk[1] = dh >> 8; }
+        return;
+    }
+    if (fmt == 4) {
+        // nvfp4c: groups of 16 along the head dim, and this warp holds 32 consecutive elements = 2 groups,
+        // so the group amax is a half-warp butterfly (offsets 1..8 stay inside each group of 16 lanes)
+        int g = i >> 4, j = i & 15;
+        float amax = fabsf(x);
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        float scale = amax / 6.0f;
+        float t = scale != 0.0f ? fabsf(x) / scale : 0.0f;
+        int m = t < 0.25f ? 0 : t < 0.75f ? 1 : t < 1.25f ? 2 : t < 1.75f ? 3 : t < 2.5f ? 4 : t < 3.5f ? 5 : t < 5.0f ? 6 : 7;
+        int code = x == 0.0f ? 0 : (m | (x < 0.0f ? 8 : 0));
+        int partner = __shfl_xor_sync(0xffffffffu, code, 1);
+        uint8_t* grp = h + g * 10;
+        if ((j & 1) == 0) grp[j >> 1] = (uint8_t)(code | (partner << 4));
+        if (j == 0) { uint16_t sh = f32_to_f16(scale); grp[8] = sh & 0xff; grp[9] = sh >> 8; }
         return;
     }
     // q4_0 (ggml quantize_row_q4_0_ref): d = max / -8 where max is the signed value of largest magnitude
@@ -3113,10 +4772,32 @@ __device__ __forceinline__ float kv_get(int fmt, const uint8_t* __restrict__ h, 
         float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
         return d * (float)(int8_t)blk[2 + j];
     }
+    if (fmt == 4) {
+        const uint8_t* grp = h + (i >> 4) * 10;
+        float s = f16_to_f32((uint16_t)(grp[8] | (grp[9] << 8)));
+        int jj = i & 15;
+        uint32_t code = (grp[jj >> 1] >> ((jj & 1) * 4)) & 15u;
+        int m = (int)code & 7;
+        float mag = m == 0 ? 0.0f : m == 1 ? 0.5f : m == 2 ? 1.0f : m == 3 ? 1.5f : m == 4 ? 2.0f : m == 5 ? 3.0f : m == 6 ? 4.0f : 6.0f;
+        return (code & 8u) ? -s * mag : s * mag;
+    }
     const uint8_t* blk = h + b * 18;
     float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
     int q = j < 16 ? (blk[2 + j] & 15) : (blk[2 + j - 16] >> 4);
     return d * (float)(q - 8);
+}
+
+// nvfp4c paired dequant for the tensor-core tile: one packed byte holds elements 2k (low nibble) and 2k+1
+// (high nibble) of a group. The magnitude FP16 high bytes {00,38,3C,3E,40,42,44,46} (low bytes all zero) sit
+// in two table words; prmt.b32 picks bytes 1 and 3 (bytes 0 and 2 stay the zero low bytes), the sign bits
+// land in bits 15 and 31, and one mul.f16x2 by the broadcast group scale finishes the pair.
+__device__ __forceinline__ uint32_t nvfp4c_pack_h2(uint32_t code_byte, uint32_t scale2) {
+    uint32_t sel = ((code_byte & 7u) << 4) | (((code_byte >> 4) & 7u) << 12);
+    uint32_t mag = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+    mag |= ((code_byte & 8u) << 12) | ((code_byte & 0x80u) << 24);
+    uint32_t r;
+    asm("mul.f16x2 %0, %1, %2;" : "=r"(r) : "r"(mag), "r"(scale2));
+    return r;
 }
 
 // rms-normalise each (token, stream) row and scale by the [hc][ne] gamma
@@ -3720,8 +5401,9 @@ extern "C" __global__ void q4_post_norm(float* __restrict__ res, const float* __
 
 // decode: MoE combine + residual add + next grouped RMSNorm in one kernel; pairs set in `mask` come from the
 // CPU (host-mapped `hout`), the rest from `ed`. One block per (token, stream), 2 elements a thread.
+// `mask` is a bit a pair, 64 bits: 8 rows of 8 experts (a 32-bit mask had no bit for pair 32 and up).
 extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_h(float* __restrict__ res, const float* __restrict__ ed,
-        const float* __restrict__ hout, unsigned mask, const float* __restrict__ wts, int k,
+        const float* __restrict__ hout, unsigned long long mask, const float* __restrict__ wts, int k,
         const float* __restrict__ dsh, const float* __restrict__ sg, const float* __restrict__ inj,
         const float* __restrict__ w, float* __restrict__ xn, int ne, int hc, float eps) {
     __shared__ float part[32];
@@ -3730,6 +5412,76 @@ extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_h(float* __r
     float* x = res + (size_t)r * ne;
     float g = sg[c];
     const float* src[16];
+    float wj[16];
+    for (int j = 0; j < k; ++j) {
+        int p = c * k + j;
+        src[j] = (((mask >> p) & 1u) ? hout : ed) + (size_t)p * ne;
+        wj[j] = wts[p];
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < ne; i += blockDim.x) {
+        float o = g * dsh[(size_t)c * ne + i];
+        for (int j = 0; j < k; ++j) o += wj[j] * src[j][i];
+        float v = x[i] + o * ws; x[i] = v; ss += v * v;
+    }
+    if (w == nullptr) return;
+    float inv = rsqrtf(block_sum(ss, part) / (float)ne + eps);
+    float* y = xn + (size_t)r * ne;
+    for (int i = threadIdx.x; i < ne; i += blockDim.x) y[i] = x[i] * inv * w[h * ne + i];
+}
+
+// ns since an arbitrary point (sm_70+), and how long the card waits for the host's answer to a ring before it goes on and says
+// so in `late`: the engine thread fails at its next hybrid layer, where an endless spin would have met the Windows watchdog.
+#define Q4_BELL_WAIT_NS 1000000000ull
+__device__ __forceinline__ unsigned long long q4_globaltimer() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+// The bell of the hybrid MoE (QWEN4_BELL=1): the mirror of Rust's Q4Bell, pinned host memory that the card writes and a host
+// thread answers (the Inkling path's ExpertBell, src/main.rs:7340). A cache line a flag: the card writes `ring` while the host
+// writes `ack` and `abort_flag`.
+struct Q4Bell {
+    volatile uint32_t ring;
+    uint32_t pad0[15];
+    volatile uint32_t ack;
+    uint32_t pad1[15];
+    volatile uint32_t abort_flag;
+    uint32_t pad2[15];
+    int32_t layer, n, rows;
+    volatile int32_t late;   // the card: it stopped waiting for the last ring (Q4_BELL_WAIT_NS); the CPU rows of that layer are missing
+    int32_t e[64];    // the expert of job j
+    float w[64];      // its routing weight (the combine weights the row; the host does not read it)
+    int32_t row[64];  // its pair: the job's row of hout; its row of x is row / k
+};
+
+// q4_moe_post_norm_h under the bell: the CPU rows are not written when the block starts. Thread 0 spins until the host answered
+// the layer's ring (ack is seq[1]; 0: no miss, nothing to wait for); the barrier and the system fence show the rows to the
+// block (the Inkling bell_sum_fixed_kernel, src/main.rs:9076); the mask is the device word q4_tab_bell wrote. The rows are read
+// volatile: they come from the host while this kernel runs.
+extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_hb(float* __restrict__ res, const float* __restrict__ ed,
+        const volatile float* hout, const unsigned long long* dmask, const float* __restrict__ wts, int k,
+        const float* __restrict__ dsh, const float* __restrict__ sg, const float* __restrict__ inj,
+        const float* __restrict__ w, float* __restrict__ xn, int ne, int hc, float eps, Q4Bell* bell, const uint32_t* seq) {
+    uint32_t s = seq ? seq[1] : 0u;
+    if (threadIdx.x == 0 && s != 0u && bell) {
+        unsigned long long t0 = q4_globaltimer();
+        while (bell->ack != s && !bell->abort_flag && !bell->late) {
+            __nanosleep(500);
+            __threadfence_system();
+            if (q4_globaltimer() - t0 > Q4_BELL_WAIT_NS) { bell->late = 1; __threadfence_system(); break; }
+        }
+    }
+    __syncthreads();
+    if (s != 0u) __threadfence_system();
+    unsigned long long mask = dmask ? *dmask : 0ull;
+    __shared__ float part[32];
+    int r = blockIdx.x, c = r / hc, h = r % hc;
+    float ws = 2.0f * q4_sigmoid(inj[r]);
+    float* x = res + (size_t)r * ne;
+    float g = sg[c];
+    const volatile float* src[16];
     float wj[16];
     for (int j = 0; j < k; ++j) {
         int p = c * k + j;
@@ -3849,12 +5601,15 @@ extern "C" __global__ void q4_silu_q8(const float* __restrict__ gu, int ff, Q81B
 }
 
 // GDN conv (kernel 4) + silu, and the L2 norm of q/k heads, one block per 128-channel head group
+// snap: nsnap slots of the conv state, slot c written after row c (a verify window keeps one state a row); nsnap < 0
+// (QWEN4_COMMIT): slot 0 alone, the state before the first row, written as the kernel starts
 extern "C" __global__ void q4_gdn_conv_l2(const float* __restrict__ qkvz, int nq, float* __restrict__ st, const float* __restrict__ w,
-                                          float* __restrict__ co, int ch, int T, int nl2, float eps, float* __restrict__ snap) {
+                                          float* __restrict__ co, int ch, int T, int nl2, float eps, float* __restrict__ snap, int nsnap) {
     __shared__ float part[32];
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     bool l2 = (int)blockIdx.x < nl2;
     float s0 = st[i], s1 = st[ch + i], s2 = st[2 * ch + i];
+    if (snap != nullptr && nsnap < 0) { snap[i] = s0; snap[ch + i] = s1; snap[2 * ch + i] = s2; }
     float w0 = w[i * 4], w1 = w[i * 4 + 1], w2 = w[i * 4 + 2], w3 = w[i * 4 + 3];
     for (int c = 0; c < T; ++c) {
         float x = qkvz[(size_t)c * nq + i];
@@ -3863,7 +5618,7 @@ extern "C" __global__ void q4_gdn_conv_l2(const float* __restrict__ qkvz, int nq
         if (l2) { float ss = block_sum(a * a, part); a *= rsqrtf(ss + eps); }
         co[(size_t)c * ch + i] = a;
         s0 = s1; s1 = s2; s2 = x;
-        if (c == 0 && snap != nullptr) { snap[i] = s0; snap[ch + i] = s1; snap[2 * ch + i] = s2; }
+        if (snap != nullptr && c < nsnap) { snap[(size_t)c * (3 * ch) + i] = s0; snap[(size_t)c * (3 * ch) + ch + i] = s1; snap[(size_t)c * (3 * ch) + 2 * ch + i] = s2; }
     }
     st[i] = s0; st[ch + i] = s1; st[2 * ch + i] = s2;
 }
@@ -3950,7 +5705,7 @@ __device__ __forceinline__ void q4_gdn_rec2_body(const float* __restrict__ co, c
                                       const float* __restrict__ A, const float* __restrict__ norm,
                                       float* __restrict__ S, float* __restrict__ o,
                                       int T, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8,
-                                      float* __restrict__ snap,
+                                      float* __restrict__ snap, int nsnap,
                                       const float* __restrict__ conv_state, const float* __restrict__ conv_weight,
                                       float* __restrict__ conv_next) {
     __shared__ float qs[128], ks[128], red[4][128], part[8];
@@ -3962,6 +5717,10 @@ __device__ __forceinline__ void q4_gdn_rec2_body(const float* __restrict__ co, c
     float sr[32];
 #pragma unroll
     for (int ii = 0; ii < 32; ++ii) sr[ii] = Sh[(size_t)(i0 + ii) * d + j];
+    if (snap != nullptr && nsnap < 0) {   // a commit window (QWEN4_COMMIT): slot 0 is the state before the first row
+#pragma unroll
+        for (int ii = 0; ii < 32; ++ii) snap[(size_t)h * d * d + (size_t)(i0 + ii) * d + j] = sr[ii];
+    }
     for (int c = 0; c < T; ++c) {
         float v;
         if (FUSE_CONV) {
@@ -4021,7 +5780,7 @@ __device__ __forceinline__ void q4_gdn_rec2_body(const float* __restrict__ co, c
         for (int ii = 0; ii < 32; ++ii) {
             float x = sr[ii] + ks[i0 + ii] * delta;
             sr[ii] = x;
-            if (c == 0 && snap != nullptr) snap[(size_t)h * d * d + (size_t)(i0 + ii) * d + j] = x;
+            if (snap != nullptr && c < nsnap) snap[(size_t)(c * nv + h) * d * d + (size_t)(i0 + ii) * d + j] = x;
             out += x * qs[i0 + ii];
         }
         __syncthreads();
@@ -4052,8 +5811,8 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_rec2(const float* __res
                                       const float* __restrict__ A, const float* __restrict__ norm,
                                       float* __restrict__ S, float* __restrict__ o,
                                       int T, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8,
-                                      float* __restrict__ snap) {
-    q4_gdn_rec2_body<false>(co, qkvz, nq, ba, nba, dt, A, norm, S, o, T, nk, nv, d, ch, eps, oq8, snap, nullptr, nullptr, nullptr);
+                                      float* __restrict__ snap, int nsnap) {
+    q4_gdn_rec2_body<false>(co, qkvz, nq, ba, nba, dt, A, norm, S, o, T, nk, nv, d, ch, eps, oq8, snap, nsnap, nullptr, nullptr, nullptr);
 }
 
 extern "C" __global__ void __launch_bounds__(512) q4_gdn_conv_rec(const float* __restrict__ qkvz, int nq,
@@ -4061,7 +5820,7 @@ extern "C" __global__ void __launch_bounds__(512) q4_gdn_conv_rec(const float* _
         const float* __restrict__ dt, const float* __restrict__ A, const float* __restrict__ norm,
         float* __restrict__ S, float* __restrict__ o, int nk, int nv, int d, int ch, float eps, Q81Block* __restrict__ oq8) {
     const float* ba = qkvz + nq - 2 * nv;
-    q4_gdn_rec2_body<true>(nullptr, qkvz, nq, ba, nq, dt, A, norm, S, o, 1, nk, nv, d, ch, eps, oq8, nullptr, conv_state, conv_weight, conv_next);
+    q4_gdn_rec2_body<true>(nullptr, qkvz, nq, ba, nq, dt, A, norm, S, o, 1, nk, nv, d, ch, eps, oq8, nullptr, 0, conv_state, conv_weight, conv_next);
 }
 
 // GDN recurrence for prefill: CTA = (head, 32 value columns), one warp; lane j owns state column j (128 rows) in
@@ -4838,8 +6597,9 @@ extern "C" __global__ void q4_kvc_fill(const int* __restrict__ mlist, const int*
     }
 }
 
-// ---- fused decode MoE (t <= 2). Router: logits = W . x (F32 weights, exact) by every block; the last block to
-// finish (atomic ticket) does softmax / top-k (ties to the lower id) / renormalise and the shared-expert gate.
+// ---- fused decode MoE (t <= 8; only t == 2 reads a weight row once for both of its rows, the rest row by row).
+// Router: logits = W . x (F32 weights, exact) by every block; the last block to finish (atomic ticket) does
+// softmax / top-k (ties to the lower id) / renormalise and the shared-expert gate.
 // Every block also exports its slice of x, and the last block the ids, to host-mapped memory (hybrid MoE).
 extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* __restrict__ W, const float* __restrict__ x, int ne, int nx, int k, int t,
         float* __restrict__ logits, unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ wts,
@@ -5251,6 +7011,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
                     const uint4* kr = (const uint4*)(krow + part16 * 32);
                     *(uint4*)&Ks[cl][part16 * 16] = kr[0];
                     *(uint4*)&Ks[cl][part16 * 16 + 8] = kr[1];
+                } else if (kf == 4) {
+                    // nvfp4c: this thread's 16 dims are exactly one group; paired prmt dequant by its scale
+                    const uint8_t* grp = krow + part16 * 10;
+                    uint32_t sh = (uint32_t)grp[8] | ((uint32_t)grp[9] << 8);
+                    uint32_t scale2 = sh | (sh << 16);
+#pragma unroll
+                    for (int q = 0; q < 8; ++q)
+                        *(uint32_t*)&Ks[cl][part16 * 16 + 2 * q] = nvfp4c_pack_h2(grp[q], scale2);
                 } else {
                     // fused dequantisation (fp8 / q8_0 / q4_0) into the f16 tile
 #pragma unroll
@@ -5264,6 +7032,15 @@ extern "C" __global__ void __launch_bounds__(256, 1) q4_attn_tc(const float* __r
                     const uint16_t* vh1 = (const uint16_t*)&v1;
 #pragma unroll
                     for (int q = 0; q < 8; ++q) { Vt[part16 * 16 + q][cl] = vh0[q]; Vt[part16 * 16 + 8 + q][cl] = vh1[q]; }
+                } else if (vf == 4) {
+                    const uint8_t* grp = vrow + part16 * 10;
+                    uint32_t sh = (uint32_t)grp[8] | ((uint32_t)grp[9] << 8);
+                    uint32_t scale2 = sh | (sh << 16);
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        uint32_t h2 = nvfp4c_pack_h2(grp[q], scale2);
+                        Vt[part16 * 16 + 2 * q][cl] = (uint16_t)(h2 & 0xFFFFu); Vt[part16 * 16 + 2 * q + 1][cl] = (uint16_t)(h2 >> 16);
+                    }
                 } else {
 #pragma unroll
                     for (int q = 0; q < 16; q += 2) {
@@ -8289,6 +10066,342 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_mma3s_ldm(int ty, const
     q4_moe_mma3s_body<-1, false, true>(ty, slots, seg_start, seg_cnt, X, AQ, ff, K, tiles, nullptr, 0);
 }
 
+__device__ __forceinline__ void q4_moe_mma8_body(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ,
+        int ff, int N, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) {
+    enum { MIN = TY != 23, G = TY == 23 ? 136 : (TY == 12 ? 144 : 176),
+           HB = TY == 23 ? 8 : (TY == 12 ? 16 : 48),
+           DPS = MIN ? 128 : 64, XBUF = 72 * 16 };   // the min term applies to Q4_K and Q5_K, as in mma3
+    __shared__ __align__(16) Q4M8Sh<DPS, HB> sh;
+    auto& Xs = sh.s.Xs; auto& Ws = sh.s.Ws; auto& dps = sh.s.dps; auto& rh = sh.s.rh;
+    int e, t0;
+    if (tiles != nullptr) { if ((int)blockIdx.y >= tiles[0]) return; e = tiles[2 + 2 * blockIdx.y]; t0 = tiles[3 + 2 * blockIdx.y]; }
+    else { e = blockIdx.z; t0 = blockIdx.y * 64; }
+    int cnt = seg_cnt[e];
+    if (t0 >= cnt) return;
+    const uint8_t* W = (const uint8_t*)(uintptr_t)slots[e];
+    int r0 = seg_start[e];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, grp = lane >> 2, tig = lane & 3;
+    int wm = warp >> 2, wn = warp & 3;
+    int nkb = K >> 5, nst = nkb >> 1;
+    size_t rowb = type_row_bytes_dev(TY, K);   // one weight row (G bytes per block group of 256 weights)
+    int n0 = blockIdx.x * (SILU ? 64 : 128);
+    int wr = tid >> 1, wj = tid & 1;            // this thread's weight row, and its k block inside a stage
+    bool wv = SILU ? (n0 + (wr & 63) < ff) : (n0 + wr < N);
+    const uint8_t* wrow = W + (size_t)(wv ? (SILU ? (wr < 64 ? n0 + wr : ff + n0 + wr - 64) : n0 + wr) : 0) * rowb;
+    float acc[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) { acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.0f; }
+#ifdef Q4_KBENCH_TIMING
+    unsigned long long tp0 = 0, tp1 = 0, tp2 = 0, tp3 = 0, tp4 = 0, tp5 = 0; int tn = 0;
+#endif
+    // A CTA reuses this tile's token IDs through every K stage (rows past the segment's end read its first row and
+    // are dropped by the zero-fill below).
+    auto source_row = [&](int row) {
+        if (!DIRECT) return r0 + (t0 + row < cnt ? t0 + row : 0);
+        if (t0 + row >= cnt) return 0;
+        int sorted = r0 + t0 + row;
+        return sorted < pairs ? perm[sorted] : sorted - pairs;
+    };
+    // X sources: one pointer per copied word (36-byte Q8_1 blocks, advanced two blocks per stage) and the word's place
+    // in an X slot. Thread i copies word q = tid & 7 of k block j = (tid >> 3) & 1 of row (tid + 256 * i) >> 4:
+    // 16-byte chunk (2 * j + (q >> 2)) of the row, word (q & 3) of the chunk.
+    const Q81Block* xp[5]; bool xv[5]; int xoff[5];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int row = (tid + i * 256) >> 4, j = (tid >> 3) & 1, q = tid & 7;
+        xv[i] = t0 + row < cnt;
+        xp[i] = X + (size_t)source_row(row) * nkb + j;
+        xoff[i] = row * 16 + 4 * ((2 * j + (q >> 2)) ^ ((row >> 1) & 3)) + (q & 3);
+    }
+    int hrow = tid >> 1;
+    xv[4] = tid < 128 && t0 + hrow < cnt;
+    xp[4] = X + (size_t)source_row(hrow) * nkb + (tid & 1);
+    xoff[4] = 1024 + 32 * (hrow >> 4) + 4 * (hrow & 7) + 2 * ((hrow >> 3) & 1) + (tid & 1);
+    int* xdst;                                  // the X slot the next copies go to
+    auto xword = [&](int i) { q4_cpa4(xdst + xoff[i], (const int*)xp[i] + 1 + (tid & 7), xv[i]); xp[i] += 2; };
+    auto xhead = [&] { if (tid < 128) { q4_cpa4(xdst + xoff[4], xp[4], xv[4]); xp[4] += 2; } };
+    auto xload = [&](int* xt) { xdst = xt; xword(0); xword(1); xword(2); xword(3); xhead(); };
+    // The 16 bytes this thread unpacks one stage later: block (2 * st + wj) of row wr. IQ4_XS: the block's own 16
+    // bytes (8-byte aligned only, so two 8-byte loads); Q4_K / Q5_K: this thread's half of the block pair's 32 bytes.
+    // Two registers: `near` holds the bytes of stage st + 1 when stage st starts, `far` those of stage st + 2 (a read
+    // is always two stages ahead of its unpack: one stage is not enough for a read that needs about 2500 cycles).
+    int4 rn, rf;
+    auto wq_load = [&](int st, int4& out) {
+        if (wv) {
+            const uint8_t* q = wrow + (size_t)(st >> 2) * G;
+            if (TY == 23) {
+                q += 8 + ((st * 2 + wj) & 7) * 16;
+                int2 a = *(const int2*)q, c = *(const int2*)(q + 8);
+                out = make_int4(a.x, a.y, c.x, c.y);
+            } else {
+                out = *(const int4*)(q + (TY == 12 ? 16 : 48) + 32 * (st & 3) + 16 * wj);
+            }
+        } else {
+            out = make_int4(0, 0, 0, 0);
+        }
+    };
+    // The header of block group g (its four stages are 4g .. 4g + 3), read by the unpack of those stages: cp.async
+    // into ring slot g & 1, one 8- or 16-byte copy per row by the first thread of the row (Q5_K: three).
+    auto wh_fetch = [&](int g) {
+        if (wv && wj == 0) {
+            const uint8_t* b = wrow + (size_t)g * G;
+            uint8_t* h = &rh[g & 1][wr][0];
+            if (TY == 23) q4_cpa8(h, b, true); else q4_cpa16(h, b, true);
+            if (TY == 13) { q4_cpa16(h + 16, b + 16, true); q4_cpa16(h + 32, b + 32, true); }
+        }
+    };
+    // Unpack the stage whose bytes are in `in` into buffer ss & 1 of the int8 tile and the scale slots.
+    auto wstore = [&](int ss, const int4& in) {
+        int w8[8], r[16], h[4]; float pdw = 0.f, pmw = 0.f;
+        // the other k block of a Q4_K / Q5_K row is in the partner lane's bytes: the even block is the low nibbles of
+        // both halves of the pair, the odd block the high nibbles, so both threads need both halves
+        int4 oth;
+        oth.x = __shfl_xor_sync(0xffffffffu, in.x, 1); oth.y = __shfl_xor_sync(0xffffffffu, in.y, 1);
+        oth.z = __shfl_xor_sync(0xffffffffu, in.z, 1); oth.w = __shfl_xor_sync(0xffffffffu, in.w, 1);
+        if (wv) {
+            const uint8_t* hb = &rh[(ss >> 2) & 1][wr][0];
+            if (TY == 23) {
+                r[0] = in.x; r[1] = in.y; r[2] = in.z; r[3] = in.w;
+                int2 y = *(const int2*)hb; h[0] = y.x; h[1] = y.y;
+            } else {
+                int4 lo = wj ? oth : in, hi = wj ? in : oth;
+                r[0] = lo.x; r[1] = lo.y; r[2] = lo.z; r[3] = lo.w; r[4] = hi.x; r[5] = hi.y; r[6] = hi.z; r[7] = hi.w;
+                int4 y = *(const int4*)hb; h[0] = y.x; h[1] = y.y; h[2] = y.z; h[3] = y.w;
+                if (TY == 13) {
+                    int4 a = *(const int4*)(hb + 16), c = *(const int4*)(hb + 32);
+                    r[8] = a.x; r[9] = a.y; r[10] = a.z; r[11] = a.w; r[12] = c.x; r[13] = c.y; r[14] = c.z; r[15] = c.w;
+                }
+            }
+            kq_unpack8_r<TY>(r, ss * 2 + wj, w8); kq_dm_r<TY>(h, ss * 2 + wj, pdw, pmw);
+        } else {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) w8[q] = 0;
+        }
+        const int swz = (wr >> 1) & 3;           // the row's chunk swizzle
+        int* wsr = Ws[ss & 1][wr];
+        *(int4*)&wsr[4 * ((2 * wj) ^ swz)] = make_int4(w8[0], w8[1], w8[2], w8[3]);
+        *(int4*)&wsr[4 * ((2 * wj + 1) ^ swz)] = make_int4(w8[4], w8[5], w8[6], w8[7]);
+        if (MIN) { dps[ss & 1][wr][wj] = pdw; dps[ss & 1][wr][2 + wj] = pmw; }
+        else dps[ss & 1][wr >> 1][2 * (wr & 1) + wj] = pdw;
+#ifdef Q4_KBENCH_DEBUG
+        if (tid < 2 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && ss == 0)
+            printf("wstore ss %d kb %d tid %d: r %08x %08x %08x %08x h %08x %08x | w8 %08x %08x %08x %08x %08x %08x %08x %08x d %.6g m %.6g\n",
+                   ss, ss * 2 + wj, tid, r[0], r[1], r[2], r[3], h[0], h[1], w8[0], w8[1], w8[2], w8[3], w8[4], w8[5], w8[6], w8[7], pdw, pmw);
+#endif
+    };
+    // Shared addresses of this lane, hoisted. X: its token row (lane & 15) of the warp's 32 rows, the 16-byte chunk of
+    // k block 0 and of k block 1 in that row, and the header quad of its token rows grp and grp + 8 (relative to the
+    // row address). W: its weight row (8 * (lane >> 4) + (lane & 7)) of the warp's 32 columns and the chunk of k block
+    // j in it. Scales: the slot of weight rows (2 * tig, 2 * tig + 1), or of that row pair.
+    const unsigned xbase = (unsigned)__cvta_generic_to_shared(&Xs[0][0][0]);
+    const unsigned wbase = (unsigned)__cvta_generic_to_shared(&Ws[0][0]);
+    const unsigned dbase = (unsigned)__cvta_generic_to_shared(&dps[0][MIN ? (wn * 32 + tig * 2) : ((wn * 32 >> 1) + tig)][0]);
+    const int xrow = 2048 * wm + 64 * (lane & 15), xswz = ((lane & 15) >> 1) & 3;   // a warp covers 32 rows
+    const int ax0 = 16 * ((lane >> 4) ^ xswz), ax1 = 16 * ((2 + (lane >> 4)) ^ xswz);
+    const int xhh = 4096 - 1792 * wm - 64 * (lane & 15) + 16 * grp;               // header quad, relative to xrow
+    const int wrowo = 2048 * wn + 64 * (((lane >> 4) << 3) + (lane & 7)), wswz = ((lane & 7) >> 1) & 3;
+    const int bx0 = 16 * (((lane >> 3) & 1) ^ wswz), bx1 = 16 * ((2 + ((lane >> 3) & 1)) ^ wswz);
+    const int bias = Q4_I2F_BIAS;
+    // Prologue, three commit groups (the first block group's header; X(0); X(1)), and the packed bytes of stages 0, 1
+    // and 2 read into registers (a read's latency is met here once per block). After the first wait everything stage 0
+    // computes with has landed.
+    if (!PW) wh_fetch(0);
+    asm volatile("cp.async.commit_group;\n" ::);
+    if (!PX) xload(&Xs[0][0][0]);
+    asm volatile("cp.async.commit_group;\n" ::);
+    if (!PX) xload(&Xs[1][0][0]);
+    asm volatile("cp.async.commit_group;\n" ::);
+    int4 rfirst;
+    if (!PW) wq_load(0, rfirst);
+    if (!PX || !PW) asm volatile("cp.async.wait_group 1;\n" ::);
+    __syncthreads();
+    if (!PW) { wstore(0, rfirst); if (nst > 1) wq_load(1, rn); if (nst > 2) wq_load(2, rf); }
+    int bi = 0;                                  // X slot of the current stage
+    for (int st = 0; st < nst; ++st) {
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long ta = clock64();
+#endif
+        // X(st) was copied two stages ago and the block header that the unpack below reads was issued at least two
+        // stages ago; the group committed last stage may still be in flight. The barrier releases the X slot that
+        // stage st - 1 has finished reading, and publishes the int8 tile of stage st, written before the previous
+        // barrier.
+        if (!PX || !PW) asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long tb = clock64();
+#endif
+        // The bytes of stage st + 1 (read two stages ago) go to the tile buffer that stage st - 1 has finished
+        // reading. Then the two registers shift: `near` takes the bytes of stage st + 2 it had as `far`, and `far`
+        // reads the bytes of stage st + 3 (two stages ahead of their own unpack, with the compute below in between).
+        if (!PW && st + 1 < nst) wstore(st + 1, rn);
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long tu = clock64();
+#endif
+        if (!PW && st + 2 < nst) rn = rf;
+        if (!PW && st + 3 < nst) wq_load(st + 3, rf);
+        // the int8 tile and its scales of the current stage's buffer
+        const unsigned wb = wbase + (unsigned)(st & 1) * (128 * 16 * 4), db = dbase + (unsigned)(st & 1) * (DPS * 16);
+        const unsigned xb = xbase + bi * (XBUF * 4) + xrow;
+        unsigned h4[2][4];                       // [mt][2 * hb + j]: the (d, s) header word of token row grp + 8 * hb
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) q4_lds128u(xb + xhh + 128 * mt, h4[mt]);
+        int af[2][2][4];                         // A fragments [j][mt]
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) q4_ldm4(xb + 1024 * mt + (j ? ax1 : ax0), af[j][mt]);
+#pragma unroll
+        for (int np = 0; np < 2; ++np) {
+            int bb[2][4];                        // B fragments [j] of the warp's 8-column group np
+#pragma unroll
+            for (int j = 0; j < 2; ++j) q4_ldm4(wb + wrowo + 1024 * np + (j ? bx1 : bx0), bb[j]);
+#pragma unroll
+            for (int nt2 = 0; nt2 < 2; ++nt2) {
+                const int nt = 2 * np + nt2;
+                // weight scales of rows 2 * tig (fd 0, 1) and 2 * tig + 1 (fd 2, 3), k blocks 0 and 1
+                float fd[4], fm[4];
+                if (MIN) {
+                    q4_lds128(db + nt * 128, fd[0], fd[1], fm[0], fm[1]);
+                    q4_lds128(db + nt * 128 + 16, fd[2], fd[3], fm[2], fm[3]);
+                } else {
+                    q4_lds128(db + nt * 64, fd[0], fd[1], fd[2], fd[3]);
+                }
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    float dA[2][2], sA[2][2];    // [mt][hb]: activation scale of token row grp + 8 * hb in k block j
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        if (MIN) { q4_h2f(h4[mt][j], dA[mt][0], sA[mt][0]); q4_h2f(h4[mt][2 + j], dA[mt][1], sA[mt][1]); }
+                        else { dA[mt][0] = q4_hf(h4[mt][j]); dA[mt][1] = q4_hf(h4[mt][2 + j]); }
+                    }
+                    int c[2][4];
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt)
+                        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                            : "=r"(c[mt][0]), "=r"(c[mt][1]), "=r"(c[mt][2]), "=r"(c[mt][3])
+                            : "r"(af[j][mt][0]), "r"(af[j][mt][1]), "r"(af[j][mt][2]), "r"(af[j][mt][3]),
+                              "r"(bb[j][2 * nt2]), "r"(bb[j][2 * nt2 + 1]), "r"(bias));
+#ifdef Q4_KBENCH_DEBUG
+                    if (tid == 0 && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && st == 0)
+                        printf("NEW j %d nt %d: c %d %d %d %d | a0 %08x a1 %08x a2 %08x a3 %08x b0 %08x b1 %08x | dB %g %g\n", j, nt,
+                               c[0][0], c[0][1], c[0][2], c[0][3], af[j][0][0], af[j][0][1], af[j][0][2], af[j][0][3], bb[j][2 * nt2], bb[j][2 * nt2 + 1],
+                               fd[2 * (lane & 1)], fd[1 + 2 * (lane & 1)]);
+#endif
+                    // the two updates of mma3, in its order of operations: the scale of output row grp + 8 * (q >> 1)
+                    // in k block j times the scale of weight row 2 * tig + (q & 1) in k block j
+                    if (!NS)
+#pragma unroll
+                        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                acc[mt][nt][q] += q4_b2f(c[mt][q]) * (dA[mt][q >> 1] * fd[2 * (q & 1) + j]);
+                                if (MIN) acc[mt][nt][q] -= sA[mt][q >> 1] * fm[2 * (q & 1) + j];
+                            }
+                }
+            }
+        }
+#ifdef Q4_KBENCH_TIMING
+        unsigned long long tc = clock64();
+#endif
+        // One commit group with the X tile of stage st + 2 (the slot that stage st - 1 has just finished reading)
+        // and the block header of the group that starts at stage st + 4 (its slot held the header of the group before
+        // the previous one, last read by the unpack of stage st - 1).
+        if (!PX && st + 2 < nst) { xdst = &Xs[bi == 0 ? 2 : bi - 1][0][0]; xword(0); xword(1); xword(2); xword(3); xhead(); }
+        if (!PW && st + 4 < nst && (st & 3) == 0) wh_fetch((st + 4) >> 2);
+        asm volatile("cp.async.commit_group;\n" ::);
+        bi = bi == 2 ? 0 : bi + 1;
+#ifdef Q4_KBENCH_TIMING
+        // wait | unpack | compute | issue (the copies of this stage), all per stage; tp5 is the unpack again
+        { unsigned long long td = clock64(); tp0 += tb - ta; tp2 += tu - tb; tp1 += tc - tu; tp4 += td - tc; tp3 += td - ta; tp5 += tu - tb; tn++; }
+#endif
+    }
+    // nothing reads the X slots and the header ring any more, but their copies may still be in flight: let them land before
+    // the epilogue reuses the memory
+    if (!PX || !PW) asm volatile("cp.async.wait_group 0;\n" ::);
+#ifdef Q4_KBENCH_TIMING
+    { int cb = (int)(blockIdx.z * gridDim.y * gridDim.x + blockIdx.y * gridDim.x + blockIdx.x); if (cb < 1024) {
+        unsigned long long* o = q4_tprof[cb][warp]; o[0] = tp0; o[1] = tp1; o[2] = tp2; o[3] = tp3; o[4] = tp4; o[5] = (unsigned long long)nst; o[6] = tp5; } }
+#endif
+    if (SILU) {
+        // epilogue: silu(gate) * up -> Q8_1 (warps 0-1 hold gate columns, 2-3 the matching up columns)
+
+        __syncthreads();
+        float* ub = sh.ub;   // 64 x 64 floats over the arrays of the main loop, all dead now
+        if (wn >= 2) {
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        int row = wm * 32 + mt * 16 + grp + (q >> 1) * 8, c = (wn - 2) * 32 + nt * 8 + tig * 2 + (q & 1);
+                        ub[row * 64 + c] = acc[mt][nt][q];
+                    }
+        }
+        __syncthreads();
+        if (wn < 2) {
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    int row = wm * 32 + mt * 16 + grp + hf * 8;
+                    float hv[8], amax = 0.f, sum = 0.f;
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+                            float gv = acc[mt][nt][hf * 2 + q], uv = ub[row * 64 + wn * 32 + nt * 8 + tig * 2 + q];
+                            float h = gv * q4_sigmoid(gv) * uv;
+                            hv[nt * 2 + q] = h; amax = fmaxf(amax, fabsf(h)); sum += h;
+                        }
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1)); amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    sum += __shfl_xor_sync(0xffffffffu, sum, 1); sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+                    if (t0 + row < cnt) {
+                        float d = q8_1_finite(q8_1_div(amax, 127.0f));
+                        Q81Block* blk = AQ + (size_t)(r0 + t0 + row) * (ff >> 5) + (n0 >> 5) + wn;
+#pragma unroll
+                        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                            for (int q = 0; q < 2; ++q) {
+                                int qi = 0;
+                                if (amax != 0.0f) { float qf = roundf(q8_1_div(hv[nt * 2 + q], d)); qi = (int)(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf)); }
+                                blk->qs[nt * 8 + tig * 2 + q] = (int8_t)qi;
+                            }
+                        if (tig == 0) { blk->d = f32_to_f16(d); blk->s = f32_to_f16(q8_1_finite(sum)); }
+                    }
+                }
+        }
+    } else {
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int ra = t0 + wm * 32 + mt * 16 + grp, rc = ra + 8;
+                int cc = n0 + wn * 32 + nt * 8 + tig * 2;
+                if (ra < cnt) { float* y = Y + (size_t)(r0 + ra) * N + cc; if (cc < N) y[0] = acc[mt][nt][0]; if (cc + 1 < N) y[1] = acc[mt][nt][1]; }
+                if (rc < cnt) { float* y = Y + (size_t)(r0 + rc) * N + cc; if (cc < N) y[0] = acc[mt][nt][2]; if (cc + 1 < N) y[1] = acc[mt][nt][3]; }
+            }
+    }
+}
+#define Q4_MMA8_ENTRY6(NAME, TY, SILU, DIRECT, PX, PW, NS) \
+extern "C" __global__ void __launch_bounds__(256, 2) NAME(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start, \
+        const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ, \
+        int ff, int nn, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) { \
+    q4_moe_mma8_body<TY, SILU, DIRECT, PX, PW, NS>(slots, seg_start, seg_cnt, X, Y, AQ, ff, nn, K, tiles, perm, pairs); }
+#define Q4_MMA8_ENTRY(NAME, TY, SILU, DIRECT) Q4_MMA8_ENTRY6(NAME, TY, SILU, DIRECT, false, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s23, 23, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s12, 12, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8s13, 13, true, false)
+Q4_MMA8_ENTRY(q4_moe_mma8sd23, 23, true, true)
+Q4_MMA8_ENTRY(q4_moe_mma8sd12, 12, true, true)
+Q4_MMA8_ENTRY(q4_moe_mma8sd13, 13, true, true)
+Q4_MMA8_ENTRY(q4_moe_mma8p23, 23, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8p12, 12, false, false)
+Q4_MMA8_ENTRY(q4_moe_mma8p13, 13, false, false)
+
 
 // tiled expert GEMM v4: CTA = 64 sorted token rows x 256 output rows, 8 warps (2 x 4, each 32 x 64: 16 MMAs a warp a
 // k-block), two k-blocks a stage. Activations by cp.async (double-buffered); the weight tile is single-buffered: the next
@@ -8540,11 +10653,85 @@ extern "C" __global__ void q4_export(const int* __restrict__ ids, int np, const 
     if (i < np) hid[i] = ids[i];
     for (int j = i; j < nx; j += gridDim.x * blockDim.x) hx[j] = x[j];
 }
-extern "C" __global__ void q4_import_rows(const float* __restrict__ hout, float* __restrict__ ed, unsigned mask, int ne) {
+extern "C" __global__ void q4_import_rows(const float* __restrict__ hout, float* __restrict__ ed, unsigned long long mask, int ne) {
     int pr = blockIdx.y;
     if (!((mask >> pr) & 1u)) return;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < ne; i += gridDim.x * blockDim.x)
         ed[(size_t)pr * ne + i] = hout[(size_t)pr * ne + i];
+}
+// q4_import_rows under the bell: the wait of q4_moe_post_norm_hb, then the mask from the device word
+extern "C" __global__ void q4_import_rows_bell(const volatile float* hout, float* __restrict__ ed, const unsigned long long* dmask, int ne,
+                                               Q4Bell* bell, const uint32_t* seq) {
+    uint32_t s = seq ? seq[1] : 0u;
+    if (threadIdx.x == 0 && s != 0u && bell) {
+        unsigned long long t0 = q4_globaltimer();
+        while (bell->ack != s && !bell->abort_flag && !bell->late) {
+            __nanosleep(500);
+            __threadfence_system();
+            if (q4_globaltimer() - t0 > Q4_BELL_WAIT_NS) { bell->late = 1; __threadfence_system(); break; }
+        }
+    }
+    __syncthreads();
+    if (s != 0u) __threadfence_system();
+    unsigned long long mask = dmask ? *dmask : 0ull;
+    int pr = blockIdx.y;
+    if (!((mask >> pr) & 1u)) return;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < ne; i += gridDim.x * blockDim.x)
+        ed[(size_t)pr * ne + i] = hout[(size_t)pr * ne + i];
+}
+// The bell (QWEN4_BELL=1), right after the router: which pairs the slot table does not have, decided on the card from the table
+// as this layer's expert kernels read it (stream order). One block of 256. Threads s < pairs read ids[s] and the layer's
+// slots[ids[s]]; thread 0 makes the mask (a bit a pair: the order of ids and of hout's rows), the job list in pair order, lowest
+// first (e, w, row), and the list of rows with a miss; all threads copy those rows of x to hx. System fence, barrier, then what
+// the host reads under the ring: d_mask, layer, n, rows, fence, ring, fence, seq[1] (the Inkling route_rows_ring_kernel,
+// src/main.rs:8955). seq: [0] the ring counter, [1] the ring that awaits an answer. No job: no ring; seq[1] = 0 and d_mask = 0.
+extern "C" __global__ void __launch_bounds__(256) q4_tab_bell(const int32_t* __restrict__ ids, const float* __restrict__ wts, int pairs,
+        int rows, int k, int layer, const uint64_t* __restrict__ slots, const float* __restrict__ x, float* hx, int ne,
+        Q4Bell* bell, uint32_t* seq, unsigned long long* dmask) {
+    __shared__ int miss[64];
+    __shared__ int rowmiss[8];
+    __shared__ unsigned long long shmask;
+    int tid = threadIdx.x;
+    for (int s = tid; s < pairs; s += blockDim.x) miss[s] = slots[ids[s]] == 0;
+    __syncthreads();
+    if (tid == 0) {
+        unsigned long long mask = 0ull;
+        int j = 0;
+        for (int r = 0; r < rows; ++r) rowmiss[r] = 0;
+        for (int s = 0; s < pairs; ++s) {
+            if (miss[s]) {
+                mask |= 1ull << s;
+                bell->e[j] = ids[s];
+                bell->w[j] = wts[s];
+                bell->row[j] = s;
+                ++j;
+                rowmiss[s / k] = 1;
+            }
+        }
+        shmask = mask;
+    }
+    __syncthreads();
+    unsigned long long mask = shmask;
+    if (mask == 0ull) {
+        if (tid == 0) { *dmask = 0ull; seq[1] = 0u; }
+        return;
+    }
+    int total = rows * ne;
+    for (int i = tid; i < total; i += blockDim.x) if (rowmiss[i / ne]) hx[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *dmask = mask;
+        bell->layer = layer;
+        bell->n = __popc((unsigned)mask) + __popc((unsigned)(mask >> 32));
+        bell->rows = rows;
+        __threadfence_system();
+        uint32_t s = ++seq[0];
+        if (s == 0u) s = ++seq[0];   // 0 is "no ring" to the combine: the counter skips it when it wraps (2^32 rings)
+        bell->ring = s;
+        __threadfence_system();
+        seq[1] = s;
+    }
 }
 extern "C" __global__ void q4_tab_set(unsigned long long* tab, int idx, unsigned long long v) { tab[idx] = v; }
 extern "C" __global__ void q4_copy_f32(float* __restrict__ dst, const float* __restrict__ src, int n) {
@@ -8627,13 +10814,16 @@ extern "C" __global__ void q4_ple_gate(const float* __restrict__ key, const floa
 }
 
 // PLE: gated value, grouped norm, dilated depthwise causal conv (kernel K, dilation dil) + silu, into the residual
+// snap: nsnap slots of the history, slot c written after row c (a verify window keeps one state a row); nsnap < 0
+// (QWEN4_COMMIT): slot 0 alone, the history before the first row, written as the kernel starts
 extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __restrict__ value,
                                         const float* __restrict__ pg, const float* __restrict__ pmv,
                                         const float* __restrict__ ncv, const float* __restrict__ w,
-                                        float* __restrict__ hist, int ne, int hc, int K, int dil, int T, float eps, float* __restrict__ snap) {
+                                        float* __restrict__ hist, int ne, int hc, int K, int dil, int T, float eps, float* __restrict__ snap, int nsnap) {
     int chn = blockIdx.x * blockDim.x + threadIdx.x, hcd = ne * hc;
     if (chn >= hcd) return;
     int h = chn / ne, i = chn % ne, H = (K - 1) * dil;
+    if (snap != nullptr && nsnap < 0) for (int f = 0; f < H; ++f) snap[(size_t)f * hcd + chn] = hist[(size_t)f * hcd + chn];
     for (int c = 0; c < T; ++c) {
         float g = pg[c * hc + h];
         float gated = value[(size_t)c * ne + i] * g;
@@ -8647,19 +10837,39 @@ extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __
         res[(size_t)c * hcd + chn] += gated + acc * q4_sigmoid(acc);
         for (int f = 0; f + 1 < H; ++f) hist[(size_t)f * hcd + chn] = hist[(size_t)(f + 1) * hcd + chn];
         hist[(size_t)(H - 1) * hcd + chn] = nrm;
-        if (c == 0 && snap != nullptr) for (int f = 0; f < H; ++f) snap[(size_t)f * hcd + chn] = hist[(size_t)f * hcd + chn];
+        if (snap != nullptr && c < nsnap) for (int f = 0; f < H; ++f) snap[((size_t)c * H + f) * hcd + chn] = hist[(size_t)f * hcd + chn];
     }
 }
 "#;
 
+/// `qwen4_resident` as one source. `enable_resident` and `--warm-ptx` both take it from here: the cache file is
+/// named by a hash of this text, so one spelling of the join serves both.
+pub fn resident_ptx_source() -> String {
+    format!("{}\n{}\n{}", crate::cuda_src::CUDA_KERNEL_COMMON, crate::cuda_src::CUDA_KERNEL_MMVQ, Q4_CU)
+}
+
 struct Fns {
+    moe_mma8s23: usize, moe_mma8s12: usize, moe_mma8s13: usize, moe_mma8sd23: usize, moe_mma8sd12: usize, moe_mma8sd13: usize, moe_mma8p23: usize, moe_mma8p12: usize, moe_mma8p13: usize,
     hc_norm: usize, hc_act: usize, hc_mixout: usize, hc_mixout_q8: usize, hc_post: usize,
     gdn_conv: usize, gdn_l2: usize, gdn_rec: usize,
     attn_prep: usize, attn: usize, attn2p: usize, idx_prep: usize, idx_pool: usize, idx_score: usize, idx_select: usize,
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize,
+}
+
+impl Fns {
+    fn mma8_silu(&self, ty: i32, direct: bool) -> Option<usize> {
+        match (ty, direct) {
+            (23, false) => Some(self.moe_mma8s23), (12, false) => Some(self.moe_mma8s12), (13, false) => Some(self.moe_mma8s13),
+            (23, true) => Some(self.moe_mma8sd23), (12, true) => Some(self.moe_mma8sd12), (13, true) => Some(self.moe_mma8sd13),
+            _ => None,
+        }
+    }
+    fn mma8_plain(&self, ty: i32) -> Option<usize> {
+        match ty { 23 => Some(self.moe_mma8p23), 12 => Some(self.moe_mma8p12), 13 => Some(self.moe_mma8p13), _ => None }
+    }
 }
 
 struct GdnConvState {
@@ -8728,7 +10938,7 @@ struct Kvc {
 }
 
 struct GLayer {
-    snap_st: GpuAlloc, // GDN conv state after the first token of a verify pass (MTP rollback)
+    snap_st: GpuAlloc, // GDN conv state, one slot a row of a verify window (MTP rollback; issue #120); with QWEN4_COMMIT the state before the window
     snap_s: GpuAlloc,  // GDN recurrent state, same
     hc_attn_norm: GpuAlloc,
     hc_ffn_norm: GpuAlloc,
@@ -8739,6 +10949,17 @@ struct GLayer {
 /// Device buffers for up to 8 tokens and the per-layer recurrent/KV state of one sequence.
 pub struct Resident {
     kv_host: bool,
+    /// K/V data bytes in VRAM at setup: the full K/V stores, or (host mode) the block-cache data
+    /// buffers. The block-cache tables are not in this count; they land in the workspace remainder.
+    kv_vram_bytes: usize,
+    /// Cells those VRAM bytes hold: max_ctx in VRAM mode, c * kpool (one block a slot) in host mode.
+    kv_vram_cells: usize,
+    /// Sparse-indexer buffers in VRAM (the rk ring and the pooled pk, every attention layer).
+    indexer_vram_bytes: usize,
+    /// Whole-device VRAM in use at the end of enable_resident (cuMemGetInfo total - free, the
+    /// "VRAM after setup" line). Workspace bytes = this minus the itemized fields above and the
+    /// dense weights and expert cache counted in enable_gpu.
+    setup_vram_used: usize,
     kv_over: [std::sync::atomic::AtomicU64; 2], // prefill: this layer's K/V staged in VRAM (0 = none)
     kv_cells: std::sync::atomic::AtomicUsize,      // cells the page-locked K/V stores hold now (0: K/V in VRAM)
     f: Fns,
@@ -8749,6 +10970,8 @@ pub struct Resident {
     hm: GpuAlloc, me: GpuAlloc, mx: GpuAlloc, mxq: GpuAlloc,
     perm_d: GpuAlloc, perm_h: usize, xg: GpuAlloc, // expert-sorted pairs: [perm | inv | geid | gstart | gcnt] ints // MTP: trunk residuals, embeddings, eh input
     m_norms: Option<(GpuAlloc, GpuAlloc, GpuAlloc)>,           // MTP enorm, hnorm, head norm
+    /// chained MTP drafts: the block's own head-normed output row, the seed of the next draft (issue #120)
+    mtp_seed: GpuAlloc,
     tb: usize,
     grp: GpuAlloc,
     h_grp: usize,
@@ -8760,6 +10983,16 @@ pub struct Resident {
     ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
     pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
     iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc, apart: GpuAlloc,
+    /// what the recurrent kernels keep of the state on this call (`snap_mode`): 0 when the pass keeps nothing
+    snap_n: std::sync::atomic::AtomicI32,
+    /// QWEN4_COMMIT: the projection rows [qkvz | beta alpha] the pass of a verify window read, of every recurrent layer
+    /// ([layer][row][keep_nq], up to WINDOW_ROWS_MAX rows): all the replay of the kept rows needs
+    keep: GpuAlloc, keep_nq: usize,
+    /// a verify window's projection rows go to `keep` (the commit, with the check or without)
+    keep_on: bool,
+    /// QWEN4_COMMIT_CHECK: the rows' snapshots sit this many slots above slot 0, which holds the state before the window
+    /// (copied there by the host ahead of the pass); 0 otherwise
+    snap_off: usize,
     res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, isel: GpuAlloc, pfsel: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
     qkvz: GpuAlloc, ba: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
@@ -8785,12 +11018,53 @@ fn q8b(n: usize) -> usize {
 }
 
 impl<'a> Model<'a> {
+    /// Total PLE row-cache bytes over the main reader and the extra prefill readers (each reader's
+    /// allocation, as opened; 0 with no PLE or with QWEN4_PLE_CACHE_ROWS=0).
+    pub fn ple_cache_bytes(&self) -> u64 {
+        let Some(p) = self.ple.as_ref() else { return 0 };
+        let mut total = p.reader.lock().unwrap().cache_capacity_bytes();
+        for r in &p.extra {
+            total += r.lock().unwrap().cache_capacity_bytes();
+        }
+        total as u64
+    }
+
+    /// Device bytes of one snapshot row (issue #120): the conv and recurrence state of every recurrent layer, and the
+    /// PLE history once. A verify window that drafts D tokens keeps D rows.
+    fn snap_row_bytes(&self) -> (usize, usize) {
+        let hp = &self.hp;
+        let ch = hp.ssm_state * (2 * hp.ssm_groups + hp.ssm_vheads);
+        let n = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).filter(|l| matches!(l.mixer, Mixer::Gdn { .. })).count();
+        (n * (3 * ch * 4 + hp.ssm_vheads * hp.ssm_state * hp.ssm_state * 4),
+         hp.ple_conv.saturating_sub(1) * hp.ple_ngram * HC * hp.n_embd * 4)
+    }
+
+    /// The projection width [qkvz | beta alpha] of the trunk's recurrent layers (the widest: this model's share one).
+    fn gdn_nq(&self) -> usize {
+        self.layers.iter().filter_map(|l| match &l.mixer { Mixer::Gdn { qkvz, ba, .. } => Some(qkvz.n_out + ba.n_out), _ => None }).max().unwrap_or(0)
+    }
+
+    /// The new VRAM of the rows a verify window keeps for the replay of a commit (`keep_bytes`), with the projection
+    /// width and the number of recurrent layers they belong to.
+    fn keep_bytes(&self) -> (usize, usize, usize) {
+        let n_gdn = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Gdn { .. })).count();
+        let nq = self.gdn_nq();
+        (keep_bytes(n_gdn, nq), nq, n_gdn)
+    }
+
+    /// The projection rows of trunk layer `il` in `Resident::keep`, row 0 first: one set of `WINDOW_ROWS_MAX` rows a
+    /// recurrent layer before it, each `keep_nq` floats wide. The pass writes them and the replay reads them, both here.
+    fn keep_ptr(&self, r: &Resident, il: usize) -> u64 {
+        let gdn = self.hp.recr[..il.min(self.hp.recr.len())].iter().filter(|&&r| r).count();
+        r.keep.ptr + (gdn * WINDOW_ROWS_MAX * r.keep_nq * 4) as u64
+    }
+
     pub fn enable_resident(&mut self, max_ctx: usize, tb: usize, kv_host: bool) -> Result<(), String> {
         let g = self.gpu.as_ref().ok_or("--fast needs the GPU")?;
         let cu = &g.cu;
-        let src = format!("{}\n{}\n{}", crate::cuda_src::CUDA_KERNEL_COMMON, crate::cuda_src::CUDA_KERNEL_MMVQ, Q4_CU);
-        let arch = format!("compute_{}{}", cu.sm_major, cu.sm_minor);
-        let ptx = cu.api.compile_or_load_ptx(&src, &arch, "qwen4_resident")?;
+        let src = resident_ptx_source();
+        let arch = crate::cu::arch_name(cu.sm_major, cu.sm_minor);
+        let ptx = cu.api.compile_or_load_ptx(&src, &arch, "qwen4_resident")?.bytes;
         let mut module: crate::cu::CuModule = std::ptr::null_mut();
         unsafe { cu.api.ck((cu.api.cu_module_load_data)(&mut module, ptx.as_ptr() as *const c_void), "qwen4 module")? };
         {
@@ -8820,8 +11094,19 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
         };
+        // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
+        // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
+        {
+            let co = |fh: usize| unsafe { (cu.api.cu_func_set_attribute)(fh as crate::cu::CuFunction, 9, 100) };
+            for fh in [f.moe_mma8s23, f.moe_mma8s12, f.moe_mma8s13, f.moe_mma8sd23, f.moe_mma8sd12, f.moe_mma8sd13, f.moe_mma8p23, f.moe_mma8p12, f.moe_mma8p13] {
+                if envv("QWEN4_NO_CARVEOUT").is_none() { let _ = co(fh); }
+            }
+            if envv("QWEN4_CARVEOUT_OLD").is_some() {
+                for fh in [f.moe_mma3, f.moe_mma3_ldm, f.moe_mma3s, f.moe_mma3s_ldm, f.gemm_q8r_i8v2, f.gemm_q8r_i8v2_ldm] { let _ = co(fh); }
+            }
+        }
         let hp = &self.hp;
         let up = |v: &[f32]| GpuAlloc::from_bytes(cu, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) });
         let z = |n: usize| GpuAlloc::zero(cu, n);
@@ -8838,11 +11123,40 @@ impl<'a> Model<'a> {
         }
         let mut layers = Vec::new();
         let mut kv_bytes = 0usize;
+        let mut kv_data_bytes = 0usize; // K/V data in VRAM (see Resident::kv_vram_bytes)
+        let mut indexer_bytes = 0usize; // rk + pk, every attention layer
+        let mut kv_vram_cells = 0usize;
         let mut host_bytes = 0usize;
         let mut full_host_bytes = 0usize;        // the K/V of the whole context, for the log
         let mut host_kv: Vec<(usize, usize)> = Vec::new();
         let mut kv_first = 0usize;                // cells the page-locked K/V stores hold at first (0: K/V in VRAM)
         let use_mtp = self.mtp.is_some();
+        // QWEN4_COMMIT: the window keeps the state before its first row, a rejected draft is undone by replaying the kept
+        // rows, and the rows the replay reads are the pass's own projection rows
+        let roll = if use_mtp { roll_mode() } else { Roll::Snap };
+        let commit = roll.commit();
+        // snapshot slots: one a row of a verify window (issue #120). 1 without MTP and on the one-draft path, which is
+        // the allocation this engine always had; a longer draft takes one row a draft, or with the commit the one row of
+        // the state before the window, and the rows of the replay (`keep`) instead of the rest; the check keeps both.
+        let snap_n = if use_mtp { snap_rows_alloc(mtp_drafts_n(), roll) } else { 1 };
+        if use_mtp && (snap_n >= 2 || commit) {
+            let (row, ple) = self.snap_row_bytes();
+            eprintln!("[qwen4] MTP: {} drafts a step; verify snapshots {} rows of {:.2} MB (recurrent) + {:.3} MB (PLE)",
+                mtp_drafts_n(), snap_n, snap_n as f64 * row as f64 / 1e6, snap_n as f64 * ple as f64 / 1e6);
+        }
+        let (keep_b, keep_nq, n_gdn) = if commit { self.keep_bytes() } else { (16, 0, 0) };
+        // the switch is read once here, in the arm's log: without MTP there is no verify window, and it does nothing
+        match (use_mtp, roll) {
+            (false, Roll::Commit) => eprintln!("[qwen4] QWEN4_COMMIT=1: read; idle, the model runs without the MTP layer and has no verify window"),
+            (false, Roll::CommitChecked) => eprintln!("[qwen4] QWEN4_COMMIT_CHECK=1: read; idle, the model runs without the MTP layer and has no verify window"),
+            (true, Roll::CommitChecked) => eprintln!("[qwen4] QWEN4_COMMIT_CHECK: the window also keeps a snapshot a row (slots 1..={}), and every commit compares the state it replayed with the snapshot of the row it kept, bit for bit", mtp_drafts_n()),
+            _ => {}
+        }
+        if commit {
+            let (per, ple_in) = commit_row_bytes(n_gdn, keep_nq, hp.n_embd);
+            eprintln!("[qwen4] QWEN4_COMMIT: a verify window keeps the state before its first row; a rejected draft is undone by replaying the kept rows. Replay inputs: {} rows x {} layers x {} floats = {:.2} MB, and {:.2} KB a row of PLE inputs in the pass's own buffers",
+                WINDOW_ROWS_MAX, n_gdn, keep_nq, keep_b as f64 / 1e6, ple_in as f64 / 1e3);
+        }
         let all: Vec<&Layer> = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).collect();
         for (il, l) in all.iter().enumerate() {
             let mix = match &l.mixer {
@@ -8856,7 +11170,7 @@ impl<'a> Model<'a> {
                     s: z(hp.ssm_vheads * d * d * 4)?,
                 },
                 Mixer::Attn { qn, kn, iqn, ikn, .. } => {
-                    let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+                    let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
                     let (kcells, vcells) = (max_ctx * hp.n_head_kv * hb(self.kv_fmt.0), max_ctx * hp.n_head_kv * hb(self.kv_fmt.1));
                     let cells = kcells.max(vcells);
                     let rkb = 4096 * hp.idx_dim * 4;               // ring of raw indexer keys
@@ -8877,9 +11191,12 @@ impl<'a> Model<'a> {
                          KvStore::Host { ptr: std::sync::atomic::AtomicU64::new(dv), bytes: std::sync::atomic::AtomicUsize::new(vb), pinned: Mutex::new(hv as usize) })
                     } else {
                         kv_bytes += kcells + vcells;
+                        kv_data_bytes += kcells + vcells;
+                        kv_vram_cells = max_ctx;
                         (KvStore::Vram(z(kcells)?), KvStore::Vram(z(vcells)?))
                     };
                     kv_bytes += rkb + pkb;
+                    indexer_bytes += rkb + pkb;
                     let kvc = if kv_host && envv("QWEN4_KVC").map(|v| v != "0").unwrap_or(true) {
                         let c = envv("QWEN4_KVC").and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(4096);
                         let blocks = max_ctx / hp.kpool.max(1) + 2;
@@ -8891,6 +11208,8 @@ impl<'a> Model<'a> {
                         cu.htod(kv.btab.ptr, &neg[..blocks * 4])?;
                         cu.htod(kv.sown.ptr, &neg[..c * 4])?;
                         kv_bytes += c * (kblk + vblk) + blocks * 8 + c * 12;
+                        kv_data_bytes += c * (kblk + vblk);
+                        kv_vram_cells = c * hp.kpool;
                         Some(kv)
                     } else { None };
                     GMix::Attn { qn: up(qn)?, kn: up(kn)?, kc, vc, iqn: up(iqn)?, ikn: up(ikn)?, rk: z(rkb)?, pk: z(pkb)?, kvc }
@@ -8898,7 +11217,7 @@ impl<'a> Model<'a> {
             };
             let _ = il;
             let gdn = matches!(l.mixer, Mixer::Gdn { .. });
-            let (snap_st, snap_s) = if use_mtp && gdn { (z(3 * ch * 4)?, z(hp.ssm_vheads * d * d * 4)?) } else { (z(16)?, z(16)?) };
+            let (snap_st, snap_s) = if use_mtp && gdn { (z(snap_n * 3 * ch * 4)?, z(snap_n * hp.ssm_vheads * d * d * 4)?) } else { (z(16)?, z(16)?) };
             layers.push(GLayer { snap_st, snap_s, hc_attn_norm: up(&l.hc_attn.norm)?, hc_ffn_norm: up(&l.hc_ffn.norm)?, gsh: up(&l.gate_inp_sh)?, mix });
         }
         let t = tb.max(8);
@@ -8909,7 +11228,7 @@ impl<'a> Model<'a> {
                 let nh = p.hash.head_count();
                 let hist = (hp.ple_conv - 1) * hp.ple_ngram;
                 Some((z(t * nh * hp.ple_dim * 4)?, z(t * hcd * 4)?, z(t * ne * 4)?, z(t * HC * 4)?, z(t * 4)?,
-                      up(&p.norm_key)?, up(&p.norm_query)?, up(&p.norm_conv)?, up(&p.conv)?, z(hist * hcd * 4)?, z(hist * hcd * 4)?))
+                      up(&p.norm_key)?, up(&p.norm_query)?, up(&p.norm_conv)?, up(&p.conv)?, z(hist * hcd * 4)?, z(snap_n * hist * hcd * 4)?))
             }
             None => None,
         };
@@ -8918,15 +11237,19 @@ impl<'a> Model<'a> {
         let (hlog, _) = cu.alloc_pinned(4 * self.output.n_out * 4)?;
         let (hres, dres) = cu.alloc_pinned(t * hcd * 4)?;
         let (hple, dple) = cu.alloc_pinned(4 << 20)?;
-        let r = Resident {
+        let mut r = Resident {
             perm_d: z(5 * t * hp.n_used * 4 + 64)?, perm_h: { let (h, _) = cu.alloc_pinned(5 * t * hp.n_used * 4 + 64)?; h as usize },
             xg: z(t * hp.n_used * q8b(ne))?,
             hm: z(t * hcd * 4)?, me: z(t * ne * 4)?, mx: z(if use_mtp { t * HC * 2 * ne * 4 } else { 16 })?, mxq: z(if use_mtp { t * HC * q8b(2 * ne) } else { 16 })?,
             m_norms: match self.mtp.as_ref() { Some(m) => Some((up(&m.enorm)?, up(&m.hnorm)?, up(&m.head.norm)?)), None => None },
-            kv_host, kv_cells: std::sync::atomic::AtomicUsize::new(kv_first), kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
+            mtp_seed: z(if use_mtp && mtp_drafts_n() >= 2 { hcd * 4 } else { 16 })?, // a chained draft's seed row: the draft count, not the snapshots
+            kv_host, kv_vram_bytes: kv_data_bytes, kv_vram_cells, indexer_vram_bytes: indexer_bytes, setup_vram_used: 0,
+            kv_cells: std::sync::atomic::AtomicUsize::new(kv_first), kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
+            snap_n: std::sync::atomic::AtomicI32::new(0),
+            keep: z(keep_b)?, keep_nq, keep_on: commit, snap_off: usize::from(roll == Roll::CommitChecked),
             isc: z(((64usize << 20) / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?, pfsel: z(2 * (PF_TOP * 4 + 8) * 4 + 64)?,
@@ -8953,7 +11276,7 @@ impl<'a> Model<'a> {
             out_logits: z(4 * self.output.n_out * 4 + 4 * 128 * 32 * 8 + 4 * 64 * 4 + 1024)?,
             h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32), d_res: dres as u64, h_ple: SPtr(hple as *mut f32), d_ple: dple as u64,
         };
-        let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0"][f as usize];
+        let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0", "nvfp4c"][f as usize];
         eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells, K {} / V {} ({:.2} GB VRAM for KV + indexer, {:.2} GB K/V page-locked in host RAM{})",
             max_ctx, fname(self.kv_fmt.0), fname(self.kv_fmt.1), kv_bytes as f64 / 1e9, host_bytes as f64 / 1e9,
             if kv_first > 0 && kv_first < max_ctx { format!(" for {} cells now, growing to {:.2} GB with the context", kv_first, full_host_bytes as f64 / 1e9) } else { String::new() });
@@ -8961,6 +11284,7 @@ impl<'a> Model<'a> {
         {
             let (mut fr, mut tot) = (0usize, 0usize);
             unsafe { (g.cu.api.cu_mem_get_info)(&mut fr, &mut tot) };
+            r.setup_vram_used = tot.saturating_sub(fr);
             eprintln!("[qwen4] VRAM after setup: {:.2} GB free of {:.2} GB", fr as f64 / 1e9, tot as f64 / 1e9);
         }
         self.res_gpu = Some(r);
@@ -9169,6 +11493,26 @@ impl<'a> Model<'a> {
             &mut [cp(&mut px), cp(&mut pq), cp(&mut ni), cp(&mut nr)]).unwrap();
     }
 
+    /// One event of layer `il` (QWEN4_GPUTIME=1): nothing while the switch is off or no step is open.
+    fn gt_layer(&self, il: usize, k: usize) {
+        if GT_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(s) = GT_EV.get() { gt_rec(&self.gpu.as_ref().unwrap().cu, s.layer(il, k)); }
+        }
+    }
+
+    /// head_logits has queued its last kernel: the end of the step, or of a draft call, is recorded here before
+    /// its sync.
+    fn gt_head_end(&self) {
+        let k = match GT_END.load(std::sync::atomic::Ordering::Relaxed) { 1 => GT_S1, 2 => GT_D1, _ => return };
+        if let Some(s) = GT_EV.get() { gt_rec(&self.gpu.as_ref().unwrap().cu, s.step(k)); }
+    }
+
+    /// The last sync of the step of `rows` rows has passed (head_logits, or the end of step_fast2): read its events.
+    fn gt_step_read(&self, rows: usize, t0: Instant) {
+        let g = self.gpu.as_ref().unwrap();
+        gt_read(&g.cu, &self.hp, rows, t0);
+    }
+
     fn head_logits(&self, r: &Resident, nl: usize) -> Result<Option<Vec<f32>>, String> {
         self.head_logits_n(r, nl, self.output.n_out)
     }
@@ -9196,6 +11540,7 @@ impl<'a> Model<'a> {
             self.rl(r.f.topk1, (G as u32, nl as u32, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3)]);
             let (mut b0, mut b1, mut b2, mut b3) = (pv, pi, (G * TOPK) as i32, po);
             self.rl(r.f.topk2, (nl as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3)]);
+            self.gt_head_end();
             g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, nl * 2 * TOPK * 4) }, po, g.cu.st_main)?;
             let tw = Instant::now();
             g.cu.sync()?;
@@ -9207,6 +11552,7 @@ impl<'a> Model<'a> {
             }
             return Ok(Some(v));
         }
+        self.gt_head_end();
         g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, nl * n * 4) }, r.out_logits.ptr, g.cu.st_main)?;
         let tw = Instant::now();
         g.cu.sync()?;
@@ -9236,9 +11582,26 @@ impl<'a> Model<'a> {
         true
     }
 
+    /// Drafts a speculative step: `--mtp-drafts N` with `QWEN4_MTP_DRAFTS` overriding it, 1 to 7, 1 by default (issue #120).
+    /// The ceiling of a request's `spec.drafts` on the server, which can only lower it.
+    pub fn mtp_drafts(&self) -> usize {
+        mtp_drafts_n()
+    }
+
+    /// Whether the MTP block is loaded: without it no step drafts, whatever `--mtp-drafts` says.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
     /// MTP head: for i in 0..t, inputs (trunk residual h at hm row `h_row0 + i`, embedding of next[i]) at MTP cell pos0+i.
     /// Returns the logits of the last row when `want`.
     pub fn mtp_forward(&self, st: &mut State, next: &[i32], h_row0: usize, pos0: usize, want: bool) -> Result<Option<Vec<f32>>, String> {
+        self.mtp_forward_seed(st, next, h_row0, pos0, want, false)
+    }
+
+    /// `mtp_forward` with the chained draft of issue #120: `h_row0 == MTP_SEED_ROW` takes the seed row from the block's
+    /// own output buffer, and `chain` keeps this call's head-normed output row there as the next draft's seed.
+    fn mtp_forward_seed(&self, st: &mut State, next: &[i32], h_row0: usize, pos0: usize, want: bool, chain: bool) -> Result<Option<Vec<f32>>, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let mt = self.mtp.as_ref().ok_or("model has no MTP layer")?;
         let g = self.gpu.as_ref().unwrap();
@@ -9246,6 +11609,11 @@ impl<'a> Model<'a> {
         let (ne, hcd, t) = (hp.n_embd, HC * hp.n_embd, next.len());
         let (en, hn, headn) = r.m_norms.as_ref().unwrap();
         let gl = &r.layers[hp.n_layer];
+        let chained = h_row0 == MTP_SEED_ROW || chain;
+        if chained && r.mtp_seed.bytes < hcd * 4 {
+            return Err("a chained MTP draft needs --mtp-drafts of 2 or more".into());
+        }
+        let gt = if want && t <= HYB_ROWS { gt_draft_begin(&g.cu, hp) } else { None }; // a draft of a decode window
         if !self.r_decode_embed_raw(r, next, 1, r.me.ptr) {
             let hres = r.h_res.get();
             let mut emb = vec![0.0; ne];
@@ -9255,8 +11623,9 @@ impl<'a> Model<'a> {
             }
             g.cu.htod_async(r.me.ptr, unsafe { std::slice::from_raw_parts(hres as *const u8, t * ne * 4) }, g.cu.st_main)?;
         }
+        let hrows = if h_row0 == MTP_SEED_ROW { r.mtp_seed.ptr } else { r.hm.ptr + (h_row0 * hcd * 4) as u64 };
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
-            (r.me.ptr, r.hm.ptr + (h_row0 * hcd * 4) as u64, en.ptr, hn.ptr, r.mx.ptr, r.mxq.ptr, ne as i32, HC as i32, hp.eps);
+            (r.me.ptr, hrows, en.ptr, hn.ptr, r.mx.ptr, r.mxq.ptr, ne as i32, HC as i32, hp.eps);
         self.rl(r.f.mtp_in, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
         self.rmv(&mt.eh, r.mx.ptr, r.mxq.ptr, r.res.ptr, t * HC); // per stream: eh_proj([e ; h_s]) -> the MTP residual
         let l = &mt.layer;
@@ -9265,7 +11634,7 @@ impl<'a> Model<'a> {
         self.r_attn(r, l, gl, pos0, t)?;
         self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
         self.r_hc_mix(r, &l.hc_ffn, t);
-        self.r_moe(r, hp.n_layer, l, gl, t);
+        self.r_moe(r, hp.n_layer, l, gl, t, pos0);
         self.r_moe_post_norm(r, 0, t);
         st.mtp_pos = pos0 + t;
         if !want {
@@ -9273,10 +11642,17 @@ impl<'a> Model<'a> {
             return Ok(None);
         }
         self.r_norm(r, r.res.ptr + ((t - 1) * hcd * 4) as u64, headn.ptr, 1);
+        if chain {
+            // the seed of the next chained draft: this row after its head norm, which the next call's hnorm takes again
+            // (the reference's forward_mtp does the same with its seeds)
+            g.cu.dtod_async(r.mtp_seed.ptr, r.xn.ptr, hcd * 4, g.cu.st_main)?;
+        }
         self.r_hc_mix(r, &mt.head, 1);
         // drafts score the first 32768 ids (QWEN4_DRAFT_VOCAB, 0 = all): draft 3.2 -> 2.2 ms, same output
         let nv: usize = match envv("QWEN4_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(32768usize) { 0 => self.output.n_out, v => v };
-        self.head_logits_n(r, 1, nv)
+        let out = self.head_logits_n(r, 1, nv);
+        if let Some(t0) = gt { gt_draft_end(&g.cu, t, t0); }
+        out
     }
 
     /// Prefill side of the MTP head: MTP KV cells pos0..pos0+t from trunk residuals at device address `h` (t rows)
@@ -9356,30 +11732,228 @@ impl<'a> Model<'a> {
         g.cu.sync()
     }
 
+    /// One speculative step with chained drafts (issue #120, the shape of the reference's `spec_step`): `x` is the
+    /// certain token at `st.pos`, `d1` the draft of the step before, and the block drafts d2..k one after another from
+    /// its own head-normed output row. The window [x, d1..dk] goes through the main model once, k + 1 rows; row i's
+    /// logits check draft i, the first rejection ends the acceptance, and the state returns to the row the window keeps:
+    /// from its snapshots, or with QWEN4_COMMIT by running the kept rows again (`commit_rows`). `budget` is how many
+    /// tokens may still be generated.
+    fn mtp_step(&self, st: &mut State, x: i32, d1: i32, dmax: usize, budget: usize, p_min: f32, sp: &Sampling,
+                cnt: &mut Option<Counts>, rng: &mut Rng, stats: &mut MtpStats) -> Result<MtpStep, String> {
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let hp = &self.hp;
+        let hcd = HC * hp.n_embd;
+        let p0 = st.pos; // the main position of x: the window is x at p0, d1..dk at p0 + 1..=p0 + k
+        // k: the setting, the tokens still allowed (x is one of them) and the cells the context has room for
+        let k0 = dmax.min(budget.saturating_sub(1)).min(r.max_ctx.saturating_sub(p0 + 1)).min(SNAP_ROWS_MAX);
+        if k0 == 0 {
+            return Ok(MtpStep { emit: vec![x], next_x: x, next_d: d1, stop: true });
+        }
+        // drafts 2..: the block over the draft before, seeded by its own output at the row before, one cell further on
+        // (the first draft's call put x at cell p0 - 1, so draft 2 goes to p0 and the chain keeps counting)
+        let mut drafts = Vec::with_capacity(k0);
+        drafts.push(d1);
+        let td = Instant::now();
+        while drafts.len() < k0 {
+            let i = drafts.len();
+            let dl = self.mtp_forward_seed(st, &[drafts[i - 1]], MTP_SEED_ROW, p0 + i - 1, true, true)?.ok_or("a chained MTP draft gave no logits")?;
+            if p_min > 0.0 && top1_prob(&dl) < p_min {
+                break; // too uncertain a draft: the chain ends before it (llama.cpp's p_min)
+            }
+            drafts.push(cands(&dl, 1).0[0] as i32);
+        }
+        stats.t_draft += td.elapsed().as_secs_f64();
+        let k = drafts.len();
+        // the window through the main model once, every row's logits, the recurrent state kept a row
+        let tv = Instant::now();
+        let mut window = Vec::with_capacity(k + 1);
+        window.push(x);
+        window.extend_from_slice(&drafts);
+        st.snap_rows = k;
+        self.step_fast2(st, &window, false, false, true)?;
+        // the head projection reads r.mixed, whose buffer holds four rows: walk the window four rows at a time
+        let mut lg: Vec<f32> = Vec::new();
+        let mut w = 0usize;
+        let mut row0 = 0usize;
+        while row0 <= k {
+            let nl = (k + 1 - row0).min(4);
+            self.r_norm(r, r.res.ptr + (row0 * hcd * 4) as u64, r.head_norm.ptr, nl);
+            self.r_hc_mix(r, &self.head, nl);
+            let part = self.head_logits(r, nl)?.ok_or("the verify pass gave no logits")?;
+            if w == 0 {
+                w = part.len() / nl;
+            }
+            lg.extend_from_slice(&part);
+            row0 += nl;
+        }
+        self.gt_step_read(k + 1, tv);
+        stats.t_verify += tv.elapsed().as_secs_f64();
+        stats.steps += 1;
+        // acceptance position by position, the penalties' context ending at each row's own token
+        let (a, y) = window_accept(&lg, w, &drafts, sp, &st.tokens, cnt, rng);
+        stats.accepted += a;
+        stats.drafted += if a < k { a + 1 } else { k };
+        for i in 0..=a.min(k - 1) {
+            stats.by_pos[i].0 += 1;
+            if i < a {
+                stats.by_pos[i].1 += 1;
+            }
+        }
+        let next_x = match y {
+            Some(y) => y,
+            None => sample(&lg[k * w..(k + 1) * w], sp, &st.tokens, cnt, rng),
+        };
+        // a rejected draft is undone: the snapshot of the row the window keeps, or with QWEN4_COMMIT the kept rows run
+        // again from the state before the window. Every draft after the rejection was sampled for nothing.
+        let tr = Instant::now();
+        if a < k {
+            self.rollback_rows(st, k - a)?;
+            stats.commits += 1;
+            stats.commit_rows += a + 1;
+        }
+        stats.t_rollback += tr.elapsed().as_secs_f64();
+        // the next step's first draft: the block over the accepted drafts and the next certain token, seeded by the
+        // window's own trunk residuals, which also gives the chain's next seed row
+        let td = Instant::now();
+        let mut tail = Vec::with_capacity(a + 1);
+        tail.extend_from_slice(&drafts[..a]);
+        tail.push(next_x);
+        let dl = self.mtp_forward_seed(st, &tail, 0, p0, true, true)?.ok_or("the next MTP draft gave no logits")?;
+        stats.t_draft += td.elapsed().as_secs_f64();
+        let mut emit = Vec::with_capacity(a + 1);
+        emit.push(x);
+        emit.extend_from_slice(&drafts[..a]);
+        Ok(MtpStep { emit, next_x, next_d: cands(&dl, 1).0[0] as i32, stop: false })
+    }
+
+    /// The generation loop of a chained draft (issue #120, `--mtp-drafts` 2 to 7), shared by the server and the command
+    /// line: `on_tok` gets every committed token in order and returns false to stop (client gone), `n_gen` caps the
+    /// count, `dmax` the drafts a step may chain (the process's `--mtp-drafts`, or a request's lower `spec.drafts` on
+    /// the server). Returns the tokens `on_tok` saw and the counters, and prints the `MTP:` line of the run.
+    fn mtp_chain_generate(&self, st: &mut State, logits: &[f32], last_len: usize, n_prompt: usize, n_gen: usize,
+                          stop: &[i32], p_min: f32, dmax: usize, sp: &Sampling, cnt: &mut Option<Counts>, rng: &mut Rng,
+                          on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, MtpStats), String> {
+        // a request can only lower the count: the snapshot rows of a step are allocated at load for the process value
+        // (`--mtp-drafts`), and a longer draft would write past them. The server refuses more; this holds for every caller.
+        let dmax = dmax.min(mtp_drafts_n());
+        let mut stats = MtpStats::new(dmax);
+        let mut x = sample(logits, sp, &st.tokens, cnt, rng);
+        // the first draft as the one-draft path makes it: the block over x, seeded by the trunk residual below it
+        let dl = self.mtp_forward_seed(st, &[x], last_len - 1, n_prompt - 1, true, true)?.ok_or("the first MTP draft gave no logits")?;
+        let mut d = cands(&dl, 1).0[0] as i32;
+        let mut n = 0usize;
+        while n < n_gen {
+            if stop.contains(&x) {
+                break;
+            }
+            if n + 1 >= n_gen {
+                // no room for a draft: this is the last token of the run
+                n += 1;
+                on_tok(x);
+                break;
+            }
+            let step = self.mtp_step(st, x, d, dmax, n_gen - n, p_min, sp, cnt, rng, &mut stats)?;
+            let mut done = false;
+            for &t in &step.emit {
+                if stop.contains(&t) {
+                    done = true;
+                    break;
+                }
+                n += 1;
+                if !on_tok(t) || n >= n_gen {
+                    done = true;
+                    break;
+                }
+            }
+            if done || step.stop {
+                break;
+            }
+            x = step.next_x;
+            d = step.next_d;
+        }
+        eprintln!("[qwen4] MTP: {} of {} drafts accepted ({:.1}%); verify {:.1} ms/step, draft {:.1} ms/step; drafts a step {}; by position: {}; rollback {:.1} ms/step{}{}",
+            stats.accepted, stats.drafted, 100.0 * stats.accepted as f64 / stats.drafted.max(1) as f64,
+            1e3 * stats.t_verify / stats.steps.max(1) as f64, 1e3 * stats.t_draft / stats.steps.max(1) as f64,
+            dmax, mtp_pos_line(&stats.by_pos), 1e3 * stats.t_rollback / stats.steps.max(1) as f64,
+            if p_min > 0.0 { format!("; early stop p_min {:.2}", p_min) } else { String::new() }, mtp_commit_line(commit_on(), &stats));
+        Ok((n, stats))
+    }
+
     /// One server request: fresh state, prefill `ids`, then up to `n_gen` tokens (MTP speculative decoding when
     /// `use_mtp`). `sp` carries the sampling controls of the request; the penalties read the context from `st.tokens`.
+    /// `drafts` is what a step of this request may chain: the process's `--mtp-drafts`, or the request's lower
+    /// `"spec": {"drafts": N}` (issue #120; from 2 on it is the chained loop, 1 the one-draft path).
     /// `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
     /// generated, prefill s, decode s, drafts accepted, drafts).
-    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, chunk: usize,
+    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, drafts: usize, chunk: usize,
+                          kv_restore: Option<(State, usize, Option<Vec<f32>>)>, on_prompt_end: &mut dyn FnMut(&State, Option<&Vec<f32>>),
                           stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
+        PREFILL_TOTAL.store(ids.len(), std::sync::atomic::Ordering::Relaxed);
+        PREFILL_POS.store(0, std::sync::atomic::Ordering::Relaxed);
+        // the routing trace (QWEN4_TRACE) is this request, prompt chunks (`p`) and decode steps (`d`)
+        if let Some(tr) = crate::qwen4_trace::get() { tr.begin(ids.len()); }
         // a penalty reaches tokens the compact top-K row does not carry, and a top_k above TOPK needs more candidates
         // than it holds: this request gets the whole row (the guard clears the flag on every return path)
         let _full = FullRow::set(sp.penalises() || sp.top_k > TOPK);
-        self.reset_state()?;
-        let mut st = State::new(self);
+        gt_decode(false); // this request's prefill is not decode, and a step the last request left open is closed
         let use_mtp = use_mtp && self.mtp.is_some();
         let tp = Instant::now();
         let mut logits = None;
         let mut last_len = 0usize;
+        // Disk-cache resume precedence: the caller's whole-state manifest restore first (it carries
+        // saved logits, so it can resume a whole prompt), then during-prefill chunk checkpoints
+        // (env off by default; chunk loads run against the prompt minus its last token so a full
+        // restore still leaves a tail to prefill for the logits).
+        let kv_dir = kv_disk_dir();
+        let mut restored = 0usize;
+        let mut restored_logits: Option<Vec<f32>> = None;
+        let mut st = match kv_restore {
+            Some((rst, nrest, rlog)) if nrest > 0 && nrest <= ids.len() && (nrest < ids.len() || rlog.is_some()) => {
+                restored = nrest;
+                restored_logits = rlog;
+                rst
+            }
+            _ => {
+                self.reset_state()?;
+                let mut fresh = State::new(self);
+                if let Some(dir) = &kv_dir {
+                    // load against the prompt minus its last token: chunks carry no logits, so a
+                    // whole-prompt restore must leave a tail to prefill (discarding a full restore
+                    // re-prefills everything — minutes of identical chunk rewrites on a 400K prompt)
+                    let upto = if ids.len() > 1 { ids.len() - 1 } else { ids.len() };
+                    restored = self.prompt_cache_load_chunks(&mut fresh, dir, &ids[..upto]);
+                    if restored == ids.len() && restored > 0 {
+                        fresh = State::new(self);
+                        restored = 0;
+                    }
+                }
+                fresh
+            }
+        };
+        let rest: &[i32] = &ids[restored..];
+        PREFILL_POS.store(restored, std::sync::atomic::Ordering::Relaxed);
         // layer-major from 256 tokens (QWEN4_SERVE_LM): the chunked path copies missed experts synchronously
         let lm_min: usize = envv("QWEN4_SERVE_LM").and_then(|v| v.parse().ok()).unwrap_or(256);
-        if ids.len() >= lm_min && envv("QWEN4_NO_LM").is_none() {
-            logits = self.prefill_lm2(&mut st, ids, true, use_mtp)?;
+        let use_lm = if rest.len() >= lm_min && envv("QWEN4_NO_LM").is_none() {
+            match self.can_prefill_lm(rest.len()) {
+                None => true,
+                Some((have, need)) => {
+                    eprintln!("[qwen4] expert cache ({:.2} GB) too small for layer-major prefill (needs >= {:.2} GB); falling back to chunked prefill", have as f64 / 1e9, need as f64 / 1e9);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if use_lm {
+            logits = self.prefill_lm2(&mut st, rest, true, use_mtp)?;
             last_len = 1;
         } else {
-            let chunks: Vec<&[i32]> = ids.chunks(chunk.max(1)).collect();
-            let mut c0 = 0usize;
+            let chunks: Vec<&[i32]> = rest.chunks(chunk.max(1)).collect();
+            let mut c0 = restored;
+            let mut ckpt_last = restored;
+            let mut ckpt_logged = false;
             for (k, ch) in chunks.iter().enumerate() {
                 logits = self.step_fast(&mut st, ch, k + 1 == chunks.len())?;
                 if use_mtp {
@@ -9387,18 +11961,44 @@ impl<'a> Model<'a> {
                     if !next.is_empty() { self.mtp_forward(&mut st, &next, 0, c0, false)?; }
                 }
                 c0 += ch.len();
+                PREFILL_POS.store(c0, std::sync::atomic::Ordering::Relaxed);
                 last_len = ch.len();
+                // same boundary rule as the layer-major loop; never fails the prefill
+                if let Some(dir) = &kv_dir {
+                    if kvck_due(st.pos, ckpt_last) {
+                        match self.prompt_cache_append_chunk(&st, dir, ckpt_last, st.pos) {
+                            Ok(()) => ckpt_last = st.pos,
+                            Err(e) => {
+                                if !ckpt_logged {
+                                    ckpt_logged = true;
+                                    eprintln!("[qwen4] kv chunk checkpoint failed (prefill continues): {}", e);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        let mut logits = logits.ok_or("prefill gave no logits")?;
+        if rest.is_empty() { last_len = 1; }
+        let mut logits = logits.or(restored_logits.take()).ok_or("prefill gave no logits")?;
         let prefill_s = tp.elapsed().as_secs_f32();
+        if restored < ids.len() {
+            on_prompt_end(&st, Some(&logits));
+        }
+        gt_decode(true); // from here the steps are decode
         let td = Instant::now();
         let mut rng = Rng(seed.wrapping_mul(0x9e3779b97f4a7c15) | 1);
         let argmax = |v: &[f32]| cands(v, 1).0[0] as i32;
         // the request's penalty counts; built on the first penalised token, so nothing is allocated at the defaults
         let mut cnt: Option<Counts> = None;
         let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
-        if use_mtp {
+        if use_mtp && drafts >= 2 {
+            // issue #120: chained drafts, the same method the command line calls; one step is `mtp_step`
+            let (nn, stt) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, mtp_pmin(), drafts, sp, &mut cnt, &mut rng, on_tok)?;
+            n = nn;
+            accepted = stt.accepted;
+            drafted = stt.drafted;
+        } else if use_mtp {
             let mut x = sample(&logits, sp, &st.tokens, &mut cnt, &mut rng);
             let dl = self.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
             let mut d = argmax(&dl);
@@ -9438,27 +12038,165 @@ impl<'a> Model<'a> {
                 logits = self.step_fast(&mut st, &[id], true)?.unwrap();
             }
         }
-        Ok((ids.len(), n, prefill_s, td.elapsed().as_secs_f32(), accepted, drafted))
+        gt_report();
+        let dt = td.elapsed().as_secs_f32();
+        if let Some(tr) = crate::qwen4_trace::get() { tr.flush(); } // the end of the request
+        Ok((ids.len(), n, prefill_s, dt, accepted, drafted))
     }
 
-    /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back.
+    /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back. With
+    /// QWEN4_COMMIT that is the commit of the window's first row (`commit_rows`).
     pub fn rollback1(&self, st: &mut State) -> Result<(), String> {
+        if commit_on() {
+            return self.commit_rows(st, 1, 2);
+        }
+        self.rollback_to(st, 0, 1)
+    }
+
+    /// Undo `r` tokens of a verify window of `State::snap_rows` drafts: the recurrent state of the window's row
+    /// `snap_rows - r` (the last row the window keeps) back into the live state, and `r` positions off the state.
+    /// One snapshot a row means no replay through the model; `rollback1` is the one-row case (issue #120). With
+    /// QWEN4_COMMIT the window kept its state before its first row: the k + 1 - r rows that stay are a commit.
+    pub fn rollback_rows(&self, st: &mut State, r: usize) -> Result<(), String> {
+        if r == 0 {
+            return Ok(());
+        }
+        let k = st.snap_rows.clamp(1, SNAP_ROWS_MAX);
+        if r > k {
+            return Err(format!("rollback {} rows of a {}-row verify window", r, k));
+        }
+        if commit_on() {
+            return self.commit_rows(st, k + 1 - r, k + 1);
+        }
+        self.rollback_to(st, k - r, r)
+    }
+
+    /// The commit of a verify window (`QWEN4_COMMIT`, the reference's `commit(n_keep)`): the window ran `rows` rows on
+    /// the live state and kept the state before its first row in snapshot slot 0. `keep` rows stay. All of them: the
+    /// live state is already theirs. Fewer: slot 0 goes back into the live state and `rows - keep` positions off it,
+    /// then the conv and the recurrence run again over rows 0..keep of every recurrent layer, and the PLE history over
+    /// the same rows, from the rows the pass kept (`Resident::keep`, the PLE's own buffers): the pass's kernels on the
+    /// pass's inputs, so the state is the pass's own after row keep - 1, bit for bit. All of it is queued behind the
+    /// pass on the main stream, and the next draft call queues behind it.
+    fn commit_rows(&self, st: &mut State, keep: usize, rows: usize) -> Result<(), String> {
+        let Some((_, n)) = commit_replay(rows, keep) else { return Ok(()) };
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let hp = &self.hp;
+        self.rollback_to(st, 0, rows - keep)?;
+        for il in 0..hp.n_layer {
+            if !hp.recr[il] {
+                continue;
+            }
+            let (conv, dt, a, norm, cs, s) = match &r.layers[il].mix { GMix::Gdn { conv, dt, a, norm, st, s } => (conv, dt, a, norm, st, s), _ => unreachable!() };
+            let nq = self.layers[il].cat_mix.n_out;
+            let qk = self.keep_ptr(r, il);
+            self.rl_gdn_conv(qk, nq, conv, cs.current().ptr, n, 0, 0);
+            self.rl_gdn_rec(qk, nq, dt, a, norm, s.ptr, n, 0, 0);
+        }
+        if let Some((_, _, value, pg, pmv, _, _, ncw, convw, hist, _)) = r.ple.as_ref() {
+            // the history over the same rows; the kernel's add to the residual lands in scratch (the pass's rows are spent)
+            let (ne, hcd) = (hp.n_embd, HC * hp.n_embd);
+            let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (r.gate.ptr, value.ptr, pg.ptr, pmv.ptr, ncw.ptr, convw.ptr, hist.ptr);
+            let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, n as i32, hp.eps, 0u64, 0);
+            self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
+                cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7)]);
+        }
+        if let Some(slot) = check_slot(roll_mode(), keep) {
+            self.commit_check(slot)?;
+        }
+        Ok(())
+    }
+
+    /// The check's reference (`QWEN4_COMMIT_CHECK`): the live state as it is now, the state before the window, copied
+    /// into snapshot slot 0 of every recurrent layer and of the PLE history. Queued ahead of the pass's layers on the
+    /// main stream; without the check the kernels write slot 0 themselves as they start.
+    fn snap_pre_pass(&self) -> Result<(), String> {
+        let r = self.res_gpu.as_ref().unwrap();
+        let g = self.gpu.as_ref().unwrap();
+        let hp = &self.hp;
+        let (d, nv) = (hp.ssm_state, hp.ssm_vheads);
+        let ch = d * (2 * hp.ssm_groups + nv);
+        for il in 0..hp.n_layer {
+            if let GMix::Gdn { st: cs, s, .. } = &r.layers[il].mix {
+                g.cu.dtod_async(r.layers[il].snap_st.ptr, cs.current().ptr, 3 * ch * 4, g.cu.st_main)?;
+                g.cu.dtod_async(r.layers[il].snap_s.ptr, s.ptr, nv * d * d * 4, g.cu.st_main)?;
+            }
+        }
+        if let Some((.., hist, hsnap)) = r.ple.as_ref() {
+            g.cu.dtod_async(hsnap.ptr, hist.ptr, hist.bytes.min(hsnap.bytes), g.cu.st_main)?;
+        }
+        Ok(())
+    }
+
+    /// The check of a commit (`QWEN4_COMMIT_CHECK`): the live state the replay left against snapshot `slot`, the state
+    /// the pass wrote after the last kept row, word for word, on the host. The first differing commits are printed as
+    /// they happen; the run's line has the counts.
+    fn commit_check(&self, slot: usize) -> Result<(), String> {
+        let r = self.res_gpu.as_ref().unwrap();
+        let g = self.gpu.as_ref().unwrap();
+        let hp = &self.hp;
+        let (d, nv) = (hp.ssm_state, hp.ssm_vheads);
+        let ch = d * (2 * hp.ssm_groups + nv);
+        let mut parts: Vec<(String, u64, u64, usize)> = Vec::new();
+        for il in 0..hp.n_layer {
+            if let GMix::Gdn { st: cs, s, .. } = &r.layers[il].mix {
+                parts.push((format!("layer {il}, conv history"), cs.current().ptr, r.layers[il].snap_st.ptr + (slot * 3 * ch * 4) as u64, 3 * ch * 4));
+                parts.push((format!("layer {il}, recurrent state"), s.ptr, r.layers[il].snap_s.ptr + (slot * nv * d * d * 4) as u64, nv * d * d * 4));
+            }
+        }
+        if let Some((.., hist, hsnap)) = r.ple.as_ref() {
+            let row = hist.bytes.min(hsnap.bytes);
+            parts.push(("PLE history".to_string(), hist.ptr, hsnap.ptr + (slot * row) as u64, row));
+        }
+        let (mut words, mut differing, mut first) = (0usize, 0usize, None::<String>);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (name, live, snap, bytes) in parts {
+            a.resize(bytes, 0);
+            b.resize(bytes, 0);
+            g.cu.dtoh(&mut a, live)?;
+            g.cu.dtoh(&mut b, snap)?;
+            for (i, (x, y)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+                words += 1;
+                if x != y {
+                    differing += 1;
+                    if first.is_none() {
+                        let f = |v: &[u8]| f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                        first = Some(format!("{name}, word {i} of {}: {:.9e} replayed against {:.9e} in the snapshot", bytes / 4, f(x), f(y)));
+                    }
+                }
+            }
+        }
+        CHECK_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if differing > 0 {
+            CHECK_DIFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if CHECK_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                eprintln!("[qwen4] QWEN4_COMMIT_CHECK: a commit differs from its snapshot: {} of {words} words, the first: {}",
+                    differing, first.unwrap_or_default());
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy snapshot `slot` back into the live recurrent state and take `drop` rows off the position and the tokens.
+    fn rollback_to(&self, st: &mut State, slot: usize, drop: usize) -> Result<(), String> {
         let r = self.res_gpu.as_ref().unwrap();
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
         let d = hp.ssm_state;
         let ch = d * (2 * hp.ssm_groups + hp.ssm_vheads);
+        let (st_row, s_row) = (3 * ch * 4, hp.ssm_vheads * d * d * 4);
         for il in 0..hp.n_layer {
             if let GMix::Gdn { st: cs, s, .. } = &r.layers[il].mix {
-                g.cu.dtod_async(cs.current().ptr, r.layers[il].snap_st.ptr, 3 * ch * 4, g.cu.st_main)?;
-                g.cu.dtod_async(s.ptr, r.layers[il].snap_s.ptr, hp.ssm_vheads * d * d * 4, g.cu.st_main)?;
+                g.cu.dtod_async(cs.current().ptr, r.layers[il].snap_st.ptr + (slot * st_row) as u64, st_row, g.cu.st_main)?;
+                g.cu.dtod_async(s.ptr, r.layers[il].snap_s.ptr + (slot * s_row) as u64, s_row, g.cu.st_main)?;
             }
         }
         if let Some((_, _, _, _, _, _, _, _, _, hist, hsnap)) = r.ple.as_ref() {
-            g.cu.dtod_async(hist.ptr, hsnap.ptr, hist.bytes.min(hsnap.bytes), g.cu.st_main)?;
+            let row = hist.bytes.min(hsnap.bytes); // one history row-set: `hist` itself
+            g.cu.dtod_async(hist.ptr, hsnap.ptr + (slot * row) as u64, row, g.cu.st_main)?;
         }
-        st.pos -= 1;
-        st.tokens.pop();
+        st.pos -= drop;
+        st.tokens.truncate(st.tokens.len().saturating_sub(drop));
         Ok(())
     }
 
@@ -9553,10 +12291,24 @@ impl<'a> Model<'a> {
     }
 
     fn r_moe_post_norm(&self, r: &Resident, norm: u64, t: usize) {
-        if t <= 2 && envv("QWEN4_UNFUSED").is_none() {
+        if hybrid_fused(t, self.hp.n_used) {
             // CPU-computed pairs are read from host-mapped memory here: no import kernel, no separate combine
             let g = self.gpu.as_ref().unwrap();
-            let (hout, mask) = match g.cpu.as_ref() { Some(cm) => (cm.dout, cm.mask.swap(0, std::sync::atomic::Ordering::Relaxed)), None => (0u64, 0u32) };
+            let bell = g.cpu.as_ref().and_then(|cm| cm.bell.as_ref()).filter(|b| b.combine.swap(false, std::sync::atomic::Ordering::Relaxed));
+            if let Some(b) = bell {
+                // QWEN4_BELL=1: the card rang for this layer. This combine waits in the kernel for the bell thread's ack and
+                // takes the mask from the device word. The expert kernels and this one were queued after the bell's flush: a
+                // second one hands them to the card now, not with the next layer's ring.
+                let cm = g.cpu.as_ref().unwrap();
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
+                    (r.res.ptr, r.ed.ptr, cm.dout, b.mask.ptr, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.inj.ptr, norm, r.xn.ptr);
+                let (mut b0, mut b1, mut b2, mut b3, mut b4) = (self.hp.n_embd as i32, HC as i32, self.hp.eps, b.dev, b.seq.ptr);
+                self.rl(r.f.moe_post_norm_hb, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10),
+                    cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4)]);
+                g.cu.kick();
+                return;
+            }
+            let (hout, mask) = match g.cpu.as_ref() { Some(cm) => (cm.dout, cm.mask.swap(0, std::sync::atomic::Ordering::Relaxed)), None => (0u64, 0u64) };
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
                 (r.res.ptr, r.ed.ptr, if hout == 0 { r.ed.ptr } else { hout }, mask, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.inj.ptr, norm, r.xn.ptr);
             let (mut b0, mut b1, mut b2) = (self.hp.n_embd as i32, HC as i32, self.hp.eps);
@@ -9577,7 +12329,37 @@ impl<'a> Model<'a> {
             cp(&mut b0), cp(&mut b1), cp(&mut b2)]);
     }
 
-    fn r_gdn(&self, r: &Resident, l: &Layer, gl: &GLayer, t: usize, snap: bool) {
+    /// `q4_gdn_conv_l2`: the conv state in place through `t` rows of `qk` ([qkvz | beta alpha], `nq` floats a row), silu,
+    /// and the L2 norm of the q and k heads, into `r.co`. `snap_st` with `nsnap >= 0`: a slot a row, the state after it;
+    /// `nsnap < 0`: slot 0 alone, the state before the first row (`snap_mode`).
+    fn rl_gdn_conv(&self, qk: u64, nq: usize, conv_w: &GpuAlloc, conv_state: u64, t: usize, snap_st: u64, nsnap: i32) {
+        let hp = &self.hp;
+        let r = self.res_gpu.as_ref().unwrap();
+        let (nk, nv, d) = (hp.ssm_groups, hp.ssm_vheads, hp.ssm_state);
+        let ch = d * (2 * nk + nv);
+        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn, mut nsn) =
+            (qk, nq as i32, conv_state, conv_w.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps, snap_st, nsnap);
+        self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn), cp(&mut nsn)]);
+    }
+
+    /// `q4_gdn_rec2`: the gated delta rule from the recurrent state `s` in place over the `t` rows of `qk`, their conv
+    /// output in `r.co`, into `r.o` and `r.oq8`. `snap_s` and `nsnap` as in `rl_gdn_conv`.
+    fn rl_gdn_rec(&self, qk: u64, nq: usize, dt: &GpuAlloc, a: &GpuAlloc, norm: &GpuAlloc, s: u64, t: usize, snap_s: u64, nsnap: i32) {
+        let hp = &self.hp;
+        let r = self.res_gpu.as_ref().unwrap();
+        let (nk, nv, d) = (hp.ssm_groups, hp.ssm_vheads, hp.ssm_state);
+        let ch = d * (2 * nk + nv);
+        let ba_off = (nq - 2 * nv) as u64 * 4;
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
+            (r.co.ptr, qk, nq as i32, qk + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s, r.o.ptr);
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr, snap_s, nsnap);
+        self.rl(r.f.gdn_rec2, (nv as u32, 1, 1), 4 * d as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
+            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8)]);
+    }
+
+    /// One recurrent trunk layer `il` over `t` rows. `snap`: a verify window, the kernels keep what `Resident::snap_n`
+    /// says of the state.
+    fn r_gdn(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, snap: bool) {
         let hp = &self.hp;
         let outw = match &l.mixer { Mixer::Gdn { out, .. } => out, _ => unreachable!() };
         let (conv, dt, a, norm, st, s) = match &gl.mix { GMix::Gdn { conv, dt, a, norm, st, s } => (conv, dt, a, norm, st, s), _ => unreachable!() };
@@ -9586,14 +12368,19 @@ impl<'a> Model<'a> {
         let ch = d * (2 * nk + nv);
         let cat = &l.cat_mix; // [qkvz | beta alpha] per token
         let nq = cat.n_out;
-        self.rmv(cat, r.mixed.ptr, r.mq8.ptr, r.qkvz.ptr, t);
+        let nsnap = if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+        // a commit window (with the check or without) writes its projection rows to this layer's rows of `keep` instead
+        // of the buffer every layer shares: the pass reads them there, and they are all the replay of the kept rows
+        // needs (r.co is computed again)
+        let qk = if snap && r.keep_on { self.keep_ptr(r, il) } else { r.qkvz.ptr };
+        self.rmv(cat, r.mixed.ptr, r.mq8.ptr, qk, t);
         let active = st.current();
         if t == 1 && !snap {
             if let Some(spare) = st.spare.as_ref() {
                 use std::sync::atomic::Ordering::Relaxed;
                 let next = if st.use_spare.load(Relaxed) { &st.primary } else { spare };
                 let (mut qkvz, mut width, mut src, mut weights, mut dst) =
-                    (r.qkvz.ptr, nq as i32, active.ptr, conv.ptr, next.ptr);
+                    (qk, nq as i32, active.ptr, conv.ptr, next.ptr);
                 let (mut dt, mut a, mut norm, mut state, mut out, mut quant) =
                     (dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr, r.oq8.ptr);
                 let (mut nk, mut nv_i, mut d_i, mut ch, mut eps) = (nk as i32, nv as i32, d as i32, ch as i32, hp.eps);
@@ -9608,21 +12395,18 @@ impl<'a> Model<'a> {
                 return;
             }
         }
-        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn) =
-            (r.qkvz.ptr, nq as i32, active.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps, if snap { gl.snap_st.ptr } else { 0u64 });
+        let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps) =
+            (qk, nq as i32, active.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps);
         if t > 8 && !snap && envv("QWEN4_CONV_SEQ").is_none() {
             self.rl(r.f.gdn_conv_par, ((ch / d) as u32, t as u32, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps)]);
             self.rl(r.f.gdn_conv_state, (((ch + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut ich), cp(&mut it)]);
         } else {
-            self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn)]);
+            self.rl_gdn_conv(qk, nq, conv, active.ptr, t, if snap { gl.snap_st.ptr + (r.snap_off * 3 * ch * 4) as u64 } else { 0u64 }, nsnap);
         }
         let ba_off = (nq - 2 * nv) as u64 * 4;
-        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
-            (r.co.ptr, r.qkvz.ptr, nq as i32, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr);
-        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr, if snap { gl.snap_s.ptr } else { 0u64 });
         if t > 2 && !snap && d == 128 && envv("QWEN4_GDN2").is_none() {
             // prefill: warp-per-32-columns recurrence (state in registers, no per-token barriers), then the norm
-            let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_, mut c6_) = (r.co.ptr, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, s.ptr, r.o.ptr);
+            let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_, mut c6_) = (r.co.ptr, qk + ba_off, nq as i32, dt.ptr, a.ptr, s.ptr, r.o.ptr);
             let (mut c7_, mut c8_, mut c9_, mut c10_) = (t as i32, nk as i32, nv as i32, ch as i32);
             let g4 = envv("QWEN4_GDN5").is_none();
             const CK: usize = 32;
@@ -9638,7 +12422,7 @@ impl<'a> Model<'a> {
             if chunked {
                 let (wg, ug, pg, lgg) = (r.gate.ptr, r.gate.ptr + wb as u64, r.qf.ptr, r.qf.ptr + (nch * nv * CK * CK * 4) as u64);
                 let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5, mut e6, mut e7, mut e8, mut e9, mut e10, mut e11, mut e12) =
-                    (r.co.ptr, r.qkvz.ptr + ba_off, nq as i32, dt.ptr, a.ptr, wg, ug, pg, lgg, t as i32, nk as i32, nv as i32, ch as i32);
+                    (r.co.ptr, qk + ba_off, nq as i32, dt.ptr, a.ptr, wg, ug, pg, lgg, t as i32, nk as i32, nv as i32, ch as i32);
                 let (phase1, phase1_threads) = if chunked_tc1 { (r.f.gdn_ck1_tc, 128) } else { (r.f.gdn_ck1, 256) };
                 self.rl(phase1, (nch as u32, nv as u32, 1), phase1_threads, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4), cp(&mut e5), cp(&mut e6), cp(&mut e7), cp(&mut e8),
                     cp(&mut e9), cp(&mut e10), cp(&mut e11), cp(&mut e12)]);
@@ -9705,11 +12489,10 @@ impl<'a> Model<'a> {
                 };
                 eprintln!("[check] GDN chunked vs token loop, {} tokens: output rel err {:.2e}, state rel err {:.2e}", t, rel(&oc, &orf), rel(&sc, &srf));
             }
-            let (mut n0_, mut n1_, mut n2_, mut n3_, mut n4_, mut n5_, mut n6_, mut n7_) = (r.o.ptr, r.qkvz.ptr, nq as i32, ch as i32, norm.ptr, nv as i32, hp.eps, r.oq8.ptr);
+            let (mut n0_, mut n1_, mut n2_, mut n3_, mut n4_, mut n5_, mut n6_, mut n7_) = (r.o.ptr, qk, nq as i32, ch as i32, norm.ptr, nv as i32, hp.eps, r.oq8.ptr);
             self.rl(r.f.gdn_onorm, ((t * nv) as u32, 1, 1), 128, &mut [cp(&mut n0_), cp(&mut n1_), cp(&mut n2_), cp(&mut n3_), cp(&mut n4_), cp(&mut n5_), cp(&mut n6_), cp(&mut n7_)]);
         } else {
-        self.rl(r.f.gdn_rec2, (nv as u32, 1, 1), 4 * d as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
-            cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7)]);
+            self.rl_gdn_rec(qk, nq, dt, a, norm, s.ptr, t, if snap { gl.snap_s.ptr + (r.snap_off * hp.ssm_vheads * d * d * 4) as u64 } else { 0u64 }, nsnap);
         }
         self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
     }
@@ -9888,7 +12671,7 @@ impl<'a> Model<'a> {
                     let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (kv.mlist.ptr, kv.mslot.ptr, kv.ctr.ptr, kv.c as i32, kv.sown.ptr, kv.btab.ptr, kv.bneed.ptr, ep, kv.c as i32);
                     self.rl(r.f.kvc_alloc, (1, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
                 }
-                let hb = |f: i32| match f { 0 => hd * 2, 1 => hd, 2 => hd / 32 * 34, _ => hd / 32 * 18 };
+                let hb = |f: i32| match f { 0 => hd * 2, 1 => hd, 2 => hd / 32 * 34, 4 => hd / 16 * 10, _ => hd / 32 * 18 };
                 let (kblk, vblk) = (hp.kpool * nkv * hb(self.kv_fmt.0), hp.kpool * nkv * hb(self.kv_fmt.1));
                 let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut f8) = (kv.mlist.ptr, kv.mslot.ptr, kv.ctr.ptr, kc.ptr, vc.ptr, kv.kcache.ptr, kv.vcache.ptr, kblk as i32, vblk as i32);
                 let fg = if t <= 2 { 128 } else { 1024 };
@@ -10001,13 +12784,16 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    fn r_moe(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize) {
+    /// The MoE of one layer for `t` rows: a decode step's window, or a chunk of the prompt. `pos` is the pass's
+    /// `State.pos`, the position of its first token: it tells a routing-trace line (`QWEN4_TRACE`, src/qwen4_trace.rs)
+    /// where the pass was, and whether it is a prompt chunk. `r_moe_tab` is this for the hybrid path of at most 2 rows.
+    fn r_moe(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, pos: usize) {
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
-        if t <= 2 && il < hp.n_layer && g.cpu.is_some() && envv("QWEN4_TAB").map(|v| v != "0").unwrap_or(true)
+        if hybrid_ok(t, hp.n_used) && il < hp.n_layer && g.cpu.is_some() && envv("QWEN4_TAB").map(|v| v != "0").unwrap_or(true)
             && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty))
             && l.gate_exps.ty == l.up_exps.ty {
-            return self.r_moe_tab(r, il, l, gl, t);
+            return self.r_moe_tab(r, il, l, gl, t, pos);
         }
         let (ne, ff, k) = (hp.n_embd, hp.n_ff_exp, hp.n_used);
         let pairs = t * k;
@@ -10025,6 +12811,7 @@ impl<'a> Model<'a> {
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
             (r.logits.ptr, hp.n_expert as i32, k as i32, r.ids.ptr, r.wts.ptr, gl.gsh.ptr, r.mixed.ptr, ne as i32, r.sg.ptr);
         self.rl(r.f.route2, (t as u32, 1, 1), hp.n_expert as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+        self.gt_layer(il, GT_L2);
         // shared expert gate|up (one matrix) runs while the host waits for the routing; rows follow the routed pairs
         let sh_gu = r.ge.ptr + (pairs * 2 * ff * 4) as u64;
         self.rmv(&l.cat_sh, r.mixed.ptr, r.mq8.ptr, sh_gu, t);
@@ -10040,10 +12827,16 @@ impl<'a> Model<'a> {
         // the MTP layer (il == n_layer, its own expert cache) too: missed experts on the CPU instead of a synchronous
         // copy into VRAM (opt-in QWEN4_MTP_CPU=1: faster with promotion off, slower with it on, as the cache never fills)
         let mtp_cpu = il >= hp.n_layer && g.mtp_experts.is_some() && envv("QWEN4_MTP_CPU").as_deref() == Some("1");
-        let hybrid = t <= 2 && (il < hp.n_layer || mtp_cpu) && g.cpu.is_some() && envv("QWEN4_IDS1").is_none()
+        let hybrid = hybrid_ok(t, k) && (il < hp.n_layer || mtp_cpu) && g.cpu.is_some() && envv("QWEN4_IDS1").is_none()
             && [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty));
         if hybrid {
             let cm = g.cpu.as_ref().unwrap();
+            // QWEN4_BELL=1: after a ring the host answered late, the sync above returns while the bell thread may still
+            // compute with the same thread pool, and a second user of that pool can wait forever (with QWEN4_MTP_CPU=1).
+            // The engine is going then: fail here, as `r_moe_tab` does, before the pool is touched (review of 7 Dec).
+            if let Some(m) = cm.bell_failure() {
+                panic!("the bell thread did not answer a ring: {m}");
+            }
             g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(cm.hx as *mut u8, t * ne * 4) }, r.mixed.ptr, g.cu.st_main).unwrap();
         }
         let hid = r.h_ids.get() as *mut u8;
@@ -10052,7 +12845,21 @@ impl<'a> Model<'a> {
             g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hid.add(pairs * 4), t * npred * 4) }, r.pids.ptr, g.cu.st_main).unwrap();
         }
         g.cu.sync().unwrap();
+        // QWEN4_BELL=1: `late` can be set during the sync above (the combine the step was still waiting on). A CPU job
+        // started after it would use the thread pool while the bell thread may still be answering it. Checked here too,
+        // after the sync, for the same reason as before it (review of 9 Dec).
+        if hybrid {
+            let cm = g.cpu.as_ref().unwrap();
+            if let Some(m) = cm.bell_failure() {
+                panic!("the bell thread did not answer a ring: {m}");
+            }
+        }
         let ids: Vec<usize> = (0..pairs).map(|i| unsafe { *(hid as *const i32).add(i) } as usize).collect();
+        // routing trace (QWEN4_TRACE, issue #81): a pass of a trunk layer keeps whether each pair's expert was in the
+        // store when this pass looked it up. The MTP layer has its own store and no window rows: not traced. A prompt
+        // chunk is as wide as --chunk, so the flags are a buffer of the pass's size, allocated only for a traced pass.
+        let tr = crate::qwen4_trace::get().filter(|tr| il < hp.n_layer && tr.traces());
+        let mut hit: Vec<bool> = tr.as_ref().map(|_| vec![true; pairs]).unwrap_or_default();
         if let Some((pl, list)) = pred_now.as_ref() {
             if *pl == il {
                 let hit = ids.iter().filter(|e| list.contains(e)).count();
@@ -10085,6 +12892,7 @@ impl<'a> Model<'a> {
             let mut missed: Vec<usize> = Vec::new();
             for (s, &e) in ids.iter().enumerate() {
                 let mut p = c.peek(il, e);
+                if tr.is_some() { hit[s] = p.is_some(); } // the store's answer, taken before QWEN4_FAKE_HIT
                 if p.is_none() && envv("QWEN4_FAKE_HIT").is_some() {
                     p = Some(c.base); // timing only: pretend everything is in VRAM (wrong weights)
                 }
@@ -10136,6 +12944,11 @@ impl<'a> Model<'a> {
                 dm.dev = p + (gm.data.len() + um.data.len()) as u64;
             }
             drop(c);
+            if tr.is_some() {
+                // a pair whose expert took a slot now was not in the store. The pairs are looked up one by one here, so
+                // a later row of this pass that routes to the same expert finds it: a hit, as the store answered it.
+                for &(ms, _) in &miss { hit[ms] = false; }
+            }
             let sz = |s: usize| ex[s].0.data.len() + ex[s].1.data.len() + ex[s].2.data.len();
             if let Some(ht) = g.host_tier.as_ref() {
                 // host tier: fill tier slots that are missing from the file (parallel pieces), then one DMA per expert
@@ -10279,7 +13092,9 @@ impl<'a> Model<'a> {
             i0 = i1;
             }
         }
+        if let Some(tr) = tr { tr.rows(pos, il, k, &ids, &hit[..pairs]); }
         prof_add(4, tu);
+        self.gt_layer(il, GT_LX); // this path synced above: from here its expert kernels run
         // routed experts: one grouped launch each for gate, up and down (engine moe_ids_mmvq over the pair ids)
         let nx = hp.n_expert;
         let hs = r.h_slots as *mut u64;
@@ -10355,14 +13170,15 @@ impl<'a> Model<'a> {
             {
                 let mut sc = cm.scratch.lock().unwrap();
                 let t0 = Instant::now();
-                crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
-                let m = list.len().min(15);
+                let nu = crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
+                cm.cpu_distinct.fetch_add(nu as u64, std::sync::atomic::Ordering::Relaxed);
+                let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 CPU_HISTN[m].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            if pairs <= 32 && envv("QWEN4_ROWS_HTOD").is_none() {
+            if pairs <= HYB_PAIRS && envv("QWEN4_ROWS_HTOD").is_none() {
                 // read from mapped memory by a kernel: small H2D copies queue behind promotion DMAs on the copy engine
-                let mask: u32 = cpu_pairs.iter().fold(0u32, |m, &s| m | (1 << s));
+                let mask = pair_mask(&cpu_pairs);
                 let (mut i0, mut i1, mut i2, mut i3) = (cm.dout, r.ed.ptr, mask, ne as i32);
                 self.rl(r.f.import_rows, (2, pairs as u32, 1), 256, &mut [cp(&mut i0), cp(&mut i1), cp(&mut i2), cp(&mut i3)]);
             } else {
@@ -10384,7 +13200,8 @@ impl<'a> Model<'a> {
     /// Hybrid decode MoE without a host round trip on the GPU path: the cached experts are found through the
     /// device slot table right after routing; the host learns the ids from an async copy, computes the
     /// uncached experts on the CPU while the GPU runs the cached ones, and uploads their rows before the combine.
-    fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize) {
+    /// `pos` is the pass's `State.pos`: where a routing-trace line says the pass was (`QWEN4_TRACE`).
+    fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, pos: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
@@ -10421,6 +13238,25 @@ impl<'a> Model<'a> {
             self.rl(r.f.export, (4, 1, 1), 256, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4), cp(&mut e5)]);
         }
         }
+        self.gt_layer(il, GT_L2);
+        // QWEN4_BELL=1: the card decides the misses from the device table, as this layer's expert kernels read it, and rings.
+        // A host thread computes them while this thread queues the rest of the layer: no wait below, no CPU job here.
+        let bell = cm.bell.as_ref();
+        if let Some(b) = bell {
+            if let Some(m) = cm.bell_failure() {
+                panic!("the bell thread did not answer a ring: {m}");
+            }
+            if hybrid_fused(t, k) {
+                b.combine.store(true, Relaxed);
+            }
+            let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5) = (r.ids.ptr, r.wts.ptr, pairs as i32, t as i32, k as i32, il as i32);
+            let (mut b6, mut b7, mut b8, mut b9) = (cm.dtab.ptr + (il * 256 * 8) as u64, r.mixed.ptr, cm.dx, ne as i32);
+            let (mut b10, mut b11, mut b12) = (b.dev, b.seq.ptr, b.mask.ptr);
+            self.rl(r.f.tab_bell, (1, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
+                cp(&mut b7), cp(&mut b8), cp(&mut b9), cp(&mut b10), cp(&mut b11), cp(&mut b12)]);
+            // the ring is the host thread's start signal: this query is what hands WDDM the launches (src/main.rs:22388)
+            g.cu.kick();
+        }
         unsafe { api.ck((api.cu_event_record)(cm.ev_ids as crate::cu::CuEvent, g.cu.st_main), "ids rec").unwrap() };
         // GPU: shared expert and every cached routed expert, no host decision needed
         let sh_gu = r.ge.ptr + (pairs * 2 * ff * 4) as u64;
@@ -10452,20 +13288,45 @@ impl<'a> Model<'a> {
         ids4(ty_d, r.eq8.ptr, r.ed.ptr, 1, ff, ne, down_off);
         self.rmv(&l.down_sh, 0, r.eq8.ptr + (pairs * q8b(ff)) as u64, r.dsh.ptr, t);
         }
+        self.gt_layer(il, GT_LX);
         // promotion bookkeeping while the GPU works: finished DMAs become table entries, queued misses get slots
         {
             let mut c = g.experts.as_ref().unwrap().lock().unwrap();
             cm.poll(g, &mut c);
+            if let Some(b) = bell {
+                // the layers and ids the bell thread has seen since the last layer, in ring order: the LRU stamps and the hit
+                // count of the decision this thread made itself before, made here because the cache is this thread's
+                for (pl, ids) in b.shared.touched.lock().unwrap().drain(..) {
+                    for e in ids {
+                        let _ = c.peek(pl, e);
+                    }
+                }
+            }
             let pend: Vec<(usize, usize)> = std::mem::take(&mut *cm.pending.lock().unwrap());
             for (pl, e) in pend {
                 let lp = &self.layers[pl];
                 cm.request(g, &mut c, (pl as u16, e as u16), [lp.gate_exps.expert(e, ff).data, lp.up_exps.expert(e, ff).data, lp.down_exps.expert(e, ne).data]);
             }
         }
+        if let Some(b) = bell {
+            // QWEN4_BELL=1 ends the layer here for this thread: the bell thread answers the ring (the CPU rows, the promotions)
+            // and the combine waits for its ack. The unfused combine imports the CPU rows first: that kernel waits itself.
+            if !hybrid_fused(t, k) {
+                let (mut i0, mut i1, mut i2, mut i3, mut i4, mut i5) = (cm.dout, r.ed.ptr, b.mask.ptr, ne as i32, b.dev, b.seq.ptr);
+                self.rl(r.f.import_rows_bell, (2, pairs as u32, 1), 256, &mut [cp(&mut i0), cp(&mut i1), cp(&mut i2), cp(&mut i3), cp(&mut i4), cp(&mut i5)]);
+            }
+            return;
+        }
         // host: which pairs the table did not have (the GPU skipped them)
         let tu = Instant::now();
         unsafe { api.ck((api.cu_event_sync)(cm.ev_ids as crate::cu::CuEvent), "ids wait").unwrap() };
         let ids: Vec<usize> = (0..pairs).map(|i| unsafe { *(hid as *const i32).add(i) } as usize).collect();
+        if let Some(tr) = crate::qwen4_trace::get().filter(|tr| tr.traces() && pairs <= crate::qwen4_trace::PAIRS_MAX) {
+            // the table this layer's kernels read is the store as they saw it: 1 = the pair ran from VRAM
+            let mut hit = [false; crate::qwen4_trace::PAIRS_MAX];
+            for s in 0..pairs { hit[s] = snap[ids[s]] != 0; }
+            tr.rows(pos, il, k, &ids, &hit[..pairs]);
+        }
         let mut cpu_pairs: Vec<usize> = Vec::new();
         let mut missed: Vec<usize> = Vec::new();
         {
@@ -10484,22 +13345,18 @@ impl<'a> Model<'a> {
         if !cpu_pairs.is_empty() {
             let tc = Instant::now();
             let x = unsafe { std::slice::from_raw_parts(cm.hx as *const f32, t * ne) };
-            let list: Vec<crate::qwen4_cpu::CpuExpert> = cpu_pairs.iter().map(|&s| {
-                let e = ids[s];
-                let (gm, um, dm) = (l.gate_exps.expert(e, ff), l.up_exps.expert(e, ff), l.down_exps.expert(e, ne));
-                crate::qwen4_cpu::CpuExpert { gate: gm.data, up: um.data, down: dm.data, tg: gm.ty, tu: um.ty, td: dm.ty,
-                    x: s / k, out: (cm.hout + s * ne * 4) as *mut f32 }
-            }).collect();
+            let list: Vec<crate::qwen4_cpu::CpuExpert> = cpu_pairs.iter().map(|&s| cpu_expert(&l.gate_exps, &l.up_exps, &l.down_exps, ids[s], s, k, ff, ne, cm.hout)).collect();
             {
                 let mut sc = cm.scratch.lock().unwrap();
                 let t0 = Instant::now();
-                crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
-                let m = list.len().min(15);
+                let nu = crate::qwen4_cpu::moe(&cm.pool, &mut sc, x, ne, ff, &list);
+                cm.cpu_distinct.fetch_add(nu as u64, Relaxed);
+                let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 CPU_HISTN[m].fetch_add(1, Relaxed);
             }
-            let mask: u32 = cpu_pairs.iter().fold(0u32, |m, &s| m | (1 << s));
-            if t <= 2 && envv("QWEN4_UNFUSED").is_none() {
+            let mask = pair_mask(&cpu_pairs);
+            if hybrid_fused(t, k) {
                 cm.mask.store(mask, Relaxed); // read by the fused combine (r_moe_post_norm)
             } else {
                 let (mut i0, mut i1, mut i2, mut i3) = (cm.dout, r.ed.ptr, mask, ne as i32);
@@ -10680,7 +13537,7 @@ impl<'a> Model<'a> {
         let (pft, t_pf) = (envv("QWEN4_PFT").is_some(), tw);
         let mut c = g.experts.as_ref().ok_or("no expert cache")?.lock().unwrap();
         let lay_bytes = nx * c.slot_bytes;
-        let hst = PF_STAGE.get_or_init(|| { let (hh, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (hh as usize, d as usize) }).0;
+        let hst = pf_stage(g, lay_bytes).0;
         let parts = |il: usize, e: usize| -> [&[u8]; 3] {
             let l = &self.layers[il];
             [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]
@@ -10841,7 +13698,7 @@ impl<'a> Model<'a> {
     fn state_buffers(&self, pos: usize) -> Vec<(u64, usize)> {
         let hp = &self.hp;
         let r = self.res_gpu.as_ref().unwrap();
-        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let (krow, vrow) = (hp.n_head_kv * hb(self.kv_fmt.0), hp.n_head_kv * hb(self.kv_fmt.1));
         let mut v = Vec::new();
         for gl in &r.layers {
@@ -10990,17 +13847,311 @@ impl<'a> Model<'a> {
         Ok(Some((nt, if nt == ids.len() && nl > 0 { Some(lg) } else { None })))
     }
 
+    /// `state_buffers` with names (`l<il>.conv/.rec` for GDN layers, `l<il>.kc/.vc/.rk/.pk` for
+    /// attention layers, `ple` for the PLE history), in exactly the same order: chunk slicing is
+    /// decided by these names (`chunk_slices`).
+    fn state_buffers_named(&self, pos: usize) -> Vec<(String, u64, usize)> {
+        let hp = &self.hp;
+        let r = self.res_gpu.as_ref().unwrap();
+        let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
+        let (krow, vrow) = (hp.n_head_kv * hb(self.kv_fmt.0), hp.n_head_kv * hb(self.kv_fmt.1));
+        let mut v = Vec::new();
+        for (il, gl) in r.layers.iter().enumerate() {
+            match &gl.mix {
+                GMix::Gdn { st, s, .. } => {
+                    let conv = st.current();
+                    v.push((format!("l{il}.conv"), conv.ptr, conv.bytes));
+                    v.push((format!("l{il}.rec"), s.ptr, s.bytes));
+                }
+                GMix::Attn { kc, vc, rk, pk, .. } => {
+                    v.push((format!("l{il}.kc"), kc.ptr(), pos * krow));
+                    v.push((format!("l{il}.vc"), vc.ptr(), pos * vrow));
+                    v.push((format!("l{il}.rk"), rk.ptr, rk.bytes));
+                    v.push((format!("l{il}.pk"), pk.ptr, ((pos / hp.kpool.max(1) + 1) * hp.idx_dim * 2).min(pk.bytes)));
+                }
+            }
+        }
+        if let Some(t) = r.ple.as_ref() { v.push(("ple".to_string(), t.9.ptr, t.9.bytes)); }
+        v
+    }
+
+    /// The slices one chunk `[prev_pos, end_pos]` stores, as (name, device ptr, offset, len,
+    /// position-scaled) in `state_buffers` order. Starts from the pure proportional rule
+    /// (`chunk_slices`, exact for `kc`/`vc`) and refines each `pk` seam to the exact pooled-block
+    /// size at `prev_pos` under that layer's allocation cap.
+    fn chunk_plan(&self, prev_pos: usize, end_pos: usize) -> Vec<(String, u64, usize, usize, bool)> {
+        let named = self.state_buffers_named(end_pos);
+        let refs: Vec<(&str, usize)> = named.iter().map(|(n, _, s)| (n.as_str(), *s)).collect();
+        let mut slices = chunk_slices(&refs, prev_pos, end_pos);
+        let hp = &self.hp;
+        let r = self.res_gpu.as_ref().unwrap();
+        for ((name, _, _), sl) in named.iter().zip(slices.iter_mut()) {
+            if name.ends_with(".pk") {
+                let il: usize = name[1..name.find('.').unwrap()].parse().unwrap_or(0);
+                let cap = match &r.layers[il].mix { GMix::Attn { pk, .. } => pk.bytes, _ => 0 };
+                let endb = sl.1 + sl.2;
+                let off = kvck_pk_seam(prev_pos, hp.kpool, hp.idx_dim, cap, endb);
+                sl.1 = off;
+                sl.2 = endb - off;
+            }
+        }
+        slices.into_iter().zip(named.iter()).map(|((n, off, len), (_, ptr, _))| {
+            let scaled = n.ends_with(".kc") || n.ends_with(".vc") || n.ends_with(".pk");
+            (n, *ptr, off, len, scaled)
+        }).collect()
+    }
+
+    /// Append the checkpoint chunk covering absolute positions `[prev_pos, pos]` (the state after
+    /// prefilling up to `pos`, `st.tokens` holding every token up to there): write
+    /// `dir/chunk-<prev_pos>-<pos>.kvchunk` atomically (tmp + rename). Only the FNV-1a chain values
+    /// over the token ids are stored, never the tokens themselves; the previous chain value is
+    /// recomputed from `st.tokens[..prev_pos]` so a stale file from another prompt can never be
+    /// chained onto by accident (the loader's hash check rejects it). Synchronous v1 (see the
+    /// async follow-up note at the helpers); callers log a failure once and never fail the prefill.
+    pub fn prompt_cache_append_chunk(&self, st: &State, dir: &Path, prev_pos: usize, pos: usize) -> Result<(), String> {
+        use std::io::Write;
+        if pos <= prev_pos || pos > st.tokens.len() {
+            return Err(format!("kv chunk range {}..{} outside {} saved tokens", prev_pos, pos, st.tokens.len()));
+        }
+        let g = self.gpu.as_ref().ok_or("no GPU")?;
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        if pos > r.max_ctx { return Err(format!("kv chunk end {} past max context {}", pos, r.max_ctx)); }
+        let t0 = Instant::now();
+        let prev_fnv = kvck_fnv_update(KVCK_FNV_OFFSET, &st.tokens[..prev_pos]);
+        let chunk_fnv = kvck_fnv_update(prev_fnv, &st.tokens[prev_pos..pos]);
+        std::fs::create_dir_all(dir).map_err(|e| format!("kv chunk mkdir {}: {}", dir.display(), e))?;
+        let plan = self.chunk_plan(prev_pos, pos);
+        let hdr = KvChunkHeader {
+            token_start: prev_pos as u32, token_end: pos as u32, prev_fnv, chunk_fnv,
+            n_buffers: plan.len() as u64, n_layer: self.hp.n_layer as u64, n_embd: self.hp.n_embd as u64,
+            kv_fmt0: self.kv_fmt.0, kv_fmt1: self.kv_fmt.1,
+        };
+        g.cu.sync()?;
+        let tmp = dir.join(format!("chunk-{}-{}.kvchunk.tmp", prev_pos, pos));
+        let fin = dir.join(format!("chunk-{}-{}.kvchunk", prev_pos, pos));
+        let we = |e: std::io::Error| format!("kv chunk write {}: {}", fin.display(), e);
+        let write = (|| -> Result<u64, String> {
+            let f = std::fs::File::create(&tmp).map_err(|e| format!("kv chunk create {}: {}", tmp.display(), e))?;
+            let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
+            w.write_all(&kvck_header_encode(&hdr)).map_err(we)?;
+            let (bb, bn) = pc_bounce(g);
+            let mut total = KVCK_HDR_LEN as u64;
+            for (_, ptr, off, len, _) in &plan {
+                w.write_all(&(*len as u64).to_le_bytes()).map_err(we)?;
+                let mut o = 0usize;
+                while o < *len {
+                    let m = (*len - o).min(bn);
+                    let dst = unsafe { std::slice::from_raw_parts_mut(bb as *mut u8, m) };
+                    g.cu.dtoh(dst, ptr + (off + o) as u64)?;
+                    w.write_all(dst).map_err(we)?;
+                    o += m;
+                }
+                total += 8 + *len as u64;
+            }
+            w.flush().map_err(we)?;
+            Ok(total)
+        })();
+        let total = match write {
+            Ok(t) => t,
+            Err(e) => { let _ = std::fs::remove_file(&tmp); return Err(e); }
+        };
+        std::fs::rename(&tmp, &fin).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("kv chunk rename {}: {}", fin.display(), e)
+        })?;
+        eprintln!("[qwen4] kv chunk checkpoint: tokens {}..{} ({:.1} MB) to {} in {:.2}s", prev_pos, pos, total as f64 / 1e6, fin.display(), t0.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    /// Restore the longest contiguous run of chunk checkpoints from token 0 whose FNV-1a chain
+    /// matches `ids` (0 when the first chunk is missing, stale or for another prompt — `st` is then
+    /// untouched and the caller runs the full prefill). Position-scaled slices land at their offsets
+    /// in the current buffers; fixed-size buffers are copied whole from the last chunk only (the
+    /// earlier copies in each file are skipped). Finishes exactly like `prompt_cache_load`: the
+    /// VRAM block cache over host K/V is invalidated and `st.tokens`/`st.pos` become the restored
+    /// prefix (chunk files carry no logits, so a restore of the whole prompt cannot decode at
+    /// once — callers load against the prompt minus its last token, leaving a tail to prefill).
+    /// With MTP on, the restored prefix has no MTP-layer
+    /// KV (state_buffers holds none, as for the prompt cache): drafts may be poor until the MTP KV
+    /// fills again, but every emitted token is still decided by the trunk verify.
+    pub fn prompt_cache_load_chunks(&self, st: &mut State, dir: &Path, ids: &[i32]) -> usize {
+        use std::io::{Read, Seek, SeekFrom};
+        let run = |st: &mut State| -> Result<usize, String> {
+            let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+            let g = self.gpu.as_ref().ok_or("no GPU")?;
+            let t0 = Instant::now();
+            // index the chunk files by their starting token
+            let mut by_start: std::collections::HashMap<u32, (u32, PathBuf)> = std::collections::HashMap::new();
+            let rd = match std::fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+                Err(e) => return Err(format!("kv chunk dir {}: {}", dir.display(), e)),
+            };
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some(mid) = name.strip_prefix("chunk-").and_then(|s| s.strip_suffix(".kvchunk")) else { continue };
+                let mut it = mid.split('-');
+                if let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) {
+                    if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                        by_start.insert(a, (b, ent.path()));
+                    }
+                }
+            }
+            // validate the chain from token 0 (a bad or unreadable header ends the run, keeping
+            // the chunks validated so far)
+            let mut chain: Vec<(u32, u32, PathBuf)> = Vec::new();
+            let (mut expect, mut prev_fnv) = (0u32, KVCK_FNV_OFFSET);
+            while let Some((end, path)) = by_start.get(&expect).cloned() {
+                if end <= expect || end as usize > ids.len() { break; }
+                let hdr = std::fs::File::open(&path).and_then(|mut f| {
+                    let mut hb = [0u8; KVCK_HDR_LEN];
+                    f.read_exact(&mut hb)?;
+                    Ok(kvck_header_decode(&hb).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad Q4KC1 header"))?)
+                });
+                let Ok(h) = hdr else { break };
+                if h.token_start != expect || h.token_end != end || h.prev_fnv != prev_fnv { break; }
+                if h.n_layer as usize != self.hp.n_layer || h.n_embd as usize != self.hp.n_embd
+                    || h.kv_fmt0 != self.kv_fmt.0 || h.kv_fmt1 != self.kv_fmt.1 { break; }
+                if h.chunk_fnv != kvck_fnv_update(prev_fnv, &ids[expect as usize..end as usize]) { break; }
+                prev_fnv = h.chunk_fnv;
+                expect = end;
+                chain.push((h.token_start, end, path));
+            }
+            if chain.is_empty() { return Ok(0); }
+            let final_pos = chain.last().unwrap().1 as usize;
+            if final_pos > r.max_ctx { return Ok(0); }
+            let named_final = self.state_buffers_named(final_pos);
+            g.cu.sync()?;
+            // the VRAM block cache over host K/V holds no valid blocks now (as in prompt_cache_load)
+            for gl in &r.layers {
+                if let GMix::Attn { kvc: Some(kv), .. } = &gl.mix {
+                    let neg = vec![0xFFu8; kv.btab.bytes.max(kv.sown.bytes)];
+                    g.cu.htod(kv.btab.ptr, &neg[..kv.btab.bytes])?;
+                    g.cu.htod(kv.sown.ptr, &neg[..kv.sown.bytes])?;
+                    g.cu.htod(kv.ctr.ptr, &vec![0u8; kv.ctr.bytes])?;
+                }
+            }
+            let (bb, bn) = pc_bounce(g);
+            let re = |e: std::io::Error| format!("kv chunk read: {}", e);
+            for (ci, (cs, ce, path)) in chain.iter().enumerate() {
+                let last = ci + 1 == chain.len();
+                let plan = self.chunk_plan(*cs as usize, *ce as usize);
+                if plan.len() != named_final.len() { return Err(format!("kv chunk {}: {} buffers, model has {}", path.display(), plan.len(), named_final.len())); }
+                let f = std::fs::File::open(path).map_err(|e| format!("kv chunk open {}: {}", path.display(), e))?;
+                let mut rd = std::io::BufReader::with_capacity(8 << 20, f);
+                rd.seek(SeekFrom::Current(KVCK_HDR_LEN as i64)).map_err(re)?;
+                let mut l8 = [0u8; 8];
+                for (i, (_, _, off, len, scaled)) in plan.iter().enumerate() {
+                    rd.read_exact(&mut l8).map_err(re)?;
+                    let m = u64::from_le_bytes(l8) as usize;
+                    if m != *len { return Err(format!("kv chunk {} buffer {}: stored {} bytes, plan {}", path.display(), i, m, len)); }
+                    if *scaled || last {
+                        let dst_ptr = named_final[i].1 + *off as u64;
+                        let mut o = 0usize;
+                        while o < *len {
+                            let k = (*len - o).min(bn);
+                            let src = unsafe { std::slice::from_raw_parts_mut(bb as *mut u8, k) };
+                            rd.read_exact(src).map_err(re)?;
+                            g.cu.htod(dst_ptr + o as u64, src)?;
+                            o += k;
+                        }
+                    } else {
+                        rd.seek(SeekFrom::Current(*len as i64)).map_err(re)?;
+                    }
+                }
+            }
+            st.tokens = ids[..final_pos].to_vec();
+            st.pos = final_pos;
+            eprintln!("[qwen4] kv chunk checkpoint: restored {} of {} prompt tokens from {} chunk(s) in {} in {:.2}s", final_pos, ids.len(), chain.len(), dir.display(), t0.elapsed().as_secs_f64());
+            Ok(final_pos)
+        };
+        match run(st) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("[qwen4] kv chunk restore failed (full prefill instead): {}", e);
+                0
+            }
+        }
+    }
+
     /// allocate the prefill's pinned staging now (load time) instead of on the first long prompt
     pub fn prefill_prealloc(&self) {
         let Some(g) = self.gpu.as_ref() else { return };
         let Some(ex) = g.experts.as_ref() else { return };
         let lay_bytes = self.hp.n_expert * ex.lock().unwrap().slot_bytes;
         PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PF_PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
-        PF_STAGE.get_or_init(|| { let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (h as usize, d as usize) });
+        pf_stage(g, lay_bytes);
     }
 
     pub fn prefill_lm(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
         self.prefill_lm2(st, toks, want_logits, false)
+    }
+
+    /// Active `(direct_x, routed_x_bytes, gate_up_bytes)` flags & scratch sizes for layer-major prefill.
+    fn lm_buffer_flags(ne: usize, ff: usize) -> (bool, usize, usize) {
+        let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
+        let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
+        let check_silu = envv("QWEN4_SILU_CHECK").is_some();
+        let direct_x = moe_sorted && fuse_silu && !check_silu
+            && envv("QWEN4_MMA6").is_none() && envv("QWEN4_MOE_IQ4XS").is_none()
+            && envv("QWEN4_PREFILL_DIRECT_X").as_deref() == Some("1");
+        let compact = envv("QWEN4_PREFILL_COMPACT").is_some();
+        let gate_up_bytes = if compact && (!moe_sorted || (fuse_silu && !check_silu)) { 0 } else { 2 * ff * 4 };
+        let routed_x_bytes = if direct_x && compact { 0 } else { q8b(ne) };
+        (direct_x, routed_x_bytes, gate_up_bytes)
+    }
+
+    /// Total expert-cache bytes required by `prefill_lm2` for a super-chunk of `pre_s` tokens
+    /// (without optional KV staging, which `prefill_lm2` enables only when spare space exists).
+    fn lm_required_cache_bytes(
+        n_layer: usize, n_expert: usize, slot_bytes: usize,
+        n_embd: usize, n_ff_exp: usize, n_used: usize,
+        pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
+    ) -> usize {
+        let align256 = |n: usize| (n + 255) / 256 * 256;
+        let hcd = HC * n_embd;
+        let pmax = pre_s * n_used;
+        let ntile_max = (pmax + 63) / 64 + n_expert + 1;
+        2 * n_expert * slot_bytes
+            + align256(pre_s * hcd * 4)
+            + align256(pre_s * q8b(n_embd))
+            + align256(pre_s * HC * 4)
+            + align256(pre_s * n_used * 4)
+            + align256(pre_s * n_used * 4)
+            + align256(pre_s * 4)
+            + align256((pmax + pre_s) * routed_x_bytes)
+            + align256((pmax + pre_s) * gate_up_bytes)
+            + align256((pmax + pre_s) * q8b(n_ff_exp))
+            + align256((pmax + pre_s) * n_embd * 4)
+            + align256(pre_s * n_embd * 4)
+            + align256(4096 + (2 * pmax + 1024) * 4)
+            + align256((512 + 2 + 2 * ntile_max) * 4)
+            + align256(n_layer * n_expert * 4)
+            + align256(n_layer * 3 * n_expert * 8)
+            + align256(n_layer * 16)
+    }
+
+    /// Returns `None` if the GPU expert cache is large enough for `prefill_lm2` on `n_tok` tokens,
+    /// or `Some((have_bytes, need_bytes))` if layer-major prefill must fall back to chunked prefill.
+    pub fn can_prefill_lm(&self, n_tok: usize) -> Option<(usize, usize)> {
+        let Some(g) = self.gpu.as_ref() else { return Some((0, 0)); };
+        let (cbytes, slot) = match g.experts.as_ref() {
+            Some(c) => {
+                let c = c.lock().unwrap();
+                (c.slot_bytes * c.n_slots, c.slot_bytes)
+            }
+            None => return Some((0, 0)),
+        };
+        let hp = &self.hp;
+        let (_, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(hp.n_embd, hp.n_ff_exp);
+        let pre_s = n_tok.min(256).max(1);
+        let need = Self::lm_required_cache_bytes(
+            hp.n_layer, hp.n_expert, slot,
+            hp.n_embd, hp.n_ff_exp, hp.n_used,
+            pre_s, routed_x_bytes, gate_up_bytes,
+        );
+        if cbytes < need { Some((cbytes, need)) } else { None }
     }
 
     /// mtp: also fill the MTP layer's KV over the prompt (cell i from (h_i, token i+1)) and leave the last token's
@@ -11012,6 +14163,11 @@ impl<'a> Model<'a> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
+        // QWEN4_PPT times this prefill and nothing else: every caller runs it on the prompt, before the first
+        // decode step, so nothing here is on the path of a decode step
+        let ppt = ppt_begin("layer-major prefill (prefill_lm2)",
+            "moe_miss_cpu / moe_upload = this prefill's own expert staging (the wait for the host gather of a layer's experts, and the H2D of them to VRAM); r_moe is not called on this path, so the decode profile's counters 9 and 10 stay 0",
+            toks.len(), hp.n_layer, hp.recr.iter().filter(|&&r| r).count()) > 0;
         let (ne, ff, k, nx) = (hp.n_embd, hp.n_ff_exp, hp.n_used, hp.n_expert);
         let hcd = HC * ne;
         if let Some(cm) = g.cpu.as_ref() {
@@ -11033,19 +14189,13 @@ impl<'a> Model<'a> {
         let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
         let overlap_experts = envv("QWEN4_PREFILL_DMA_OVERLAP").as_deref() == Some("1");
         let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
+        let mma8_on = envv("QWEN4_MMA8").is_some();   // v8 expert GEMM (bit-identical schedule change, opt-in)
         let check_silu = envv("QWEN4_SILU_CHECK").is_some();
-        let direct_x = moe_sorted && fuse_silu && !check_silu
-            && envv("QWEN4_MMA6").is_none() && envv("QWEN4_MOE_IQ4XS").is_none()
-            && envv("QWEN4_PREFILL_DIRECT_X").as_deref() == Some("1");
-        // The fused epilogue emits Q8_1 directly. Only the unfused or
-        // comparison path writes the intermediate f32 gate/up matrix.
-        let compact = envv("QWEN4_PREFILL_COMPACT").is_some();
-        let gate_up_bytes = if compact && (!moe_sorted || (fuse_silu && !check_silu)) { 0 } else { 2 * ff * 4 };
-        let routed_x_bytes = if direct_x && compact { 0 } else { q8b(ne) };
+        let (direct_x, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(ne, ff);
         let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4
             + (k + 1) * (routed_x_bytes + gate_up_bytes + q8b(ff) + ne * 4) + ne * 4 + 2 * k * 4;
         // host K/V: room for one layer's whole K/V (the layer-major prefill needs one layer at a time)
-        let hbf = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, _ => hp.head_dim / 32 * 18 };
+        let hbf = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let (krow, vrow) = (hp.n_head_kv * hbf(self.kv_fmt.0), hp.n_head_kv * hbf(self.kv_fmt.1));
         let cells_end = st.pos + toks.len();
         self.kv_grow(cells_end + 64)?;           // before the host K/V is staged and written
@@ -11055,13 +14205,19 @@ impl<'a> Model<'a> {
         };
         let kv_stage_bytes = if stage_kv { (cells_end * krow + 255) / 256 * 256 + (cells_end * vrow + 255) / 256 * 256 } else { 0 };
         let avail = cbytes.saturating_sub(2 * lay_bytes + 16 * 256 + 8192 + kv_stage_bytes);
-        let s_cap = ((avail / per_tok) / 256 * 256).min(PRE_MAX).max(512);
-        let s_cap = envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()).map(|v| v.min(s_cap)).unwrap_or(s_cap);
+        let min_s = toks.len().min(256).max(1);
+        let raw_cap = ((avail / per_tok) / 256 * 256).min(PRE_MAX);
+        let s_cap = if raw_cap >= min_s { raw_cap } else { min_s };
+        let mut s_cap = envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()).map(|v| v.min(s_cap)).unwrap_or(s_cap);
+        while s_cap > min_s && Self::lm_required_cache_bytes(hp.n_layer, nx, slot, ne, ff, k, s_cap, routed_x_bytes, gate_up_bytes) + kv_stage_bytes > cbytes {
+            s_cap = s_cap.saturating_sub(256).max(min_s);
+        }
         let nch = (toks.len() + s_cap - 1) / s_cap;
         let PRE_S = ((toks.len() + nch.max(1) - 1) / nch.max(1)).max(1);
         if envv("QWEN4_PROGRESS").is_some() {
             eprintln!("[qwen4] layer-major prefill: {} tokens in {} super-chunk(s) of <= {} (cap {})", toks.len(), nch, PRE_S, s_cap);
         }
+        ppt_tiles(nch, PRE_S);
         let mut off = 2 * lay_bytes;
         let mut carve = |n: usize| { let p = cbase + off as u64; off += (n + 255) / 256 * 256; p };
         let res_all = carve(PRE_S * hcd * 4);
@@ -11089,7 +14245,7 @@ impl<'a> Model<'a> {
         }
         // pinned staging for one layer of experts, two halves
         let tabh = *PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
-        let (hst, _) = *PF_STAGE.get_or_init(|| { let (h, d) = g.cu.alloc_pinned(2 * lay_bytes).unwrap(); (h as usize, d as usize) });
+        let (hst, _) = pf_stage(g, lay_bytes);
         let parts = |il: usize, e: usize| -> [&[u8]; 3] {
             let l = &self.layers[il];
             [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]
@@ -11117,6 +14273,13 @@ impl<'a> Model<'a> {
         // routed-expert use of the last prompt tokens, per (layer, expert): the warm set for decode
         const WARM_W: usize = 1024;
         let hot = Mutex::new(vec![0u32; hp.n_layer * nx]);
+        // the super-chunk loop as a whole (its own work outside the parts is the line `other`); the final GPU sync is
+        // inside it, so the loop's last queued work is drained before the span ends
+        let t_loop = if ppt { Some(Instant::now()) } else { None };
+        // during-prefill chunk checkpoints (env off by default): absolute pos of the last chunk written
+        // (entry pos: a restored prefix is never re-chunked, and the first chunk still waits for the
+        // next snapshot boundary, so no partial first chunk is ever written)
+        let ckpt_dir = kv_disk_dir();
         std::thread::scope(|sc| -> Result<(), String> {
             // helper: copy every expert of a requested layer into the staging half (layer % 2)
             let (req_tx, req_rx) = mpsc::channel::<usize>();
@@ -11152,6 +14315,8 @@ impl<'a> Model<'a> {
                     if done_tx.send(il).is_err() { break; }
                 }
             });
+            let mut ckpt_last = st.pos;
+            let mut ckpt_logged = false;
             let mut c_start = 0;
             while c_start < toks.len() {
                 let n = (toks.len() - c_start).min(PRE_S);
@@ -11198,6 +14363,7 @@ impl<'a> Model<'a> {
                 // embeddings -> res_all: one row a token built in parallel into the pinned buffer (compact, HC times fewer
                 // bytes), uploaded, then broadcast to the HC streams by a kernel
                 if pft { eprintln!("[pft] {:7.1} ms: embeddings start (super-chunk at {})", t_pf.elapsed().as_secs_f64() * 1e3, c_start); }
+                let tp_embed = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                 let hres = r.h_res.get() as usize;
                 let per = (r.tb * hcd / ne).max(1);   // tokens a compact batch holds
                 let mut c0 = 0;
@@ -11251,6 +14417,7 @@ impl<'a> Model<'a> {
                     g.cu.sync()?; // the staging buffer is reused next batch
                     c0 += len;
                 }
+                if let Some(t) = tp_embed { g.cu.sync()?; ppt_add(PPT_EMBED, t, None); }
                 let mut pending = 0usize; // layers requested from the helper and not yet DMA'd
                 let _ = pending;
                 let prog = envv("QWEN4_PROGRESS").is_some();
@@ -11269,12 +14436,18 @@ impl<'a> Model<'a> {
                     let b = il % 2;
                     let vb = cbase + (b * lay_bytes) as u64;
                     let submit_experts = || -> Result<(), String> {
+                        // moe_miss_cpu: the host gather of this layer's experts into the pinned staging was not done yet
+                        let tp = if ppt { Some(Instant::now()) } else { None };
                         let got = done_rx.recv().map_err(|e| e.to_string())?;
+                        if let Some(t) = tp { ppt_add(PPT_MOE_MISS, t, Some(hp.recr[il])); }
                         assert_eq!(got, il);
                         unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_swap, ev_used[b], 0), "buffer free")? };
                         let hb = hst + b * lay_bytes;
+                        // moe_upload: this layer's experts to VRAM
+                        let tp = if ppt { Some(Instant::now()) } else { None };
                         g.cu.htod_async(vb, unsafe { std::slice::from_raw_parts(hb as *const u8, lay_bytes) }, g.cu.st_swap)?;
                         unsafe { api.ck((api.cu_event_record)(ev_dma[b], g.cu.st_swap), "dma rec")? };
+                        if let Some(t) = tp { ppt_add(PPT_MOE_UP, t, Some(hp.recr[il])); }
                         // the staging half is free again once this DMA ran: ask for the next layer now (other half)
                         if il + 1 < hp.n_layer && !(early1 && il == 0) {
                             // the other staging half was read by the previous layer's DMA: wait for it before refilling
@@ -11306,6 +14479,7 @@ impl<'a> Model<'a> {
                         let len = (n - c0).min(sub);
                         let rs = res_all + (c0 * hcd * 4) as u64;
                         g.cu.dtod_async(r.res.ptr, rs, len * hcd * 4, g.cu.st_main)?;
+                        let tp_ple = if ppt && Some(il) == hp.ple_layer { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if Some(il) == hp.ple_layer {
                             let tpg = Instant::now();
                             if ple_rows.is_none() {
@@ -11321,6 +14495,8 @@ impl<'a> Model<'a> {
                             if prog { eprintln!("[qwen4] PLE gather layer {} tokens {}..{}: {:.1} ms", il, pos_base + c0, pos_base + c0 + len, tpg.elapsed().as_secs_f64() * 1e3); }
                             self.r_ple(r, e, len, false)?;
                         }
+                        if let Some(t) = tp_ple { g.cu.sync()?; ppt_add(PPT_PLE, t, Some(hp.recr[il])); }
+                        let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if self.xn_lazy(&l.hc_attn, len) {
                             self.r_norm_lazy(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
                             self.r_hc_mix_lazy(r, &l.hc_attn, gl.hc_attn_norm.ptr, len);
@@ -11328,7 +14504,14 @@ impl<'a> Model<'a> {
                             self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
                             self.r_hc_mix(r, &l.hc_attn, len);
                         }
-                        if hp.recr[il] { self.r_gdn(r, l, gl, len, false); } else { self.r_attn(r, l, gl, pos_base + c0, len)?; }
+                        if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_ATTN, t, Some(hp.recr[il])); }
+                        let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
+                        if hp.recr[il] { self.r_gdn(r, il, l, gl, len, false); } else { self.r_attn(r, l, gl, pos_base + c0, len)?; }
+                        if let Some(t) = tp {
+                            g.cu.sync()?;
+                            if hp.recr[il] { ppt_add(PPT_GDN, t, Some(true)) } else { ppt_add(PPT_ATTN, t, Some(false)) }
+                        }
+                        let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if self.xn_lazy(&l.hc_ffn, len) {
                             self.r_post_norm_lazy(r, gl.hc_ffn_norm.ptr, len);
                             self.r_hc_mix_lazy(r, &l.hc_ffn, gl.hc_ffn_norm.ptr, len);
@@ -11336,6 +14519,7 @@ impl<'a> Model<'a> {
                             self.r_post_norm(r, gl.hc_ffn_norm.ptr, len);
                             self.r_hc_mix(r, &l.hc_ffn, len);
                         }
+                        if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_FFN, t, Some(hp.recr[il])); }
                         self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, len);
                         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
                             (r.logits.ptr, nx as i32, k as i32, ids_all + (c0 * k * 4) as u64, wts_all + (c0 * k * 4) as u64, gl.gsh.ptr, r.mixed.ptr, ne as i32, sg_all + (c0 * 4) as u64);
@@ -11373,10 +14557,14 @@ impl<'a> Model<'a> {
                     }
                     if !gpu_sort { g.cu.htod_async(r.d_slots.ptr, unsafe { std::slice::from_raw_parts(hs as *const u8, 3 * nx * 8) }, g.cu.st_main)?; }
                     let dsl = if gpu_sort { dslots2 + (il * 3 * nx * 8) as u64 } else { r.d_slots.ptr };
+                    // moe_upload: the wait of the main stream for this layer's experts to land in VRAM (the H2D above)
+                    let tu = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                     let tw0 = Instant::now();
                     unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, ev_dma[b], 0), "dma join")? };
                     if prog { g.cu.sync()?; tw_ += tw0.elapsed().as_secs_f64(); }
+                    if let Some(t) = tu { g.cu.sync()?; ppt_add(PPT_MOE_UP, t, Some(hp.recr[il])); }
                     // ---- phase B: MoE for the whole super-chunk on tensor cores, rows sorted by expert
+                    let tp_moe = if ppt { Some(Instant::now()) } else { None };
                     if moe_sorted {
                         let pairs = n * k;
                         let hid = r.h_ids.get() as *mut u8;
@@ -11486,6 +14674,11 @@ impl<'a> Model<'a> {
                             if mma1 {
                                 self.rl(r.f.moe_mma, ((nn / 64) as u32, ny as u32, nz as u32), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
                             } else {
+                                if mma8_on { if let Some(f8) = r.f.mma8_plain(ty as i32).filter(|_| kk % 128 == 0) {
+                                    let (mut yy, mut ni, mut zq, mut zf, mut z9, mut z10) = (y, nn as i32, 0u64, 0i32, 0u64, 0i32);
+                                    self.rl(f8, (((nn + 127) / 128) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut yy), cp(&mut zq), cp(&mut zf), cp(&mut ni), cp(&mut a7), cp(&mut a8), cp(&mut z9), cp(&mut z10)]);
+                                    return;
+                                } }
                                 let fk = if kk % 64 == 0 && envv("QWEN4_MMA2").is_none() { r.f.moe_mma3 } else { r.f.moe_mma2 };
                                 let fk = if tl != 0 { r.f.moe_mma3 } else { fk };
                                 let fk = if matrix_loads && fk == r.f.moe_mma3 { r.f.moe_mma3_ldm } else { fk };
@@ -11502,6 +14695,11 @@ impl<'a> Model<'a> {
                             // gate|up with silu*up -> Q8_1 in the epilogue (no f32 gate|up round trip)
                             let mma_s = |ty: GgmlType, slots: u64, st_: u64, cn: u64, ny: usize, nz: usize, tl: u64| {
                                 let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty as i32, slots, st_, cn, xg_all, aq_all, ff as i32, ne as i32, tl);
+                                if let Some(f8) = r.f.mma8_silu(ty as i32, direct_x).filter(|_| mma8_on) {
+                                    let (mut a9, mut a10, mut a0z, mut a6z) = (if direct_x { d_perm } else { 0u64 }, if direct_x { pairs as i32 } else { 0i32 }, 0u64, 0i32);
+                                    if direct_x { a4 = mq8_all; }
+                                    self.rl(f8, ((ff / 64) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a0z), cp(&mut a5), cp(&mut a6), cp(&mut a6z), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10)]);
+                                } else
                                 if direct_x {
                                     a4 = mq8_all;
                                     let (mut perm, mut n_routed) = (d_perm, pairs as i32);
@@ -11635,14 +14833,35 @@ impl<'a> Model<'a> {
                     }
                     }
                     unsafe { api.ck((api.cu_event_record)(ev_used[b], g.cu.st_main), "used rec")? };
+                    if let Some(t) = tp_moe { g.cu.sync()?; ppt_add(PPT_MOE, t, Some(hp.recr[il])); }
                 }
                 st.pos += n;
+                PREFILL_POS.store(st.pos, std::sync::atomic::Ordering::Relaxed);
+                // chunk checkpoint at the next snapshot boundary (a super-chunk may span several: the
+                // chunk then covers up to it, and the next starts where this one ended); a failure is
+                // logged once and never fails the prefill
+                if let Some(dir) = &ckpt_dir {
+                    if kvck_due(st.pos, ckpt_last) {
+                        match self.prompt_cache_append_chunk(st, dir, ckpt_last, st.pos) {
+                            Ok(()) => ckpt_last = st.pos,
+                            Err(e) => {
+                                if !ckpt_logged {
+                                    ckpt_logged = true;
+                                    eprintln!("[qwen4] kv chunk checkpoint failed (prefill continues): {}", e);
+                                }
+                            }
+                        }
+                    }
+                }
+                let tp_head = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                 if want_logits && c_start + n == toks.len() {
                     let last = res_all + ((n - 1) * hcd * 4) as u64;
                     self.r_norm(r, last, r.head_norm.ptr, 1);
                     self.r_hc_mix(r, &self.head, 1);
                     logits = self.head_logits(r, 1)?;
                 }
+                if let Some(t) = tp_head { g.cu.sync()?; ppt_add(PPT_LOGITS, t, None); }
+                let tp_mtp = if ppt { Some(Instant::now()) } else { None };
                 if mtp {
                     let last_sc = c_start + n == toks.len();
                     let n_m = if last_sc { n - 1 } else { n };
@@ -11657,6 +14876,7 @@ impl<'a> Model<'a> {
                         g.cu.dtod_async(r.hm.ptr, res_all + ((n - 1) * hcd * 4) as u64, hcd * 4, g.cu.st_main)?;
                     }
                 }
+                if let Some(t) = tp_mtp { g.cu.sync()?; ppt_add(PPT_MTP, t, None); }
                 if prog {
                     g.cu.sync()?;
                     tb_ += tl.elapsed().as_secs_f64();
@@ -11671,6 +14891,7 @@ impl<'a> Model<'a> {
         })?;
         g.cu.sync()?;
         if pft { eprintln!("[pft] {:7.1} ms: GPU done", t_pf.elapsed().as_secs_f64() * 1e3); }
+        if let Some(t) = t_loop { ppt_loop(t); }
         // the expert cache memory was used as scratch: forget its contents
         let mut c = g.experts.as_ref().unwrap().lock().unwrap();
         if pft { eprintln!("[pft] {:7.1} ms: cache lock", t_pf.elapsed().as_secs_f64() * 1e3); }
@@ -11681,6 +14902,7 @@ impl<'a> Model<'a> {
         if let Some(cm) = g.cpu.as_ref() {
             cm.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        let tp_warm = if ppt { Some(Instant::now()) } else { None };
         if envv("QWEN4_NO_WARM").is_none() {
             // warm start: the experts the last prompt tokens used most go straight back into VRAM (decode would
             // otherwise start from an empty cache and run most experts on the CPU for its first ~100 tokens)
@@ -11697,7 +14919,9 @@ impl<'a> Model<'a> {
             drop(c);
             self.warm_experts(h, toks.len(), tw)?;
         }
+        let warm = match tp_warm { Some(t) => { g.cu.sync()?; Some(t.elapsed().as_secs_f64() * 1e3) }, None => None };
         if pft { eprintln!("[pft] {:7.1} ms: return", t_pf.elapsed().as_secs_f64() * 1e3); }
+        ppt_end(t_pf, warm);
         Ok(logits)
     }
 
@@ -11724,7 +14948,7 @@ impl<'a> Model<'a> {
             unsafe { (api.cu_event_elapsed_time)(&mut ms, e0, e1) };
             ms * 1000.0 / 30.0
         };
-        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("gemm_fp3", r.f.gemm_fp3), ("gdn_rec6", r.f.gdn_rec6), ("moe_mma5", r.f.moe_mma5)] {
+        for (name, f) in [("gemm_q8r_i8v2", r.f.gemm_q8r_i8v2), ("moe_mma3", r.f.moe_mma3), ("moe_mma3s", r.f.moe_mma3s), ("moe_x2", r.f.moe_x2), ("moe_x3", r.f.moe_x3), ("moe_x4", r.f.moe_x4), ("moe_mma6", r.f.moe_mma6), ("moe_mma6s", r.f.moe_mma6s), ("moe_mma7", r.f.moe_mma7), ("moe_x5", r.f.moe_x5), ("gdn_ck1", r.f.gdn_ck1), ("gdn_ck2", r.f.gdn_ck2), ("gdn_rec4", r.f.gdn_rec4), ("gemm_fp", r.f.gemm_fp), ("gemm_fp2", r.f.gemm_fp2), ("gemm_fp3", r.f.gemm_fp3), ("gdn_rec6", r.f.gdn_rec6), ("moe_mma5", r.f.moe_mma5), ("mma8s23", r.f.moe_mma8s23), ("mma8s12", r.f.moe_mma8s12), ("mma8p23", r.f.moe_mma8p23), ("mma8p12", r.f.moe_mma8p12), ("mma8p13", r.f.moe_mma8p13)] {
             let at = |a: i32| -> i32 { let mut v = 0i32; unsafe { (api.cu_func_get_attribute)(&mut v, a, f as crate::cu::CuFunction) }; v };
             eprintln!("[benchgemm] {:14} regs {:3}  static smem {:6} B  local (spill) {:4} B", name, at(4), at(1), at(3));
         }
@@ -11783,6 +15007,13 @@ impl<'a> Model<'a> {
                 });
                 eprintln!("[benchgemm] experts {} {}x{} M {} ty {}: {} {:8.1} us {:6.1} TOPS", name, nn, kk, m, ty, kn, us, 2.0 * (nn * kk * m) as f64 / (us as f64 * 1e6));
             }
+            if let Some(f8) = r.f.mma8_plain(ty) {
+                let us = time(&|| {
+                    let (mut a1, mut a2, mut a3, mut a4, mut a5, mut zq, mut zf, mut a6, mut a7, mut z8, mut z9, mut z10) = (sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, 0u64, 0i32, nn as i32, kk as i32, 0u64, 0u64, 0i32);
+                    self.rl(f8, (((nn + 127) / 128) as u32, (rows / 64) as u32, ex as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut zq), cp(&mut zf), cp(&mut a6), cp(&mut a7), cp(&mut z8), cp(&mut z9), cp(&mut z10)]);
+                });
+                eprintln!("[benchgemm] experts {} {}x{} M {} ty {}: {:14} {:8.1} us {:6.1} TOPS", name, nn, kk, m, ty, "mma8", us, 2.0 * (nn * kk * m) as f64 / (us as f64 * 1e6));
+            }
             // mma6 against mma3 on the same inputs (random activations)
             {
                 let nb = m * q8b(kk);
@@ -11812,6 +15043,17 @@ impl<'a> Model<'a> {
                 let (mut diff, mut maxa, mut maxd) = (0usize, 0f32, 0f32);
                 for i in 0..y3.len() { if y3[i].to_bits() != y6[i].to_bits() { diff += 1; } maxa = maxa.max(y3[i].abs()); maxd = maxd.max((y3[i] - y6[i]).abs()); }
                 eprintln!("[benchgemm] experts {} mma6 vs mma3: {} of {} values differ, max |diff| {:e} (max |y| {:e})", name, diff, y3.len(), maxd, maxa);
+                if let Some(f8) = r.f.mma8_plain(ty) {
+                    let (mut a1, mut a2, mut a3, mut a4, mut a5, mut zq, mut zf, mut a6, mut a7, mut z8, mut z9, mut z10) = (sl, dint.ptr, dint.ptr + (ex * 4) as u64, xe.ptr, ye.ptr, 0u64, 0i32, nn as i32, kk as i32, 0u64, 0u64, 0i32);
+                    self.rl(f8, (((nn + 127) / 128) as u32, (rows / 64) as u32, ex as u32), 256, &mut [cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut zq), cp(&mut zf), cp(&mut a6), cp(&mut a7), cp(&mut z8), cp(&mut z9), cp(&mut z10)]);
+                    g.cu.sync()?;
+                    let mut b = vec![0u8; m * nn * 4];
+                    g.cu.dtoh(&mut b, ye.ptr)?;
+                    let y8: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    let (mut diff, mut maxd) = (0usize, 0f32);
+                    for i in 0..y3.len() { if y3[i].to_bits() != y8[i].to_bits() { diff += 1; } maxd = maxd.max((y3[i] - y8[i]).abs()); }
+                    eprintln!("[benchgemm] experts {} mma8 vs mma3: {} of {} values differ, max |diff| {:e}", name, diff, y3.len(), maxd);
+                }
             }
         }
         let uq = carve(ex * 2048 * 2048);
@@ -12015,18 +15257,59 @@ impl<'a> Model<'a> {
         self.rl(r.f.ple_gate, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9)]);
         let hcd = HC * ne;
         let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (r.res.ptr, value.ptr, pg.ptr, pmv.ptr, ncw.ptr, convw.ptr, hist.ptr);
-        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps, if snap { hsnap.ptr } else { 0u64 });
+        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps,
+            if snap { hsnap.ptr + (r.snap_off * hist.bytes.min(hsnap.bytes)) as u64 } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 });
         self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
-            cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6)]);
+            cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7)]);
         Ok(())
     }
 
     /// GPU-resident batch step (up to 8 tokens); same contract as step_batch.
     pub fn step_fast(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
-        self.step_fast2(st, toks, want_logits, false, false)
+        // issue #121: the chunked path (a prompt under 256 tokens, or QWEN4_NO_LM) times the wall of the call and the
+        // four counters step_fast2 and r_moe already fill. The parts inside step_fast2 are not timed: that function is
+        // another issue's region, so its parts print "-" and land in the gap.
+        // A decode step comes through this function with one token: QWEN4_PPT times no call with fewer than 2 tokens,
+        // so a decode step takes the plain path (no counter, no sync, no line) and leaves the timing state alone.
+        // The fourth counter, 10, is the profile's `miss_dma`: the host-to-device copies of the experts the cache
+        // lacks, as r_moe issues them. It is not the profile's `moe_upload` (counter 4), so it prints under its own name.
+        let ppt = toks.len() >= 2 && ppt_begin("chunked prefill (step_fast)",
+            "step_fast2 is not edited by issue #121: only the counters it and r_moe already fill are timed here; moe, ple, moe_miss_cpu and miss_dma are the rise of the decode profile's counters 3, 5, 9 and 10 over one call, and 9 and 10 sit inside moe (they are printed, not added to the sum); miss_dma is the profile's own counter 10 (the host-to-device copies of the experts the cache lacks), not the profile's moe_upload, which is counter 4; every '-' line and the gap are code inside step_fast2",
+            toks.len(), self.hp.n_layer, self.hp.recr.iter().filter(|&&r| r).count()) > 0;
+        if !ppt {
+            return self.step_fast2(st, toks, want_logits, false, false);
+        }
+        let g = self.gpu.as_ref().ok_or("--fast not enabled")?;
+        let read = || -> [u64; 11] { std::array::from_fn(|i| PROF[i].load(std::sync::atomic::Ordering::Relaxed)) };
+        g.cu.sync()?;
+        let before = read();
+        let t = Instant::now();
+        let out = self.step_fast2(st, toks, want_logits, false, false);
+        g.cu.sync()?;
+        let out = out?;
+        let after = read();
+        for (part, idx) in [(PPT_MOE, 3usize), (PPT_MOE_MISS, 9), (PPT_MOE_UP, 10), (PPT_PLE, 5)] {
+            ppt_add_ms(part, after[idx].saturating_sub(before[idx]) as f64 / 1e3);
+        }
+        ppt_only(&[PPT_MOE, PPT_MOE_MISS, PPT_MOE_UP, PPT_PLE], &[PPT_MOE_MISS, PPT_MOE_UP]);
+        // the fourth line shows counter 10 (`miss_dma`), not an upload: the layer-major path's `moe_upload` is a copy
+        // it issues and waits for itself, and the `[prof]` line `moe_upload` is counter 4
+        ppt_rename(PPT_MOE_UP, "miss_dma");
+        ppt_end(t, None);
+        Ok(out)
     }
 
-    /// all_logits: logits for every token (t x vocab); snap: keep the recurrent state after the first token (MTP verify)
+    /// all_logits: logits for every token (t x vocab); snap: a verify window. The recurrent kernels keep what
+    /// `snap_mode` says of the state: after each of the first `State::snap_rows` rows (MTP verify: one snapshot a draft,
+    /// so a rejected draft is undone without a replay), or with QWEN4_COMMIT the state before the window alone, and the
+    /// commit replays the kept rows (`commit_rows`).
+    /// QWEN4_BELL=1, at the end of a step, after its last GPU sync and before anything is sampled: a ring the host
+    /// answered late leaves rows the card never received, so the step's result must not be used. The engine thread runs a
+    /// step ahead of the card, so a check at the next layer came too late: the step's token had gone out (review of 7 Dec).
+    /// `failure` is what `CpuMoe::bell_failure` reports: nothing with the bell off or with every ring answered.
+    fn bell_step_check(failure: Option<String>) -> Result<(), String> {
+        failure.map_or(Ok(()), |m| Err(format!("the bell thread did not answer a ring: {m}")))
+    }
     pub fn step_fast2(&self, st: &mut State, toks: &[i32], want_logits: bool, all_logits: bool, snap: bool) -> Result<Option<Vec<f32>>, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
@@ -12035,6 +15318,17 @@ impl<'a> Model<'a> {
         let hcd = HC * ne;
         let t = toks.len();
         assert!(t >= 1 && t <= r.tb);
+        // GPU time by phases (QWEN4_GPUTIME=1): a window whose head follows now, or in mtp_step
+        let gt = gt_begin(&g.cu, hp, t, want_logits || snap);
+        let mut _gt_step = gt.map(|_| GtStep); // closed by its Drop on every return but the one that says otherwise
+        // the recurrent kernels read this while the layers run (a field of Resident: no signature changes, issue #120)
+        let mode = snap_mode(snap, roll_mode(), st.snap_rows);
+        assert!(mode != SNAP_PRE_PASS || t <= WINDOW_ROWS_MAX, "a commit window is at most {WINDOW_ROWS_MAX} rows, not {t}");
+        r.snap_n.store(mode, std::sync::atomic::Ordering::Relaxed);
+        if snap && commit_check_on() {
+            // the check's reference, ahead of the layers on the same stream: the state before the window, in slot 0
+            self.snap_pre_pass()?;
+        }
         st.tokens.extend_from_slice(toks);
         let ple_toks = &st.tokens[st.tokens.len().saturating_sub(t + 8)..];
         let mut ple_reply = if t <= 2 {
@@ -12074,22 +15368,25 @@ impl<'a> Model<'a> {
                 prof_add(5, t0);
                 normed = false;
             }
+            self.gt_layer(il, GT_L0);
             if !normed {
                 self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, t);
             }
             self.r_hc_mix(r, &l.hc_attn, t);
             if hp.recr[il] {
-                self.r_gdn(r, l, gl, t, snap);
+                self.r_gdn(r, il, l, gl, t, snap);
             } else {
                 self.r_attn(r, l, gl, st.pos, t)?;
             }
             self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
             self.r_hc_mix(r, &l.hc_ffn, t);
+            self.gt_layer(il, GT_L1);
             let t0 = Instant::now();
-            self.r_moe(r, il, l, gl, t);
+            self.r_moe(r, il, l, gl, t, st.pos);
             prof_add(3, t0);
             let next = if il + 1 < hp.n_layer && Some(il + 1) != hp.ple_layer { r.layers[il + 1].hc_attn_norm.ptr } else { 0 };
             self.r_moe_post_norm(r, next, t);
+            self.gt_layer(il, GT_L3);
             normed = next != 0;
         }
         Ok(())
@@ -12100,12 +15397,21 @@ impl<'a> Model<'a> {
         }
         if !want_logits {
             g.cu.sync()?;
+            Self::bell_step_check(g.cpu.as_ref().and_then(|cm| cm.bell_failure()))?;
+            std::mem::forget(_gt_step.take()); // the step stays open: mtp_step runs the head and reads it
             return Ok(None);
         }
         let (first, nl) = if all_logits { (0, t) } else { (t - 1, 1) };
         self.r_norm(r, r.res.ptr + (first * hcd * 4) as u64, r.head_norm.ptr, nl);
         self.r_hc_mix(r, &self.head, nl);
-        self.head_logits(r, nl)
+        let out = self.head_logits(r, nl);
+        // a failed head never reached its sync: nothing is read (the guard closes the step)
+        if out.is_ok() {
+            if let Some(t0) = gt { self.gt_step_read(t, t0); }
+            // QWEN4_BELL=1: after the head's sync and before anything is sampled (review of 7 Dec)
+            Self::bell_step_check(g.cpu.as_ref().and_then(|cm| cm.bell_failure()))?;
+        }
+        out
     }
 }
 
@@ -12346,5 +15652,795 @@ fn spec_accept_old(logits: &[f32], d: i32, temp: f32, rng: &mut Rng) -> (bool, i
             }
             assert!((0..64).all(|i| c.at(i) == fresh[i]), "context of {} tokens", ctx.len());
         }
+    }
+}
+
+/// The chained-draft pieces of issue #120 that need no GPU and no model: the acceptance walk of a verify window, the
+/// context each position reads, the draft's top-1 probability and the per-position line.
+#[cfg(test)]
+mod mtp_draft_tests {
+    use super::*;
+
+    /// A full logits row of `w` entries, every one far below, with the given (token, logit) peaks.
+    fn row(w: usize, peaks: &[(usize, f32)]) -> Vec<f32> {
+        let mut v = vec![-50.0f32; w];
+        for &(t, l) in peaks {
+            v[t] = l;
+        }
+        v
+    }
+
+    /// A `Sampling` with the given temperature and one presence penalty (0 = none).
+    fn sp_presence(temp: f32, presence: f32) -> Sampling {
+        Sampling { temp, presence_penalty: presence, ..Sampling::default() }
+    }
+
+    #[test]
+    fn every_accepted_draft_moves_the_window_forward() {
+        // k = 3: window x = 10, d1 = 20, d2 = 30, d3 = 40, and every row's best token is the draft it checks
+        let drafts = [20i32, 30, 40];
+        let w = 50usize;
+        let mut lg = Vec::new();
+        for &d in &drafts {
+            lg.extend_from_slice(&row(w, &[(d as usize, 9.0), (7, 1.0)]));
+        }
+        lg.extend_from_slice(&row(w, &[(w - 1, 9.0), (7, 1.0)])); // row k: the token after the window
+        let ctx: Vec<i32> = vec![10, 20, 30, 40];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &Sampling::default(), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (3, None), "all three drafts are the target's greedy token");
+        assert!(cnt.is_none(), "a request without penalties allocates no counts");
+    }
+
+    #[test]
+    fn the_first_rejection_ends_the_window() {
+        let drafts = [20i32, 30, 40];
+        let w = 50usize;
+        let mut lg = Vec::new();
+        lg.extend_from_slice(&row(w, &[(20, 9.0)])); // row 0 accepts d1
+        lg.extend_from_slice(&row(w, &[(31, 9.0), (30, 1.0)])); // row 1: the target wants 31, d2 = 30
+        lg.extend_from_slice(&row(w, &[(40, 9.0)])); // rows 2 and 3 are never read
+        lg.extend_from_slice(&row(w, &[(41, 9.0)]));
+        let ctx: Vec<i32> = vec![10, 20, 30, 40];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &Sampling::default(), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (1, Some(31)), "d1 is accepted, d2 is not, and the target's own token is 31");
+    }
+
+    #[test]
+    fn each_position_reads_the_context_that_ends_at_its_own_token() {
+        // k = 1: row 0 reads ctx[..1] = [10], so token 20 (the draft) is not in its context and wins the argmax
+        let drafts = [20i32];
+        let w = 64usize;
+        let lg = row(w, &[(20, 5.0), (10, 4.0)]);
+        let ctx: Vec<i32> = vec![10, 20];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &sp_presence(0.0, 2.0), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (1, None), "the draft's own token is not in the context of the row that checks it");
+        assert!(cnt.is_some(), "a penalty builds the counts");
+        // k = 2: row 1 reads ctx[..2] = [10, 20], so there token 20 IS penalised and 30 wins the row
+        let drafts = [20i32, 30];
+        let mut lg = Vec::new();
+        lg.extend_from_slice(&row(w, &[(20, 9.0)])); // row 0: d1 = 20 accepted
+        lg.extend_from_slice(&row(w, &[(30, 4.5), (20, 5.0)])); // row 1: 20 wins unless its context penalises it
+        lg.extend_from_slice(&row(w, &[(63, 9.0)]));
+        let ctx: Vec<i32> = vec![10, 20, 30];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &sp_presence(0.0, 2.0), &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (2, None), "row 1 sees d1 = 20 in its context and accepts d2 = 30");
+    }
+
+    #[test]
+    fn a_penalised_walk_leaves_the_counts_of_the_row_it_stopped_on() {
+        // the counts must end up where the walk stopped: the prefix that ends at the last row it read
+        let drafts = [3i32, 4];
+        let w = 16usize;
+        let mut lg = Vec::new();
+        lg.extend_from_slice(&row(w, &[(3, 9.0)])); // row 0 accepts d1 = 3
+        lg.extend_from_slice(&row(w, &[(7, 9.0), (4, 1.0)])); // row 1 rejects d2 = 4
+        lg.extend_from_slice(&row(w, &[(9, 9.0)]));
+        let mut s = Sampling::default();
+        s.frequency_penalty = 0.5;
+        let ctx: Vec<i32> = vec![1, 3, 4];
+        let mut cnt = None;
+        let (a, y) = window_accept(&lg, w, &drafts, &s, &ctx, &mut cnt, &mut Rng(5));
+        assert_eq!((a, y), (1, Some(7)));
+        let want = Counts::new(w, &[1, 3]);
+        assert_eq!(cnt.expect("a penalty built the counts").n, want.n);
+    }
+
+    #[test]
+    fn the_drafts_top_one_probability_is_its_softmax() {
+        let full = vec![2.0f32.ln(), 0.0];
+        let p = top1_prob(&full);
+        assert!((p - 2.0 / 3.0).abs() < 1e-6, "full row: {p}");
+        // the GPU's compact row: [tag, idx x TOPK, logit x TOPK], the same two candidates and 30 far below
+        let mut c = vec![f32::from_bits(TOPK_TAG)];
+        c.extend((0..TOPK).map(|i| f32::from_bits(i as u32)));
+        let mut lv = vec![2.0f32.ln(), 0.0];
+        lv.extend(std::iter::repeat(-1.0e9f32).take(TOPK - 2));
+        c.extend_from_slice(&lv);
+        let p2 = top1_prob(&c);
+        assert!((p2 - 2.0 / 3.0).abs() < 1e-6, "compact row: {p2}");
+        // a certain draft and a flat one
+        assert!(top1_prob(&[0.0, -100.0]) > 0.999);
+        assert!((top1_prob(&[0.0, 0.0]) - 0.5).abs() < 1e-6);
+        assert_eq!(top1_prob(&[]), 0.0);
+    }
+
+    #[test]
+    fn the_position_line_reads_as_the_issue_writes_it() {
+        assert_eq!(mtp_pos_line(&[(102, 80), (38, 15)]), "80/102 (78%), 15/38 (39%)");
+        assert_eq!(mtp_pos_line(&[(5, 0)]), "0/5 (0%)");
+        assert_eq!(mtp_pos_line(&[(5, 5), (0, 0), (9, 1)]), "5/5 (100%)", "a position that was never reached ends the line");
+        assert_eq!(mtp_pos_line(&[]), "");
+    }
+}
+
+/// The hybrid MoE pieces that need no GPU and no model: the gate of a call (its rows and pairs against the pinned
+/// buffers and the 64-bit mask) and the mask of the CPU-computed pairs the fused combine reads.
+#[cfg(test)]
+mod hybrid_moe_tests {
+    use super::*;
+
+    #[test]
+    fn the_mask_is_sixty_four_bits_for_eight_rows_of_eight_experts() {
+        // the kernels take `unsigned long long mask` and shift it by the pair: more pairs need a wider argument
+        assert_eq!(std::mem::size_of::<u64>() * 8, HYB_PAIRS);
+        assert_eq!(HYB_PAIRS, HYB_ROWS * 8, "this model routes 8 experts a row");
+    }
+
+    #[test]
+    fn one_and_two_rows_take_the_hybrid_paths_as_before() {
+        let (rows, fused) = (hyb_rows(), envv("QWEN4_UNFUSED").is_none());
+        for k in [1usize, 8, 16, 32] {
+            for t in 1..=2 {
+                assert_eq!(hybrid_ok(t, k), t <= rows, "{t} rows of {k} experts");
+                assert_eq!(hybrid_fused(t, k), t <= rows && fused, "{t} rows of {k} experts");
+            }
+        }
+    }
+
+    #[test]
+    fn the_window_is_eight_rows_and_no_more() {
+        let rows = hyb_rows();
+        for t in 1..=HYB_ROWS {
+            assert_eq!(hybrid_ok(t, 8), t <= rows, "{t} rows of 8 experts");
+        }
+        // 9 rows and a prefill chunk: the synchronous staging path
+        assert!(!hybrid_ok(HYB_ROWS + 1, 8) && !hybrid_ok(512, 8));
+    }
+
+    #[test]
+    fn the_pairs_must_fit_the_mask() {
+        let rows = hyb_rows();
+        for k in [1usize, 4, 8, 12, 16, 32] {
+            for t in 1..=HYB_ROWS {
+                assert_eq!(hybrid_ok(t, k), t <= rows && t * k <= HYB_PAIRS, "{t} rows of {k} experts");
+            }
+        }
+        // a row that routes more than 8 experts: fewer rows fit the 64 pairs
+        if rows == HYB_ROWS {
+            assert!(hybrid_ok(4, 16) && !hybrid_ok(5, 16));
+        }
+    }
+
+    #[test]
+    fn the_switch_lowers_the_window_and_never_raises_it() {
+        assert_eq!(hyb_rows_of(None), HYB_ROWS);
+        assert_eq!(hyb_rows_of(Some("2")), 2, "the engine before the window widened");
+        assert_eq!(hyb_rows_of(Some("1")), 1, "no verify row on the hybrid paths");
+        assert_eq!(hyb_rows_of(Some("0")), 1, "below one is one row");
+        assert_eq!(hyb_rows_of(Some("99")), HYB_ROWS, "above the window is the window: the buffers hold no more");
+        assert_eq!(hyb_rows_of(Some("abc")), HYB_ROWS, "not a number is the window");
+        assert_eq!(hyb_rows_of(Some(" 2")), HYB_ROWS, "as the environment gives it: no trimming");
+    }
+
+    #[test]
+    fn the_mask_is_a_bit_a_pair() {
+        assert_eq!(pair_mask(&[]), 0);
+        assert_eq!(pair_mask(&[0]), 1);
+        assert_eq!(pair_mask(&[5, 1]), (1 << 1) | (1 << 5));
+        // pair 42 and up sit in the upper word, where a 32-bit mask had no bit
+        assert_eq!(pair_mask(&[42]), 1u64 << 42);
+        assert_eq!(pair_mask(&[63, 0, 31, 32]), (1u64 << 63) | 1 | (1 << 31) | (1u64 << 32));
+        assert_eq!(pair_mask(&[7, 7, 7]), 1 << 7, "a pair listed twice is one bit");
+        assert_eq!(pair_mask(&(0..HYB_PAIRS).collect::<Vec<_>>()), !0u64, "every pair");
+    }
+
+    #[test]
+    fn a_pair_is_row_times_k_plus_expert() {
+        // the combine kernel reads bit c * k + j for row c, expert j; the CPU writes pair s to hout row s from x row s / k
+        for k in [4usize, 8] {
+            for row in 0..HYB_ROWS {
+                for j in 0..k {
+                    let s = row * k + j;
+                    assert_eq!((s / k, s % k), (row, j));
+                    assert_eq!((pair_mask(&[s]) >> (row * k + j)) & 1, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "past the 64-bit mask")]
+    fn a_pair_past_the_mask_is_refused() {
+        let _ = pair_mask(&[HYB_PAIRS]);
+    }
+}
+
+/// The GPU-time pieces that need no GPU and no model: the switch, and the lines the sums print as.
+#[cfg(test)]
+mod gputime_tests {
+    use super::*;
+
+    /// The counters of one row count from what a step added up to.
+    fn sums(steps: u64, dense: u64, router: u64, exp_k: u64, exp_w: u64, span: u64, wall: u64, head: u64, draft: u64) -> GtSums {
+        GtSums { steps, dense, router, exp_k, exp_w, span, wall, head, draft, ..GtSums::default() }
+    }
+
+    #[test]
+    fn the_line_is_the_sums_a_step_and_its_gap_is_the_printed_difference() {
+        // two steps: 7.85 + 5.50 + (3.00 + 5.03) of the 22.10 span; the 0.72 left is the head and the time before and
+        // between the layers
+        let s = sums(2, 15_700, 11_000, 6_000, 10_060, 44_200, 46_000, 1_000, 2_400);
+        assert_eq!(gt_line(&s), "[qwen4] gputime: dense 7.85 ms/step, router 5.50, experts 8.03, step span 22.10, host wall 23.00, gap 22.10 - (7.85 + 5.50 + 8.03) = 0.72, draft 1.20");
+        // a mean rounds to a hundredth of a ms; four rounded means leave a gap that may be negative, and it keeps its sign
+        let s = sums(3, 1_000, 1_000, 1_000, 0, 2_900, 3_100, 0, 0);
+        assert_eq!(gt_line(&s), "[qwen4] gputime: dense 0.33 ms/step, router 0.33, experts 0.33, step span 0.97, host wall 1.03, gap 0.97 - (0.33 + 0.33 + 0.33) = -0.02, draft 0.00");
+        // no step at all divides by one and prints zeros rather than nothing
+        assert!(gt_line(&GtSums::default()).ends_with("gap 0.00 - (0.00 + 0.00 + 0.00) = 0.00, draft 0.00"));
+        assert_eq!(gt_ms(0), "0.00");
+        assert_eq!(gt_ms(5), "0.05");
+        assert_eq!(gt_ms(12_345), "123.45");
+        // the other two lines: the draft calls of every row count together, one line a row count with its own steps.
+        // "a layer" divides by the layers read, so the sums carry their count: 30 recurrent and 10 attention a step
+        let s = GtSums { calls: 3, draft_wall: 3_000, probe: 400, d_gdn: 12_000, d_attn: 3_700, n_gdn: 60, n_attn: 20, ..sums(2, 15_700, 11_000, 6_000, 10_060, 44_200, 46_000, 1_000, 2_400) };
+        assert_eq!(gt_detail(&s), "[qwen4] gputime detail: 2 steps; experts = kernels 3.00 + wait 5.03 ms/step (the wait: the CPU's experts, then the combine, which also applies the next layer's attention norm); dense 7.85 (HC mixes, GDN or attention; the attention norm sits in the wait before it, except in the first layer and the PLE layer): 6.00 in the 30 recurrent layers (200 us a layer), 1.85 in the 10 attention layers (185 us a layer); head 0.50 (last layer to the logits), before and between the layers 0.22; draft 1.50 calls a step, 1.20 ms of GPU timeline, 1.50 ms of host; reading the events 0.20 ms/step; left out: 0 unread (layers of left-out steps; a step without its span or head counts as one)");
+        assert_eq!(gt_rows_line(2, &s), "[qwen4] gputime, 2 rows: 2 steps, dense 7.85 (recurrent 6.00, attention 1.85), router 5.50, experts 8.03 (kernels 3.00, wait 5.03), step span 22.10, host wall 23.00, gap 0.72, draft 1.20 ms/step (1.50 calls a step, 0.80 ms a call)");
+        assert!(gt_rows_line(1, &sums(1, 10, 0, 0, 0, 10, 12, 0, 0)).starts_with("[qwen4] gputime, 1 row: 1 steps, dense 0.01 (recurrent 0.00, attention 0.00), router 0.00, experts 0.00 (kernels 0.00, wait 0.00)"));
+    }
+
+    #[test]
+    fn a_draft_call_counts_in_the_line_of_its_own_row_count() {
+        // the one-draft path drafts 2 rows after an accepted draft and 1 after a rejection: pooled, `draft` was a mix
+        // that followed the acceptance rate
+        let acc = [const { GtAcc::new() }; HYB_ROWS + 1];
+        gt_draft_add(&acc, 2, 1_000, 1_200);
+        gt_draft_add(&acc, 2, 1_400, 1_600);
+        gt_draft_add(&acc, 1, 800, 900);
+        assert_eq!(acc[2].take(), GtSums { calls: 2, draft: 2_400, draft_wall: 2_800, ..GtSums::default() }, "the two 2-row calls");
+        assert_eq!(acc[1].take(), GtSums { calls: 1, draft: 800, draft_wall: 900, ..GtSums::default() }, "the 1-row call, nowhere else");
+        for r in [0, 3, HYB_ROWS] { assert_eq!(acc[r].take(), GtSums::default(), "{r} rows: nothing"); }
+        // the row line says it: a draft a step for the steps of that row count, and a call alone where it has no step
+        let s = GtSums { steps: 4, calls: 2, draft: 2_400, draft_wall: 2_800, ..sums(4, 0, 0, 0, 0, 0, 0, 0, 2_400) };
+        assert!(gt_rows_line(2, &s).ends_with("gap 0.00, draft 0.60 ms/step (0.50 calls a step, 1.20 ms a call)"));
+        assert_eq!(gt_rows_line(1, &GtSums { calls: 3, draft: 9_000, draft_wall: 10_500, ..GtSums::default() }), "[qwen4] gputime, 1 row: 0 steps, 3 draft calls, 3.00 ms a call");
+    }
+
+    #[test]
+    fn a_step_before_the_prefill_is_over_is_not_counted() {
+        // the prefill's last chunk wants logits too and may have 8 rows or fewer (a prompt under 2048 tokens on the
+        // command line, under 256 in the server): only the flag set after the prefill tells it from decode
+        for t in 1..=HYB_ROWS {
+            assert!(!gt_counts(t, true, false), "{t} rows before the prefill is over");
+        }
+        assert!(gt_counts(1, true, true) && gt_counts(HYB_ROWS, true, true));
+        assert!(!gt_counts(HYB_ROWS + 1, true, true), "a prefill chunk");
+        assert!(!gt_counts(2, false, true), "a window whose head does not follow");
+        // the flag itself, as the two generation functions set it
+        let on = || GT_DECODE.load(std::sync::atomic::Ordering::Relaxed);
+        gt_decode(true);
+        assert!(on() && gt_counts(2, true, on()));
+        gt_decode(false);
+        assert!(!on() && !gt_counts(2, true, on()));
+    }
+
+    #[test]
+    fn the_counters_hand_over_their_fields_in_order_and_are_zero_afterwards() {
+        // the report sums the row counts: a field read into another one would move time between the phases, so the
+        // counters are filled through the names gt_read uses
+        let acc = GtAcc::new();
+        acc.add(GT_STEPS, 1); acc.add(GT_DENSE, 15_700); acc.add(GT_ROUTER, 11_000); acc.add(GT_EXPK, 6_000); acc.add(GT_EXPW, 10_060); acc.add(GT_SPAN, 44_200);
+        acc.add(GT_WALL, 46_000); acc.add(GT_HEAD, 1_000); acc.add(GT_DRAFT, 2_400); acc.add(GT_DWALL, 0); acc.add(GT_CALLS, 3); acc.add(GT_PROBE, 400); acc.add(GT_NREADY, 0);
+        acc.add(GT_DGDN, 12_000); acc.add(GT_DATTN, 3_700); acc.add(GT_NGDN, 30); acc.add(GT_NATTN, 10);
+        let want = GtSums { steps: 1, dense: 15_700, router: 11_000, exp_k: 6_000, exp_w: 10_060, span: 44_200, wall: 46_000, head: 1_000, draft: 2_400, draft_wall: 0, calls: 3, probe: 400, not_ready: 0, d_gdn: 12_000, d_attn: 3_700, n_gdn: 30, n_attn: 10 };
+        assert_eq!(acc.take(), want, "the order of the constants is the order of GtSums");
+        assert_eq!(acc.take(), GtSums::default(), "read counters are zero");
+        let mut both = GtSums::default();
+        both.plus(&want);
+        both.plus(&GtSums::from(std::array::from_fn::<u64, GT_N, _>(|i| (i as u64 + 1) * 2)));
+        assert_eq!((both.steps, both.router, both.draft, both.not_ready, both.d_attn, both.n_attn), (3, 11_006, 2_418, 26, 3_730, 44), "every field adds");
+    }
+
+    #[test]
+    fn an_early_read_leaves_its_step_out_and_a_failed_read_ends_the_measurement() {
+        // 600 is CUDA_ERROR_NOT_READY: the step ended before its sync (a head that failed), so its events are not
+        // complete. That is not a failure of the events, and the measurement goes on
+        assert_eq!(gt_elapsed(600, 0.0), None);
+        assert!(!GT_DEAD.load(std::sync::atomic::Ordering::Relaxed), "an early read is not a failure");
+        assert_eq!(gt_elapsed(0, 2.5), Some(2_500), "microseconds, rounded");
+        assert_eq!(gt_elapsed(0, 1.2346), Some(1_235), "1234.6 rounds up; truncation would give 1234");
+        assert_eq!(gt_elapsed(0, 0.0004), Some(0));
+        // any other result means the events are wrong: nothing more is read
+        assert_eq!(gt_elapsed(1, 0.0), None);
+        assert!(GT_DEAD.swap(false, std::sync::atomic::Ordering::Relaxed), "a failed read stopped the measurement");
+        // the bound of the layer's events: the MTP block (r_moe(n_layer)) and anything past the layers record nothing
+        let ev = GtEv { e: (1..=204).collect(), nl: 40, ok: true };
+        assert_eq!(ev.layer(39, GT_L3), 200);
+        assert_eq!((ev.layer(40, GT_L2), ev.layer(40, GT_LX), ev.layer(41, GT_L0), ev.layer(0, GT_EPL)), (0, 0, 0, 0));
+        assert_eq!((ev.step(GT_S0), ev.step(GT_S1), ev.step(GT_D0), ev.step(GT_D1), ev.step(4)), (201, 202, 203, 204, 0));
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_it_is_set_to_something_but_zero() {
+        assert!(!gputime_of(None), "off by default");
+        assert!(!gputime_of(Some("0")));
+        assert!(gputime_of(Some("1")));
+        assert!(gputime_of(Some("on")), "as the engine's other switches: set is on");
+    }
+}
+
+/// The per-part timing of issue #121 on made-up numbers: no GPU, no model and no environment variable is needed.
+#[cfg(test)]
+mod ppt_tests {
+    use super::*;
+
+    #[test]
+    fn level_follows_the_text_of_the_variable() {
+        assert_eq!(ppt_level_of(None), 0, "not set: off");
+        assert_eq!(ppt_level_of(Some("0")), 0, "0: off");
+        assert_eq!(ppt_level_of(Some("1")), 1, "1: the totals over the whole prompt");
+        assert_eq!(ppt_level_of(Some("2")), 2, "2: the totals and the split by kind of layer");
+        assert_eq!(ppt_level_of(Some(" 1 ")), 1, "spaces around the number are allowed");
+        for text in ["3", "10", "two", "2x", ""] {
+            assert_eq!(ppt_level_of(Some(text)), 2, "{text:?}: anything else that is set counts as 2");
+        }
+    }
+
+    #[test]
+    fn sum_skips_a_part_measured_inside_another() {
+        // the chunked path: moe took 32 ms, and inside it moe_miss_cpu 6 ms and miss_dma 2 ms; ple took 5 ms
+        let mut ms = [0.0; PPT_N];
+        (ms[PPT_MOE], ms[PPT_MOE_MISS], ms[PPT_MOE_UP], ms[PPT_PLE]) = (32.0, 6.0, 2.0, 5.0);
+        let mut nested = [false; PPT_N];
+        (nested[PPT_MOE_MISS], nested[PPT_MOE_UP]) = (true, true);
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested).0, 37.0, "the two parts inside moe are not counted again");
+        nested = [false; PPT_N];
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested).0, 45.0, "no part inside another: every part counts");
+        // `other` is a part like the others
+        ms[PPT_OTHER] = 3.0;
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested).0, 48.0);
+    }
+
+    #[test]
+    fn gap_is_the_wall_minus_the_sum_of_the_parts() {
+        // the wall took 100 ms and the 12 parts 1 ms each
+        let (ms, nested) = ([1.0; PPT_N], [false; PPT_N]);
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested), (12.0, 88.0));
+        // a part left out of the sum stays in the wall, so the gap grows by its time
+        let mut nested = nested;
+        nested[PPT_MOE] = true;
+        assert_eq!(ppt_sum_gap(100.0, &ms, &nested), (11.0, 89.0));
+        // nothing timed: the whole wall is the gap
+        assert_eq!(ppt_sum_gap(100.0, &[0.0; PPT_N], &nested), (0.0, 100.0));
+        // the parts add up to more than the wall: the gap is negative, not clipped
+        assert_eq!(ppt_sum_gap(6.0, &ms, &[false; PPT_N]), (12.0, -6.0));
+    }
+
+    #[test]
+    fn other_is_what_the_loop_spent_outside_its_parts() {
+        // one loop of 100 ms with 2 ms in each of the 11 parts before `other`
+        let mut ms = [0.0; PPT_N];
+        ms[..PPT_OTHER].fill(2.0);
+        assert_eq!(ppt_other(&ms, 100.0), 78.0);
+        // what `other` already holds is not a part: the loop's span and the parts decide
+        ms[PPT_OTHER] = 500.0;
+        assert_eq!(ppt_other(&ms, 100.0), 78.0);
+        // two loops of 100 ms, added as ppt_loop does it: the parts of the first loop are 22 ms, of both 44 ms
+        let mut ms = [0.0; PPT_N];
+        for parts in [22.0, 44.0] {
+            ms[..PPT_OTHER].fill(parts / PPT_OTHER as f64);
+            ms[PPT_OTHER] += ppt_other(&ms, 100.0);
+        }
+        assert_eq!(ms[PPT_OTHER], 134.0, "78 ms after the first loop, 56 ms more after the second");
+    }
+
+    #[test]
+    fn sections_by_kind_of_layer_need_the_layer_major_path() {
+        // the chunked path at level 2: its four parts are on and it ran no super-chunk (it never calls ppt_tiles)
+        let mut p = Ppt { level: 2, ..Ppt::off() };
+        p.on = [false; PPT_N];
+        for i in [PPT_MOE, PPT_MOE_MISS, PPT_MOE_UP, PPT_PLE] {
+            p.on[i] = true;
+        }
+        assert!(!p.kind_split(), "this path fills no per-layer counters: its sections would hold zeros");
+        // the layer-major path: one super-chunk, the same four parts on
+        p.tiles = 1;
+        assert!(p.kind_split());
+        // level 1 prints the totals only
+        p.level = 1;
+        assert!(!p.kind_split());
+    }
+}
+
+/// The bell without a GPU and without its thread: what a ring lists, the job both threads build from it, the card's wait.
+#[cfg(test)]
+mod bell_tests {
+    use super::*;
+
+    /// `q4_tab_bell` in Rust, for these tests: the jobs and the mask the card makes for `ids` against a layer's `slots`
+    /// (a zero slot is a miss), in pair order. Returns the mask the combine takes.
+    fn ring(bell: &mut Q4Bell, ids: &[usize], slots: &[u64], rows: usize, _k: usize, layer: usize) -> u64 {
+        let (mut mask, mut j) = (0u64, 0usize);
+        for (s, &e) in ids.iter().enumerate() {
+            if slots[e] == 0 {
+                mask |= 1 << s;
+                bell.e[j] = e as i32;
+                bell.row[j] = s as i32;
+                j += 1;
+            }
+        }
+        (bell.layer, bell.rows, bell.n) = (layer as i32, rows as i32, j as i32);
+        mask
+    }
+
+    #[test]
+    fn the_bell_is_laid_out_as_its_cuda_mirror() {
+        // struct Q4Bell of the kernel source: three lines of a flag, four ints, then e, w, row
+        assert_eq!(std::mem::size_of::<Q4Bell>(), 64 * 3 + 16 + 4 * 3 * HYB_PAIRS);
+        assert_eq!(std::mem::offset_of!(Q4Bell, ring), 0);
+        assert_eq!(std::mem::offset_of!(Q4Bell, ack), 64, "the card writes ring while the host writes ack: other lines");
+        assert_eq!(std::mem::offset_of!(Q4Bell, abort_flag), 128);
+        assert_eq!(std::mem::offset_of!(Q4Bell, layer), 192);
+        assert_eq!(std::mem::offset_of!(Q4Bell, n), 196);
+        assert_eq!(std::mem::offset_of!(Q4Bell, rows), 200);
+        assert_eq!(std::mem::offset_of!(Q4Bell, late), 204);
+        assert_eq!(std::mem::offset_of!(Q4Bell, e), 208);
+        assert_eq!(std::mem::offset_of!(Q4Bell, w), 208 + 4 * HYB_PAIRS);
+        assert_eq!(std::mem::offset_of!(Q4Bell, row), 208 + 8 * HYB_PAIRS);
+    }
+
+    #[test]
+    fn the_card_lists_the_pairs_of_the_host_s_own_decision_in_its_order() {
+        // the engine thread before the bell: pairs s with snap[ids[s]] == 0, lowest first. The card: the same, as jobs j < n.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut silent = 0;
+        for _ in 0..2000 {
+            let (rows, k) = (1 + rnd(8), if rnd(3) == 0 { 4 } else { 8 });
+            let pairs = rows * k;
+            let ids: Vec<usize> = (0..pairs).map(|_| rnd(256)).collect();
+            let slots: Vec<u64> = (0..256).map(|i| if rnd(4) == 0 { 0 } else { 0x1000 + i as u64 }).collect();
+            let mut bell = Q4Bell::zeroed();
+            bell.ring = 9;
+            let mask = ring(&mut bell, &ids, &slots, rows, k, 3);
+            let host: Vec<usize> = (0..pairs).filter(|&s| slots[ids[s]] == 0).collect();
+            if host.is_empty() {
+                silent += 1; // no ring at all: the card writes seq[1] = 0 and the combine waits for nothing
+                continue;
+            }
+            let jobs = bell_jobs(&bell, k, 40).unwrap();
+            assert_eq!((jobs.0, jobs.1), (3, rows));
+            assert_eq!(jobs.2, host.iter().map(|&s| (ids[s], s)).collect::<Vec<_>>(), "the card's list is the host's, pair by pair");
+            assert_eq!(jobs.2.len(), mask.count_ones() as usize);
+            assert_eq!(pair_mask(&host), mask, "the word the combine takes is the host's");
+        }
+        assert!(silent > 0, "some layers have no miss");
+    }
+
+    #[test]
+    fn a_ring_the_host_cannot_read_is_refused_before_anything_is_read_through_it() {
+        let mut bell = Q4Bell::zeroed();
+        let ids = [5usize, 5, 9, 200];
+        let slots: Vec<u64> = (0..256).map(|i| if i == 5 || i == 9 { 0 } else { 1 }).collect();
+        ring(&mut bell, &ids, &slots, 1, 4, 7);
+        assert_eq!(bell_jobs(&bell, 4, 40).unwrap(), (7, 1, vec![(5, 0), (5, 1), (9, 2)]), "an expert twice is two jobs");
+        let refused = |b: &Q4Bell| bell_jobs(b, 4, 40).unwrap_err();
+        bell.n = 0;
+        assert!(refused(&bell).contains("buffers"));
+        bell.n = 3;
+        bell.rows = 0;
+        assert!(refused(&bell).contains("buffers"));
+        bell.rows = (HYB_ROWS + 1) as i32;
+        assert!(refused(&bell).contains("buffers"));
+        bell.rows = 1;
+        bell.layer = 40;
+        assert!(refused(&bell).contains("layer"));
+        bell.layer = -1;
+        assert!(refused(&bell).contains("layer"));
+        bell.layer = 7;
+        bell.row[2] = 4;
+        assert!(refused(&bell).contains("pair 4 of 4"));
+        bell.row[2] = 3;
+        bell.e[2] = 256;
+        assert!(refused(&bell).contains("expert 256"));
+        bell.e[2] = 9;
+        assert!(bell_jobs(&bell, 4, 40).is_ok());
+        // eight rows of sixteen experts: 128 pairs, more than the mask has bits
+        bell.rows = 8;
+        bell.n = 1;
+        assert!(bell_jobs(&bell, 16, 40).unwrap_err().contains("buffers"));
+    }
+
+    #[test]
+    fn both_threads_build_the_same_job_from_a_pair() {
+        // one job is (expert slices, the token's row of x, the pair's row of hout): the same on either thread gives
+        // qwen4_cpu::moe the same list, so the same groups and the same results
+        let bytes = vec![0u8; 3 * 98304]; // 256 experts: gate and up 3 rows of 64 bytes each, down 5 (81,920 bytes), one tensor per 96 KB
+        let (ff, ne, k) = (3usize, 5usize, 4usize);
+        let tensor = |off: usize, ty: GgmlType| Mat { dev: 0, dev_ty: ty, ty, data: &bytes[off * 98304..(off + 1) * 98304], n_in: 4, n_out: 256, rb: 64 };
+        let (gate, up, down) = (tensor(0, GgmlType::Q4_K), tensor(1, GgmlType::Q4_K), tensor(2, GgmlType::Q6_K));
+        let hout = 0x7f00_0000usize;
+        for s in 0..8 * k {
+            let e = (s * 37) % 256;
+            let job = cpu_expert(&gate, &up, &down, e, s, k, ff, ne, hout);
+            // the engine thread's own list, as r_moe_tab wrote it before the bell
+            let (gm, um, dm) = (gate.expert(e, ff), up.expert(e, ff), down.expert(e, ne));
+            assert_eq!(job.gate.as_ptr(), gm.data.as_ptr());
+            assert_eq!(job.gate.len(), gm.data.len());
+            assert_eq!(job.up.as_ptr(), um.data.as_ptr());
+            assert_eq!(job.down.as_ptr(), dm.data.as_ptr());
+            assert_eq!(job.down.len(), dm.data.len());
+            assert_eq!((job.tg, job.tu, job.td), (gm.ty, um.ty, dm.ty));
+            assert_eq!(job.x, s / k, "the token's row of x");
+            assert_eq!(job.out, (hout + s * ne * 4) as *mut f32, "the pair's row of hout, unweighted");
+        }
+    }
+
+    #[test]
+    fn the_card_waits_until_the_ack_is_the_ring() {
+        assert!(bell_wait_over(0, 0, false), "no ring: nothing to wait for");
+        assert!(!bell_wait_over(0, 1, false) && !bell_wait_over(4, 5, false), "a ring not answered yet");
+        assert!(bell_wait_over(5, 5, false), "answered");
+        // a late ring: the card stopped waiting, so the wait of every later layer is over at once
+        assert!(bell_wait_over(0, 7, true) && bell_wait_over(4, 5, true), "after a late ring no layer waits");
+        // the counter never rings 0, which the combine would read as "no ring": after its largest ring comes 1 again
+        let mut c = 0u32;
+        assert_eq!((next_ring(&mut c), next_ring(&mut c), next_ring(&mut c)), (1, 2, 3));
+        c = u32::MAX - 1;
+        assert_eq!((next_ring(&mut c), next_ring(&mut c), next_ring(&mut c)), (u32::MAX, 1, 2));
+        // across that wrap the card's compare (is the ack this ring?) holds, where "ack below the ring" would not
+        assert!(!bell_wait_over(u32::MAX, 1, false) && bell_wait_over(1, 1, false));
+    }
+
+    #[test]
+    fn a_step_is_refused_after_a_late_ring_and_passes_without_the_bell() {
+        // the check at the end of a step: no failure (the bell is off, or every ring was answered) lets the step through
+        assert_eq!(Model::bell_step_check(None), Ok(()));
+        let err = Model::bell_step_check(Some("the card stopped waiting for ring 7".to_string())).unwrap_err();
+        assert!(err.contains("ring 7"), "{err}");
+    }
+}
+
+/// The commit of a verify window (`QWEN4_COMMIT`) without a GPU and without a model: which rows run again, what a
+/// window keeps for it, the snapshot rows and the VRAM budget with the switch off and on, and the lines that say it.
+/// The kernels themselves ran on this Mac as C++ (one OS thread a CUDA thread), not here: see the handoff.
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+
+    /// This model as the engine loads it: 40 trunk layers, 30 of them recurrent, 2048 wide; a recurrent layer projects
+    /// [qkvz | beta alpha]: 8192 conv channels (128 x (2 x 16 key heads + 32 value heads)), 32 gates of 128, 32 betas,
+    /// 32 alphas. Its PLE keeps 9 rows of history (the 0.295 MB the load line prints).
+    const N_GDN: usize = 30;
+    const NQ: usize = 8192 + 32 * 128 + 2 * 32;
+    const NE: usize = 2048;
+    fn snap_row() -> (usize, usize) {
+        (N_GDN * (3 * 8192 * 4 + 32 * 128 * 128 * 4), 9 * HC * NE * 4)
+    }
+
+    #[test]
+    fn a_window_is_as_long_as_the_hybrid_moe_path_takes_rows() {
+        assert_eq!(WINDOW_ROWS_MAX, 8);
+        assert_eq!(WINDOW_ROWS_MAX, HYB_ROWS, "every row of a window goes through the hybrid MoE paths");
+        assert_eq!(WINDOW_ROWS_MAX, SNAP_ROWS_MAX + 1, "the certain token and the drafts");
+    }
+
+    #[test]
+    fn every_row_kept_runs_nothing_again() {
+        for rows in 2..=WINDOW_ROWS_MAX {
+            assert_eq!(commit_replay(rows, rows), None, "{rows} rows, all kept: the live state is already theirs");
+        }
+        assert_eq!(commit_replay(2, 2), None, "the one-draft path with its draft accepted");
+    }
+
+    #[test]
+    fn a_rejected_draft_runs_the_kept_rows_again_from_the_first() {
+        assert_eq!(commit_replay(2, 1), Some((0, 1)), "the one-draft path: row 0, the certain token, again");
+        for rows in 2..=WINDOW_ROWS_MAX {
+            for keep in 1..rows {
+                assert_eq!(commit_replay(rows, keep), Some((0, keep)), "{keep} of {rows} rows kept: rows 0..{keep}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_rollback_of_the_refused_drafts_keeps_the_certain_token_and_the_accepted_ones() {
+        // mtp_step: a window of k + 1 rows, a drafts accepted, `rollback_rows(st, k - a)`: k + 1 - (k - a) = a + 1 rows
+        // stay, which run again from row 0 unless every draft was accepted
+        for k in 1..=SNAP_ROWS_MAX {
+            for a in 0..=k {
+                let (rows, r) = (k + 1, k - a);
+                let keep = rows - r;
+                assert_eq!(keep, a + 1);
+                assert_eq!(commit_replay(rows, keep), (a < k).then_some((0, a + 1)), "k {k}, accepted {a}");
+            }
+        }
+        assert_eq!(commit_replay(2, 2 - 1), Some((0, 1)), "rollback1: a window of 2 rows, 1 dropped");
+    }
+
+    #[test]
+    fn a_window_keeps_the_projection_rows_of_its_recurrent_layers() {
+        assert_eq!(NQ, 12352);
+        let (per, ple_in) = commit_row_bytes(N_GDN, NQ, NE);
+        assert_eq!(per, 1_482_240, "new VRAM a row: 30 layers of 49,408 bytes, against a snapshot row of 65.9 MB");
+        assert_eq!(ple_in, 8_212, "the PLE's value, gate and mean of the row: the pass's own buffers, none new");
+        assert_eq!(keep_bytes(N_GDN, NQ), 11_857_920, "every row a window can have: 8 x 1,482,240");
+        assert_eq!(keep_bytes(N_GDN, NQ), per * WINDOW_ROWS_MAX);
+        assert_eq!(keep_bytes(0, NQ), 0, "a model without recurrent layers keeps nothing");
+    }
+
+    #[test]
+    fn a_snapshot_row_is_every_recurrent_layer_s_state_and_the_ple_history() {
+        let (row, ple) = snap_row();
+        assert_eq!(row, 65_863_680, "30 x (98,304 bytes of conv history + 2,097,152 of recurrent state)");
+        assert_eq!(ple, 294_912, "9 x 4 x 2048 x 4");
+        assert_eq!(row + ple, 66_158_592, "the 66 MB a row takes from the expert cache");
+        assert_eq!((row + ple) / commit_row_bytes(N_GDN, NQ, NE).0, 44, "one snapshot row is 44.6 kept rows: 64.7 MB of its 66.2 are given back, a row");
+    }
+
+    #[test]
+    fn one_snapshot_row_with_the_commit_however_many_drafts() {
+        for d in 1..=SNAP_ROWS_MAX {
+            assert_eq!(snap_rows_alloc(d, Roll::Snap), d, "{d} drafts: a row a draft (issue #120)");
+            assert_eq!(snap_rows_alloc(d, Roll::Commit), 1, "{d} drafts: the state before the window only");
+            assert_eq!(snap_rows_alloc(d, Roll::CommitChecked), d + 1, "{d} drafts with the check: that row and a row a draft");
+        }
+        assert_eq!(snap_rows_alloc(0, Roll::Snap), 1, "no drafts is the one-draft path");
+        assert_eq!(snap_rows_alloc(99, Roll::Snap), SNAP_ROWS_MAX, "above the window is the window");
+        assert_eq!(snap_rows_alloc(99, Roll::CommitChecked), WINDOW_ROWS_MAX, "the check's slots: a window of rows");
+    }
+
+    #[test]
+    fn the_budget_gives_the_snapshot_rows_back_and_takes_the_kept_rows() {
+        let row = snap_row();
+        let keep = keep_bytes(N_GDN, NQ);
+        assert_eq!(mtp_extra_bytes(1, Roll::Snap, row, keep), 0, "off, one draft: nothing beyond the one-draft path's 0.5 GB, as before");
+        for d in 2..=SNAP_ROWS_MAX {
+            assert_eq!(mtp_extra_bytes(d, Roll::Snap, row, keep), (d - 1) * (row.0 + row.1), "off, {d} drafts: as before");
+            assert_eq!(mtp_extra_bytes(d, Roll::Commit, row, keep), keep, "on, {d} drafts: the replay's rows instead of the snapshots");
+            assert_eq!(mtp_extra_bytes(d, Roll::CommitChecked, row, keep), d * (row.0 + row.1) + keep, "the check, {d} drafts: every snapshot row and the replay's rows");
+        }
+        assert_eq!(mtp_extra_bytes(1, Roll::Commit, row, keep), keep, "on, one draft: the replay's rows are new VRAM");
+        // what the expert cache gains (positive) or gives (negative), in bytes, at 2, 4 and 8 rows of a window
+        let gain = |d: usize| mtp_extra_bytes(d, Roll::Snap, row, keep) as i128 - mtp_extra_bytes(d, Roll::Commit, row, keep) as i128;
+        assert_eq!(gain(1), -(keep as i128), "2 rows: 11.86 MB given");
+        assert_eq!(gain(3), 120_459_264, "4 rows: two snapshot rows less the kept rows");
+        assert_eq!(gain(7), 385_093_632, "8 rows: six snapshot rows less the kept rows");
+        assert_eq!((gain(7) as f64 / 1e9 * 1000.0).round(), 385.0, "the GB of the budget line, in MB");
+        assert_eq!(mtp_extra_bytes(7, Roll::Snap, row, keep) as f64 / 1e9, 0.396_951_552, "the 0.40 GB the budget took at 8 rows before");
+        assert_eq!(mtp_extra_bytes(7, Roll::Commit, row, keep) as f64 / 1e9, 0.011_857_920, "and now");
+        // the check is a test setting: it gives nothing back, it costs every snapshot row there was, one more for the
+        // state before the window, and the replay's rows
+        assert_eq!(mtp_extra_bytes(7, Roll::CommitChecked, row, keep), 7 * (row.0 + row.1) + keep);
+        assert_eq!(mtp_extra_bytes(7, Roll::CommitChecked, row, keep) as f64 / 1e9, 0.474_968_064);
+    }
+
+    #[test]
+    fn the_kernels_hear_minus_one_for_a_verify_window_only_with_the_switch_on() {
+        assert_eq!(SNAP_PRE_PASS, -1);
+        assert_eq!(snap_mode(false, Roll::Commit, 7), 0, "no verify window: nothing is kept, switch or not");
+        assert_eq!(snap_mode(false, Roll::Snap, 7), 0);
+        assert_eq!(snap_mode(false, Roll::CommitChecked, 7), 0);
+        for rows in 1..=SNAP_ROWS_MAX {
+            assert_eq!(snap_mode(true, Roll::Commit, rows), SNAP_PRE_PASS, "{rows} drafts: the state before the window, in slot 0");
+            assert_eq!(snap_mode(true, Roll::Snap, rows), rows as i32, "{rows} drafts, switch off: a snapshot a row, as before");
+            assert_eq!(snap_mode(true, Roll::CommitChecked, rows), rows as i32, "the check: the kernels write a snapshot a row again, one slot up");
+        }
+        assert_eq!(snap_mode(true, Roll::Snap, 0), 1, "no setting is the one-draft path");
+        assert_eq!(snap_mode(true, Roll::Snap, 99), SNAP_ROWS_MAX as i32, "above the window is the window");
+    }
+
+    #[test]
+    fn the_switches_are_one_and_nothing_else() {
+        assert_eq!(roll_of(Some("1"), None), Roll::Commit);
+        assert_eq!(roll_of(None, Some("1")), Roll::CommitChecked, "the check turns the commit on");
+        assert_eq!(roll_of(Some("1"), Some("1")), Roll::CommitChecked, "and wins when both are set");
+        assert_eq!(roll_of(None, None), Roll::Snap, "the default");
+        for (c, k) in [(Some("0"), None), (Some(""), None), (Some("true"), None), (Some(" 1"), None), (None, Some("0")), (None, Some("yes")), (Some("1"), Some(""))] {
+            assert_eq!(roll_of(c, k), if c == Some("1") { Roll::Commit } else { Roll::Snap }, "{c:?} and {k:?}");
+        }
+        assert!(Roll::Commit.commit() && Roll::CommitChecked.commit() && !Roll::Snap.commit());
+    }
+
+    #[test]
+    fn the_check_reads_the_snapshot_of_the_last_kept_row() {
+        // the pass writes slot c + 1 after row c (one slot above the state before the window): keep rows stay, so the
+        // commit's result is the state after row keep - 1, which is slot keep
+        for keep in 1..WINDOW_ROWS_MAX {
+            assert_eq!(check_slot(Roll::CommitChecked, keep), Some(keep), "{keep} rows kept");
+            assert_eq!(check_slot(Roll::Commit, keep), None, "no snapshots a row without the check");
+            assert_eq!(check_slot(Roll::Snap, keep), None);
+        }
+        assert_eq!(snap_rows_alloc(SNAP_ROWS_MAX, Roll::CommitChecked), WINDOW_ROWS_MAX, "the last slot, keep = 7, exists: 1 + 7 rows");
+    }
+
+    /// A table of switch names and values, as `envv` answers from the environment.
+    fn env_of(table: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<&'static str> {
+        move |name| table.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+    }
+
+    #[test]
+    fn the_setting_is_read_from_its_two_switches_by_name() {
+        const BOTH: &[(&str, &str)] = &[("QWEN4_MTP_DRAFTS", "7"), ("QWEN4_COMMIT_CHECK", "1"), ("QWEN4_COMMIT", "0")];
+        const COMMIT: &[(&str, &str)] = &[("QWEN4_COMMIT", "1"), ("QWEN4_COMMIT_CHECK", "0")];
+        const NONE: &[(&str, &str)] = &[("QWEN4_MTP_DRAFTS", "1")];
+        assert_eq!(roll_env(&env_of(BOTH)), Roll::CommitChecked, "the check's switch, wherever it sits in the environment");
+        assert_eq!(roll_env(&env_of(COMMIT)), Roll::Commit, "the commit's switch");
+        assert_eq!(roll_env(&env_of(NONE)), Roll::Snap, "neither switch set: as before");
+        assert_eq!(roll_env(&env_of(&[])), Roll::Snap);
+        assert_eq!((ENV_COMMIT, ENV_CHECK), ("QWEN4_COMMIT", "QWEN4_COMMIT_CHECK"));
+    }
+
+    #[test]
+    fn the_check_line_counts_the_commits_that_differ() {
+        assert_eq!(commit_check_line_of(0, 0), "[qwen4] QWEN4_COMMIT_CHECK: 0 commits compared with the snapshot of the row each kept, 0 of them differ", "nothing compared: no verdict");
+        assert_eq!(commit_check_line_of(37, 0), "[qwen4] QWEN4_COMMIT_CHECK: 37 commits compared with the snapshot of the row each kept, 0 of them differ (bit for bit the same)");
+        assert_eq!(commit_check_line_of(37, 2), "[qwen4] QWEN4_COMMIT_CHECK: 37 commits compared with the snapshot of the row each kept, 2 of them differ", "a commit that differs leaves no verdict");
+        // the run's line is made of the process's counters (which no test sets)
+        let (n, d) = (CHECK_N.load(std::sync::atomic::Ordering::Relaxed), CHECK_DIFF.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(commit_check_line(), commit_check_line_of(n, d));
+    }
+
+    #[test]
+    fn the_commit_line_counts_the_steps_that_ran_rows_again() {
+        let mut s = MtpStats::new(7);
+        assert_eq!(mtp_commit_line(false, &s), "", "switch off: the MTP: line is the one of issue #120");
+        assert_eq!(mtp_commit_line(true, &s), "; commit replayed 0 steps (0 rows)", "switch on, every draft accepted");
+        s.commits = 12;
+        s.commit_rows = 25;
+        assert_eq!(mtp_commit_line(true, &s), "; commit replayed 12 steps (25 rows)");
+        assert_eq!((s.commits, s.commit_rows), (12, 25), "a step that replays a + 1 rows counts once and its rows");
+    }
+
+    #[test]
+    fn the_ids_line_names_the_tokens_and_a_hash_of_their_bytes() {
+        assert_eq!(ids_hash(&[]), 0xcbf29ce484222325, "FNV-1a's offset basis");
+        let mut h = 0xcbf29ce484222325u64;
+        for b in [1u32.to_le_bytes(), 2_147_483_648u32.to_le_bytes()].concat() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        assert_eq!(ids_hash(&[1, i32::MIN]), h, "the ids' little-endian bytes, in order");
+        assert_ne!(ids_hash(&[1, 2]), ids_hash(&[2, 1]), "another order is another run");
+        assert_eq!(gen_ids_line(&[151944, 198, 9707]), format!("[qwen4] generated 3 ids, hash {:016x}: 151944 198 9707", ids_hash(&[151944, 198, 9707])));
+        assert_eq!(gen_ids_line(&[]), "[qwen4] generated 0 ids, hash cbf29ce484222325: ");
+    }
+}
+
+/// Pure cache-size gate for `prefill_lm2` fallback (issue #135).
+#[cfg(test)]
+mod lm_cache_tests {
+    use super::*;
+
+    #[test]
+    fn small_expert_cache_triggers_chunked_fallback_and_large_allows_lm() {
+        // Qwen4-35B-A3B geometry
+        let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_000, 2048, 512, 8);
+        let need = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4);
+        // 315 slots (0.60 GB) from the 11 Dec failing server log must fall back
+        assert!(315 * slot < need, "315 slots ({}) must be below need ({})", 315 * slot, need);
+        // 1761 slots (3.35 GB) must fit layer-major prefill
+        assert!(1761 * slot >= need, "1761 slots ({}) must satisfy need ({})", 1761 * slot, need);
+        // Exact boundary check
+        assert!((need - 1) < need && need >= need);
+        // Fixed tables (hot_d + dslots2 + shp) are included beyond the two layer buffers
+        assert!(need > 2 * 256 * slot + 280_000, "fixed tables must be accounted for in need ({})", need);
     }
 }

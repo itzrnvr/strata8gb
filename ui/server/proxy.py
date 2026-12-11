@@ -15,6 +15,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -55,8 +56,16 @@ QWEN4_DEFAULTS = {
     "expert_cache_gb": 0,
     "host_cache_gb": 0,
     "chunk": 0,
+    "ram_limit_gb": 0,    # total model RAM budget for pinned experts (0 = automatic: QWEN4_LOCK_FREE_GB env)
+    "vram_limit_gb": 0,   # total model VRAM budget (0 = automatic expert cache)
     "env": {"QWEN4_NO_KVSTAGE": "1"},
 }
+
+# VRAM the Qwen4 engine always spends before the expert cache, so vram_limit_gb is a TOTAL
+# driver-used budget: dense weights (2.50 GB) + indexer (0.76 GB) + VRAM KV cells (0.12 GB)
+# at 1M context on nvfp4c + CUDA context/workspace/driver remainder (~1.0 GB, measured:
+# driver total minus the itemized buffers). The expert cache gets the rest above this.
+_VRAM_FIXED_GB = 4.4
 
 # The flat Inkling keys are unchanged: the current UI reads them and sends them back.
 DEFAULT_CONFIG = {
@@ -121,6 +130,223 @@ _models_error = None             # the last model_dirs scan error (managed mode)
 _external_models_error = None    # the live engine's /v1/models error (external mode)
 
 
+def _now():
+    """Clock for the live-request registry: tests pass explicit `now` values or patch this."""
+    return time.time()
+
+
+def _prompt_estimate(j):
+    """(prompt_tokens_est, prompt_chars) for a request body, by the counters' chars//4 method.
+
+    Well-formed bodies match `_counters` exactly: per-message `len(str(content)) // 4` for a
+    `messages` list, else `len(str(prompt)) // 4`. A non-dict message (which the counter
+    expression rejects) is measured as `len(str(message))` here so a record still starts.
+    """
+    if not isinstance(j, dict):
+        return 0, 0
+    msgs = j.get("messages")
+    if isinstance(msgs, list):
+        chars = toks = 0
+        for m in msgs:
+            n = len(str(m.get("content", "") if isinstance(m, dict) else m))
+            chars += n
+            toks += n // 4
+        return toks, chars
+    if j.get("prompt"):
+        n = len(str(j["prompt"]))
+        return n // 4, n
+    return 0, 0
+
+
+def _sse_text_estimate(line):
+    """Best-effort generated-token estimate for one SSE line: delta text chars // 4.
+
+    Handles OpenAI `chat.completion.chunk` deltas (`content`, `text`, `reasoning_content`)
+    and Anthropic `content_block_delta` text. Anything unparsable, `[DONE]`, `event:` and
+    comment lines estimate 0. Per-line floor division undercounts tiny chunks; it is an
+    estimate, and a buffered response's `usage` replaces it at completion.
+    """
+    if not line:
+        return 0
+    text = line.decode("utf-8", "replace") if isinstance(line, (bytes, bytearray)) else str(line)
+    text = text.strip()
+    if not text or text.startswith(":"):
+        return 0
+    if text.startswith("data:"):
+        text = text[5:].strip()
+    if not text or text == "[DONE]":
+        return 0
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return 0
+    if not isinstance(obj, dict):
+        return 0
+    chars = 0
+    for ch in obj.get("choices") or []:
+        if not isinstance(ch, dict):
+            continue
+        delta = ch.get("delta")
+        if isinstance(delta, dict):
+            for k in ("content", "text", "reasoning_content"):
+                v = delta.get(k)
+                if isinstance(v, str):
+                    chars += len(v)
+        v = ch.get("text")
+        if isinstance(v, str):
+            chars += len(v)
+    delta = obj.get("delta")
+    if isinstance(delta, dict) and isinstance(delta.get("text"), str):
+        chars += len(delta["text"])
+    msg = obj.get("message")
+    if isinstance(msg, dict):
+        for part in msg.get("content") or []:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                chars += len(part["text"])
+    return max(1, chars // 4) if chars else 0
+
+
+def _usage_completion_tokens(data):
+    """`usage.completion_tokens` / `output_tokens` from a buffered JSON body, or None."""
+    try:
+        obj = json.loads(data) if isinstance(data, (bytes, bytearray, str)) else data
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    usage = obj.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    for k in ("completion_tokens", "output_tokens"):
+        v = usage.get(k)
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, int):
+            return v
+        if isinstance(v, float) and v == int(v):
+            return int(v)
+    return None
+
+
+class LiveRequests:
+    """Proxy-side registry of engine requests this proxy forwarded (PolyStrata-monitor style).
+
+    The engine feed cannot say prefill from decode (`pos` freezes during prefill, counters jump
+    at completion), so the phase comes from the proxy's own view: a record is created at
+    forward time in state `prefill` (or `queued` behind an older request), the first streamed
+    chunk moves it to `decode`, and completion fills times, status and usage. One request is
+    prefill/decode at a time from the proxy's point of view; later ones wait as `queued` and
+    the oldest is promoted when the active one ends. Finished records (completed or error)
+    move to a recent list, newest first, capped at 12.
+
+    /api/stats exposes `live_requests` as {"active": record|None, "queued": [record],
+    "recent": [record]}; each record carries id, path, state, started_at (epoch s), elapsed_s
+    (at stats-build time; wall_s once ended), first_token_s (null until decode),
+    prompt_chars, prompt_tokens_est, gen_tokens_est, completion_tokens_est (buffered `usage`
+    when parsed, else null), stream, http_status, error and ended_at. All methods are
+    thread-safe; `now` is an explicit epoch float (default `_now()`) so tests use a fake clock.
+    """
+
+    def __init__(self, cap=12):
+        self._lock = threading.Lock()
+        self._cap = cap
+        self._next = 1
+        self._inflight = {}
+        self._recent = []
+
+    def start(self, path, prompt_tokens_est=0, prompt_chars=0, stream=False, now=None):
+        with self._lock:
+            rid = self._next
+            self._next += 1
+            self._inflight[rid] = {
+                "id": rid, "path": path, "started_at": float(now if now is not None else _now()),
+                "prompt_tokens_est": int(prompt_tokens_est or 0), "prompt_chars": int(prompt_chars or 0),
+                "stream": bool(stream), "state": "queued" if self._inflight else "prefill",
+                "first_token_at": None, "gen_tokens_est": 0, "completion_tokens_est": None,
+                "http_status": None, "error": None, "ended_at": None,
+            }
+            return rid
+
+    def note_chunk(self, rid, gen_est=0, now=None):
+        with self._lock:
+            rec = self._inflight.get(rid)
+            if rec is None:
+                return False
+            gen_est = max(0, int(gen_est or 0))
+            if gen_est > 0:
+                if rec["first_token_at"] is None:
+                    rec["first_token_at"] = float(now if now is not None else _now())
+                rec["state"] = "decode"
+                rec["gen_tokens_est"] += gen_est
+            return True
+
+    def finish(self, rid, http_status=None, error=None, completion_tokens=None, now=None):
+        with self._lock:
+            rec = self._inflight.pop(rid, None)
+            if rec is None:
+                return None
+            ended = float(now if now is not None else _now())
+            rec["ended_at"] = ended
+            rec["http_status"] = http_status
+            if error is None and http_status is not None and not 200 <= int(http_status) < 300:
+                error = f"HTTP {http_status}"
+            rec["error"] = str(error) if error is not None else None
+            ok = rec["error"] is None and http_status is not None and 200 <= int(http_status) < 300
+            rec["state"] = "completed" if ok else "error"
+            if completion_tokens is not None:
+                rec["completion_tokens_est"] = int(completion_tokens)
+                rec["gen_tokens_est"] = int(completion_tokens)
+            if rec["first_token_at"] is None:
+                rec["first_token_at"] = ended   # buffered response: first read is at completion
+            self._recent.insert(0, rec)
+            del self._recent[self._cap:]
+            if self._inflight and not any(r["state"] in ("prefill", "decode") for r in self._inflight.values()):
+                oldest = min(self._inflight.values(), key=lambda r: r["id"])
+                if oldest["state"] == "queued":
+                    oldest["state"] = "prefill"
+            return self._view(rec, ended)
+
+    def get(self, rid, now=None):
+        with self._lock:
+            rec = self._inflight.get(rid)
+            if rec is None:
+                return None
+            return self._view(rec, float(now if now is not None else _now()))
+
+    def reset(self):
+        with self._lock:
+            self._next, self._inflight, self._recent = 1, {}, []
+
+    @staticmethod
+    def _view(rec, now):
+        ended = rec["ended_at"]
+        elapsed = round(max(0.0, (ended if ended is not None else now) - rec["started_at"]), 3)
+        ft = rec["first_token_at"]
+        return {
+            "id": rec["id"], "path": rec["path"], "state": rec["state"],
+            "started_at": rec["started_at"], "elapsed_s": elapsed,
+            "first_token_s": round(ft - rec["started_at"], 3) if ft is not None else None,
+            "prompt_tokens_est": rec["prompt_tokens_est"], "prompt_chars": rec["prompt_chars"],
+            "gen_tokens_est": rec["gen_tokens_est"], "completion_tokens_est": rec["completion_tokens_est"],
+            "stream": rec["stream"], "http_status": rec["http_status"], "error": rec["error"],
+            "ended_at": ended, "wall_s": elapsed if ended is not None else None,
+        }
+
+    def snapshot(self, now=None):
+        now = float(now if now is not None else _now())
+        with self._lock:
+            inflight = [self._inflight[k] for k in sorted(self._inflight)]
+            active = inflight[0] if inflight else None
+            return {
+                "active": self._view(active, now) if active else None,
+                "queued": [self._view(r, now) for r in inflight[1:] if r["state"] == "queued"],
+                "recent": [self._view(r, now) for r in self._recent],
+            }
+
+
+_live = LiveRequests()
+
+
 # --------------------------------------------------------------------------- config
 
 def default_config():
@@ -149,7 +375,19 @@ def merge_config(base, upd):
             if isinstance(v, dict):
                 q = dict(base.get("qwen4") or {})
                 for kk, vv in v.items():
-                    if kk in QWEN4_DEFAULTS:
+                    if kk not in QWEN4_DEFAULTS:
+                        continue
+                    if kk == "env" and isinstance(vv, dict):
+                        # Merge key-wise: a settings save that does not know a key (the disk-KV
+                        # dir, the zero-row PLE cache) must not wipe it; "" or None deletes it.
+                        merged = {str(k): str(val) for k, val in (q.get("env") or {}).items()}
+                        for ek, ev in vv.items():
+                            if ev is None or ev == "":
+                                merged.pop(str(ek), None)
+                            else:
+                                merged[str(ek)] = str(ev)
+                        q[kk] = merged
+                    else:
                         q[kk] = vv
                 base["qwen4"] = q
         elif k == "engine":
@@ -167,7 +405,7 @@ def load_cfg():
     global _cfg
     cfg = default_config()
     try:
-        with open(CONFIG_PATH) as f:
+        with open(CONFIG_PATH, encoding="utf-8-sig") as f:
             saved = json.load(f)
         _cfg = merge_config(cfg, saved) if isinstance(saved, dict) else cfg
     except Exception:
@@ -373,6 +611,24 @@ def build_args_inkling(c):
     return a
 
 
+def _total_ram_gb():
+    """Total physical RAM in decimal GB (the engine's budget formula divides by 1e9 too). 0 if unreadable."""
+    try:
+        class _MS(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        ms = _MS()
+        ms.dwLength = ctypes.sizeof(ms)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            return ms.ullTotalPhys / 1e9
+    except Exception:
+        pass
+    return 0.0
+
+
 def qwen4_config(c):
     """The Qwen4 block of a config with every default filled in."""
     q = json.loads(json.dumps(QWEN4_DEFAULTS))
@@ -386,8 +642,12 @@ def build_args_qwen4(c):
     a = [EXE, "--qwen4", str(q["model"]), "--serve", "--host", "127.0.0.1", "--port", str(ENGINE_PORT),
          "--ctx", str(int(q["max_context"])), "--kv", str(q["kv"]),
          "--mtp" if q.get("mtp", True) else "--no-mtp"]
-    if float(q.get("expert_cache_gb") or 0) > 0:
-        a += ["--expert-cache-gb", _fmt_num(q["expert_cache_gb"])]
+    ecache = float(q.get("expert_cache_gb") or 0)
+    vlim = float(q.get("vram_limit_gb") or 0)
+    if vlim > 0:
+        ecache = max(0.0, vlim - _VRAM_FIXED_GB)
+    if ecache > 0:
+        a += ["--expert-cache-gb", _fmt_num(ecache)]
     if float(q.get("host_cache_gb") or 0) > 0:
         a += ["--host-cache-gb", _fmt_num(q["host_cache_gb"])]
     if int(q.get("chunk") or 0) > 0:
@@ -408,6 +668,11 @@ def engine_env(c):
         return None
     env = dict(os.environ)
     env.update({str(k): str(v) for k, v in (qwen4_config(c).get("env") or {}).items()})
+    rlim = float(qwen4_config(c).get("ram_limit_gb") or 0)
+    if rlim > 0:
+        tot = _total_ram_gb()
+        if tot > rlim:
+            env["QWEN4_LOCK_FREE_GB"] = "%.1f" % (tot - rlim)
     return env
 
 
@@ -771,6 +1036,49 @@ def _memory():
         return None
     return {"total_bytes": status.physical_total,
             "used_bytes": status.physical_total - status.physical_available}
+
+
+class _ProcessMemoryCountersEx(ctypes.Structure):
+    # PROCESS_MEMORY_COUNTERS_EX: the classic counters plus the working-set split. PrivateUsage
+    # (private commit bytes) is the last field both layouts share.
+    _fields_ = [
+        ("cb", ctypes.c_uint32), ("page_fault_count", ctypes.c_uint32),
+        ("peak_working_set_size", ctypes.c_size_t), ("working_set_size", ctypes.c_size_t),
+        ("quota_peak_paged_pool_usage", ctypes.c_size_t), ("quota_paged_pool_usage", ctypes.c_size_t),
+        ("quota_peak_non_paged_pool_usage", ctypes.c_size_t), ("quota_non_paged_pool_usage", ctypes.c_size_t),
+        ("pagefile_usage", ctypes.c_size_t), ("peak_pagefile_usage", ctypes.c_size_t),
+        ("private_usage", ctypes.c_size_t),
+        ("private_working_set_size", ctypes.c_size_t), ("shared_working_set_size", ctypes.c_size_t),
+    ]
+
+
+def _proc_memory(pid):
+    """(working set bytes, private bytes) of `pid` via psapi GetProcessMemoryInfo, or None off
+    Windows, for an unknown pid, or on any failure (the handle is always closed)."""
+    if not pid or os.name != "nt":
+        return None
+    try:
+        PROCESS_QUERY_INFORMATION = 0x0400
+        PROCESS_VM_READ = 0x0010
+        k32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessMemoryCountersEx), ctypes.c_uint32]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_bool
+        handle = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, int(pid))
+        if not handle:
+            return None
+        try:
+            pmc = _ProcessMemoryCountersEx()
+            pmc.cb = ctypes.sizeof(pmc)
+            if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), ctypes.sizeof(pmc)):
+                return None
+            return (int(pmc.working_set_size), int(pmc.private_usage))
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return None
 
 
 def _nvml_open():
@@ -1207,6 +1515,36 @@ def _watchdog():
         _watchdog_step()
 
 
+def _engine_prefill(engine):
+    """(pos, total) live prefill progress from the engine status feed, sanitized; (0, 0) if absent."""
+    try:
+        pos = int(engine.get("prefill_pos") or 0)
+        total = int(engine.get("prefill_total") or 0)
+    except Exception:
+        return 0, 0
+    return max(pos, 0), max(total, 0)
+
+
+def _prefill_done_tokens(started_at):
+    """Prompt tokens checkpointed to the disk-KV dir since `started_at` (max chunk end), or 0.
+
+    The engine writes a chunk file at each superchunk boundary during prefill, named by token
+    range, so the newest end is true prefill progress the engine feed cannot report.
+    """
+    try:
+        d = (qwen4_config(_cfg).get("env") or {}).get("QWEN4_KV_DISK_DIR")
+        if not d:
+            return 0
+        best = 0
+        for name in os.listdir(d):
+            m = re.match(r"chunk-(\d+)-(\d+)\.kvchunk$", name)
+            if m and os.path.getmtime(os.path.join(d, name)) >= started_at - 1.0:
+                best = max(best, int(m.group(2)))
+        return best
+    except Exception:
+        return 0
+
+
 def _stats():
     with _lock:
         s = dict(_snap)
@@ -1226,6 +1564,19 @@ def _stats():
     hit_rate = (saved / c["prompt_tokens"]) if c["prompt_tokens"] else 0.0
     s["kv_hit_rate"] = round(hit_rate, 4)
     s["counters"] = c
+    s["live_requests"] = _live.snapshot()
+    _act = s["live_requests"].get("active")
+    if _act and _act["state"] == "prefill":
+        _done = _prefill_done_tokens(_act["started_at"])
+        _pos, _tot = _engine_prefill(eng)
+        if eng.get("busy"):
+            # the engine's own counter advances every chunk, ahead of the next disk checkpoint
+            if _pos > _done:
+                _done = _pos
+            if _tot > 0:
+                _act["prompt_tokens_est"] = _tot
+        _act["prefill_done_tokens"] = _done
+        _act["prefill_tok_s"] = round(_done / _act["elapsed_s"], 1) if _done > 0 and _act["elapsed_s"] > 0 else None
     s["engine_proc"] = {"running": running, "pid": pid, "uptime_s": uptime, "managed": managed}
     # External mode: the process, its model and its uptime belong to whoever started the engine.
     # The stored config stays readable on disk, but it is not a description of the live engine.
@@ -1247,6 +1598,14 @@ def _stats():
         s["engine_family"] = family
         s["models_error"] = models_error
     s["models"] = models if EXTERNAL else None
+    # Engine process RAM for the Metrics memory cards: the pid from the engine_proc resolution
+    # above (managed child; an adopted or external engine's pid is unknown here and is skipped).
+    # Copied so the snapshot's engine dict is never mutated in place.
+    if s.get("engine") is not None:
+        eng = dict(eng)
+        pmem = _proc_memory(s["engine_proc"].get("pid")) if running else None
+        eng["process_ws_bytes"], eng["process_private_bytes"] = pmem if pmem else (None, None)
+        s["engine"] = eng
     s["derived"] = {
         "moe_gpu_pct": round(100.0 * eng.get("moe_gpu_slots", 0) / max(1, eng.get("moe_total_experts", 1)), 1),
         "df2_accept_pct": round(100.0 * eng.get("dflash2_accepted", 0) / max(1, eng.get("dflash2_drafts", 0)), 1),
@@ -1375,6 +1734,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _proxy(self, method, body=None):
         target = engine_path(self.path)
+        rid = None
         if body and target.startswith("/v1/"):
             try:
                 j = json.loads(body)
@@ -1385,6 +1745,13 @@ class Handler(BaseHTTPRequestHandler):
                         _counters["prompt_tokens"] += sum(len(str(m.get("content", ""))) // 4 for m in msgs)
                     elif j.get("prompt"):
                         _counters["prompt_tokens"] += len(str(j["prompt"])) // 4
+                if method == "POST":
+                    try:
+                        ptok, pchars = _prompt_estimate(j)
+                        rid = _live.start(target.split("?")[0], ptok, pchars,
+                                          bool(j.get("stream")) if isinstance(j, dict) else False, now=_now())
+                    except Exception:
+                        rid = None
             except Exception:
                 pass
         req = urllib.request.Request(ENGINE + target, data=body, method=method)
@@ -1396,8 +1763,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             resp = urllib.request.urlopen(req, timeout=1200)
         except urllib.error.HTTPError as e:
-            return self._send(e.code, e.read().decode("utf-8", "replace"))
+            err_body = e.read().decode("utf-8", "replace")
+            if rid is not None:
+                _live.finish(rid, http_status=e.code, now=_now())
+            return self._send(e.code, err_body)
         except Exception as e:
+            if rid is not None:
+                _live.finish(rid, http_status=502, error=str(e), now=_now())
             return self._send(502, {"error": "engine unreachable", "detail": str(e)})
         ct = resp.headers.get("Content-Type", "application/json")
         if "text/event-stream" in ct:
@@ -1407,20 +1779,35 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "close")
             self.end_headers()
+            stream_err = None
             try:
                 for line in resp:
                     if line:
+                        if rid is not None:
+                            _live.note_chunk(rid, _sse_text_estimate(line), now=_now())
                         self.wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
                         self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except Exception as e:
+                stream_err = str(e)
             finally:
+                if rid is not None:
+                    _live.finish(rid, http_status=resp.status, error=stream_err, now=_now())
                 resp.close()
         else:
-            data = resp.read()
+            try:
+                data = resp.read()
+            except Exception as e:
+                if rid is not None:
+                    _live.finish(rid, http_status=resp.status, error=str(e), now=_now())
+                raise
+            status = resp.status
             resp.close()
-            self._send(resp.status, data, ct)
+            if rid is not None:
+                _live.finish(rid, http_status=status, completion_tokens=_usage_completion_tokens(data), now=_now())
+            self._send(status, data, ct)
 
     def _static(self, p):
         if p == "/":

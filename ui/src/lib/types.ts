@@ -35,6 +35,22 @@ export interface EngineKv {
   last_request?: string;
   basin_enabled?: boolean;
   basin_blocks_built?: number;
+  /* Qwen4 memory accounting (absent on older engines). Byte counts are honest allocation sizes. */
+  dense_vram_bytes?: number;
+  expert_cache_vram_bytes?: number;
+  kv_vram_cells?: number;
+  indexer_vram_bytes?: number;
+  workspace_vram_bytes?: number;
+  locked_expert_bytes?: number;
+  prefault_bytes?: number;
+  host_kv_capacity_bytes?: number;
+  host_kv_now_bytes?: number;
+  host_kv_cells_now?: number;
+  pf_stage_bytes?: number;
+  ple_cache_bytes?: number;
+  /** Engine process working set and private commit bytes, added by the proxy (null when unknown). */
+  process_ws_bytes?: number | null;
+  process_private_bytes?: number | null;
 }
 
 /** One entry of `GET /v1/models`. */
@@ -60,6 +76,28 @@ export interface GpuStats {
 }
 
 
+/** One proxied engine request as the proxy's live registry reports it (additive in /api/stats). */
+export interface LiveRequestRecord {
+  id: number;
+  path: string;
+  state: "prefill" | "decode" | "queued" | "completed" | "error";
+  started_at: number;
+  elapsed_s: number;
+  first_token_s: number | null;
+  prompt_tokens_est: number;
+  prompt_chars: number;
+  gen_tokens_est: number;
+  completion_tokens_est: number | null;
+  stream: boolean;
+  http_status: number | null;
+  error: string | null;
+  ended_at: number | null;
+  wall_s: number | null;
+  /** Tokens checkpointed during prefill (active record only, when the disk-KV dir is on). */
+  prefill_done_tokens?: number | null;
+  prefill_tok_s?: number | null;
+}
+
 export interface Stats {
   engine: EngineKv | null;
   gpu: GpuStats | null;
@@ -71,6 +109,11 @@ export interface Stats {
   ts: number;
   kv_hit_rate: number;
   counters: { requests: number; prompt_tokens: number; completion_tokens: number };
+  live_requests?: {
+    active: LiveRequestRecord | null;
+    queued: LiveRequestRecord[];
+    recent: LiveRequestRecord[];
+  } | null;
   engine_proc?: {
     running: boolean;
     pid: number | null;
@@ -205,6 +248,10 @@ export interface Qwen4Config {
   expert_cache_gb: number;
   /** 0 = the engine's own default. */
   host_cache_gb: number;
+  /** Total model RAM budget in GB for pinned experts (0 = automatic from the free-RAM target). */
+  ram_limit_gb: number;
+  /** Total model VRAM budget in GB (0 = automatic expert cache). */
+  vram_limit_gb: number;
   env: Record<string, string>;
 }
 
