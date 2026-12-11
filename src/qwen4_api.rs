@@ -583,10 +583,10 @@ fn render_content(v: Option<&Val>) -> Result<String, String> {
                                 out.push_str("[IMAGE_REMOVED]")
                             }
                             Some("video") | Some("video_url") => {
-                                out.push_str("<|vision_start|><|video_pad|><|vision_end|>")
+                                out.push_str("[VIDEO_REMOVED]")
                             }
                             Some("audio") | Some("audio_url") => {
-                                out.push_str("<|audio_start|><|audio_pad|><|audio_end|>")
+                                out.push_str("[AUDIO_REMOVED]")
                             }
                             other => {
                                 let shown = other.map(|t| t.to_string()).unwrap_or_else(|| "None".to_string());
