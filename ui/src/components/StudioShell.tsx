@@ -234,19 +234,39 @@ export function StudioShell() {
           {centerTab === "chat" ? sessionTitle || "Strata Studio" : centerTab === "bench" ? "Bench" : centerTab === "metrics" ? "Metrics" : "Config"}
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
-          {phase !== "idle" ? (
-            <span className="hidden items-center gap-1.5 text-xs text-[var(--ds-text-secondary)] sm:flex" aria-live="off">
-              <span className="size-1.5 animate-pulse rounded-full bg-link" />
-              {phase === "prefill" ? (
-                <span>Prefill</span>
-              ) : (
-                <>
-                  <span className="metric text-foreground">{liveTps.toFixed(1)}</span>
-                  <span>tok/s est.</span>
-                </>
-              )}
-            </span>
-          ) : null}
+          {(() => {
+            const bl = stats?.live_requests?.active;
+            const hdrPhase =
+              phase !== "idle"
+                ? phase
+                : bl?.state === "prefill"
+                  ? "prefill"
+                  : bl?.state === "decode"
+                    ? "decode"
+                    : "idle";
+            if (hdrPhase === "idle") return null;
+            const hdrTps = phase === "decode" ? liveTps : (bl?.decode_tok_s ?? 0);
+            const pfDone = bl?.prefill_done_tokens ?? (stats?.engine?.busy ? (stats.engine.prefill_pos ?? 0) : 0);
+            const pfTot = stats?.engine?.busy && (stats.engine.prefill_total ?? 0) > 0
+              ? stats.engine.prefill_total!
+              : (bl?.prompt_tokens ?? bl?.prompt_tokens_est ?? 0);
+            const pfPct = pfDone > 0 && pfTot > 0 ? Math.min(100, Math.round((pfDone / pfTot) * 100)) : null;
+            return (
+              <span className="hidden items-center gap-1.5 text-xs text-[var(--ds-text-secondary)] sm:flex" aria-live="off">
+                <span className="size-1.5 animate-pulse rounded-full bg-link" />
+                {hdrPhase === "prefill" ? (
+                  <span>{pfPct != null ? `Prefill ${pfPct}%` : "Prefill"}</span>
+                ) : hdrTps > 0 ? (
+                  <>
+                    <span className="metric text-foreground">{hdrTps.toFixed(1)}</span>
+                    <span>tok/s</span>
+                  </>
+                ) : (
+                  <span>Decode</span>
+                )}
+              </span>
+            );
+          })()}
 
           <Tooltip>
             <TooltipTrigger

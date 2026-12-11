@@ -95,3 +95,35 @@ test("KV location line joins the VRAM and host parts that are present", () => {
   const vramOnly = buildMemoryRows({ kvVramBytes: 2 * GIB });
   assert.equal(vramOnly.kvLocation, "2.00 GiB in VRAM");
 });
+
+test("processVramBytes clamps inflated workspace and separates other apps", () => {
+  const out = buildMemoryRows({
+    denseVramBytes: 2.5 * GIB,
+    expertCacheVramBytes: 0.7 * GIB,
+    kvVramBytes: 0.03 * GIB,
+    indexerVramBytes: 0.02 * GIB,
+    workspaceVramBytes: 2.0 * GIB,
+    processVramBytes: 3.75 * GIB,
+    gpuUsedBytes: 5.0 * GIB,
+  });
+  assert.equal(out.engineVramBytes, 3.75 * GIB);
+  const ws = out.vramRows.find((r) => r.key === "workspace");
+  assert.ok(ws);
+  assert.ok(Math.abs(ws.bytes - 0.5 * GIB) < 1024);
+  const other = out.vramRows.find((r) => r.key === "other");
+  assert.ok(other);
+  assert.equal(other.label, "Other apps & display");
+  assert.ok(Math.abs(other.bytes - 1.25 * GIB) < 1024);
+});
+
+test("pinnedRamBytes sums only pinned/budgeted engine RAM", () => {
+  const out = buildMemoryRows({
+    lockedExpertBytes: 7.5 * GIB,
+    hostKvNowBytes: 0.5 * GIB,
+    pkHostBytes: 0.05 * GIB,
+    pfStageBytes: 0.95 * GIB,
+    prefaultBytes: 10 * GIB,
+    processWsBytes: 20 * GIB,
+  });
+  assert.ok(Math.abs(out.pinnedRamBytes - 9.0 * GIB) < 1024);
+});

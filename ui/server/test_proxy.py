@@ -1047,5 +1047,77 @@ class ExternalModeTests(unittest.TestCase):
         self.assertIsNone(s["engine_family"])          # no live engine in this test
 
 
+class RealtimeMetricsTests(unittest.TestCase):
+    def test_sse_text_estimate_handles_thinking_and_tool_calls(self):
+        # Anthropic thinking_delta
+        line_think = b'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hello world!"}}'
+        self.assertEqual(proxy._sse_text_estimate(line_think), 3)
+        # Anthropic input_json_delta
+        line_json = b'data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\\"a\\":1234}"}}'
+        self.assertEqual(proxy._sse_text_estimate(line_json), 2)
+        # OpenAI tool_calls delta
+        line_tc = b'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"read","arguments":"{\\"path\\":\\"/tmp/x\\"}"}}]}}]}'
+        self.assertGreater(proxy._sse_text_estimate(line_tc), 0)
+
+    def test_extract_usage_and_timings_openai_and_anthropic(self):
+        openai_final = (
+            b'data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":45,'
+            b'"prefill_tokens_per_second":400.0,"decode_tokens_per_second":30.5},'
+            b'"timings":{"prefill_ms":3000.0,"decode_ms":1475.4}}'
+        )
+        m1 = proxy._extract_usage_and_timings(openai_final)
+        self.assertEqual(m1["prompt_tokens"], 1200)
+        self.assertEqual(m1["completion_tokens"], 45)
+        self.assertEqual(m1["prefill_tok_s"], 400.0)
+        self.assertEqual(m1["decode_tok_s"], 30.5)
+
+        anth_start = b'data: {"type":"message_start","message":{"usage":{"input_tokens":850,"output_tokens":0}}}'
+        m2 = proxy._extract_usage_and_timings(anth_start)
+        self.assertEqual(m2["prompt_tokens"], 850)
+
+        anth_delta = b'data: {"type":"message_delta","usage":{"output_tokens":72}}'
+        m3 = proxy._extract_usage_and_timings(anth_delta)
+        self.assertEqual(m3["completion_tokens"], 72)
+
+    def test_live_requests_tracks_live_decode_rate_and_exact_completion(self):
+        lr = proxy.LiveRequests()
+        rid = lr.start("/v1/chat/completions", prompt_tokens_est=100, prompt_chars=400, stream=True, now=10.0)
+        lr.set_prompt_tokens(rid, 128)
+        lr.note_chunk(rid, gen_est=10, now=11.0)
+        lr.note_chunk(rid, gen_est=15, now=11.5)
+        lr.note_chunk(rid, gen_est=15, now=12.0)
+        snap = lr.snapshot(now=12.0)["active"]
+        self.assertEqual(snap["state"], "decode")
+        self.assertEqual(snap["prompt_tokens"], 128)
+        self.assertEqual(snap["gen_tokens_est"], 40)
+        self.assertEqual(snap["decode_tok_s"], 40.0)
+
+        fin = lr.finish(rid, http_status=200, prompt_tokens=128, completion_tokens=42,
+                        prefill_tok_s=128.0, decode_tok_s=42.0, now=12.0)
+        self.assertEqual(fin["prompt_tokens"], 128)
+        self.assertEqual(fin["completion_tokens"], 42)
+        self.assertEqual(fin["prefill_tok_s"], 128.0)
+        self.assertEqual(fin["decode_tok_s"], 42.0)
+
+    def test_kv_hit_rate_uses_engine_total_prompt_tokens(self):
+        old_snap = dict(proxy._snap)
+        old_counters = dict(proxy._counters)
+        try:
+            proxy._counters.update(requests=10, prompt_tokens=50000, completion_tokens=100)
+            proxy._snap["engine"] = {"prefix_tokens_saved": 3000, "total_prompt_tokens": 6000}
+            s = proxy._stats()
+            self.assertEqual(s["kv_hit_rate"], 0.5)
+        finally:
+            proxy._snap.clear()
+            proxy._snap.update(old_snap)
+            proxy._counters.update(old_counters)
+
+    def test_proxy_inference_path_counters_and_non_inference_excluded(self):
+        self.assertIn("/v1/chat/completions", proxy.INFERENCE_PATHS)
+        self.assertIn("/v1/messages", proxy.INFERENCE_PATHS)
+        self.assertNotIn("/v1/kv/flush", proxy.INFERENCE_PATHS)
+        self.assertNotIn("/v1/messages/count_tokens", proxy.INFERENCE_PATHS)
+
+
 if __name__ == "__main__":
     unittest.main()

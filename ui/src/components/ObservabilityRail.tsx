@@ -39,15 +39,25 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
   const lastRequest = engine?.last_request?.match(/prefill [\d.]+s \(([\d.]+) tok\/s\).*?\(([\d.]+) tok\/s\)/);
   const lastPrefill = lastRequest ? Number(lastRequest[1]) : timings?.prefillTps;
   const lastDecode = lastRequest ? Number(lastRequest[2]) : timings?.tps;
+  const bl = stats?.live_requests?.active ?? null;
+  const effPhase =
+    phase !== "idle"
+      ? phase
+      : bl?.state === "prefill"
+        ? "prefill"
+        : bl?.state === "decode"
+          ? "decode"
+          : "idle";
+  const effLiveTps = phase === "decode" ? liveTps : (bl?.state === "decode" ? (bl.decode_tok_s ?? 0) : 0);
   const phaseLabel = !stats
     ? "Connecting"
     : stats.waking
       ? "Waking"
       : stats.idle_sleeping
         ? "Sleeping"
-        : phase === "prefill"
+        : effPhase === "prefill"
           ? "Prefill"
-          : phase === "decode"
+          : effPhase === "decode"
             ? "Decode"
             : engine?.busy
               ? "Busy"
@@ -93,7 +103,7 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
             <div className="grid grid-cols-2 gap-2">
               <Stat label="Last prefill" value={rate(lastPrefill)} />
               <Stat label="Last decode" value={rate(lastDecode)} />
-              {phase === "decode" && <Stat label="Live stream estimate" value={rate(liveTps)} />}
+              {effPhase === "decode" && effLiveTps > 0 && <Stat label="Live decode" value={rate(effLiveTps)} />}
               <Stat label="Requests" value={n(engine?.requests ?? stats?.counters?.requests)} />
               <Stat label="Tokens out" value={compact(engine?.total_completion_tokens ?? stats?.counters?.completion_tokens)} />
             </div>
@@ -120,10 +130,17 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
           </Card>
 
           <Card title="KV cache" icon={<Layers />}>
-            <Meter value={engine?.pos} max={engine?.max_context} label="Context used"
-              detail={engine?.pos != null && engine.max_context != null ? `${n(engine.pos)} / ${n(engine.max_context)}` : null} />
+            {(() => {
+              const prefilling = !!engine?.busy && (engine.prefill_pos ?? 0) > 0;
+              const ctxUsed = prefilling ? engine?.prefill_pos : engine?.pos;
+              return (
+                <Meter value={ctxUsed} max={engine?.max_context} label={prefilling ? "Context used (prefilling)" : "Context used"}
+                  detail={ctxUsed != null && engine?.max_context != null ? `${n(ctxUsed)} / ${n(engine.max_context)}` : null} />
+              );
+            })()}
             <div className="grid grid-cols-2 gap-2">
-              <Stat label="Host allocation" value={gib(engine?.kv_host_bytes, 3)} sub={engine?.kv_host_bytes?.toLocaleString() ? `${engine.kv_host_bytes.toLocaleString()} bytes` : undefined} />
+              <Stat label="Host allocation" value={gib(engine?.host_kv_now_bytes ?? engine?.kv_host_bytes, 3)}
+                sub={engine?.host_kv_capacity_bytes ? `of ${gib(engine.host_kv_capacity_bytes)} max` : engine?.kv_host_bytes?.toLocaleString() ? `${engine.kv_host_bytes.toLocaleString()} bytes` : undefined} />
               <Stat label="VRAM allocation" value={gib(engine?.kv_vram_bytes, 3)} sub={engine?.kv_vram_bytes?.toLocaleString() ? `${engine.kv_vram_bytes.toLocaleString()} bytes` : undefined} />
               <Stat label="Format" value={info.kvFormat ?? "—"} />
               <Stat label="Prefix reuse" value={info.supportsSessionCache ? `${((stats?.kv_hit_rate ?? 0) * 100).toFixed(1)}%` : engine?.session_reuse === false ? "Off" : "—"} />

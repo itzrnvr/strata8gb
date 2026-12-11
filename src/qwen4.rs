@@ -946,6 +946,8 @@ pub struct Gpu {
     y: GpuAlloc,
     keep: Vec<GpuAlloc>,
     pub bytes: usize,
+    /// Whole-device VRAM already in use before the engine created its CUDA context / buffers.
+    pub pre_alloc_vram_used: usize,
     /// Routed-expert file pages touched by the load-time prefault (evictable; reported in the status).
     pub prefault_bytes: usize,
     /// Bytes the load-time VirtualLock actually locked (`done` from win::lock_in_ram; pinned RAM).
@@ -1669,7 +1671,11 @@ const GPU_Y_FLOATS: usize = 1 << 20;
 
 impl Gpu {
     pub fn new() -> Result<Self, String> {
+        let mut pre_fr = 0usize;
+        let mut pre_tot = 0usize;
         let cu = CuContextState::new(0)?;
+        unsafe { (cu.api.cu_mem_get_info)(&mut pre_fr, &mut pre_tot) };
+        let pre_alloc_vram_used = pre_tot.saturating_sub(pre_fr);
         let k = CudaKernels::compile(&cu)?;
         let xf = GpuAlloc::new(&cu, GPU_X_FLOATS * 4)?;
         let xq = GpuAlloc::new(&cu, GPU_X_FLOATS / 32 * 36)?;
@@ -1677,7 +1683,7 @@ impl Gpu {
         let (hx, _) = cu.alloc_pinned(GPU_X_FLOATS * 4)?;
         let (hy, _) = cu.alloc_pinned(GPU_Y_FLOATS * 4)?;
         let (hs, _) = cu.alloc_pinned(STAGE_BYTES)?;
-        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, prefault_bytes: 0, locked_bytes: 0,
+        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, pre_alloc_vram_used, prefault_bytes: 0, locked_bytes: 0,
                   ram_limit_bytes: 0, ram_keep_free_bytes: 0, fixed_ram_bytes: std::sync::atomic::AtomicUsize::new(0),
                   all_expert_spans: Vec::new(), expert_mem_spans: Vec::new(), locked_expert_indices: Mutex::new(Vec::new()), locked_spans: Mutex::new(Vec::new()), locked_bytes_live: std::sync::atomic::AtomicUsize::new(0),
                   experts: None, mtp_experts: None, host_tier: None,
@@ -4629,7 +4635,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         let res = model.res_gpu.as_ref();
         let kv_vram_bytes = res.map(|r| r.kv_vram_bytes as u64).unwrap_or(0);
         let setup_vram_used = res.map(|r| r.setup_vram_used as u64).unwrap_or(0);
-        let workspace_vram_bytes = setup_vram_used.saturating_sub(dense_vram_bytes + expert_cache_vram_bytes + kv_vram_bytes + res.map(|r| r.indexer_vram_bytes as u64).unwrap_or(0));
+        let pre_alloc = gpu.map(|g| g.pre_alloc_vram_used as u64).unwrap_or(0);
+        let engine_setup_vram = setup_vram_used.saturating_sub(pre_alloc);
+        let indexer_vram_bytes = res.map(|r| r.indexer_vram_bytes as u64).unwrap_or(0);
+        let workspace_vram_bytes = engine_setup_vram.saturating_sub(
+            dense_vram_bytes + expert_cache_vram_bytes + kv_vram_bytes + indexer_vram_bytes,
+        );
         let info = crate::qwen4_serve::Info {
             kv_format: format!("K {} / V {}", fname(kv_fmt.0), fname(kv_fmt.1)),
             kv_vram_bytes,

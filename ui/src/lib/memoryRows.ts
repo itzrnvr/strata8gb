@@ -31,6 +31,8 @@ export interface MemoryRowsInput {
   pleCacheBytes?: number | null;
   /** Driver-reported VRAM in use (the GPU card's mem_used), the bar and remainder denominator. */
   gpuUsedBytes?: number | null;
+  /** Per-process NVML VRAM bytes for the engine (when available). */
+  processVramBytes?: number | null;
   processWsBytes?: number | null;
   processPrivateBytes?: number | null;
 }
@@ -38,6 +40,10 @@ export interface MemoryRowsInput {
 export interface MemoryRows {
   vramRows: MemoryRow[];
   ramRows: MemoryRow[];
+  /** Engine VRAM total (per-process NVML when known, else itemized engine buffers). */
+  engineVramBytes: number | null;
+  /** Sum of pinned/budgeted engine RAM rows (locked experts + host KV + host indexer + staging). */
+  pinnedRamBytes: number;
   /** Working set when known, else private commit; null when the proxy reported neither. */
   ramHeadlineBytes: number | null;
   /** "X GiB in VRAM (N cells) + Y GiB pinned in host RAM now (Z GiB max)", or null. */
@@ -81,13 +87,27 @@ export function buildMemoryRows(input: MemoryRowsInput): MemoryRows {
     present(input.kvVramCells) && input.kvVramCells > 0 ? `${fmtCells(input.kvVramCells)} cells` : undefined,
   );
   itemized += item("indexer", "Indexer", input.indexerVramBytes);
-  itemized += item("workspace", "Workspace and CUDA", input.workspaceVramBytes);
+  const procVram = positive(input.processVramBytes);
+  const wsInput = positive(input.workspaceVramBytes);
+  const effectiveWs =
+    procVram != null
+      ? Math.max(0, procVram - itemized)
+      : wsInput ?? 0;
+  const clampedWs = procVram != null && wsInput != null ? Math.min(wsInput, effectiveWs) : effectiveWs;
+  itemized += item("workspace", "Workspace and CUDA", clampedWs > 0 ? clampedWs : null);
+  const engineVramBytes = procVram ?? (itemized > 0 ? itemized : null);
   // Remainder against the driver total, clamped: the engine's itemized bytes can exceed the
   // driver's used figure when another reader sampled between polls, and never below zero.
   const gpuUsed = positive(input.gpuUsedBytes);
-  if (gpuUsed != null && itemized > 0) {
-    const other = Math.max(0, gpuUsed - itemized);
-    if (other > 0) vramRows.push({ key: "other", label: "Other and reserved", bytes: other });
+  if (gpuUsed != null && engineVramBytes != null) {
+    const other = Math.max(0, gpuUsed - engineVramBytes);
+    if (other > 0) {
+      vramRows.push({
+        key: "other",
+        label: procVram != null ? "Other apps & display" : "Other and reserved",
+        bytes: other,
+      });
+    }
   }
 
   const ramRows: MemoryRow[] = [];
@@ -141,5 +161,12 @@ export function buildMemoryRows(input: MemoryRowsInput): MemoryRows {
     parts.push(`${fmtGiB(hostNow)} pinned in host RAM now${cap != null ? ` (${fmtGiB(cap)} max)` : ""}`);
   }
 
-  return { vramRows, ramRows, ramHeadlineBytes, kvLocation: parts.length > 0 ? parts.join(" + ") : null };
+  return {
+    vramRows,
+    ramRows,
+    engineVramBytes,
+    pinnedRamBytes: pinnedSum,
+    ramHeadlineBytes,
+    kvLocation: parts.length > 0 ? parts.join(" + ") : null,
+  };
 }

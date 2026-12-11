@@ -138,36 +138,80 @@ def _now():
     return time.time()
 
 
-def _prompt_estimate(j):
-    """(prompt_tokens_est, prompt_chars) for a request body, by the counters' chars//4 method.
+INFERENCE_PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/completions")
 
-    Well-formed bodies match `_counters` exactly: per-message `len(str(content)) // 4` for a
-    `messages` list, else `len(str(prompt)) // 4`. A non-dict message (which the counter
-    expression rejects) is measured as `len(str(message))` here so a record still starts.
+
+def _content_chars(content):
+    """Best-effort character length of a message/system content string or list of blocks."""
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        chars = 0
+        for part in content:
+            if isinstance(part, dict):
+                if isinstance(part.get("text"), str):
+                    chars += len(part["text"])
+                elif isinstance(part.get("thinking"), str):
+                    chars += len(part["thinking"])
+                elif isinstance(part.get("content"), (str, list)):
+                    chars += _content_chars(part["content"])
+                elif "input" in part:
+                    chars += len(json.dumps(part["input"]))
+                else:
+                    chars += len(str(part))
+            else:
+                chars += len(str(part))
+        return chars
+    return len(str(content or ""))
+
+
+def _prompt_estimate(j):
+    """(prompt_tokens_est, prompt_chars) for a request body, by the chars//4 method.
+
+    Counts `system`, `tools`, and `messages` (both plain string and list-of-blocks content)
+    or `prompt` for `/v1/completions`.
     """
     if not isinstance(j, dict):
         return 0, 0
+    chars = 0
+    if "system" in j and j["system"]:
+        chars += _content_chars(j["system"])
+    if isinstance(j.get("tools"), list) and j["tools"]:
+        try:
+            chars += len(json.dumps(j["tools"]))
+        except Exception:
+            chars += len(str(j["tools"]))
     msgs = j.get("messages")
     if isinstance(msgs, list):
-        chars = toks = 0
+        toks = chars // 4
         for m in msgs:
-            n = len(str(m.get("content", "") if isinstance(m, dict) else m))
+            if isinstance(m, dict):
+                n = _content_chars(m.get("content", ""))
+                if isinstance(m.get("reasoning_content"), str):
+                    n += len(m["reasoning_content"])
+                if isinstance(m.get("tool_calls"), list):
+                    try:
+                        n += len(json.dumps(m["tool_calls"]))
+                    except Exception:
+                        n += len(str(m["tool_calls"]))
+            else:
+                n = len(str(m))
             chars += n
             toks += n // 4
         return toks, chars
     if j.get("prompt"):
         n = len(str(j["prompt"]))
-        return n // 4, n
-    return 0, 0
+        chars += n
+        return chars // 4, chars
+    return chars // 4, chars
 
 
 def _sse_text_estimate(line):
     """Best-effort generated-token estimate for one SSE line: delta text chars // 4.
 
-    Handles OpenAI `chat.completion.chunk` deltas (`content`, `text`, `reasoning_content`)
-    and Anthropic `content_block_delta` text. Anything unparsable, `[DONE]`, `event:` and
-    comment lines estimate 0. Per-line floor division undercounts tiny chunks; it is an
-    estimate, and a buffered response's `usage` replaces it at completion.
+    Handles OpenAI `chat.completion.chunk` deltas (`content`, `text`, `reasoning_content`,
+    `tool_calls`) and Anthropic `content_block_delta` (`text`, `thinking`, `partial_json`).
+    Anything unparsable, `[DONE]`, `event:` and comment lines estimate 0.
     """
     if not line:
         return 0
@@ -195,40 +239,117 @@ def _sse_text_estimate(line):
                 v = delta.get(k)
                 if isinstance(v, str):
                     chars += len(v)
+            for tc in delta.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        if isinstance(fn.get("name"), str):
+                            chars += len(fn["name"])
+                        if isinstance(fn.get("arguments"), str):
+                            chars += len(fn["arguments"])
         v = ch.get("text")
         if isinstance(v, str):
             chars += len(v)
     delta = obj.get("delta")
-    if isinstance(delta, dict) and isinstance(delta.get("text"), str):
-        chars += len(delta["text"])
+    if isinstance(delta, dict):
+        for k in ("text", "thinking", "partial_json"):
+            v = delta.get(k)
+            if isinstance(v, str):
+                chars += len(v)
     msg = obj.get("message")
     if isinstance(msg, dict):
         for part in msg.get("content") or []:
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                chars += len(part["text"])
+            if isinstance(part, dict):
+                for k in ("text", "thinking"):
+                    v = part.get(k)
+                    if isinstance(v, str):
+                        chars += len(v)
     return max(1, chars // 4) if chars else 0
+
+
+def _int_or_none(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and v == int(v):
+        return int(v)
+    return None
+
+
+def _float_or_none(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    return None
+
+
+def _extract_usage_and_timings(data):
+    """Extract exact token counts and prefill/decode rates from an SSE line or buffered JSON."""
+    if not data:
+        return {}
+    if isinstance(data, dict):
+        obj = data
+    else:
+        text = data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else str(data)
+        text = text.strip()
+        if not text or text.startswith(":"):
+            return {}
+        if text.startswith("data:"):
+            text = text[5:].strip()
+        if not text or text == "[DONE]":
+            return {}
+        try:
+            obj = json.loads(text)
+        except Exception:
+            return {}
+    if not isinstance(obj, dict):
+        return {}
+
+    out = {}
+    usage = obj.get("usage")
+    msg_usage = (obj.get("message") or {}).get("usage") if isinstance(obj.get("message"), dict) else None
+    for u in (msg_usage, usage):
+        if not isinstance(u, dict):
+            continue
+        for k in ("prompt_tokens", "input_tokens"):
+            iv = _int_or_none(u.get(k))
+            if iv is not None:
+                out["prompt_tokens"] = iv
+                break
+        for k in ("completion_tokens", "output_tokens"):
+            iv = _int_or_none(u.get(k))
+            if iv is not None:
+                out["completion_tokens"] = iv
+                break
+        pf_tps = _float_or_none(u.get("prefill_tokens_per_second"))
+        if pf_tps is not None and pf_tps > 0:
+            out["prefill_tok_s"] = round(pf_tps, 1)
+        dc_tps = _float_or_none(u.get("decode_tokens_per_second"))
+        if dc_tps is not None and dc_tps > 0:
+            out["decode_tok_s"] = round(dc_tps, 1)
+        pf_s = _float_or_none(u.get("prefill_seconds"))
+        dc_s = _float_or_none(u.get("decode_seconds"))
+        if "prefill_tok_s" not in out and pf_s and pf_s > 0 and "prompt_tokens" in out:
+            out["prefill_tok_s"] = round(out["prompt_tokens"] / pf_s, 1)
+        if "decode_tok_s" not in out and dc_s and dc_s > 0 and "completion_tokens" in out:
+            out["decode_tok_s"] = round(out["completion_tokens"] / dc_s, 1)
+
+    timings = obj.get("timings")
+    if isinstance(timings, dict):
+        pf_ms = _float_or_none(timings.get("prefill_ms"))
+        dc_ms = _float_or_none(timings.get("decode_ms"))
+        if "prefill_tok_s" not in out and pf_ms and pf_ms > 0 and "prompt_tokens" in out:
+            out["prefill_tok_s"] = round(out["prompt_tokens"] / (pf_ms / 1000.0), 1)
+        if "decode_tok_s" not in out and dc_ms and dc_ms > 0 and "completion_tokens" in out:
+            out["decode_tok_s"] = round(out["completion_tokens"] / (dc_ms / 1000.0), 1)
+    return out
 
 
 def _usage_completion_tokens(data):
     """`usage.completion_tokens` / `output_tokens` from a buffered JSON body, or None."""
-    try:
-        obj = json.loads(data) if isinstance(data, (bytes, bytearray, str)) else data
-    except Exception:
-        return None
-    if not isinstance(obj, dict):
-        return None
-    usage = obj.get("usage")
-    if not isinstance(usage, dict):
-        return None
-    for k in ("completion_tokens", "output_tokens"):
-        v = usage.get(k)
-        if isinstance(v, bool):
-            continue
-        if isinstance(v, int):
-            return v
-        if isinstance(v, float) and v == int(v):
-            return int(v)
-    return None
+    return _extract_usage_and_timings(data).get("completion_tokens")
 
 
 class LiveRequests:
@@ -264,26 +385,47 @@ class LiveRequests:
             self._inflight[rid] = {
                 "id": rid, "path": path, "started_at": float(now if now is not None else _now()),
                 "prompt_tokens_est": int(prompt_tokens_est or 0), "prompt_chars": int(prompt_chars or 0),
+                "prompt_tokens": None, "completion_tokens": None,
+                "prefill_tok_s": None, "decode_tok_s": None,
                 "stream": bool(stream), "state": "queued" if self._inflight else "prefill",
                 "first_token_at": None, "gen_tokens_est": 0, "completion_tokens_est": None,
-                "http_status": None, "error": None, "ended_at": None,
+                "http_status": None, "error": None, "ended_at": None, "_ticks": [],
             }
             return rid
+
+    def set_prompt_tokens(self, rid, prompt_tokens):
+        if prompt_tokens is None:
+            return False
+        with self._lock:
+            rec = self._inflight.get(rid)
+            if rec is None:
+                return False
+            pt = max(0, int(prompt_tokens))
+            rec["prompt_tokens"] = pt
+            rec["prompt_tokens_est"] = pt
+            return True
 
     def note_chunk(self, rid, gen_est=0, now=None):
         with self._lock:
             rec = self._inflight.get(rid)
             if rec is None:
                 return False
+            t = float(now if now is not None else _now())
             gen_est = max(0, int(gen_est or 0))
             if gen_est > 0:
                 if rec["first_token_at"] is None:
-                    rec["first_token_at"] = float(now if now is not None else _now())
+                    rec["first_token_at"] = t
                 rec["state"] = "decode"
                 rec["gen_tokens_est"] += gen_est
+                ticks = rec["_ticks"]
+                ticks.append((t, gen_est))
+                cutoff = t - 4.0
+                while ticks and ticks[0][0] < cutoff:
+                    ticks.pop(0)
             return True
 
-    def finish(self, rid, http_status=None, error=None, completion_tokens=None, now=None):
+    def finish(self, rid, http_status=None, error=None, prompt_tokens=None, completion_tokens=None,
+               prefill_tok_s=None, decode_tok_s=None, now=None):
         with self._lock:
             rec = self._inflight.pop(rid, None)
             if rec is None:
@@ -296,11 +438,28 @@ class LiveRequests:
             rec["error"] = str(error) if error is not None else None
             ok = rec["error"] is None and http_status is not None and 200 <= int(http_status) < 300
             rec["state"] = "completed" if ok else "error"
+            if prompt_tokens is not None:
+                rec["prompt_tokens"] = int(prompt_tokens)
+                rec["prompt_tokens_est"] = int(prompt_tokens)
             if completion_tokens is not None:
+                rec["completion_tokens"] = int(completion_tokens)
                 rec["completion_tokens_est"] = int(completion_tokens)
                 rec["gen_tokens_est"] = int(completion_tokens)
+            had_first = rec["first_token_at"] is not None
             if rec["first_token_at"] is None:
                 rec["first_token_at"] = ended   # buffered response: first read is at completion
+            pt = rec["prompt_tokens"] if rec["prompt_tokens"] is not None else rec["prompt_tokens_est"]
+            ft_s = rec["first_token_at"] - rec["started_at"]
+            dc_s = ended - rec["first_token_at"]
+            gen = rec["completion_tokens"] if rec["completion_tokens"] is not None else rec["gen_tokens_est"]
+            if prefill_tok_s is not None:
+                rec["prefill_tok_s"] = round(float(prefill_tok_s), 1)
+            elif rec["stream"] and had_first and ft_s > 0 and pt > 0:
+                rec["prefill_tok_s"] = round(pt / ft_s, 1)
+            if decode_tok_s is not None:
+                rec["decode_tok_s"] = round(float(decode_tok_s), 1)
+            elif rec["stream"] and had_first and dc_s > 0 and gen > 0:
+                rec["decode_tok_s"] = round(gen / dc_s, 1)
             self._recent.insert(0, rec)
             del self._recent[self._cap:]
             if self._inflight and not any(r["state"] in ("prefill", "decode") for r in self._inflight.values()):
@@ -325,12 +484,24 @@ class LiveRequests:
         ended = rec["ended_at"]
         elapsed = round(max(0.0, (ended if ended is not None else now) - rec["started_at"]), 3)
         ft = rec["first_token_at"]
+        live_dc = rec.get("decode_tok_s")
+        if ended is None and rec["state"] == "decode" and live_dc is None:
+            ticks = rec.get("_ticks") or []
+            if len(ticks) >= 2 and (now - ticks[-1][0]) <= 3.0 and (ticks[-1][0] - ticks[0][0]) >= 0.4:
+                span = max(0.25, ticks[-1][0] - ticks[0][0])
+                live_dc = round(sum(x[1] for x in ticks) / span, 1)
+            elif ft is not None and (now - ft) > 0.1 and rec["gen_tokens_est"] > 0:
+                live_dc = round(rec["gen_tokens_est"] / (now - ft), 1)
         return {
             "id": rec["id"], "path": rec["path"], "state": rec["state"],
             "started_at": rec["started_at"], "elapsed_s": elapsed,
             "first_token_s": round(ft - rec["started_at"], 3) if ft is not None else None,
             "prompt_tokens_est": rec["prompt_tokens_est"], "prompt_chars": rec["prompt_chars"],
+            "prompt_tokens": rec.get("prompt_tokens"),
+            "completion_tokens": rec.get("completion_tokens"),
             "gen_tokens_est": rec["gen_tokens_est"], "completion_tokens_est": rec["completion_tokens_est"],
+            "prefill_tok_s": rec.get("prefill_tok_s"),
+            "decode_tok_s": live_dc,
             "stream": rec["stream"], "http_status": rec["http_status"], "error": rec["error"],
             "ended_at": ended, "wall_s": elapsed if ended is not None else None,
         }
@@ -1131,7 +1302,19 @@ def _nvml_open():
             nv.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(Util)]
             nv.nvmlDeviceGetMemoryInfo_v2.argtypes = [ctypes.c_void_p, ctypes.POINTER(Mem2)]
             nv.nvmlDeviceGetPowerUsage.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
-            _nvml.update(nv=nv, h=h, UTIL=Util, MEM2=Mem2, ok=True)
+            class ProcInfoV3(ctypes.Structure):
+                _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong),
+                            ("gpuInstanceId", ctypes.c_uint), ("computeInstanceId", ctypes.c_uint)]
+            class ProcInfoV2(ctypes.Structure):
+                _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong)]
+            proc_fn = getattr(nv, "nvmlDeviceGetComputeRunningProcesses_v3", None)
+            proc_struct = ProcInfoV3
+            if proc_fn is None:
+                proc_fn = getattr(nv, "nvmlDeviceGetComputeRunningProcesses_v2", None)
+                proc_struct = ProcInfoV2
+            if proc_fn is not None:
+                proc_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(proc_struct)]
+            _nvml.update(nv=nv, h=h, UTIL=Util, MEM2=Mem2, PROC_FN=proc_fn, PROC_STRUCT=proc_struct, ok=True)
         except Exception:
             _nvml["ok"] = False
         return _nvml["ok"]
@@ -1178,6 +1361,34 @@ def nvml_gpu_card():
         return None
     return gpu_card_from_nvml({"util_gpu": u.gpu, "mem_used_bytes": m.used, "mem_free_bytes": m.free,
                                "temp_c": t.value, "power_mw": p.value})
+
+
+def nvml_process_vram(pid):
+    """Per-process GPU VRAM bytes for `pid` from NVML, or None if unavailable."""
+    if not pid or not _nvml_open():
+        return None
+    proc_fn = _nvml.get("PROC_FN")
+    proc_struct = _nvml.get("PROC_STRUCT")
+    if proc_fn is None or proc_struct is None:
+        return None
+    try:
+        with _win_lock:
+            cnt = ctypes.c_uint(64)
+            arr = (proc_struct * 64)()
+            r = proc_fn(_nvml["h"], ctypes.byref(cnt), arr)
+            if r != 0:
+                return None
+            target = int(pid)
+            for i in range(min(int(cnt.value), 64)):
+                if int(arr[i].pid) == target:
+                    used = int(arr[i].usedGpuMemory)
+                    # NVML_VALUE_NOT_AVAILABLE is 0xFFFFFFFFFFFFFFFF (all 1s)
+                    if 0 < used < (1 << 50):
+                        return used
+                    return None
+    except Exception:
+        return None
+    return None
 
 
 def _cpu_and_disk():
@@ -1600,7 +1811,8 @@ def _prefill_done_tokens(started_at):
     range, so the newest end is true prefill progress the engine feed cannot report.
     """
     try:
-        d = (qwen4_config(_cfg).get("env") or {}).get("QWEN4_KV_DISK_DIR")
+        q = qwen4_config(_cfg)
+        d = (q.get("kv_disk_dir") or (q.get("env") or {}).get("QWEN4_KV_DISK_DIR") or "").strip()
         if not d:
             return 0
         best = 0
@@ -1631,7 +1843,9 @@ def _stats():
     eng = s.get("engine") or {}
     models = s.get("models")
     saved = eng.get("prefix_tokens_saved", 0)
-    hit_rate = (saved / c["prompt_tokens"]) if c["prompt_tokens"] else 0.0
+    eng_ptok = eng.get("total_prompt_tokens") or 0
+    denom = eng_ptok if eng_ptok > 0 else c["prompt_tokens"]
+    hit_rate = min(1.0, saved / denom) if denom else 0.0
     s["kv_hit_rate"] = round(hit_rate, 4)
     s["counters"] = c
     s["live_requests"] = _live.snapshot()
@@ -1645,6 +1859,8 @@ def _stats():
                 _done = _pos
             if _tot > 0:
                 _act["prompt_tokens_est"] = _tot
+                _act["prompt_tokens"] = _tot
+                _live.set_prompt_tokens(_act["id"], _tot)
         _act["prefill_done_tokens"] = _done
         _act["prefill_tok_s"] = round(_done / _act["elapsed_s"], 1) if _done > 0 and _act["elapsed_s"] > 0 else None
     s["engine_proc"] = {"running": running, "pid": pid, "uptime_s": uptime, "managed": managed}
@@ -1675,8 +1891,10 @@ def _stats():
     # Copied so the snapshot's engine dict is never mutated in place.
     if s.get("engine") is not None:
         eng = dict(eng)
-        pmem = _proc_memory(s["engine_proc"].get("pid")) if running else None
+        pid_now = s["engine_proc"].get("pid")
+        pmem = _proc_memory(pid_now) if running else None
         eng["process_ws_bytes"], eng["process_private_bytes"] = pmem if pmem else (None, None)
+        eng["process_vram_bytes"] = nvml_process_vram(pid_now) if running else None
         s["engine"] = eng
     s["derived"] = {
         "moe_gpu_pct": round(100.0 * eng.get("moe_gpu_slots", 0) / max(1, eng.get("moe_total_experts", 1)), 1),
@@ -1817,23 +2035,20 @@ class Handler(BaseHTTPRequestHandler):
         with _lock:
             _last_activity_ts = time.time()
         rid = None
-        if body and target.startswith("/v1/"):
+        est_ptok = 0
+        is_inference = method == "POST" and tpath in INFERENCE_PATHS
+        if body and is_inference:
             try:
                 j = json.loads(body)
+                est_ptok, pchars = _prompt_estimate(j)
                 with _lock:
                     _counters["requests"] += 1
-                    msgs = j.get("messages")
-                    if isinstance(msgs, list):
-                        _counters["prompt_tokens"] += sum(len(str(m.get("content", ""))) // 4 for m in msgs)
-                    elif j.get("prompt"):
-                        _counters["prompt_tokens"] += len(str(j["prompt"])) // 4
-                if method == "POST":
-                    try:
-                        ptok, pchars = _prompt_estimate(j)
-                        rid = _live.start(target.split("?")[0], ptok, pchars,
-                                          bool(j.get("stream")) if isinstance(j, dict) else False, now=_now())
-                    except Exception:
-                        rid = None
+                    _counters["prompt_tokens"] += est_ptok
+                try:
+                    rid = _live.start(tpath, est_ptok, pchars,
+                                      bool(j.get("stream")) if isinstance(j, dict) else False, now=_now())
+                except Exception:
+                    rid = None
             except Exception:
                 pass
         req = urllib.request.Request(ENGINE + target, data=body, method=method)
@@ -1862,11 +2077,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             stream_err = None
+            stream_gen_est = 0
+            stream_meta = {}
             try:
                 for line in resp:
                     if line:
                         if rid is not None:
-                            _live.note_chunk(rid, _sse_text_estimate(line), now=_now())
+                            delta_est = _sse_text_estimate(line)
+                            stream_gen_est += delta_est
+                            _live.note_chunk(rid, delta_est, now=_now())
+                            info = _extract_usage_and_timings(line)
+                            if info:
+                                stream_meta.update(info)
+                                if "prompt_tokens" in info:
+                                    _live.set_prompt_tokens(rid, info["prompt_tokens"])
                         self.wfile.write(b"%x\r\n" % len(line) + line + b"\r\n")
                         self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
@@ -1876,7 +2100,22 @@ class Handler(BaseHTTPRequestHandler):
                 stream_err = str(e)
             finally:
                 if rid is not None:
-                    _live.finish(rid, http_status=resp.status, error=stream_err, now=_now())
+                    exact_pt = stream_meta.get("prompt_tokens")
+                    exact_ct = stream_meta.get("completion_tokens")
+                    _live.finish(
+                        rid,
+                        http_status=resp.status,
+                        error=stream_err,
+                        prompt_tokens=exact_pt,
+                        completion_tokens=exact_ct,
+                        prefill_tok_s=stream_meta.get("prefill_tok_s"),
+                        decode_tok_s=stream_meta.get("decode_tok_s"),
+                        now=_now(),
+                    )
+                    with _lock:
+                        _counters["completion_tokens"] += exact_ct if exact_ct is not None else stream_gen_est
+                        if exact_pt is not None:
+                            _counters["prompt_tokens"] = max(0, _counters["prompt_tokens"] + (exact_pt - est_ptok))
                 resp.close()
         else:
             try:
@@ -1888,7 +2127,23 @@ class Handler(BaseHTTPRequestHandler):
             status = resp.status
             resp.close()
             if rid is not None:
-                _live.finish(rid, http_status=status, completion_tokens=_usage_completion_tokens(data), now=_now())
+                meta = _extract_usage_and_timings(data)
+                exact_pt = meta.get("prompt_tokens")
+                exact_ct = meta.get("completion_tokens")
+                _live.finish(
+                    rid,
+                    http_status=status,
+                    prompt_tokens=exact_pt,
+                    completion_tokens=exact_ct,
+                    prefill_tok_s=meta.get("prefill_tok_s"),
+                    decode_tok_s=meta.get("decode_tok_s"),
+                    now=_now(),
+                )
+                with _lock:
+                    if exact_ct is not None:
+                        _counters["completion_tokens"] += exact_ct
+                    if exact_pt is not None:
+                        _counters["prompt_tokens"] = max(0, _counters["prompt_tokens"] + (exact_pt - est_ptok))
             self._send(status, data, ct)
 
     def _static(self, p):

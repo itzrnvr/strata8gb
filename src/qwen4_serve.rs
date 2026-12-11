@@ -86,6 +86,7 @@ struct Shared {
     requests: AtomicU64,
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
+    decode_pos: AtomicU64, // generated tokens in the active request
     last_pos: AtomicU64, // tokens in the last conversation (prompt + reply)
     last: std::sync::Mutex<String>, // last request's timing line
     /// The assistant turns this process produced with thinking on, a non-empty reasoning and no tool call (issue
@@ -550,6 +551,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         ok
     };
     let mut on_tok = |t: i32| -> bool {
+        sh.decode_pos.fetch_add(1, Ordering::Relaxed);
         if scan.in_reasoning() {
             reasoning_tokens += 1;
         }
@@ -573,6 +575,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
             refresh_kv_disk_stats(sh, store);
         }
     };
+    sh.decode_pos.store(0, Ordering::Relaxed);
     sh.busy.store(true, Ordering::Relaxed);
     let res = model.serve_generate(&ids, max_new, &sp, seed, use_mtp, drafts, chunk, kv_restore, &mut on_prompt_end, &stop_tokens, &mut on_tok);
     sh.busy.store(false, Ordering::Relaxed);
@@ -761,6 +764,7 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
         requests: AtomicU64::new(0),
         prompt_tokens: AtomicU64::new(0),
         completion_tokens: AtomicU64::new(0),
+        decode_pos: AtomicU64::new(0),
         last_pos: AtomicU64::new(0),
         last: std::sync::Mutex::new(String::new()),
         // issue #115, decision 4: at most 4096 remembered turns, the oldest leaving first
@@ -839,6 +843,7 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                         ("pos", n(pos)),
                         ("prefill_pos", n(crate::qwen4::PREFILL_POS.load(Ordering::Relaxed) as u64)),
                         ("prefill_total", n(crate::qwen4::PREFILL_TOTAL.load(Ordering::Relaxed) as u64)),
+                        ("decode_pos", n(sh2.decode_pos.load(Ordering::Relaxed))),
                         ("max_context", n(max_ctx as u64)),
                         ("kv_format", Val::Str(info.kv_format.clone())),
                         ("kv_vram_bytes", n(info.kv_vram_bytes)),

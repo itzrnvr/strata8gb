@@ -7,6 +7,7 @@ import { useEngineInfo } from "../lib/engineInfo";
 import { buildMemoryRows, type MemoryRow } from "../lib/memoryRows";
 
 const gib = (value?: number | null, decimals = 2) => (value == null ? "—" : `${(value / 1024 ** 3).toFixed(decimals)} GiB`);
+const gb = (value?: number | null, decimals = 2) => (value == null ? "—" : `${(value / 1e9).toFixed(decimals)} GB`);
 const rate = (value?: number | null) => (value == null ? "—" : `${value.toFixed(1)} tok/s`);
 const io = (value?: number | null) => (value == null ? "—" : `${(value / 1024 ** 2).toFixed(1)} MiB/s`);
 const rpm = (value?: number | null) => (value == null ? "—" : `${value.toLocaleString()} rpm`);
@@ -101,10 +102,13 @@ export function MetricsPanel() {
   const timings = useStudio((s) => s.sessions.find((session) => session.id === s.activeId)?.messages.findLast((message) => message.timings)?.timings);
   const info = useEngineInfo();
   const [points, setPoints] = useState<HistPoint[]>([]);
+  const [liveDecodePoints, setLiveDecodePoints] = useState<{ t: number; tps: number }[]>([]);
   const ts = stats?.ts;
+  const pollAtRef = useRef<number>(Date.now());
 
   useEffect(() => {
     if (!stats || ts == null) return;
+    pollAtRef.current = Date.now();
     setPoints((prev) => {
       if (prev.length > 0 && prev[prev.length - 1].t === ts * 1000) return prev;
       const next = [
@@ -118,6 +122,13 @@ export function MetricsPanel() {
       ];
       return next.slice(-120);
     });
+    const act = stats.live_requests?.active;
+    if (act?.state === "decode" && act.decode_tok_s != null && Number.isFinite(act.decode_tok_s)) {
+      setLiveDecodePoints((prev) => {
+        if (prev.length > 0 && prev[prev.length - 1].t === ts * 1000) return prev;
+        return [...prev, { t: ts * 1000, tps: act.decode_tok_s! }].slice(-120);
+      });
+    }
   }, [stats, ts]);
 
   // Live request lifecycle derived from consecutive stats polls. The engine reports `busy`
@@ -130,18 +141,20 @@ export function MetricsPanel() {
   const liveRef = useRef<LiveReq | null>(null);
   const prevRef = useRef<{ busy: boolean; pxyPrompt: number; last: string } | null>(null);
 
+  const blActive = stats?.live_requests?.active ?? null;
   useEffect(() => {
-    if (!live) return;
+    if (!live && !blActive) return;
+    setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), 250);
     return () => clearInterval(id);
-  }, [live]);
+  }, [live, blActive]);
 
   useEffect(() => {
     if (!stats) return;
     const e = stats.engine;
     const busy = stats.engine_up && !!e?.busy;
     const pxyPrompt = stats.counters?.prompt_tokens ?? 0;
-    const pos = e?.pos ?? 0;
+    const pos = (e?.pos ?? 0) + (e?.decode_pos ?? 0);
     const accepted = e?.dflash2_accepted ?? 0;
     const prev = prevRef.current;
     const now = Date.now();
@@ -249,23 +262,60 @@ export function MetricsPanel() {
     pfStageBytes: engine?.pf_stage_bytes,
     pleCacheBytes: engine?.ple_cache_bytes,
     gpuUsedBytes: gpu ? gpu.mem_used_mib * 1024 ** 2 : null,
+    processVramBytes: engine?.process_vram_bytes,
     processWsBytes: engine?.process_ws_bytes,
     processPrivateBytes: engine?.process_private_bytes,
   });
   const bl = stats.live_requests?.active ?? null;
   const backendRecent = stats.live_requests?.recent ?? [];
   const liveState = bl ? (bl.state === "queued" ? "Queued" : bl.state === "decode" ? "Decode" : "Prefill") : live ? (live.phase === "decode" ? "Decode" : "Prefill") : null;
-  const liveElapsedMs = bl ? Math.max(0, nowMs - bl.started_at * 1000) : live ? nowMs - live.startedAt : 0;
-  const livePrompt = bl ? (bl.prompt_tokens_est > 0 ? `~${n(bl.prompt_tokens_est)}` : `context ~${n(engine?.pos)}`) : live ? (live.promptEst > 0 ? `~${n(live.promptEst)}` : `context ~${n(live.posStart)}`) : "—";
-  const liveGen = bl ? (bl.state === "decode" ? n(bl.gen_tokens_est) : "—") : live?.phase === "decode" ? n(live.gen) : "—";
-  const liveFirst = bl?.first_token_s != null ? `${bl.first_token_s.toFixed(1)} s` : "—";
-  const liveRate = live?.phase === "decode" ? rate(live.rate) : "—";
-  const livePrefillDone = bl?.prefill_done_tokens ?? null;
-  const livePrefillTps = bl?.prefill_tok_s ?? null;
-  const livePrefillPct =
-    livePrefillDone && bl && bl.prompt_tokens_est > 0
-      ? Math.min(100, Math.round((livePrefillDone / bl.prompt_tokens_est) * 100))
+  const liveElapsedMs = bl ? bl.elapsed_s * 1000 + Math.max(0, nowMs - pollAtRef.current) : live ? Math.max(0, nowMs - live.startedAt) : 0;
+  const exactPrompt =
+    engine?.busy && (engine.prefill_total ?? 0) > 0
+      ? engine.prefill_total!
+      : bl?.prompt_tokens ?? null;
+  const livePrompt = bl
+    ? exactPrompt != null
+      ? n(exactPrompt)
+      : bl.prompt_tokens_est > 0
+        ? `~${n(bl.prompt_tokens_est)}`
+        : `context ~${n(engine?.pos)}`
+    : live
+      ? live.promptEst > 0
+        ? `~${n(live.promptEst)}`
+        : `context ~${n(live.posStart)}`
+      : "—";
+  const liveGenCount = bl
+    ? bl.completion_tokens ?? (bl.gen_tokens_est > 0 ? bl.gen_tokens_est : (engine?.decode_pos ?? 0))
+    : live?.phase === "decode"
+      ? live.gen
       : null;
+  const liveGen = liveState === "Decode" && liveGenCount != null ? n(liveGenCount) : "—";
+  const liveFirst = bl?.first_token_s != null ? `${bl.first_token_s.toFixed(1)} s` : "—";
+  const liveDecodeRateVal =
+    bl?.state === "decode"
+      ? bl.decode_tok_s ?? (phase === "decode" && liveTps > 0 ? liveTps : null)
+      : live?.phase === "decode"
+        ? live.rate
+        : null;
+  const liveRate = liveState === "Decode" ? rate(liveDecodeRateVal) : "—";
+  const livePrefillTotal =
+    engine?.busy && (engine.prefill_total ?? 0) > 0
+      ? engine.prefill_total!
+      : (bl?.prompt_tokens ?? bl?.prompt_tokens_est ?? 0);
+  const livePrefillDone =
+    bl?.prefill_done_tokens && bl.prefill_done_tokens > 0
+      ? bl.prefill_done_tokens
+      : engine?.busy && (engine.prefill_pos ?? 0) > 0
+        ? engine.prefill_pos!
+        : null;
+  const livePrefillPct =
+    livePrefillDone != null && livePrefillTotal > 0
+      ? Math.min(100, Math.round((livePrefillDone / livePrefillTotal) * 100))
+      : null;
+  const livePrefillTps =
+    bl?.prefill_tok_s ??
+    (livePrefillDone && liveElapsedMs > 0 ? livePrefillDone / (liveElapsedMs / 1000) : null);
 
   return (
     <ScrollArea className="min-h-0 flex-1">
@@ -307,11 +357,11 @@ export function MetricsPanel() {
                         />
                       </div>
                       <p className="text-[11px] leading-4 text-[var(--ds-text-muted)]">
-                        {livePrefillDone
-                          ? `Prefill running. ${n(livePrefillDone)} tok checkpointed${
+                        {livePrefillDone && livePrefillTotal > 0
+                          ? `Prefill running · ${n(livePrefillDone)} / ${n(livePrefillTotal)} tok (${livePrefillPct}%)${
                               livePrefillTps ? ` · ${livePrefillTps.toFixed(0)} tok/s` : ""
-                            } · ~${livePrefillPct}% of ~${n(bl?.prompt_tokens_est ?? 0)} tok (est).`
-                          : "Prefill running. The engine reports progress only at completion, so this bar does not measure percent done."}
+                            }`
+                          : "Prefill running. Progress updates at each chunk checkpoint."}
                       </p>
                     </div>
                   ) : liveState === "Queued" ? (
@@ -337,13 +387,20 @@ export function MetricsPanel() {
               {backendRecent.length > 0 ? (
                 <ul className="flex flex-col divide-y divide-border">
                   {backendRecent.map((rec) => {
-                    const gen = rec.completion_tokens_est ?? rec.gen_tokens_est;
-                    const prefillTps = rec.stream && rec.first_token_s ? rec.prompt_tokens_est / rec.first_token_s : null;
-                    const decodeTps = rec.stream && rec.wall_s != null && rec.first_token_s != null && rec.wall_s > rec.first_token_s && gen > 0 ? gen / (rec.wall_s - rec.first_token_s) : null;
+                    const prompt = rec.prompt_tokens ?? rec.prompt_tokens_est;
+                    const gen = rec.completion_tokens ?? rec.completion_tokens_est ?? rec.gen_tokens_est;
+                    const prefillTps =
+                      rec.prefill_tok_s ??
+                      (rec.stream && rec.first_token_s && prompt > 0 ? prompt / rec.first_token_s : null);
+                    const decodeTps =
+                      rec.decode_tok_s ??
+                      (rec.stream && rec.wall_s != null && rec.first_token_s != null && rec.wall_s > rec.first_token_s && gen > 0
+                        ? gen / (rec.wall_s - rec.first_token_s)
+                        : null);
                     return (
                       <li key={rec.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 py-1.5 text-[12px]">
                         <span className="metric text-[var(--ds-text-secondary)]">{new Date((rec.ended_at ?? rec.started_at) * 1000).toLocaleTimeString()}</span>
-                        <span>prompt <span className="metric text-foreground">{n(rec.prompt_tokens_est)}</span> tok</span>
+                        <span>prompt <span className="metric text-foreground">{n(prompt)}</span> tok</span>
                         <span>prefill <span className="metric text-foreground">{prefillTps != null ? `${prefillTps.toFixed(0)} tok/s` : "—"}</span></span>
                         <span>generated <span className="metric text-foreground">{n(gen)}</span> tok</span>
                         <span>decode <span className="metric text-foreground">{decodeTps != null ? `${decodeTps.toFixed(1)} tok/s` : "—"}</span></span>
@@ -376,12 +433,16 @@ export function MetricsPanel() {
             <div className="grid grid-cols-2 gap-2">
               <Stat label="Last prefill" value={rate(lastPrefill)} />
               <Stat label="Last decode" value={rate(lastDecode)} />
-              {phase === "decode" && <Stat label="Live stream estimate" value={rate(liveTps)} />}
+              {(phase === "decode" || (bl?.state === "decode" && bl.decode_tok_s != null)) && (
+                <Stat label="Live decode" value={rate(liveDecodeRateVal)} />
+              )}
               <Stat label="Engine requests" value={n(engine?.requests)} />
               <Stat label="Prompt tokens in" value={compact(engine?.total_prompt_tokens)} />
               <Stat label="Tokens out" value={compact(engine?.total_completion_tokens)} />
             </div>
-            {tpsHistory.length > 0 && <MiniArea data={tpsHistory} />}
+            {(tpsHistory.length > 0 ? tpsHistory : liveDecodePoints).length > 0 && (
+              <MiniArea data={tpsHistory.length > 0 ? tpsHistory : liveDecodePoints} />
+            )}
           </Card>
 
           <Card title="Via the proxy" icon={<Network />}>
@@ -400,14 +461,19 @@ export function MetricsPanel() {
             <div className="grid grid-cols-2 gap-2">
               <Stat label="Utilisation" value={gpu ? `${Math.round(gpu.util)}%` : "—"} sub={gpu ? `${Math.round(gpu.power_w)} W` : undefined} />
               <Stat label="Temperature" value={gpu ? `${Math.round(gpu.temp_c)} °C` : "—"} />
-              <Stat label="VRAM used" value={gib(gpu ? gpu.mem_used_mib * 1024 ** 2 : null)} sub={gpu ? `${gib(gpu.mem_free_mib * 1024 ** 2)} free` : undefined} />
+              <Stat
+                label="VRAM used (card)"
+                value={gib(gpu ? gpu.mem_used_mib * 1024 ** 2 : null)}
+                sub={gpu ? `${gib(gpu.mem_free_mib * 1024 ** 2)} free of ${gib((gpu.mem_used_mib + gpu.mem_free_mib) * 1024 ** 2)}` : undefined}
+              />
             </div>
-            {engine?.vram_limit_bytes && engine.vram_limit_bytes > 0 ? (
+            {engine?.vram_limit_bytes && engine.vram_limit_bytes > 0 && memRows.engineVramBytes != null ? (
               <Meter
-                value={gpu ? gpu.mem_used_mib * 1024 ** 2 : null}
+                value={memRows.engineVramBytes}
                 max={engine.vram_limit_bytes}
-                label="GPU VRAM vs budget"
-                detail={gpu ? `${gib(gpu.mem_used_mib * 1024 ** 2)} / ${gib(engine.vram_limit_bytes)}` : null}
+                tone={memRows.engineVramBytes > engine.vram_limit_bytes * 1.05 ? "warning" : "default"}
+                label="Engine VRAM vs budget"
+                detail={`${gb(memRows.engineVramBytes)} / ${gb(engine.vram_limit_bytes)}`}
               />
             ) : null}
             <MemoryBreakdown rows={memRows.vramRows} totalBytes={gpu ? gpu.mem_used_mib * 1024 ** 2 : null} />
@@ -427,20 +493,26 @@ export function MetricsPanel() {
 
           {memRows.ramHeadlineBytes != null || memRows.ramRows.length > 0 ? (
             <Card title="Engine RAM" icon={<MemoryStick />}>
-              {engine?.ram_limit_bytes && engine.ram_limit_bytes > 0 && memRows.ramHeadlineBytes != null ? (
+              {engine?.ram_limit_bytes && engine.ram_limit_bytes > 0 ? (
                 <Meter
-                  value={memRows.ramHeadlineBytes}
+                  value={memRows.pinnedRamBytes}
                   max={engine.ram_limit_bytes}
-                  label="Engine RAM vs budget"
-                  detail={`${gib(memRows.ramHeadlineBytes)} / ${gib(engine.ram_limit_bytes)}`}
+                  label="Pinned RAM vs budget"
+                  detail={`${gb(memRows.pinnedRamBytes)} / ${gb(engine.ram_limit_bytes)}`}
                 />
               ) : null}
-              {memRows.ramHeadlineBytes != null ? (
-                <Stat
-                  label={engine?.process_ws_bytes != null ? "Process working set" : "Process private memory"}
-                  value={gib(memRows.ramHeadlineBytes)}
-                />
-              ) : null}
+              <div className="grid grid-cols-2 gap-2">
+                {memRows.ramHeadlineBytes != null ? (
+                  <Stat
+                    label={engine?.process_ws_bytes != null ? "Process working set" : "Process private memory"}
+                    value={gib(memRows.ramHeadlineBytes)}
+                    sub={engine?.process_ws_bytes != null ? "includes evictable mmap pages" : undefined}
+                  />
+                ) : null}
+                {engine?.process_ws_bytes != null && engine?.process_private_bytes != null ? (
+                  <Stat label="Private commit" value={gib(engine.process_private_bytes)} />
+                ) : null}
+              </div>
               <MemoryBreakdown rows={memRows.ramRows} />
             </Card>
           ) : null}
@@ -454,8 +526,18 @@ export function MetricsPanel() {
           </Card>
 
           <Card title="KV cache" icon={<Layers />}>
-            <Meter value={engine?.pos} max={engine?.max_context} label="Context used"
-              detail={engine?.pos != null && engine.max_context != null ? `${n(engine.pos)} / ${n(engine.max_context)}` : null} />
+            {(() => {
+              const prefilling = !!engine?.busy && (engine.prefill_pos ?? 0) > 0;
+              const ctxUsed = prefilling ? engine?.prefill_pos : engine?.pos;
+              return (
+                <Meter
+                  value={ctxUsed}
+                  max={engine?.max_context}
+                  label={prefilling ? "Context used (prefilling)" : "Context used"}
+                  detail={ctxUsed != null && engine?.max_context != null ? `${n(ctxUsed)} / ${n(engine.max_context)}` : null}
+                />
+              );
+            })()}
             {engine?.kv_disk_budget_bytes && engine.kv_disk_budget_bytes > 0 ? (
               <Meter
                 value={engine.kv_disk_bytes ?? 0}
@@ -468,7 +550,11 @@ export function MetricsPanel() {
               <p className="text-[12px] leading-5 text-[var(--ds-text-secondary)]">{memRows.kvLocation}</p>
             ) : null}
             <div className="grid grid-cols-2 gap-2">
-              <Stat label="Host allocation" value={gib(engine?.kv_host_bytes, 3)} />
+              <Stat
+                label="Host allocation"
+                value={gib(engine?.host_kv_now_bytes ?? engine?.kv_host_bytes, 3)}
+                sub={engine?.host_kv_capacity_bytes ? `of ${gib(engine.host_kv_capacity_bytes)} max` : undefined}
+              />
               <Stat label="VRAM allocation" value={gib(engine?.kv_vram_bytes, 3)} />
               <Stat label="Format" value={info.kvFormat ?? "—"} />
               {engine?.prefix_hits != null && engine.prefix_hits > 0 ? (
@@ -498,8 +584,8 @@ export function MetricsPanel() {
 
           <Card title="Guard" icon={<Shield />}>
             <div className="grid grid-cols-2 gap-2">
-              <Stat label="CPU limit" value={guard?.cpu_c != null ? `${Math.round(guard.cpu_c)} °C` : "—"} />
-              <Stat label="GPU limit" value={guard?.gpu_c != null ? `${Math.round(guard.gpu_c)} °C` : "—"} />
+              <Stat label="CPU temp" value={guard?.cpu_c != null ? `${Math.round(guard.cpu_c)} °C` : "—"} sub="limit 88 °C" />
+              <Stat label="GPU temp" value={guard?.gpu_c != null ? `${Math.round(guard.gpu_c)} °C` : "—"} sub="limit 83 °C" />
               <Stat label="Charger" value={guard?.ac_online == null ? "—" : guard.ac_online ? "Online" : "Offline"} />
               <Stat label="Power blips" value={n(guard?.ac_blips)} />
               <Stat label="Auto-restart" value={guard?.auto_restart ?? "—"} />

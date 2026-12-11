@@ -28,6 +28,9 @@ export interface EngineKv {
   status?: string;
   model?: string;
   busy?: boolean;
+  prefill_pos?: number;
+  prefill_total?: number;
+  decode_pos?: number;
   mtp?: boolean;
   requests?: number;
   total_prompt_tokens?: number;
@@ -61,6 +64,8 @@ export interface EngineKv {
   /** Engine process working set and private commit bytes, added by the proxy (null when unknown). */
   process_ws_bytes?: number | null;
   process_private_bytes?: number | null;
+  /** Engine process VRAM bytes from NVML (null when unknown). */
+  process_vram_bytes?: number | null;
 }
 
 /** One entry of `GET /v1/models`. */
@@ -103,9 +108,12 @@ export interface LiveRequestRecord {
   error: string | null;
   ended_at: number | null;
   wall_s: number | null;
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
   /** Tokens checkpointed during prefill (active record only, when the disk-KV dir is on). */
   prefill_done_tokens?: number | null;
   prefill_tok_s?: number | null;
+  decode_tok_s?: number | null;
 }
 
 export interface Stats {
