@@ -42,8 +42,9 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
   const cpuTemp = fan?.cpu_temp_c ?? stats?.guard?.cpu_c;
   const memory = stats?.memory;
   const disk = stats?.disk;
-  const lastRequest = engine?.last_request?.match(/prefill [\d.]+s \(([\d.]+) tok\/s\).*?\(([\d.]+) tok\/s\)/);
-  const lastPrefill = lastRequest ? Number(lastRequest[1]) : timings?.prefillTps;
+  const lastRequest = engine?.last_request?.match(/prefill [\d.]+s \((?:([\d.]+) tok\/s|cached)\).*?\(([\d.]+) tok\/s\)/);
+  const lastPrefillCached = !!engine?.last_request?.includes("prefill ") && engine?.last_request?.includes("(cached)");
+  const lastPrefill = lastRequest && lastRequest[1] ? Number(lastRequest[1]) : lastPrefillCached ? null : timings?.prefillTps;
   const lastDecode = lastRequest ? Number(lastRequest[2]) : timings?.tps;
   const bl = stats?.live_requests?.active ?? null;
   const effPhase =
@@ -114,7 +115,7 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
           className="space-y-2.5 px-3.5 pb-3.5 [&_.metric]:text-[13px] [&_.truncate]:whitespace-normal [&_.truncate]:wrap-anywhere">
           <Card title="Throughput" icon={<Gauge />}>
             <div className="grid grid-cols-2 gap-2">
-              <Stat label="Last prefill" value={rate(lastPrefill)} />
+              <Stat label="Last prefill" value={lastPrefillCached && !lastPrefill ? "Cached" : rate(lastPrefill)} />
               <Stat label="Last decode" value={rate(lastDecode)} />
               {effPhase === "prefill" && effLivePrefill != null && effLivePrefill > 0 && <Stat label="Live prefill" value={rate(effLivePrefill)} />}
               {effPhase === "decode" && effLiveTps > 0 && <Stat label="Live decode" value={rate(effLiveTps)} />}

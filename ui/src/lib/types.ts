@@ -113,6 +113,7 @@ export interface LiveRequestRecord {
   wall_s: number | null;
   prompt_tokens?: number | null;
   completion_tokens?: number | null;
+  cached_tokens?: number | null;
   /** Tokens checkpointed during prefill (active record only, when the disk-KV dir is on). */
   prefill_done_tokens?: number | null;
   prefill_tok_s?: number | null;

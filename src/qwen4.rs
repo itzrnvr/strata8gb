@@ -35,6 +35,7 @@ static FPTC_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 pub static PREFILL_POS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static PREFILL_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static PREFILL_TOK_S_X10: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PREFILL_RESTORED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Live RAM/idle accounting updated across dynamic KV growth, rebalancing, and idle sleep.
 pub static LIVE_LOCKED_EXPERT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static LIVE_HOST_KV_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -12524,6 +12525,7 @@ impl<'a> Model<'a> {
         PREFILL_TOTAL.store(ids.len(), std::sync::atomic::Ordering::Relaxed);
         PREFILL_POS.store(0, std::sync::atomic::Ordering::Relaxed);
         PREFILL_TOK_S_X10.store(0, std::sync::atomic::Ordering::Relaxed);
+        PREFILL_RESTORED.store(0, std::sync::atomic::Ordering::Relaxed);
         // the routing trace (QWEN4_TRACE) is this request, prompt chunks (`p`) and decode steps (`d`)
         if let Some(tr) = crate::qwen4_trace::get() { tr.begin(ids.len()); }
         // a penalty reaches tokens the compact top-K row does not carry, and a top_k above TOPK needs more candidates
@@ -12575,6 +12577,7 @@ impl<'a> Model<'a> {
             }
         };
         let rest: &[i32] = &ids[restored..];
+        PREFILL_RESTORED.store(restored, std::sync::atomic::Ordering::Relaxed);
         PREFILL_POS.store(restored, std::sync::atomic::Ordering::Relaxed);
         if use_mtp && restored > 0 && !rest.is_empty() {
             // Fill the single seam MTP cell (h_{restored - 1}, ids[restored]) before prefilling the suffix.

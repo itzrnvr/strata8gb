@@ -239,8 +239,9 @@ export function MetricsPanel() {
   const memory = stats.memory;
   const disk = stats.disk;
   const proc = stats.engine_proc;
-  const lastRequest = engine?.last_request?.match(/prefill [\d.]+s \(([\d.]+) tok\/s\).*?\(([\d.]+) tok\/s\)/);
-  const lastPrefill = lastRequest ? Number(lastRequest[1]) : timings?.prefillTps;
+  const lastRequest = engine?.last_request?.match(/prefill [\d.]+s \((?:([\d.]+) tok\/s|cached)\).*?\(([\d.]+) tok\/s\)/);
+  const lastPrefillCached = !!engine?.last_request?.includes("prefill ") && engine?.last_request?.includes("(cached)");
+  const lastPrefill = lastRequest && lastRequest[1] ? Number(lastRequest[1]) : lastPrefillCached ? null : timings?.prefillTps;
   const lastDecode = lastRequest ? Number(lastRequest[2]) : timings?.tps;
   const phaseLabel = stats.waking
     ? "Waking"
@@ -425,8 +426,11 @@ export function MetricsPanel() {
                   {backendRecent.map((rec) => {
                     const isErr = rec.state === "error";
                     const prompt = rec.prompt_tokens ?? rec.prompt_tokens_est;
+                    const cached = rec.cached_tokens ?? null;
+                    const cachedPct = cached != null && cached > 0 && prompt > 0 ? Math.min(100, Math.round((cached / prompt) * 100)) : null;
+                    const fullyCached = cached != null && prompt > 0 && cached >= prompt && !rec.prefill_tok_s;
                     const gen = rec.completion_tokens ?? rec.completion_tokens_est ?? rec.gen_tokens_est;
-                    const prefillTps = isErr
+                    const prefillTps = isErr || fullyCached
                       ? null
                       : rec.prefill_tok_s ??
                         (rec.stream && rec.first_token_s && rec.first_token_s >= 0.01 && prompt > 0 ? prompt / rec.first_token_s : null);
@@ -439,8 +443,11 @@ export function MetricsPanel() {
                     return (
                       <li key={rec.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 py-1.5 text-[12px]">
                         <span className="metric text-[var(--ds-text-secondary)]">{new Date((rec.ended_at ?? rec.started_at) * 1000).toLocaleTimeString()}</span>
-                        <span>prompt <span className="metric text-foreground">{n(prompt)}</span> tok</span>
-                        <span>prefill <span className="metric text-foreground">{rate(prefillTps)}</span></span>
+                        <span>
+                          prompt <span className="metric text-foreground">{n(prompt)}</span> tok
+                          {cachedPct != null ? <span className="text-[var(--ds-text-muted)]"> ({cachedPct}% cached)</span> : null}
+                        </span>
+                        <span>prefill <span className="metric text-foreground">{fullyCached ? "Cached" : rate(prefillTps)}</span></span>
                         <span>generated <span className="metric text-foreground">{n(gen)}</span> tok</span>
                         <span>decode <span className="metric text-foreground">{decodeTps != null ? `${decodeTps.toFixed(1)} tok/s` : "—"}</span></span>
                         {isErr ? <span className="text-danger">error</span> : null}
@@ -470,7 +477,7 @@ export function MetricsPanel() {
 
           <Card title="Throughput" icon={<Gauge />}>
             <div className="grid grid-cols-2 gap-2">
-              <Stat label="Last prefill" value={rate(lastPrefill)} />
+              <Stat label="Last prefill" value={lastPrefillCached && !lastPrefill ? "Cached" : rate(lastPrefill)} />
               <Stat label="Last decode" value={rate(lastDecode)} />
               {liveState === "Prefill" && livePrefillTps != null && livePrefillTps > 0 && (
                 <Stat label="Live prefill" value={rate(livePrefillTps)} />

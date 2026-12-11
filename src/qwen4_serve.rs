@@ -659,17 +659,26 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     sh.accepted.fetch_add(acc as u64, Ordering::Relaxed);
     let hit_length = ng >= max_new && !scan.should_stop();
     let finish = api::finish_of(scan.stop(), hit_length, scan.calls());
+    let cached = crate::qwen4::PREFILL_RESTORED.load(Ordering::Relaxed).min(np);
+    let uncached = np.saturating_sub(cached);
     let pf_eff = pf + restore_s;
-    let pf_tps = if pf_eff >= 0.01 { np as f32 / pf_eff } else { 0.0 };
+    let pf_tps = if uncached > 0 && pf >= 0.01 { uncached as f32 / pf } else { 0.0 };
+    let prompt_desc = if cached > 0 && uncached == 0 {
+        format!("prompt {} tok ({} cached)", np, cached)
+    } else if cached > 0 {
+        format!("prompt {} tok ({} cached, {} new)", np, cached, uncached)
+    } else {
+        format!("prompt {} tok", np)
+    };
     let pf_desc = if pf_tps > 0.0 {
         format!("prefill {:.2}s ({:.0} tok/s)", pf_eff, pf_tps)
     } else {
-        "prefill 0.00s (cached)".to_string()
+        format!("prefill {:.2}s (cached)", pf_eff)
     };
     let line = format!(
-        "request {}: prompt {} tok, {}; {} tok in {:.2}s ({:.1} tok/s){}{}",
+        "request {}: {}, {}; {} tok in {:.2}s ({:.1} tok/s){}{}",
         n,
-        np,
+        prompt_desc,
         pf_desc,
         ng,
         dt,
@@ -690,6 +699,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     let timings = obj(vec![
         ("prefill_ms", Val::Num(pf_eff as f64 * 1e3)),
         ("decode_ms", Val::Num(dt as f64 * 1e3)),
+        ("cached_tokens", Val::Num(cached as f64)),
         ("dflash2_drafted", Val::Num(dr as f64)),
         ("dflash2_accepted", Val::Num(acc as f64)),
     ]);

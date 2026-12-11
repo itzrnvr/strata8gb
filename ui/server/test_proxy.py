@@ -1183,6 +1183,26 @@ class RealtimeMetricsTests(unittest.TestCase):
             proxy._snap.clear()
             proxy._snap.update(old_snap)
 
+    def test_cached_hit_extracts_cached_tokens_and_avoids_inflated_rate(self):
+        chunk = (
+            b'data: {"choices":[],"usage":{"prompt_tokens":36102,"completion_tokens":50,'
+            b'"prefill_tokens_per_second":0.0,"decode_tokens_per_second":33.5},'
+            b'"timings":{"prefill_ms":130.0,"decode_ms":1492.5,"cached_tokens":36102}}'
+        )
+        m = proxy._extract_usage_and_timings(chunk)
+        self.assertEqual(m["cached_tokens"], 36102)
+        lr = proxy.LiveRequests()
+        rid = lr.start("/v1/chat/completions", prompt_tokens_est=36102, prompt_chars=144408, stream=True, now=10.0)
+        lr.note_chunk(rid, gen_est=5, now=10.2)
+        fin = lr.finish(
+            rid, http_status=200, prompt_tokens=36102, completion_tokens=50,
+            cached_tokens=m.get("cached_tokens"), prefill_tok_s=m.get("prefill_tok_s"),
+            decode_tok_s=m.get("decode_tok_s"), now=11.7,
+        )
+        self.assertEqual(fin["cached_tokens"], 36102)
+        self.assertIsNone(fin["prefill_tok_s"])
+        self.assertEqual(fin["decode_tok_s"], 33.5)
+
 
 if __name__ == "__main__":
     unittest.main()

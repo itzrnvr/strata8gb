@@ -338,10 +338,15 @@ def _extract_usage_and_timings(data):
 
     timings = obj.get("timings")
     if isinstance(timings, dict):
+        ctok = _int_or_none(timings.get("cached_tokens"))
+        if ctok is not None and ctok >= 0:
+            out["cached_tokens"] = ctok
         pf_ms = _float_or_none(timings.get("prefill_ms"))
         dc_ms = _float_or_none(timings.get("decode_ms"))
         if "prefill_tok_s" not in out and pf_ms and pf_ms > 0 and "prompt_tokens" in out:
-            out["prefill_tok_s"] = round(out["prompt_tokens"] / (pf_ms / 1000.0), 1)
+            uncached = max(0, out["prompt_tokens"] - (ctok or 0))
+            if uncached > 0:
+                out["prefill_tok_s"] = round(uncached / (pf_ms / 1000.0), 1)
         if "decode_tok_s" not in out and dc_ms and dc_ms > 0 and "completion_tokens" in out:
             out["decode_tok_s"] = round(out["completion_tokens"] / (dc_ms / 1000.0), 1)
     return out
@@ -385,7 +390,7 @@ class LiveRequests:
             self._inflight[rid] = {
                 "id": rid, "path": path, "started_at": float(now if now is not None else _now()),
                 "prompt_tokens_est": int(prompt_tokens_est or 0), "prompt_chars": int(prompt_chars or 0),
-                "prompt_tokens": None, "completion_tokens": None,
+                "prompt_tokens": None, "completion_tokens": None, "cached_tokens": None,
                 "prefill_tok_s": None, "decode_tok_s": None,
                 "stream": bool(stream), "state": "queued" if self._inflight else "prefill",
                 "first_token_at": None, "gen_tokens_est": 0, "completion_tokens_est": None,
@@ -425,7 +430,7 @@ class LiveRequests:
             return True
 
     def finish(self, rid, http_status=None, error=None, prompt_tokens=None, completion_tokens=None,
-               prefill_tok_s=None, decode_tok_s=None, now=None):
+               cached_tokens=None, prefill_tok_s=None, decode_tok_s=None, now=None):
         with self._lock:
             rec = self._inflight.pop(rid, None)
             if rec is None:
@@ -445,17 +450,21 @@ class LiveRequests:
                 rec["completion_tokens"] = int(completion_tokens)
                 rec["completion_tokens_est"] = int(completion_tokens)
                 rec["gen_tokens_est"] = int(completion_tokens)
+            if cached_tokens is not None:
+                rec["cached_tokens"] = max(0, int(cached_tokens))
             had_first = rec["first_token_at"] is not None
             if rec["first_token_at"] is None:
                 rec["first_token_at"] = ended   # buffered response: first read is at completion
             pt = rec["prompt_tokens"] if rec["prompt_tokens"] is not None else rec["prompt_tokens_est"]
+            uncached_pt = max(0, pt - (rec["cached_tokens"] or 0))
             ft_s = rec["first_token_at"] - rec["started_at"]
             dc_s = ended - rec["first_token_at"]
             gen = rec["completion_tokens"] if rec["completion_tokens"] is not None else rec["gen_tokens_est"]
-            if prefill_tok_s is not None and float(prefill_tok_s) <= 1_000_000:
-                rec["prefill_tok_s"] = round(float(prefill_tok_s), 1)
-            elif ok and rec["stream"] and had_first and ft_s > 0 and pt > 0:
-                val = pt / ft_s
+            if prefill_tok_s is not None:
+                val = float(prefill_tok_s)
+                rec["prefill_tok_s"] = round(val, 1) if 0 < val <= 1_000_000 else None
+            elif ok and rec["stream"] and had_first and ft_s > 0 and uncached_pt > 0 and not rec["cached_tokens"]:
+                val = uncached_pt / ft_s
                 rec["prefill_tok_s"] = round(val, 1) if val <= 1_000_000 else None
             if decode_tok_s is not None:
                 rec["decode_tok_s"] = round(float(decode_tok_s), 1)
@@ -500,6 +509,7 @@ class LiveRequests:
             "prompt_tokens_est": rec["prompt_tokens_est"], "prompt_chars": rec["prompt_chars"],
             "prompt_tokens": rec.get("prompt_tokens"),
             "completion_tokens": rec.get("completion_tokens"),
+            "cached_tokens": rec.get("cached_tokens"),
             "gen_tokens_est": rec["gen_tokens_est"], "completion_tokens_est": rec["completion_tokens_est"],
             "prefill_tok_s": rec.get("prefill_tok_s"),
             "decode_tok_s": live_dc,
@@ -2128,6 +2138,7 @@ class Handler(BaseHTTPRequestHandler):
                         error=stream_err,
                         prompt_tokens=exact_pt,
                         completion_tokens=exact_ct,
+                        cached_tokens=stream_meta.get("cached_tokens"),
                         prefill_tok_s=stream_meta.get("prefill_tok_s"),
                         decode_tok_s=stream_meta.get("decode_tok_s"),
                         now=_now(),
@@ -2155,6 +2166,7 @@ class Handler(BaseHTTPRequestHandler):
                     http_status=status,
                     prompt_tokens=exact_pt,
                     completion_tokens=exact_ct,
+                    cached_tokens=meta.get("cached_tokens"),
                     prefill_tok_s=meta.get("prefill_tok_s"),
                     decode_tok_s=meta.get("decode_tok_s"),
                     now=_now(),
