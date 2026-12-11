@@ -680,11 +680,11 @@ def engine_env(c):
         return None
     q = qwen4_config(c)
     env = dict(os.environ)
+    env.update({str(k): str(v) for k, v in (q.get("env") or {}).items()})
     kv_dir = str(q.get("kv_disk_dir") or "").strip()
     if kv_dir:
         env["QWEN4_KV_DISK_DIR"] = kv_dir
         env["QWEN4_KV_DISK_GB"] = str(max(1, int(q.get("kv_disk_gb") or 100)))
-    env.update({str(k): str(v) for k, v in (q.get("env") or {}).items()})
     return env
 
 

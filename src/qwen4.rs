@@ -10398,6 +10398,73 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_mma3s_ldm(int ty, const
     q4_moe_mma3s_body<-1, false, true>(ty, slots, seg_start, seg_cnt, X, AQ, ff, K, tiles, nullptr, 0);
 }
 
+// ---- expert GEMM v8, schedule of 6 Dec. The per-output arithmetic and its operation order are those of mma3 / mma3s,
+// so the results are bit-identical; only the schedule differs.
+#ifdef Q4_KBENCH_TIMING
+__device__ unsigned long long q4_tprof[1024][8][8];   // [cta][warp] {wait+barrier, compute, barrier+unpack, issue, total, stages, -, -}
+#endif
+__device__ __forceinline__ void q4_ldm4(unsigned addr, int (&r)[4]) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+__device__ __forceinline__ void q4_lds128(unsigned addr, float& a, float& b, float& c, float& d) {
+    asm volatile("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(a), "=f"(b), "=f"(c), "=f"(d) : "r"(addr));
+}
+__device__ __forceinline__ void q4_lds128u(unsigned addr, unsigned (&v)[4]) {
+    asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v[0]), "=r"(v[1]), "=r"(v[2]), "=r"(v[3]) : "r"(addr));
+}
+__device__ __forceinline__ void q4_h2f(unsigned v, float& lo, float& hi) {
+    asm("{ .reg .b16 a, b;\n mov.b32 {a, b}, %2;\n cvt.f32.f16 %0, a;\n cvt.f32.f16 %1, b;\n }" : "=f"(lo), "=f"(hi) : "r"(v));
+}
+__device__ __forceinline__ float q4_hf(unsigned v) {
+    float r;
+    asm("{ .reg .b16 a, b;\n mov.b32 {a, b}, %1;\n cvt.f32.f16 %0, a;\n }" : "=f"(r) : "r"(v));
+    return r;
+}
+enum { Q4_NR_QS_23 = 4, Q4_NR_QS_12 = 8, Q4_NR_QS_13 = 16 };
+template <int TY> __device__ __forceinline__ void kq_unpack8_r(const int* r, int kb, int* v) {
+    const int j = kb & 7;
+    if (TY == 23) {
+        int4 q = make_int4(r[0], r[1], r[2], r[3]);
+        int2 a = table16_lookup(c_kvalues_iq4nl, q.x), b = table16_lookup(c_kvalues_iq4nl, q.y);
+        int2 c = table16_lookup(c_kvalues_iq4nl, q.z), d = table16_lookup(c_kvalues_iq4nl, q.w);
+        v[0] = a.x; v[4] = a.y; v[1] = b.x; v[5] = b.y; v[2] = c.x; v[6] = c.y; v[3] = d.x; v[7] = d.y;
+        return;
+    }
+    const int sh = 4 * (j & 1);
+    if (TY == 12) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = (r[i] >> sh) & 0x0F0F0F0F;
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = ((r[i] >> sh) & 0x0F0F0F0F) | (((r[8 + i] >> j) & 0x01010101) << 4);
+        v[4 + i] = ((r[4 + i] >> sh) & 0x0F0F0F0F) | (((r[12 + i] >> j) & 0x01010101) << 4);
+    }
+}
+template <int TY> __device__ __forceinline__ void kq_dm_r(const int* h, int kb, float& d, float& m) {
+    const int j = kb & 7;
+    if (TY == 23) {
+        int ls = (int)(((((h[1] >> (8 * (j >> 1))) >> (4 * (j & 1))) & 0x0F) | (((((h[0] >> 16) & 0xFFFF) >> (2 * j)) & 3) << 4))) - 32;
+        d = f16_to_f32((uint16_t)(h[0] & 0xFFFFu)) * (float)ls; m = 0.0f; return;
+    }
+    const int s0 = (h[1 + (j >> 2)] >> (8 * (j & 3))) & 0xFF;
+    const int s4 = (h[2 + (j >> 2)] >> (8 * (j & 3))) & 0xFF;
+    int s_, mm;
+    if (j < 4) { s_ = s0 & 63; mm = s4 & 63; }
+    else { s_ = (s4 & 0xF) | ((((h[1] >> (8 * (j & 3))) & 0xFF) >> 6) << 4); mm = (s4 >> 4) | ((s0 >> 6) << 4); }
+    d = f16_to_f32((uint16_t)(h[0] & 0xFFFFu)) * (float)s_;
+    m = f16_to_f32((uint16_t)((h[0] >> 16) & 0xFFFFu)) * (float)mm;
+}
+template <int DPS, int HB> struct Q4M8Live {
+    __align__(16) int Xs[3][72][16];
+    __align__(16) int Ws[2][128][16];
+    __align__(16) float dps[2][DPS][4];
+    __align__(16) uint8_t rh[2][128][HB];
+};
+template <int DPS, int HB> union Q4M8Sh { Q4M8Live<DPS, HB> s; __align__(16) float ub[64 * 64]; };
+template <int TY, bool SILU, bool DIRECT, bool PX = false, bool PW = false, bool NS = false>
 __device__ __forceinline__ void q4_moe_mma8_body(const uint64_t* __restrict__ slots, const int* __restrict__ seg_start,
         const int* __restrict__ seg_cnt, const Q81Block* __restrict__ X, float* __restrict__ Y, Q81Block* __restrict__ AQ,
         int ff, int N, int K, const int* __restrict__ tiles, const int* __restrict__ perm, int pairs) {
