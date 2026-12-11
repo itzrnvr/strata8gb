@@ -92,6 +92,7 @@ mod win {
         pub fn CloseHandle(hObject: *mut c_void) -> c_int;
         pub fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> c_int;
         pub fn VirtualLock(lpAddress: *const c_void, dwSize: usize) -> c_int;
+        pub fn VirtualUnlock(lpAddress: *const c_void, dwSize: usize) -> c_int;
         pub fn GetCurrentProcess() -> *mut c_void;
         pub fn SetProcessWorkingSetSize(hProcess: *mut c_void, dwMinimumWorkingSetSize: usize, dwMaximumWorkingSetSize: usize) -> c_int;
         pub fn GetLastError() -> u32;
@@ -143,24 +144,62 @@ mod win {
         }
     }
 
-    /// Lock address ranges in RAM until the process ends (VirtualLock): whole ranges in the given order while they
-    /// fit in `budget` bytes, stopping at the first one the system refuses. Returns (bytes locked, ranges locked,
-    /// refused, the system's error code). Locked pages stay in the working set. The file cache drops its pages first
-    /// whenever memory is tight, and the model's expert weights must not be dropped: a decode step reads its
-    /// experts from host RAM. Locked pages are charged against the process working set, so its minimum goes up first
-    /// (with the default 1 MB minimum every lock beyond 64 KB fails with error 1453, working set quota).
-    pub fn lock_in_ram(spans: &[(usize, usize)], budget: usize) -> (usize, usize, bool, u32) {
+    /// Unlock previously `VirtualLock`ed address ranges so Windows can reclaim or page them when idle or under
+    /// budget rebalancing.
+    pub fn unlock_in_ram(spans: &[(usize, usize)]) -> usize {
+        let mut freed = 0usize;
+        for &(a, len) in spans {
+            let a0 = a & !4095;
+            let bytes = ((a + len + 4095) & !4095) - a0;
+            unsafe {
+                let _ = VirtualUnlock(a0 as *const c_void, bytes);
+            }
+            freed += len;
+        }
+        freed
+    }
+
+    /// Ask Windows to trim unlocked pages from this process's working set without paging dirty memory to disk.
+    pub fn trim_working_set() {
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
+    /// Lock address ranges in RAM with an optional `keep_free_bytes` system-RAM headroom guard and `ws_cap_bytes`
+    /// working-set ceiling. Stops gracefully (without setting `refused`) if locking the next span would drop
+    /// `available_ram_bytes()` below `keep_free_bytes + len`, so co-running apps are never pushed to SSD swap.
+    pub fn lock_in_ram_budgeted(
+        spans: &[(usize, usize)],
+        budget: usize,
+        keep_free_bytes: usize,
+        ws_cap_bytes: usize,
+    ) -> (usize, Vec<(usize, usize)>, bool, u32) {
         let want = spans.iter().map(|x| x.1).sum::<usize>().min(budget);
-        for extra in [8u64, 6, 4, 3, 2, 1] {
-            let mn = want + (1u64 << 30) as usize;
-            let mx = want + (extra << 30) as usize;
-            if unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), mn, mx) } != 0 {
-                break;
+        if want == 0 {
+            return (0, Vec::new(), false, 0);
+        }
+        if ws_cap_bytes > 0 {
+            let mn = want + (256usize << 20);
+            let mx = ws_cap_bytes.max(mn + (512usize << 20));
+            unsafe {
+                let _ = SetProcessWorkingSetSize(GetCurrentProcess(), mn, mx);
+            }
+        } else {
+            for extra in [8u64, 6, 4, 3, 2, 1] {
+                let mn = want + (1u64 << 30) as usize;
+                let mx = want + (extra << 30) as usize;
+                if unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), mn, mx) } != 0 {
+                    break;
+                }
             }
         }
-        let (mut done, mut n, mut refused, mut err) = (0usize, 0usize, false, 0u32);
+        let (mut done, mut locked, mut refused, mut err) = (0usize, Vec::new(), false, 0u32);
         for &(a, len) in spans {
             if done + len > budget {
+                break;
+            }
+            if keep_free_bytes > 0 && available_ram_bytes() < (keep_free_bytes + len) as u64 {
                 break;
             }
             let a0 = a & !4095;
@@ -171,9 +210,20 @@ mod win {
                 break;
             }
             done += len;
-            n += 1;
+            locked.push((a, len));
         }
-        (done, n, refused, err)
+        (done, locked, refused, err)
+    }
+
+    /// Lock address ranges in RAM until the process ends (VirtualLock): whole ranges in the given order while they
+    /// fit in `budget` bytes, stopping at the first one the system refuses. Returns (bytes locked, ranges locked,
+    /// refused, the system's error code). Locked pages stay in the working set. The file cache drops its pages first
+    /// whenever memory is tight, and the model's expert weights must not be dropped: a decode step reads its
+    /// experts from host RAM. Locked pages are charged against the process working set, so its minimum goes up first
+    /// (with the default 1 MB minimum every lock beyond 64 KB fails with error 1453, working set quota).
+    pub fn lock_in_ram(spans: &[(usize, usize)], budget: usize) -> (usize, usize, bool, u32) {
+        let (done, locked, refused, err) = lock_in_ram_budgeted(spans, budget, 0, 0);
+        (done, locked.len(), refused, err)
     }
 
     pub struct MmapFile {

@@ -34,6 +34,12 @@ static FPTC_PRINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// report a true prefill percent and speed while prefill is still running.
 pub static PREFILL_POS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static PREFILL_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Live RAM/idle accounting updated across dynamic KV growth, rebalancing, and idle sleep.
+pub static LIVE_LOCKED_EXPERT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LIVE_HOST_KV_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LIVE_HOST_PK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LIVE_HOST_KV_CELLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LIVE_IDLE_SLEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 thread_local! { static FPTC_REF: std::cell::RefCell<Option<(Vec<u8>, usize, usize)>> = std::cell::RefCell::new(None); }
 const PF_PRE_MAX: usize = 32768;
 // pinned host buffers of the layer-major prefill (tables; two halves of one layer's experts). Pinning ~0.8 GB takes
@@ -897,6 +903,12 @@ pub struct Gpu {
     pub prefault_bytes: usize,
     /// Bytes the load-time VirtualLock actually locked (`done` from win::lock_in_ram; pinned RAM).
     pub locked_bytes: usize,
+    ram_limit_bytes: usize,
+    ram_keep_free_bytes: usize,
+    fixed_ram_bytes: std::sync::atomic::AtomicUsize,
+    all_expert_spans: Vec<(usize, usize)>,
+    locked_spans: Mutex<Vec<(usize, usize)>>,
+    locked_bytes_live: std::sync::atomic::AtomicUsize,
     experts: Option<Mutex<ExpertCache>>,
     mtp_experts: Option<Mutex<ExpertCache>>,
     host_tier: Option<Mutex<HostTier>>,
@@ -1616,7 +1628,10 @@ impl Gpu {
         let (hx, _) = cu.alloc_pinned(GPU_X_FLOATS * 4)?;
         let (hy, _) = cu.alloc_pinned(GPU_Y_FLOATS * 4)?;
         let (hs, _) = cu.alloc_pinned(STAGE_BYTES)?;
-        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, prefault_bytes: 0, locked_bytes: 0, experts: None, mtp_experts: None, host_tier: None,
+        Ok(Self { cu, k, xf, xq, y, keep: Vec::new(), bytes: 0, prefault_bytes: 0, locked_bytes: 0,
+                  ram_limit_bytes: 0, ram_keep_free_bytes: 0, fixed_ram_bytes: std::sync::atomic::AtomicUsize::new(0),
+                  all_expert_spans: Vec::new(), locked_spans: Mutex::new(Vec::new()), locked_bytes_live: std::sync::atomic::AtomicUsize::new(0),
+                  experts: None, mtp_experts: None, host_tier: None,
                   hx: SPtr(hx as *mut f32), hy: SPtr(hy as *mut f32), hstage: hs as usize, files: Vec::new(), map_base: 0, cpu: None })
     }
     /// Device copy in F16, used with exact f32 activations (for matrices whose outputs cancel strongly).
@@ -1957,6 +1972,7 @@ pub struct Model<'a> {
     /// routed-expert use of the last prompt tokens of the latest prefill (layer-major), for warm starts after a cache restore
     last_hot: Mutex<Option<Vec<u32>>>,
     trace: Mutex<Option<Vec<(String, Vec<f32>)>>>,
+    vram_plan: Option<VramBudgetPlan>,
 }
 
 fn meta_i(g: &GgufFile, k: &str) -> Result<usize, String> {
@@ -2134,7 +2150,7 @@ impl<'a> Model<'a> {
                 })
             }
         };
-        Ok(Self { mtp, hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), last_hot: Mutex::new(None), trace: Mutex::new(None) })
+        Ok(Self { mtp, hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), last_hot: Mutex::new(None), trace: Mutex::new(None), vram_plan: None })
     }
 }
 
@@ -2656,11 +2672,171 @@ mod nvfp4c_tests {
     }
 }
 
+/// Chosen VRAM layout for `--vram-limit-gb` (or default behavior when `vram_limit_bytes == 0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VramBudgetPlan {
+    pk_in_host: bool,
+    tb: usize,
+    isc_bytes: usize,
+    kvc_blocks: usize,
+    mtp_slots: usize,
+    auto_commit: bool,
+    trunk_slots: usize,
+    est_resident_vram: usize,
+    est_total_vram: usize,
+}
+
+fn kv_head_bytes(fmt: i32, head_dim: usize) -> usize {
+    match fmt {
+        0 => head_dim * 2,
+        1 => head_dim,
+        2 => head_dim / 32 * 34,
+        4 => head_dim / 16 * 10,
+        _ => head_dim / 32 * 18,
+    }
+}
+
+fn est_resident_vram_bytes(
+    hp: &Hp, n_attn: usize, n_gdn: usize, kv_fmt: (i32, i32), max_ctx: usize,
+    kv_host: bool, pk_in_host: bool, tb: usize, isc_bytes: usize, kvc_blocks: usize,
+    use_mtp: bool, snap_n: usize, ple_heads: usize, n_out: usize, keep_b: usize,
+) -> usize {
+    let ne = hp.n_embd;
+    let ff = hp.n_ff_exp;
+    let hcd = HC * ne;
+    let d = hp.ssm_state;
+    let ch = d * (2 * hp.ssm_groups + hp.ssm_vheads);
+    let gdn_fuse = envv("QWEN4_GDN_FUSE").as_deref() != Some("0");
+    let gdn_layers = n_gdn * ((if gdn_fuse { 2 } else { 1 }) * 3 * ch * 4 + hp.ssm_vheads * d * d * 4)
+        + if use_mtp { n_gdn * snap_n * (3 * ch * 4 + hp.ssm_vheads * d * d * 4) } else { 0 };
+    let rkb = 4096 * hp.idx_dim * 4;
+    let pkb = (max_ctx / hp.kpool.max(1) + 1) * hp.idx_dim * 2;
+    let kv_vram_layer = if kv_host { 0 } else { max_ctx * hp.n_head_kv * (kv_head_bytes(kv_fmt.0, hp.head_dim) + kv_head_bytes(kv_fmt.1, hp.head_dim)) };
+    let pk_vram_layer = if kv_host && pk_in_host { 0 } else { pkb };
+    let kvc_layer = if kv_host && kvc_blocks > 0 {
+        let kblk = hp.kpool * hp.n_head_kv * kv_head_bytes(kv_fmt.0, hp.head_dim);
+        let vblk = hp.kpool * hp.n_head_kv * kv_head_bytes(kv_fmt.1, hp.head_dim);
+        kvc_blocks * (kblk + vblk) + (max_ctx / hp.kpool.max(1) + 2) * 8 + kvc_blocks * 12
+    } else { 0 };
+    let attn_layers = n_attn * (rkb + pk_vram_layer + kv_vram_layer + kvc_layer);
+    let t = tb.max(8);
+    let pairs = t * hp.n_used;
+    let ple_bytes = if ple_heads > 0 {
+        let hist = (hp.ple_conv.saturating_sub(1)) * hp.ple_ngram;
+        t * (ple_heads * hp.ple_dim * 4 + hcd * 4 + ne * 4 + HC * 4 + 4) + (1 + usize::from(use_mtp) * snap_n) * hist * hcd * 4
+    } else { 0 };
+    let act_bytes = t * (5 * hp.n_used * 4 + hp.n_used * q8b(ne) + 3 * hcd * 4 + 3 * ne * 4
+        + (hp.idx_heads + 1) * hp.idx_dim * 4 + hp.idx_heads * hp.idx_dim * 4
+        + (hp.idx_topk + hp.kpool) * 4 + 4 + HC * 8 + 1024 * 4 + 16384 * 4 + 128 * 4 + ch * 4
+        + 8192 * 4 + q8b(8192) + (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4 + 2048 * 4
+        + hp.n_head * hp.head_dim * 4 + hp.n_expert * 4 + 3 * ff * 4 + q8b(ff) + ne * 4)
+        + pairs * (8 + 2 * ff * 4 + q8b(ff) + ne * 4)
+        + if use_mtp { t * HC * (2 * ne * 4 + q8b(2 * ne)) } else { 0 };
+    let apart = 2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4;
+    let fixed_res = isc_bytes + apart + ISEL_TN * ISEL_STRIDE * 8 + 2 * (PF_TOP * 4 + 8) * 4 + 64
+        + 4 * n_out * 4 + 4 * 128 * 32 * 8 + 4 * 64 * 4 + 1024 + GRP_BYTES * MAX_GRP + keep_b
+        + t * (hp.idx_dim * 4);
+    gdn_layers + attn_layers + ple_bytes + act_bytes + fixed_res
+}
+
+fn plan_vram_budget(
+    vram_limit_bytes: usize, base_used_bytes: usize, hp: &Hp, n_attn: usize, n_gdn: usize,
+    kv_fmt: (i32, i32), max_ctx: usize, kv_host: bool, use_mtp: bool, mtp_drafts: usize,
+    slot_bytes: usize, mtp_slot_bytes: usize, ple_heads: usize, n_out: usize, keep_b: usize,
+    user_expert_cache_gb: f64, user_chunk: Option<usize>, user_kvc: Option<usize>,
+    pk_host_override: Option<bool>, commit_override: bool,
+) -> Result<VramBudgetPlan, String> {
+    if vram_limit_bytes == 0 {
+        let pk_in_host = kv_host && pk_host_override.unwrap_or(false);
+        let tb = user_chunk.unwrap_or(512).max(8);
+        let kvc_blocks = if kv_host { user_kvc.unwrap_or(4096) } else { 0 };
+        let mtp_slots = if use_mtp { 96 } else { 0 };
+        let trunk_slots = ((user_expert_cache_gb * 1e9) as usize / slot_bytes.max(1)).max(hp.n_used * 2);
+        let snap_n = if use_mtp && !commit_override { mtp_drafts } else { 1 };
+        let est_res = est_resident_vram_bytes(hp, n_attn, n_gdn, kv_fmt, max_ctx, kv_host, pk_in_host, tb, 64 << 20, kvc_blocks, use_mtp, snap_n, ple_heads, n_out, keep_b);
+        return Ok(VramBudgetPlan {
+            pk_in_host, tb, isc_bytes: 64 << 20, kvc_blocks, mtp_slots, auto_commit: false,
+            trunk_slots, est_resident_vram: est_res,
+            est_total_vram: base_used_bytes + est_res + trunk_slots * slot_bytes + mtp_slots * mtp_slot_bytes,
+        });
+    }
+    let auto_commit = use_mtp && mtp_drafts >= 2 && !commit_override;
+    let snap_n = if use_mtp && !(commit_override || auto_commit) { mtp_drafts } else { 1 };
+    let min_isc = (16 * (max_ctx / hp.kpool.max(1) + 1) * 4).min(64 << 20).max(16 << 20);
+    let pk_vram_total = n_attn * (max_ctx / hp.kpool.max(1) + 1) * hp.idx_dim * 2;
+    let headroom = vram_limit_bytes.saturating_sub(base_used_bytes);
+    let pk_in_host = match pk_host_override {
+        Some(v) => kv_host && v,
+        None => kv_host && headroom.saturating_sub(pk_vram_total) < 1_200_000_000,
+    };
+    let headroom_after_pk = if pk_in_host { headroom } else { headroom.saturating_sub(pk_vram_total) };
+    let (def_tb, def_isc, def_kvc, def_mtp) = if headroom_after_pk >= 2_200_000_000 {
+        (512, 64 << 20, 4096, 96)
+    } else if headroom_after_pk >= 900_000_000 {
+        (128, min_isc, 1024, 24)
+    } else {
+        (64, min_isc, 512, 16)
+    };
+    let tb = user_chunk.unwrap_or(def_tb).max(8);
+    let kvc_blocks = if kv_host { user_kvc.unwrap_or(def_kvc) } else { 0 };
+    let mtp_slots = if use_mtp { def_mtp } else { 0 };
+    let mtp_bytes = mtp_slots * mtp_slot_bytes;
+    let est_res = est_resident_vram_bytes(hp, n_attn, n_gdn, kv_fmt, max_ctx, kv_host, pk_in_host, tb, def_isc, kvc_blocks, use_mtp, snap_n, ple_heads, n_out, keep_b);
+    let min_trunk_slots = hp.n_used * 2;
+    let fixed_need = base_used_bytes + est_res + mtp_bytes + min_trunk_slots * slot_bytes;
+    if vram_limit_bytes < fixed_need {
+        return Err(format!(
+            "--vram-limit-gb {:.2} is too small for this model + context {} (minimum ~{:.2} GB{}; try --no-mtp or a higher limit)",
+            vram_limit_bytes as f64 / 1e9, max_ctx, fixed_need as f64 / 1e9,
+            if use_mtp { " with MTP" } else { "" }
+        ));
+    }
+    let trunk_slots = (vram_limit_bytes - (base_used_bytes + est_res + mtp_bytes)) / slot_bytes.max(1);
+    let est_total_vram = base_used_bytes + est_res + mtp_bytes + trunk_slots * slot_bytes;
+    Ok(VramBudgetPlan { pk_in_host, tb, isc_bytes: def_isc, kvc_blocks, mtp_slots, auto_commit, trunk_slots, est_resident_vram: est_res, est_total_vram })
+}
+
+/// Step-friendly growth ladder for host KV / pooled-key stores (reduces peak overshoot vs pure 2x above 256K).
+fn kv_next_cells(cur: usize, need: usize, max_ctx: usize) -> usize {
+    const LADDER: [usize; 7] = [65_536, 131_072, 262_144, 393_216, 524_288, 786_432, 1_048_576];
+    let target = need.min(max_ctx);
+    if target <= cur {
+        return cur.min(max_ctx);
+    }
+    for &step in &LADDER {
+        if step >= target && step > cur {
+            return step.min(max_ctx);
+        }
+    }
+    let mut next = cur.max(1);
+    while next < target {
+        next = next.saturating_mul(2);
+    }
+    next.min(max_ctx)
+}
+
+/// Remaining RAM budget for locking routed experts after subtracting fixed pinned, staging, PLE cache, and host KV/pk.
+fn ram_expert_lock_budget(ram_limit: usize, fixed_pinned: usize, pf_stage: usize, ple_cache: usize, host_kv: usize, host_pk: usize) -> usize {
+    ram_limit.saturating_sub(fixed_pinned.saturating_add(pf_stage).saturating_add(ple_cache).saturating_add(host_kv).saturating_add(host_pk))
+}
+
 // ---------------------------------------------------------------- forward
 
+#[derive(Clone, Debug, Default)]
+pub struct BudgetOpts {
+    pub vram_limit_gb: f64,
+    pub ram_limit_gb: f64,
+    pub ram_keep_free_gb: f64,
+    pub max_ctx: usize,
+    pub kv_host: bool,
+    pub user_chunk: Option<usize>,
+}
+
 impl<'a> Model<'a> {
-    /// Upload every dense (non-expert) matrix to VRAM.
-    pub fn enable_gpu(&mut self, expert_cache_gb: f64, hc_f16: bool, path: &Path, map_base: usize, fused: bool, host_gb: f64, mtp_on: bool) -> Result<(), String> {
+    /// Upload every dense (non-expert) matrix to VRAM, compute `VramBudgetPlan` when `--vram-limit-gb > 0`,
+    /// and record RAM budget spans. Expert locking runs in `lock_experts_budgeted` after `enable_resident`
+    /// so initial host KV + host pk bytes are subtracted from the RAM ceiling.
+    pub fn enable_gpu(&mut self, expert_cache_gb: f64, hc_f16: bool, path: &Path, map_base: usize, fused: bool, host_gb: f64, mtp_on: bool, budget: &BudgetOpts) -> Result<(), String> {
         if !mtp_on {
             self.mtp = None; // no VRAM for layer 40 unless speculative decoding is on
         }
@@ -2725,22 +2901,49 @@ impl<'a> Model<'a> {
             g.upload(&mut p.value)?;
         }
         eprintln!("[qwen4] GPU: {:.2} GB of dense weights in VRAM", g.bytes as f64 / 1e9);
-        if expert_cache_gb > 0.0 {
-            let ff = self.hp.n_ff_exp;
-            let ne = self.hp.n_embd;
-            let slot = self.layers.iter().map(|l| (l.gate_exps.rb + l.up_exps.rb) * ff + l.down_exps.rb * ne).max().unwrap();
-            if let Some(mt) = self.mtp.as_ref().filter(|_| fused && mtp_on) {
-                // the MTP layer's experts are larger (Q5_K): own small VRAM cache, so trunk slots stay small
-                let l = &mt.layer;
-                let ms = (l.gate_exps.rb + l.up_exps.rb) * ff + l.down_exps.rb * ne;
-                let mn = 96usize;
-                let mem = GpuAlloc::new(&g.cu, mn * ms)?;
+        let ram_limit_bytes = if budget.ram_limit_gb > 0.0 { (budget.ram_limit_gb * 1e9) as usize } else { 0 };
+        let ram_keep_free_bytes = if budget.ram_keep_free_gb > 0.0 { (budget.ram_keep_free_gb * 1e9) as usize } else { 0 };
+        g.ram_limit_bytes = ram_limit_bytes;
+        g.ram_keep_free_bytes = ram_keep_free_bytes;
+
+        let vram_limit_bytes = if budget.vram_limit_gb > 0.0 { (budget.vram_limit_gb * 1e9) as usize } else { 0 };
+        let ff = self.hp.n_ff_exp;
+        let ne = self.hp.n_embd;
+        let slot = self.layers.iter().map(|l| (l.gate_exps.rb + l.up_exps.rb) * ff + l.down_exps.rb * ne).max().unwrap();
+        let mtp_slot = self.mtp.as_ref().map(|mt| {
+            let l = &mt.layer;
+            (l.gate_exps.rb + l.up_exps.rb) * ff + l.down_exps.rb * ne
+        }).unwrap_or(0);
+        let n_attn = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
+        let n_gdn = self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)).filter(|l| matches!(l.mixer, Mixer::Gdn { .. })).count();
+        let ple_heads = self.ple.as_ref().map(|p| p.hash.head_count()).unwrap_or(0);
+        let user_kvc = envv("QWEN4_KVC").and_then(|v| v.parse::<usize>().ok());
+        let pk_host_override = envv("QWEN4_PK_HOST").map(|v| v == "1");
+        let commit_override = roll_mode().commit();
+        let keep_b_est = if mtp_on && (commit_override || mtp_drafts_n() >= 2) { self.keep_bytes().0 } else { 0 };
+        // ~450 MB covers CUDA context + PTX module + Gpu::{xf,xq,y} + cuBLAS driver scratch.
+        let base_used_bytes = g.bytes + 450_000_000;
+        let plan = if fused && (expert_cache_gb > 0.0 || vram_limit_bytes > 0) {
+            Some(plan_vram_budget(
+                vram_limit_bytes, base_used_bytes, &self.hp, n_attn, n_gdn,
+                self.kv_fmt, budget.max_ctx.max(16384), budget.kv_host, mtp_on, mtp_drafts_n(),
+                slot, mtp_slot, ple_heads, self.output.n_out, keep_b_est,
+                expert_cache_gb, budget.user_chunk, user_kvc, pk_host_override, commit_override,
+            )?)
+        } else {
+            None
+        };
+
+        if let Some(ref pl) = plan {
+            if let Some(mt) = self.mtp.as_ref().filter(|_| fused && mtp_on && pl.mtp_slots > 0) {
+                let mn = pl.mtp_slots;
+                let mem = GpuAlloc::new(&g.cu, mn * mtp_slot)?;
                 g.mtp_experts = Some(Mutex::new(ExpertCache {
-                    base: mem.ptr, slot_bytes: ms, n_slots: mn, map: std::collections::HashMap::new(), owner: vec![None; mn], stamp: vec![0; mn],
+                    base: mem.ptr, slot_bytes: mtp_slot, n_slots: mn, map: std::collections::HashMap::new(), owner: vec![None; mn], stamp: vec![0; mn],
                     clock: 0, freq: vec![0; mn], lfu: false, hits: 0, misses: 0, _mem: mem, resv: vec![false; mn],
                 }));
             }
-            let n_slots = ((expert_cache_gb * 1e9) as usize / slot).max(self.hp.n_used * 2);
+            let n_slots = pl.trunk_slots;
             let mem = GpuAlloc::new(&g.cu, n_slots * slot)?;
             eprintln!("[qwen4] GPU expert cache: {} slots of {:.2} MB ({:.2} GB)", n_slots, slot as f64 / 1e6, (n_slots * slot) as f64 / 1e9);
             if host_gb > 0.0 && (!cpu_on || envv("QWEN4_HOST_TIER").is_some()) {
@@ -2761,7 +2964,7 @@ impl<'a> Model<'a> {
             }));
             if cpu_on {
                 g.cpu = Some(CpuMoe::new(&g, slot, ne, &self.layers, ff, self.hp.n_used)?);
-                if envv("QWEN4_NO_PREFAULT").is_none() {
+                if envv("QWEN4_NO_PREFAULT").is_none() && (ram_limit_bytes == 0 || envv("QWEN4_FORCE_PREFAULT").as_deref() == Some("1")) {
                     // map every routed-expert page into the working set now: a soft fault per 4 KB page on the
                     // decode path costs more than the dot products themselves
                     let tp = Instant::now();
@@ -2799,29 +3002,22 @@ impl<'a> Model<'a> {
         // Locking is independent of the prefault: NO_PREFAULT skips touching every page, but the budgeted
         // locked subset still pins (and faults in) only its own tensors.
         if cpu_on && envv("QWEN4_NO_LOCK").is_none() {
-            let tl = Instant::now();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
             for l in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)) {
                 for mt in [&l.gate_exps, &l.up_exps, &l.down_exps] {
-                    spans.push((mt.data.as_ptr() as usize, mt.data.len()));
+                    g.all_expert_spans.push((mt.data.as_ptr() as usize, mt.data.len()));
                 }
             }
-            let tot: usize = spans.iter().map(|x| x.1).sum();
-            let keep = envv("QWEN4_LOCK_FREE_GB").and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
-            let budget = ((crate::win::total_ram_bytes() as f64 / 1e9 - keep).max(0.0) * 1e9) as usize;
-            let (done, nt, refused, err) = crate::win::lock_in_ram(&spans, budget);
-            g.locked_bytes = done;
-            eprintln!("[qwen4] locked {:.1} GB of routed experts in RAM: {} of {} tensors (budget {:.1} GB){}, in {:.1}s",
-                done as f64 / 1e9, nt, spans.len(), budget as f64 / 1e9,
-                if refused { format!(", stopped where the system refused (error {})", err) } else if done < tot { ", the rest does not fit the budget".to_string() } else { String::new() },
-                tl.elapsed().as_secs_f64());
         }
         {
             let (mut fr, mut tot) = (0usize, 0usize);
             unsafe { (g.cu.api.cu_mem_get_info)(&mut fr, &mut tot) };
             eprintln!("[qwen4] VRAM after weights + expert cache: {:.2} GB free of {:.2} GB", fr as f64 / 1e9, tot as f64 / 1e9);
         }
+        self.vram_plan = plan;
         self.gpu = Some(g);
+        if !fused {
+            self.lock_experts_budgeted();
+        }
         Ok(())
     }
     /// GPU vs CPU on routed-expert matrices of every quant type in the file.
@@ -4126,6 +4322,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut use_mtp = false;
     let mut max_ctx = 16384usize;
     let mut chunk = 512usize;
+    let mut chunk_set = false;
+    let mut vram_limit_gb = 0.0f64;
+    let mut ram_limit_gb = 0.0f64;
+    let mut ram_keep_free_gb: Option<f64> = None;
+    let mut idle_ram_release_s: Option<u64> = None;
     let mut prompt_cache: Option<String> = None;
     let mut pc_prefix = 0usize; // save the state after this many prompt tokens (0: the whole prompt)
     let mut warm = false;
@@ -4171,7 +4372,11 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 }
             }
             "--ctx" => max_ctx = val()?.parse().map_err(|_| "bad --ctx")?,
-            "--chunk" => chunk = val()?.parse().map_err(|_| "bad --chunk")?,
+            "--chunk" => { chunk = val()?.parse().map_err(|_| "bad --chunk")?; chunk_set = true; }
+            "--vram-limit-gb" => vram_limit_gb = val()?.parse().map_err(|_| "bad --vram-limit-gb")?,
+            "--ram-limit-gb" => ram_limit_gb = val()?.parse().map_err(|_| "bad --ram-limit-gb")?,
+            "--ram-keep-free-gb" => ram_keep_free_gb = Some(val()?.parse().map_err(|_| "bad --ram-keep-free-gb")?),
+            "--idle-ram-release-s" => idle_ram_release_s = Some(val()?.parse().map_err(|_| "bad --idle-ram-release-s")?),
             "--prompt-cache" => prompt_cache = Some(val()?.to_string()),
             "--prompt-cache-prefix" => pc_prefix = val()?.parse().map_err(|_| "bad --prompt-cache-prefix")?,
             "--batch" => batch = val()?.parse::<usize>().map_err(|_| "bad --batch")?.clamp(1, 8),
@@ -4198,6 +4403,15 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         mtp_drafts_set(n);
     }
     let path = model_path.ok_or("usage: strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]")?;
+    let ram_keep_free_gb = ram_keep_free_gb.unwrap_or(if ram_limit_gb > 0.0 { 4.0 } else { 0.0 });
+    let idle_ram_release_s = idle_ram_release_s.unwrap_or(if serve && ram_limit_gb > 0.0 { 120 } else { 0 });
+    if ram_limit_gb > 0.0 && envv("QWEN4_PLE_CACHE_ROWS").is_none() {
+        let cap_bytes = ((256usize << 20).min(((ram_limit_gb * 1e9) as usize) / 16)) as usize;
+        let rows_cap = (cap_bytes / 640).max(16_384);
+        if rows_cap < 262_144 {
+            unsafe { std::env::set_var("QWEN4_PLE_CACHE_ROWS", rows_cap.to_string()) };
+        }
+    }
     let t0 = Instant::now();
     let g = GgufFile::open(&path)?;
     let tok = Tokenizer::from_gguf(&g)?;
@@ -4254,10 +4468,26 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
     }
     if use_gpu {
-        model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize, fast, host_gb, use_mtp)?;
+        let budget = BudgetOpts {
+            vram_limit_gb,
+            ram_limit_gb,
+            ram_keep_free_gb,
+            max_ctx,
+            kv_host,
+            user_chunk: if chunk_set { Some(chunk) } else { None },
+        };
+        model.enable_gpu(cache_gb, hc_f16, &path, g.mmap.as_bytes().as_ptr() as usize, fast, host_gb, use_mtp, &budget)?;
         if fast {
             model.enable_resident(max_ctx, chunk, kv_host)?;
-            if envv("QWEN4_NO_PREALLOC").is_none() { model.prefill_prealloc(); }
+            let eff_tb = model.vram_plan.as_ref().map(|p| p.tb).unwrap_or(chunk);
+            let _ = eff_tb;
+            if envv("QWEN4_NO_PREALLOC").is_none() && model.can_prefill_lm(256).is_none() {
+                let lay_bytes = model.hp.n_expert * model.gpu.as_ref().and_then(|g| g.experts.as_ref()).map(|c| c.lock().unwrap().slot_bytes).unwrap_or(0);
+                let ram_lim = if ram_limit_gb > 0.0 { (ram_limit_gb * 1e9) as usize } else { 0 };
+                if ram_lim == 0 || 2 * lay_bytes <= ram_lim / 4 {
+                    model.prefill_prealloc();
+                }
+            }
         }
     } else {
         fast = false;
@@ -4321,8 +4551,13 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             host_kv_per_cell_bytes: if kv_host { (n_attn * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1))) as u64 } else { 0 },
             pf_stage_bytes: PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed) as u64,
             ple_cache_bytes: model.ple_cache_bytes(),
+            vram_limit_bytes: if vram_limit_gb > 0.0 { (vram_limit_gb * 1e9) as u64 } else { 0 },
+            ram_limit_bytes: if ram_limit_gb > 0.0 { (ram_limit_gb * 1e9) as u64 } else { 0 },
+            ram_keep_free_bytes: if ram_keep_free_gb > 0.0 { (ram_keep_free_gb * 1e9) as u64 } else { 0 },
+            idle_ram_release_s,
         };
-        return crate::qwen4_serve::run(&model, &tok, &host, port, &api_key, max_ctx, use_mtp, chunk, info);
+        let eff_chunk = model.vram_plan.as_ref().map(|p| p.tb).unwrap_or(chunk);
+        return crate::qwen4_serve::run(&model, &tok, &host, port, &api_key, max_ctx, use_mtp, eff_chunk, info);
     }
     if parity {
         return model.parity(&ids[..ids.len().min(8)]);
@@ -10918,11 +11153,20 @@ impl KvStore {
             KvStore::Host { ptr, .. } => ptr.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
+    fn bytes(&self) -> usize {
+        match self {
+            KvStore::Vram(g) => g.bytes,
+            KvStore::Host { bytes, .. } => bytes.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+    fn is_host(&self) -> bool {
+        matches!(self, KvStore::Host { .. })
+    }
 }
 
 enum GMix {
     Gdn { conv: GpuAlloc, dt: GpuAlloc, a: GpuAlloc, norm: GpuAlloc, st: GdnConvState, s: GpuAlloc },
-    Attn { qn: GpuAlloc, kn: GpuAlloc, kc: KvStore, vc: KvStore, iqn: GpuAlloc, ikn: GpuAlloc, rk: GpuAlloc, pk: GpuAlloc, kvc: Option<Kvc> },
+    Attn { qn: GpuAlloc, kn: GpuAlloc, kc: KvStore, vc: KvStore, iqn: GpuAlloc, ikn: GpuAlloc, rk: GpuAlloc, pk: KvStore, kvc: Option<Kvc> },
 }
 
 /// VRAM block cache over host-resident K/V (see q4_kvc_*): `c` slots of one pool block (4 cells) each
@@ -11060,6 +11304,12 @@ impl<'a> Model<'a> {
     }
 
     pub fn enable_resident(&mut self, max_ctx: usize, tb: usize, kv_host: bool) -> Result<(), String> {
+        let plan = self.vram_plan.clone();
+        let tb = plan.as_ref().map(|p| p.tb).unwrap_or(tb);
+        let pk_in_host = plan.as_ref().map(|p| p.pk_in_host).unwrap_or(kv_host && envv("QWEN4_PK_HOST").as_deref() == Some("1"));
+        let auto_commit = plan.as_ref().map(|p| p.auto_commit).unwrap_or(false);
+        let plan_kvc = plan.as_ref().map(|p| p.kvc_blocks);
+        let isc_budget = plan.as_ref().map(|p| p.isc_bytes).unwrap_or(64usize << 20);
         let g = self.gpu.as_ref().ok_or("--fast needs the GPU")?;
         let cu = &g.cu;
         let src = resident_ptx_source();
@@ -11127,13 +11377,19 @@ impl<'a> Model<'a> {
         let mut indexer_bytes = 0usize; // rk + pk, every attention layer
         let mut kv_vram_cells = 0usize;
         let mut host_bytes = 0usize;
+        let mut host_kv_bytes = 0usize;
+        let mut host_pk_bytes = 0usize;
         let mut full_host_bytes = 0usize;        // the K/V of the whole context, for the log
         let mut host_kv: Vec<(usize, usize)> = Vec::new();
         let mut kv_first = 0usize;                // cells the page-locked K/V stores hold at first (0: K/V in VRAM)
         let use_mtp = self.mtp.is_some();
         // QWEN4_COMMIT: the window keeps the state before its first row, a rejected draft is undone by replaying the kept
         // rows, and the rows the replay reads are the pass's own projection rows
-        let roll = if use_mtp { roll_mode() } else { Roll::Snap };
+        let roll = if use_mtp {
+            if auto_commit && envv("QWEN4_COMMIT").is_none() && envv("QWEN4_COMMIT_CHECK").is_none() { Roll::Commit } else { roll_mode() }
+        } else {
+            Roll::Snap
+        };
         let commit = roll.commit();
         // snapshot slots: one a row of a verify window (issue #120). 1 without MTP and on the one-draft path, which is
         // the allocation this engine always had; a longer draft takes one row a draft, or with the commit the one row of
@@ -11186,6 +11442,7 @@ impl<'a> Model<'a> {
                         let (hk, dk) = cu.alloc_pinned(kb)?;
                         let (hv, dv) = cu.alloc_pinned(vb)?;
                         host_bytes += kb + vb;
+                        host_kv_bytes += kb + vb;
                         kv_first = first;
                         (KvStore::Host { ptr: std::sync::atomic::AtomicU64::new(dk), bytes: std::sync::atomic::AtomicUsize::new(kb), pinned: Mutex::new(hk as usize) },
                          KvStore::Host { ptr: std::sync::atomic::AtomicU64::new(dv), bytes: std::sync::atomic::AtomicUsize::new(vb), pinned: Mutex::new(hv as usize) })
@@ -11195,10 +11452,23 @@ impl<'a> Model<'a> {
                         kv_vram_cells = max_ctx;
                         (KvStore::Vram(z(kcells)?), KvStore::Vram(z(vcells)?))
                     };
-                    kv_bytes += rkb + pkb;
-                    indexer_bytes += rkb + pkb;
+                    let pk = if pk_in_host && kv_host {
+                        let first = kv_first_cells().min(max_ctx);
+                        let pk_first_b = ((first / hp.kpool.max(1)) + 1) * hp.idx_dim * 2;
+                        let (hpk, dpk) = cu.alloc_pinned(pk_first_b)?;
+                        host_bytes += pk_first_b;
+                        host_pk_bytes += pk_first_b;
+                        kv_bytes += rkb;
+                        indexer_bytes += rkb;
+                        KvStore::Host { ptr: std::sync::atomic::AtomicU64::new(dpk), bytes: std::sync::atomic::AtomicUsize::new(pk_first_b), pinned: Mutex::new(hpk as usize) }
+                    } else {
+                        kv_bytes += rkb + pkb;
+                        indexer_bytes += rkb + pkb;
+                        KvStore::Vram(z(pkb)?)
+                    };
                     let kvc = if kv_host && envv("QWEN4_KVC").map(|v| v != "0").unwrap_or(true) {
-                        let c = envv("QWEN4_KVC").and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(4096);
+                        let c = plan_kvc.unwrap_or_else(|| envv("QWEN4_KVC").and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(4096));
+                        if c == 0 { None } else {
                         let blocks = max_ctx / hp.kpool.max(1) + 2;
                         let kblk = hp.kpool * hp.n_head_kv * hb(self.kv_fmt.0);
                         let vblk = hp.kpool * hp.n_head_kv * hb(self.kv_fmt.1);
@@ -11211,8 +11481,9 @@ impl<'a> Model<'a> {
                         kv_data_bytes += c * (kblk + vblk);
                         kv_vram_cells = c * hp.kpool;
                         Some(kv)
+                        }
                     } else { None };
-                    GMix::Attn { qn: up(qn)?, kn: up(kn)?, kc, vc, iqn: up(iqn)?, ikn: up(ikn)?, rk: z(rkb)?, pk: z(pkb)?, kvc }
+                    GMix::Attn { qn: up(qn)?, kn: up(kn)?, kc, vc, iqn: up(iqn)?, ikn: up(ikn)?, rk: z(rkb)?, pk, kvc }
                 }
             };
             let _ = il;
@@ -11250,7 +11521,7 @@ impl<'a> Model<'a> {
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
             snap_n: std::sync::atomic::AtomicI32::new(0),
             keep: z(keep_b)?, keep_nq, keep_on: commit, snap_off: usize::from(roll == Roll::CommitChecked),
-            isc: z(((64usize << 20) / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
+            isc: z((isc_budget / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?, pfsel: z(2 * (PF_TOP * 4 + 8) * 4 + 64)?,
             gate: z(t * hcd * 4)?, mixed: z(t * ne * 4)?, mq8: z(t * q8b(ne))?, out: z(t * ne * 4)?,
@@ -11287,8 +11558,58 @@ impl<'a> Model<'a> {
             r.setup_vram_used = tot.saturating_sub(fr);
             eprintln!("[qwen4] VRAM after setup: {:.2} GB free of {:.2} GB", fr as f64 / 1e9, tot as f64 / 1e9);
         }
+        // Track fixed pinned RAM so dynamic KV growth and idle wake respect the RAM ceiling.
+        let gpu_pinned = GPU_X_FLOATS * 4 + GPU_Y_FLOATS * 4 + STAGE_BYTES;
+        let cpu_pinned = if g.cpu.is_some() {
+            let slot_b = g.experts.as_ref().map(|c| c.lock().unwrap().slot_bytes).unwrap_or(0);
+            HYB_ROWS * ne * 4 + HYB_PAIRS * ne * 4 + HYB_PAIRS * 4 + RING * slot_b + TAB_N * 8
+        } else { 0 };
+        let res_pinned = pairs * 8 + 8 * 16 * 4 + 3 * hp.n_expert * 8 + 4 * self.output.n_out * 4
+            + t * hcd * 4 + (4 << 20) + (5 * t * hp.n_used * 4 + 64) + GRP_BYTES * MAX_GRP
+            + if r.hpre != 0 { PRE_BYTES } else { 0 };
+        g.fixed_ram_bytes.store(gpu_pinned + cpu_pinned + res_pinned + (256 << 20), std::sync::atomic::Ordering::Relaxed);
+        LIVE_HOST_KV_BYTES.store(host_kv_bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        LIVE_HOST_PK_BYTES.store(host_pk_bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        LIVE_HOST_KV_CELLS.store(kv_first as u64, std::sync::atomic::Ordering::Relaxed);
         self.res_gpu = Some(r);
+        if let Some(pl) = &plan {
+            let t_slots = g.experts.as_ref().map(|c| c.lock().unwrap().n_slots).unwrap_or(0);
+            eprintln!("[qwen4] VRAM plan: est {:.2} GB (pk_host={}, tb={}, kvc={}, trunk_slots={}, mtp_slots={})",
+                pl.est_total_vram as f64 / 1e9, pl.pk_in_host, pl.tb, pl.kvc_blocks, t_slots, pl.mtp_slots);
+        }
+        self.lock_experts_budgeted();
         Ok(())
+    }
+
+    /// Lock routed experts in RAM up to the remaining RAM budget (after fixed pinned, staging, PLE cache, and host KV/pk).
+    pub fn lock_experts_budgeted(&mut self) {
+        let ple_c = self.ple_cache_bytes() as usize;
+        let Some(g) = self.gpu.as_mut() else { return };
+        if g.all_expert_spans.is_empty() { return; }
+        let tot: usize = g.all_expert_spans.iter().map(|x| x.1).sum();
+        let tl = Instant::now();
+        let budget = if g.ram_limit_bytes > 0 {
+            let fixed = g.fixed_ram_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            let pf_st = PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+            let hkv = LIVE_HOST_KV_BYTES.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            let hpk = LIVE_HOST_PK_BYTES.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            ram_expert_lock_budget(g.ram_limit_bytes, fixed, pf_st, ple_c, hkv, hpk)
+        } else {
+            let keep = envv("QWEN4_LOCK_FREE_GB").and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
+            ((crate::win::total_ram_bytes() as f64 / 1e9 - keep).max(0.0) * 1e9) as usize
+        };
+        let (done, locked, refused, err) = crate::win::lock_in_ram_budgeted(
+            &g.all_expert_spans, budget, g.ram_keep_free_bytes, g.ram_limit_bytes,
+        );
+        let nt = locked.len();
+        g.locked_bytes = done;
+        g.locked_bytes_live.store(done, std::sync::atomic::Ordering::Relaxed);
+        *g.locked_spans.lock().unwrap() = locked;
+        LIVE_LOCKED_EXPERT_BYTES.store(done as u64, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[qwen4] locked {:.1} GB of routed experts in RAM: {} of {} tensors (budget {:.1} GB){}, in {:.1}s",
+            done as f64 / 1e9, nt, g.all_expert_spans.len(), budget as f64 / 1e9,
+            if refused { format!(", stopped where the system refused (error {})", err) } else if done < tot { ", the rest does not fit the budget".to_string() } else { String::new() },
+            tl.elapsed().as_secs_f64());
     }
 
     /// launch with dynamic shared memory (opts the function in above 48 KB when needed)
@@ -11717,7 +12038,9 @@ impl<'a> Model<'a> {
                 }
                 GMix::Attn { rk, pk, kvc, .. } => {
                     fill(rk.ptr, rk.bytes, 0)?;
-                    fill(pk.ptr, pk.bytes, 0)?;
+                    if let KvStore::Vram(g) = pk {
+                        fill(g.ptr, g.bytes, 0)?;
+                    }
                     if let Some(kv) = kvc {
                         fill(kv.btab.ptr, kv.btab.bytes, 0xFF)?;
                         fill(kv.sown.ptr, kv.sown.bytes, 0xFF)?;
@@ -11729,7 +12052,24 @@ impl<'a> Model<'a> {
             fill(t.9.ptr, t.9.bytes, 0)?;
             fill(t.10.ptr, t.10.bytes, 0)?;
         }
-        g.cu.sync()
+        g.cu.sync()?;
+        let base_cells = kv_first_cells().min(r.max_ctx);
+        let shrunk = if r.kv_host && r.kv_cells.load(std::sync::atomic::Ordering::Relaxed) > base_cells {
+            self.kv_shrink_to(base_cells)?;
+            true
+        } else {
+            false
+        };
+        if !shrunk {
+            for gl in &r.layers {
+                if let GMix::Attn { pk: KvStore::Host { bytes, pinned, .. }, .. } = &gl.mix {
+                    let nb = bytes.load(std::sync::atomic::Ordering::Relaxed);
+                    let p = *pinned.lock().unwrap();
+                    unsafe { std::ptr::write_bytes(p as *mut u8, 0, nb); }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// One speculative step with chained drafts (issue #120, the shape of the reference's `spec_step`): `x` is the
@@ -12505,20 +12845,68 @@ impl<'a> Model<'a> {
         if !r.kv_host || cells <= cur {
             return Ok(());
         }
-        let mut new = cur.max(1);
-        while new < cells {
-            new = new.saturating_mul(2);
-        }
-        new = new.min(r.max_ctx);
+        let new = kv_next_cells(cur, cells, r.max_ctx);
         if new <= cur {
             return Ok(());
         }
         let g = self.gpu.as_ref().unwrap();
+        let hp = &self.hp;
+        // Compute exact new host KV and host pk sizes before touching allocations.
+        let (mut new_kv_bytes, mut new_pk_bytes) = (0usize, 0usize);
+        for gl in &r.layers {
+            if let GMix::Attn { kc, vc, pk, .. } = &gl.mix {
+                for s in [kc, vc] {
+                    if let KvStore::Host { bytes: b, .. } = s {
+                        let ob = b.load(std::sync::atomic::Ordering::Relaxed);
+                        new_kv_bytes += (ob / cur.max(1)) * new;
+                    }
+                }
+                if pk.is_host() {
+                    new_pk_bytes += ((new / hp.kpool.max(1)) + 1) * hp.idx_dim * 2;
+                }
+            }
+        }
+        if g.ram_limit_bytes > 0 {
+            let non_expert = g.fixed_ram_bytes.load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed))
+                .saturating_add(self.ple_cache_bytes() as usize)
+                .saturating_add(new_kv_bytes)
+                .saturating_add(new_pk_bytes);
+            if non_expert > g.ram_limit_bytes {
+                return Err(format!(
+                    "RAM budget ({:.2} GB) cannot fit {} cells of KV+indexer in RAM (needs {:.2} GB); raise --ram-limit-gb or use nvfp4c",
+                    g.ram_limit_bytes as f64 / 1e9, new, non_expert as f64 / 1e9
+                ));
+            }
+            let max_locked = g.ram_limit_bytes - non_expert;
+            let cur_locked = g.locked_bytes_live.load(std::sync::atomic::Ordering::Relaxed);
+            if cur_locked > max_locked {
+                let mut spans = g.locked_spans.lock().unwrap();
+                let mut cur_b = cur_locked;
+                let mut to_unlock = Vec::new();
+                while cur_b > max_locked {
+                    let Some(sp) = spans.pop() else { break };
+                    cur_b = cur_b.saturating_sub(sp.1);
+                    to_unlock.push(sp);
+                }
+                drop(spans);
+                if !to_unlock.is_empty() {
+                    let freed = crate::win::unlock_in_ram(&to_unlock);
+                    crate::win::trim_working_set();
+                    let rem = cur_locked.saturating_sub(freed);
+                    g.locked_bytes_live.store(rem, std::sync::atomic::Ordering::Relaxed);
+                    LIVE_LOCKED_EXPERT_BYTES.store(rem as u64, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("[qwen4] RAM budget: unlocked {:.2} GB of experts to fit {} KV cells ({:.2} GB locked left)",
+                        freed as f64 / 1e9, new, rem as f64 / 1e9);
+                }
+            }
+        }
         g.cu.sync()?;                           // nothing in flight reads or writes the old stores
         let t0 = Instant::now();
-        let mut bytes = 0usize;
+        let mut kv_bytes_tot = 0usize;
+        let mut pk_bytes_tot = 0usize;
         for gl in &r.layers {
-            if let GMix::Attn { kc, vc, .. } = &gl.mix {
+            if let GMix::Attn { kc, vc, pk, .. } = &gl.mix {
                 for s in [kc, vc] {
                     if let KvStore::Host { ptr, bytes: b, pinned } = s {
                         let ob = b.load(std::sync::atomic::Ordering::Relaxed);
@@ -12526,19 +12914,138 @@ impl<'a> Model<'a> {
                         let nb = per * new;
                         let (h, d) = g.cu.alloc_pinned(nb)?;
                         let old = *pinned.lock().unwrap();
-                        unsafe { std::ptr::copy_nonoverlapping(old as *const u8, h as *mut u8, ob) };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(old as *const u8, h as *mut u8, ob.min(nb));
+                            if nb > ob { std::ptr::write_bytes((h as *mut u8).add(ob), 0, nb - ob); }
+                        }
                         ptr.store(d, std::sync::atomic::Ordering::Relaxed);
                         b.store(nb, std::sync::atomic::Ordering::Relaxed);
                         *pinned.lock().unwrap() = h as usize;
                         g.cu.free_pinned(old as *mut c_void);
-                        bytes += nb;
+                        kv_bytes_tot += nb;
                     }
+                }
+                if let KvStore::Host { ptr, bytes: b, pinned } = pk {
+                    let ob = b.load(std::sync::atomic::Ordering::Relaxed);
+                    let nb = ((new / hp.kpool.max(1)) + 1) * hp.idx_dim * 2;
+                    let (h, d) = g.cu.alloc_pinned(nb)?;
+                    let old = *pinned.lock().unwrap();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(old as *const u8, h as *mut u8, ob.min(nb));
+                        if nb > ob { std::ptr::write_bytes((h as *mut u8).add(ob), 0, nb - ob); }
+                    }
+                    ptr.store(d, std::sync::atomic::Ordering::Relaxed);
+                    b.store(nb, std::sync::atomic::Ordering::Relaxed);
+                    *pinned.lock().unwrap() = h as usize;
+                    g.cu.free_pinned(old as *mut c_void);
+                    pk_bytes_tot += nb;
                 }
             }
         }
         r.kv_cells.store(new, std::sync::atomic::Ordering::Relaxed);
-        eprintln!("[qwen4] host K/V stores grown to {} cells: {:.2} GB page-locked now, in {:.2} s", new, bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+        LIVE_HOST_KV_BYTES.store(kv_bytes_tot as u64, std::sync::atomic::Ordering::Relaxed);
+        LIVE_HOST_PK_BYTES.store(pk_bytes_tot as u64, std::sync::atomic::Ordering::Relaxed);
+        LIVE_HOST_KV_CELLS.store(new as u64, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[qwen4] host K/V stores grown to {} cells: {:.2} GB KV + {:.2} GB pk page-locked now, in {:.2} s",
+            new, kv_bytes_tot as f64 / 1e9, pk_bytes_tot as f64 / 1e9, t0.elapsed().as_secs_f64());
         Ok(())
+    }
+
+    /// Shrink host KV and host pooled-key stores down to `target_cells` and release the freed pinned RAM.
+    fn kv_shrink_to(&self, target_cells: usize) -> Result<(), String> {
+        let Some(r) = self.res_gpu.as_ref() else { return Ok(()); };
+        if !r.kv_host { return Ok(()); }
+        let cur = r.kv_cells.load(std::sync::atomic::Ordering::Relaxed);
+        let target = target_cells.min(r.max_ctx).max(256);
+        if cur <= target { return Ok(()); }
+        let g = self.gpu.as_ref().unwrap();
+        let hp = &self.hp;
+        g.cu.sync()?;
+        let mut kv_bytes_tot = 0usize;
+        let mut pk_bytes_tot = 0usize;
+        for gl in &r.layers {
+            if let GMix::Attn { kc, vc, pk, .. } = &gl.mix {
+                for s in [kc, vc] {
+                    if let KvStore::Host { ptr, bytes: b, pinned } = s {
+                        let ob = b.load(std::sync::atomic::Ordering::Relaxed);
+                        let per = ob / cur.max(1);
+                        let nb = per * target;
+                        let (h, d) = g.cu.alloc_pinned(nb)?;
+                        let old = *pinned.lock().unwrap();
+                        unsafe { std::ptr::write_bytes(h as *mut u8, 0, nb); }
+                        ptr.store(d, std::sync::atomic::Ordering::Relaxed);
+                        b.store(nb, std::sync::atomic::Ordering::Relaxed);
+                        *pinned.lock().unwrap() = h as usize;
+                        g.cu.free_pinned(old as *mut c_void);
+                        kv_bytes_tot += nb;
+                    }
+                }
+                if let KvStore::Host { ptr, bytes: b, pinned } = pk {
+                    let nb = ((target / hp.kpool.max(1)) + 1) * hp.idx_dim * 2;
+                    let (h, d) = g.cu.alloc_pinned(nb)?;
+                    let old = *pinned.lock().unwrap();
+                    unsafe { std::ptr::write_bytes(h as *mut u8, 0, nb); }
+                    ptr.store(d, std::sync::atomic::Ordering::Relaxed);
+                    b.store(nb, std::sync::atomic::Ordering::Relaxed);
+                    *pinned.lock().unwrap() = h as usize;
+                    g.cu.free_pinned(old as *mut c_void);
+                    pk_bytes_tot += nb;
+                }
+            }
+        }
+        r.kv_cells.store(target, std::sync::atomic::Ordering::Relaxed);
+        LIVE_HOST_KV_BYTES.store(kv_bytes_tot as u64, std::sync::atomic::Ordering::Relaxed);
+        LIVE_HOST_PK_BYTES.store(pk_bytes_tot as u64, std::sync::atomic::Ordering::Relaxed);
+        LIVE_HOST_KV_CELLS.store(target as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::win::trim_working_set();
+        Ok(())
+    }
+
+    /// Level 1 soft idle release: unlock routed experts and shrink host KV/pk down to 4096 cells so Windows
+    /// can reclaim RAM for other apps while the engine stays resident in VRAM.
+    pub fn idle_release_ram(&self) -> Result<(), String> {
+        let Some(g) = self.gpu.as_ref() else { return Ok(()); };
+        let to_unlock = {
+            let mut spans = g.locked_spans.lock().unwrap();
+            std::mem::take(&mut *spans)
+        };
+        let freed = if to_unlock.is_empty() { 0 } else { crate::win::unlock_in_ram(&to_unlock) };
+        g.locked_bytes_live.store(0, std::sync::atomic::Ordering::Relaxed);
+        LIVE_LOCKED_EXPERT_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+        if let Some(r) = self.res_gpu.as_ref() {
+            let min_cells = 4096usize.min(r.max_ctx);
+            self.kv_shrink_to(min_cells)?;
+        }
+        crate::win::trim_working_set();
+        LIVE_IDLE_SLEEPING.store(true, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[qwen4] idle RAM release: unlocked {:.2} GB experts, shrunk host KV/pk to 4096 cells", freed as f64 / 1e9);
+        Ok(())
+    }
+
+    /// Reclaim expert RAM locks on wake, yielding cleanly if system free RAM is near `ram_keep_free_bytes`.
+    pub fn wake_reclaim_ram(&self) {
+        LIVE_IDLE_SLEEPING.store(false, std::sync::atomic::Ordering::Relaxed);
+        let Some(g) = self.gpu.as_ref() else { return };
+        if g.all_expert_spans.is_empty() { return; }
+        let ple_c = self.ple_cache_bytes() as usize;
+        let budget = if g.ram_limit_bytes > 0 {
+            let fixed = g.fixed_ram_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            let pf_st = PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+            let hkv = LIVE_HOST_KV_BYTES.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            let hpk = LIVE_HOST_PK_BYTES.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            ram_expert_lock_budget(g.ram_limit_bytes, fixed, pf_st, ple_c, hkv, hpk)
+        } else {
+            let keep = envv("QWEN4_LOCK_FREE_GB").and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
+            ((crate::win::total_ram_bytes() as f64 / 1e9 - keep).max(0.0) * 1e9) as usize
+        };
+        let (done, locked, _refused, _err) = crate::win::lock_in_ram_budgeted(
+            &g.all_expert_spans, budget, g.ram_keep_free_bytes, g.ram_limit_bytes,
+        );
+        g.locked_bytes_live.store(done, std::sync::atomic::Ordering::Relaxed);
+        *g.locked_spans.lock().unwrap() = locked;
+        LIVE_LOCKED_EXPERT_BYTES.store(done as u64, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[qwen4] wake: gracefully locked {:.2} GB / {:.2} GB budget (avail RAM {:.2} GB)",
+            done as f64 / 1e9, budget as f64 / 1e9, crate::win::available_ram_bytes() as f64 / 1e9);
     }
 
     fn r_attn(&self, r: &Resident, l: &Layer, gl: &GLayer, pos0: usize, t: usize) -> Result<(), String> {
@@ -12574,7 +13081,7 @@ impl<'a> Model<'a> {
         self.rl(r.f.idx_prep, ((t * (idh + 1)) as u32, 1, 1), idd as u32, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4),
             cp(&mut e5), cp(&mut e6), cp(&mut e7), cp(&mut e8), cp(&mut e9), cp(&mut e10), cp(&mut e11), cp(&mut e12)]);
         let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut f8, mut f9) =
-            (rk.ptr, ikn.ptr, pk.ptr, pos0 as i32, t as i32, kp as i32, idd as i32, hp.n_rot as i32, hp.rope_base, hp.eps);
+            (rk.ptr, ikn.ptr, pk.ptr(), pos0 as i32, t as i32, kp as i32, idd as i32, hp.n_rot as i32, hp.rope_base, hp.eps);
         self.rl(r.f.idx_pool, (t as u32, 1, 1), idd as u32, &mut [cp(&mut f0), cp(&mut f1), cp(&mut f2), cp(&mut f3), cp(&mut f4), cp(&mut f5), cp(&mut f6), cp(&mut f7), cp(&mut f8), cp(&mut f9)]);
         let ntop = hp.idx_topk / kp;
         let max_pools = r.max_ctx / kp + 1;
@@ -12588,7 +13095,7 @@ impl<'a> Model<'a> {
                 // the look-ahead below reads r.isc on the side stream: wait until it has
                 if t <= 2 { if let Some(&e) = KVC_PF_EV.get().map(|v| &v[0]) { let g = self.gpu.as_ref().unwrap(); unsafe { let _ = (g.cu.api.cu_stream_wait_event)(g.cu.st_main, e as crate::cu::CuEvent, 0); } } }
                 let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) =
-                    (r.iqv.ptr + (c0 * idh * idd * 4) as u64, pk.ptr, r.isc.ptr, max_pools as i32, (pos0 + c0) as i32, kp as i32, idh as i32, idd as i32);
+                    (r.iqv.ptr + (c0 * idh * idd * 4) as u64, pk.ptr(), r.isc.ptr, max_pools as i32, (pos0 + c0) as i32, kp as i32, idh as i32, idd as i32);
                 let nvb = (pos0 + c0 + tn) / kp;
                 if idh == 4 && idd == 128 && envv("QWEN4_NO_IDXTC").is_none() {
                     let (mut z0, mut z1, mut z2, mut z3, mut z4, mut z5, mut z6) = (s0, s1, s2, s3, s4, s5, tn as i32);
@@ -13537,6 +14044,9 @@ impl<'a> Model<'a> {
         let (pft, t_pf) = (envv("QWEN4_PFT").is_some(), tw);
         let mut c = g.experts.as_ref().ok_or("no expert cache")?.lock().unwrap();
         let lay_bytes = nx * c.slot_bytes;
+        if g.ram_limit_bytes > 0 && PF_STAGE.get().is_none() && (2 * lay_bytes > g.ram_limit_bytes / 4) {
+            return Ok(());
+        }
         let hst = pf_stage(g, lay_bytes).0;
         let parts = |il: usize, e: usize| -> [&[u8]; 3] {
             let l = &self.layers[il];
@@ -13712,7 +14222,7 @@ impl<'a> Model<'a> {
                     v.push((kc.ptr(), pos * krow));
                     v.push((vc.ptr(), pos * vrow));
                     v.push((rk.ptr, rk.bytes));
-                    v.push((pk.ptr, ((pos / hp.kpool.max(1) + 1) * hp.idx_dim * 2).min(pk.bytes)));
+                    v.push((pk.ptr(), ((pos / hp.kpool.max(1) + 1) * hp.idx_dim * 2).min(pk.bytes())));
                 }
             }
         }
@@ -13787,6 +14297,7 @@ impl<'a> Model<'a> {
         if toks[..] != ids[..nt] { return Ok(None); }
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         if pos > r.max_ctx { return Ok(None); }
+        self.kv_grow(pos + 64)?;
         let bufs = self.state_buffers(pos);
         if bufs.len() != nb { return Ok(None); }
         let g = self.gpu.as_ref().ok_or("no GPU")?;
@@ -13867,7 +14378,7 @@ impl<'a> Model<'a> {
                     v.push((format!("l{il}.kc"), kc.ptr(), pos * krow));
                     v.push((format!("l{il}.vc"), vc.ptr(), pos * vrow));
                     v.push((format!("l{il}.rk"), rk.ptr, rk.bytes));
-                    v.push((format!("l{il}.pk"), pk.ptr, ((pos / hp.kpool.max(1) + 1) * hp.idx_dim * 2).min(pk.bytes)));
+                    v.push((format!("l{il}.pk"), pk.ptr(), ((pos / hp.kpool.max(1) + 1) * hp.idx_dim * 2).min(pk.bytes())));
                 }
             }
         }
@@ -13888,7 +14399,7 @@ impl<'a> Model<'a> {
         for ((name, _, _), sl) in named.iter().zip(slices.iter_mut()) {
             if name.ends_with(".pk") {
                 let il: usize = name[1..name.find('.').unwrap()].parse().unwrap_or(0);
-                let cap = match &r.layers[il].mix { GMix::Attn { pk, .. } => pk.bytes, _ => 0 };
+                let cap = match &r.layers[il].mix { GMix::Attn { pk, .. } => pk.bytes(), _ => 0 };
                 let endb = sl.1 + sl.2;
                 let off = kvck_pk_seam(prev_pos, hp.kpool, hp.idx_dim, cap, endb);
                 sl.1 = off;
@@ -14021,6 +14532,7 @@ impl<'a> Model<'a> {
             if chain.is_empty() { return Ok(0); }
             let final_pos = chain.last().unwrap().1 as usize;
             if final_pos > r.max_ctx { return Ok(0); }
+            self.kv_grow(final_pos + 64)?;
             let named_final = self.state_buffers_named(final_pos);
             g.cu.sync()?;
             // the VRAM block cache over host K/V holds no valid blocks now (as in prompt_cache_load)
@@ -16442,5 +16954,99 @@ mod lm_cache_tests {
         assert!((need - 1) < need && need >= need);
         // Fixed tables (hot_d + dslots2 + shp) are included beyond the two layer buffers
         assert!(need > 2 * 256 * slot + 280_000, "fixed tables must be accounted for in need ({})", need);
+    }
+}
+
+/// Hard VRAM/RAM budget planning and dynamic KV growth ladder tests (issue #134).
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn qwen4_hp() -> Hp {
+        Hp {
+            n_layer: 40, n_embd: 2048, n_ff_exp: 512,
+            n_head: 16, n_head_kv: 2, head_dim: 256, n_rot: 64,
+            n_expert: 256, n_used: 8, rope_base: 1e6, eps: 1e-6,
+            ssm_conv: 4, ssm_state: 128, ssm_groups: 16, ssm_vheads: 32,
+            recr: vec![true; 40], ple_layer: Some(1),
+            ple_ngram: 2, ple_conv: 4, ple_dim: 256,
+            idx_heads: 4, idx_dim: 128, idx_topk: 2048, kpool: 4,
+        }
+    }
+
+    #[test]
+    fn vram_budget_4gb_1m_fits_with_host_pk() {
+        let hp = qwen4_hp();
+        let p = plan_vram_budget(
+            4_000_000_000, 2_950_000_000, &hp, 10, 31, (4, 4), 1_048_576,
+            true, true, 1, 1_900_000, 2_300_000, 16, 248_320, 0,
+            0.0, None, None, None, false,
+        ).expect("4.0 GB budget at 1M nvfp4c must fit");
+        assert!(p.pk_in_host, "4.0 GB budget must move pk to host");
+        assert!(p.est_total_vram <= 4_000_000_000, "est_total_vram {} > 4GB", p.est_total_vram);
+        assert!(p.trunk_slots >= 200, "expected >= 200 expert slots, got {}", p.trunk_slots);
+    }
+
+    #[test]
+    fn vram_budget_3_5gb_1m_uses_tight_tier() {
+        let hp = qwen4_hp();
+        let p = plan_vram_budget(
+            3_500_000_000, 2_950_000_000, &hp, 10, 31, (4, 4), 1_048_576,
+            true, true, 1, 1_900_000, 2_300_000, 16, 248_320, 0,
+            0.0, None, None, None, false,
+        ).expect("3.5 GB budget at 1M nvfp4c must fit");
+        assert!(p.pk_in_host);
+        assert_eq!(p.tb, 64);
+        assert_eq!(p.kvc_blocks, 512);
+        assert!(p.est_total_vram <= 3_500_000_000);
+    }
+
+    #[test]
+    fn vram_budget_6gb_1m_keeps_pk_in_vram() {
+        let hp = qwen4_hp();
+        let p = plan_vram_budget(
+            6_000_000_000, 2_950_000_000, &hp, 10, 31, (4, 4), 1_048_576,
+            true, true, 1, 1_900_000, 2_300_000, 16, 248_320, 0,
+            0.0, None, None, None, false,
+        ).expect("6.0 GB budget must fit");
+        assert!(!p.pk_in_host);
+        assert_eq!(p.tb, 512);
+        assert_eq!(p.kvc_blocks, 4096);
+    }
+
+    #[test]
+    fn vram_budget_2gb_errors_clearly() {
+        let hp = qwen4_hp();
+        let err = plan_vram_budget(
+            2_000_000_000, 2_950_000_000, &hp, 10, 31, (4, 4), 1_048_576,
+            true, true, 1, 1_900_000, 2_300_000, 16, 248_320, 0,
+            0.0, None, None, None, false,
+        ).unwrap_err();
+        assert!(err.contains("minimum"), "{err}");
+    }
+
+    #[test]
+    fn kv_next_cells_step_ladder() {
+        let m = 1_048_576;
+        assert_eq!(kv_next_cells(65_536, 70_000, m), 131_072);
+        assert_eq!(kv_next_cells(131_072, 200_000, m), 262_144);
+        assert_eq!(kv_next_cells(262_144, 300_000, m), 393_216);
+        assert_eq!(kv_next_cells(393_216, 500_000, m), 524_288);
+        assert_eq!(kv_next_cells(524_288, 600_000, m), 786_432);
+        assert_eq!(kv_next_cells(786_432, 900_000, m), 1_048_576);
+    }
+
+    #[test]
+    fn ram_expert_lock_budget_scales_with_context() {
+        let fixed = 320_000_000;
+        let ple = 168_000_000;
+        // 64K nvfp4c (~507 MB KV+pk) under 12 GB limit -> ~11.0 GB experts
+        let b64 = ram_expert_lock_budget(12_000_000_000, fixed, 0, ple, 461_000_000, 46_000_000);
+        assert!(b64 > 10_900_000_000 && b64 < 11_100_000_000, "b64={b64}");
+        // 1M nvfp4c (~8.12 GB KV+pk) under 14 GB limit -> ~5.39 GB experts
+        let b1m = ram_expert_lock_budget(14_000_000_000, fixed, 0, ple, 7_380_000_000, 740_000_000);
+        assert!(b1m > 5_300_000_000 && b1m < 5_500_000_000, "b1m={b1m}");
+        // Oversubscribed 6 GB limit at 1M saturates cleanly to 0
+        assert_eq!(ram_expert_lock_budget(6_000_000_000, fixed, 0, ple, 7_380_000_000, 740_000_000), 0);
     }
 }

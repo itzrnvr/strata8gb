@@ -72,6 +72,10 @@ pub struct Info {
     pub host_kv_per_cell_bytes: u64,
     pub pf_stage_bytes: u64,
     pub ple_cache_bytes: u64,
+    pub vram_limit_bytes: u64,
+    pub ram_limit_bytes: u64,
+    pub ram_keep_free_bytes: u64,
+    pub idle_ram_release_s: u64,
 }
 
 struct Shared {
@@ -758,7 +762,19 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                     // capped at max_ctx, first called for pos + 64): the stores hold that many cells
                     // once the context reaches them. With QWEN4_KV_GROW=0 the first store is already
                     // the whole context, so now == capacity from the start.
-                    let (host_now_bytes, host_now_cells) = if info.host_kv_per_cell_bytes > 0 && info.host_kv_first_cells > 0 {
+                    let idle_ram_released = crate::qwen4::LIVE_IDLE_SLEEPING.load(Ordering::Relaxed);
+                    let locked_now = if idle_ram_released {
+                        0
+                    } else {
+                        let live = crate::qwen4::LIVE_LOCKED_EXPERT_BYTES.load(Ordering::Relaxed);
+                        if live > 0 { live } else { info.locked_expert_bytes }
+                    };
+                    let host_kv_live = crate::qwen4::LIVE_HOST_KV_BYTES.load(Ordering::Relaxed);
+                    let host_pk_now = crate::qwen4::LIVE_HOST_PK_BYTES.load(Ordering::Relaxed);
+                    let host_cells_live = crate::qwen4::LIVE_HOST_KV_CELLS.load(Ordering::Relaxed);
+                    let (host_now_bytes, host_now_cells) = if host_kv_live > 0 || idle_ram_released {
+                        (host_kv_live, host_cells_live)
+                    } else if info.host_kv_per_cell_bytes > 0 && info.host_kv_first_cells > 0 {
                         let need = pos.max(crate::qwen4::PREFILL_POS.load(Ordering::Relaxed) as u64) + 64;
                         let cap = max_ctx as u64;
                         let mut cells = info.host_kv_first_cells.min(cap);
@@ -786,11 +802,16 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                         ("kv_vram_cells", n(info.kv_vram_cells)),
                         ("indexer_vram_bytes", n(info.indexer_vram_bytes)),
                         ("workspace_vram_bytes", n(info.workspace_vram_bytes)),
-                        ("locked_expert_bytes", n(info.locked_expert_bytes)),
+                        ("locked_expert_bytes", n(locked_now)),
                         ("prefault_bytes", n(info.prefault_bytes)),
                         ("host_kv_capacity_bytes", n(info.host_kv_capacity_bytes)),
                         ("host_kv_now_bytes", n(host_now_bytes)),
                         ("host_kv_cells_now", n(host_now_cells)),
+                        ("pk_host_bytes", n(host_pk_now)),
+                        ("vram_limit_bytes", n(info.vram_limit_bytes)),
+                        ("ram_limit_bytes", n(info.ram_limit_bytes)),
+                        ("ram_keep_free_bytes", n(info.ram_keep_free_bytes)),
+                        ("idle_ram_released", Val::Bool(idle_ram_released)),
                         ("pf_stage_bytes", n(info.pf_stage_bytes)),
                         ("ple_cache_bytes", n(info.ple_cache_bytes)),
                         ("zha_enabled", Val::Bool(false)),
@@ -888,9 +909,31 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
         effort_default,
         effort_env.as_deref().unwrap_or("<unset>")
     );
-    for (mut s, body, job) in rx {
-        let _ = s.set_read_timeout(None);
-        handle_job(model, tok, &mut s, &body, max_ctx, use_mtp, chunk, &sh, job, &effort_default, &kv_store);
+    let idle_release_s = info.idle_ram_release_s;
+    let mut last_active = std::time::Instant::now();
+    let mut soft_sleeping = false;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok((mut s, body, job)) => {
+                if soft_sleeping {
+                    model.wake_reclaim_ram();
+                    soft_sleeping = false;
+                }
+                let _ = s.set_read_timeout(None);
+                handle_job(model, tok, &mut s, &body, max_ctx, use_mtp, chunk, &sh, job, &effort_default, &kv_store);
+                last_active = std::time::Instant::now();
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if idle_release_s > 0
+                    && !soft_sleeping
+                    && last_active.elapsed() >= Duration::from_secs(idle_release_s)
+                {
+                    let _ = model.idle_release_ram();
+                    soft_sleeping = true;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
     Ok(())
 }
