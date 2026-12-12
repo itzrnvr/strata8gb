@@ -13,6 +13,22 @@ Manager = the orchestrating agent (owns merges, hardware, PRs). Worker = any age
 - **If you are the MANAGER:** run the Orchestration Loop below as your state machine; you own everything
   the workers are forbidden (hardware, merges, PRs, issue states, ROADMAP.md).
 
+## Windows PC Workspace & Folder Layout (Updated 12 Dec 2026)
+All `strata8gb` folders on the Windows PC live under **one parent folder `D:\strata8gb\`**:
+```text
+D:\strata8gb\
+├── main\       # Main checkout on master — open THIS folder as your workspace
+├── <worktree>\ # Any active feature/experiment worktrees (e.g. ab-dec12)
+├── ui\         # Live Studio deploy (dist\ + server\proxy.py) — NOT a git repo
+└── tools\      # Helper scripts (bus.ps1, guard.ps1, events.jsonl)
+```
+Rules when working in `D:\strata8gb\main`:
+- **Never edit `master` directly for multi-step work or concurrent agents:** create a worktree **inside `D:\strata8gb\`** (e.g. `git -C D:\strata8gb\main worktree add D:\strata8gb\<name> -b wt/<name>`), and delete merged worktrees with `git -C D:\strata8gb\main worktree remove D:\strata8gb\<name>`.
+- **Never edit `D:\strata8gb\ui` directly:** it is a deploy copy of `ui\dist` and `ui\server\proxy.py` from `main` (launched by `C:\Users\babys\qwen4-issue81\studio_qwen4.cmd`). Edit in git and redeploy.
+- **Building while the server is running:** `D:\strata8gb\main\target\release\strata8gb.exe` may be in use by Studio. Rename the running `.exe` to `strata8gb.running.exe` before running `cargo build --release` (or use `strata8gb-q4/q_build_nodown.ps1`).
+- **Restarting / reloading the engine:** use the Studio proxy (`POST http://127.0.0.1:8080/api/engine/reload` or `/stop` + `/start`), never kill `strata8gb.exe` directly while managed. If the proxy itself is down, launch `C:\Users\babys\qwen4-issue81\studio_qwen4.cmd` via WMI (`Win32_Process.Create`) so it persists after SSH exits.
+- **GitHub DNS on PC:** if `winpc` cannot resolve `github.com`, push/pull from the Mac checkout and sync `D:\strata8gb\main` via `git bundle` + `scp`.
+
 ## Orchestration loop (THE workflow - locked; MANAGER ONLY)
 State machine the manager runs; nothing else is a valid flow.
 1. **Plan**: manager updates ROADMAP.md, then opens one GitHub issue per well-scoped task with:
@@ -43,12 +59,12 @@ Hard rules of the loop: one issue = one worktree = one branch = one PR; master o
 manager's squash merges; two open issues never claim the same Allowed Region; every merge cites numbers.
 
 ### Event bus: everyone emits, everyone reads (3 Dec 2026)
-- State changes go to `D:\strata8gb-tools\events.jsonl` via `. D:\strata8gb-tools\bus.ps1; Emit-Event <kind> <who> <what>`.
+- State changes go to `D:\strata8gb\tools\events.jsonl` via `. D:\strata8gb\tools\bus.ps1; Emit-Event <kind> <who> <what>`.
   Kinds: `gpu-premium-acquire|granted|release`, `round-start|end|preempted|postponed`, `cpu-check`, `pr-open`,
   `pr-merge`, `issue-claim`. The important ones are also posted to the **coordination issue #65**, so any agent
   watching GitHub is notified immediately.
 - Read the live state before acting and after any idle period:
-  `ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb-tools\events.ps1 -N 25"`
+  `ssh winpc "powershell -NoProfile -ExecutionPolicy Bypass -File D:\strata8gb\tools\events.ps1 -N 25"`
   prints who holds the GPU plus the last events.
 - **Premium GPU access (the owner's agent):** `gpu_premium.ps1 -Acquire -Owner <name>` kills any running
   engine/profiler/build, stops Studio, unloads VRAM and grants immediately. Every other round checks the hold
