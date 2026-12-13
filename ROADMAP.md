@@ -36,6 +36,11 @@ The MTP draft adds 6.38 ms a step and about 4.7 ms is outside both; DFlash2's ow
   (28 to 31 GB/s); the same bytes read alone take 43.9 us (41 GB/s; 45 GB/s at 10 threads). The `QWEN4_CPU_DOT`
   candidates are bit-identical and within -7% to +19% of the engine kernel at one row.
 - The dense weights are Q8_0 in the model file (the output head is Q6_K): 2.43 GB in VRAM.
+- Profile of the warm request (`QWEN4_PROF`, build `a747bfd`): 84 steps, 38,188 expert evaluations on the CPU
+  (29% store hit), 29,814 distinct experts, 2.31 s of CPU expert time: 27.5 ms a step, 77.5 us a distinct expert.
+  A step is 55.9 ms: 27.5 CPU experts, 11.1 dense, 1.5 router, 3.6 GPU expert kernels, 1.8 gap, 6.4 drafter, 4.9 other.
+- DFlash2 acceptance moved between two runs of the same request: 31/96 and 43/84. Single runs do not settle the
+  comparison with MTP (51/76 in one run).
 
 ### Next experiments, in order
 
@@ -43,7 +48,9 @@ The MTP draft adds 6.38 ms a step and about 4.7 ms is outside both; DFlash2's ow
 2. Store size without a quality change: `QWEN4_KVC=0` or 512, and the tight tier. One slot is 1.90 MB.
 3. The CPU kernel toward the read rate (44 us an expert); large pages for the locked experts.
 4. Prefill: one `QWEN4_PPT=2` run to see which stage dominates, then the layer-buffer split for a small store.
-5. With the owner's agreement: 4-bit dense weights in VRAM (about 1.1 GB instead of 2.43 GB) and a quality check.
+5. Dropped: 4-bit dense weights. The owner keeps attention projections, routers, embeddings and output heads in
+   higher precision. Outside that list are the shared expert, the hyper-connection matrices and the PLE
+   key/value: 0.54 GB, a 4-bit saving of about 0.2 GB (about 115 slots).
 
 ## Qwen4 DFlash2 and memory-budget audit, December 12
 
