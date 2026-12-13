@@ -39,6 +39,8 @@ The MTP draft adds 6.38 ms a step and about 4.7 ms is outside both; DFlash2's ow
 - Profile of the warm request (`QWEN4_PROF`, build `a747bfd`): 84 steps, 38,188 expert evaluations on the CPU
   (29% store hit), 29,814 distinct experts, 2.31 s of CPU expert time: 27.5 ms a step, 77.5 us a distinct expert.
   A step is 55.9 ms: 27.5 CPU experts, 11.1 dense, 1.5 router, 3.6 GPU expert kernels, 1.8 gap, 6.4 drafter, 4.9 other.
+- CPU prefetch (`f0cfa2c`, reverted): `QWEN4_CPU_PF` at 4, 16 and 64 lines, interleaved over two rounds, gave
+  57.9, 61.5/65.6 and 65.5/64.9 us an expert at E=13 R=1 T=8 against 53.7/54.7 with it off. No gain.
 - DFlash2 acceptance moved between two runs of the same request: 31/96 and 43/84. Single runs do not settle the
   comparison with MTP (51/76 in one run).
 
@@ -46,7 +48,9 @@ The MTP draft adds 6.38 ms a step and about 4.7 ms is outside both; DFlash2's ow
 
 1. A window with `QWEN4_PROF=1` on the new build: misses a pass, CPU time a pair, hit rate (`a747bfd`).
 2. Store size without a quality change: `QWEN4_KVC=0` or 512, and the tight tier. One slot is 1.90 MB.
-3. The CPU kernel toward the read rate (44 us an expert); large pages for the locked experts.
+3. The CPU kernel: software prefetch is measured and gives nothing (see above). Left to try, each small: the
+   hidden stage on the pool (`QWEN4_CPU_DOT=hidden`, -7% at one row in `--cpu-dot-check`), pinned pool threads,
+   large pages for the locked experts.
 4. Prefill: one `QWEN4_PPT=2` run to see which stage dominates, then the layer-buffer split for a small store.
 5. Dropped: 4-bit dense weights. The owner keeps attention projections, routers, embeddings and output heads in
    higher precision. Outside that list are the shared expert, the hyper-connection matrices and the PLE
