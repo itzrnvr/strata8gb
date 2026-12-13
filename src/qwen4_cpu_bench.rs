@@ -29,7 +29,9 @@
 //! any model or GPU work and exits. `moe` reads `QWEN4_NO_CPUSHARE` to decide whether several rows
 //! share one read of an expert's weights (src/qwen4_cpu.rs, `moe`); `run` removes that variable at
 //! start so the printed GB/s - bytes read once per distinct expert per call - always matches what
-//! ran, whatever the calling shell exported.
+//! ran, whatever the calling shell exported. `QWEN4_CPU_PF` (the CPU expert path's software-prefetch
+//! distance in cache lines, src/qwen4_cpu.rs) is not removed: it is the variable under test, and
+//! `run` prints the active distance (`pf_lines`) in its plan line and its summary.
 //!
 //! The weight payloads are random bytes and the f16 scale bytes are written sane (d = 2^-9,
 //! dmin = 2^-10): the dot kernels are table lookups and integer multiplies, so their time does not
@@ -467,9 +469,9 @@ pub fn run_with_budget(quick: bool, budget: Duration) -> Result<(), String> {
     let (n_moe, n_read, n_copy) =
         (es.len() * rs.len() * ts.len(), es.len() * ts.len(), es.len() * TS_COPY.len());
     let est = estimate_seconds(bytes_per_point.iter().sum(), rs.len(), ts.len());
-    println!("[cpubench] plan mode={} points={} (moe={} read={} copy={}) calls_per_point={} est_seconds={:.0}",
+    println!("[cpubench] plan mode={} points={} (moe={} read={} copy={}) calls_per_point={} est_seconds={:.0} pf_lines={}",
             if quick { "quick" } else { "full" }, n_moe + n_read + n_copy, n_moe, n_read, n_copy,
-            WARMUPS + CALLS, est);
+            WARMUPS + CALLS, est, crate::qwen4_cpu::cpu_prefetch_lines());
     let mut out = vec![0.0f32; e_max * r_max * NE];
     let mut moe_pts: Vec<Meas> = Vec::new();
     let mut read_pts: Vec<Meas> = Vec::new();
@@ -547,6 +549,7 @@ pub fn run_with_budget(quick: bool, budget: Duration) -> Result<(), String> {
     for l in summary_lines(&moe_pts, &read_pts, budget_stopped) {
         println!("{}", l);
     }
+    println!("[cpubench] summary pf_lines={}", crate::qwen4_cpu::cpu_prefetch_lines());
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     println!("[cpubench] logical_cpus={}", cpus);
     Ok(())

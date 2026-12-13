@@ -85,6 +85,19 @@ pub fn supported(t: GgmlType) -> bool {
     matches!(t, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::IQ4_XS)
 }
 
+/// Software-prefetch distance in 64-byte cache lines for the CPU expert path (`QWEN4_CPU_PF`, read once
+/// per process). Unset, empty, invalid or 0 means off: no prefetch instruction is executed. Prefetch is
+/// a hint only, so the arithmetic and every result are bit-identical at every distance.
+pub fn cpu_prefetch_lines() -> usize {
+    static PF: OnceLock<usize> = OnceLock::new();
+    *PF.get_or_init(|| {
+        std::env::var("QWEN4_CPU_PF")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// Scalar reference dot of one weight row (`n` = 256 * y.len() elements) with Q8_K activations.
 pub fn dot_ref(t: GgmlType, row: &[u8], y: &[BlockQ8K]) -> f32 {
     let mut sum = 0.0f32;
@@ -165,16 +178,35 @@ mod avx {
         _mm256_cvtepu8_epi16(_mm_set_epi32(u[3] as i32, u[2] as i32, u[1] as i32, u[0] as i32))
     }
 
+    /// Prefetch the line `lines` cache lines ahead of byte `pos` in a row of `total` bytes. No-op when
+    /// `lines` is 0 (the `QWEN4_CPU_PF` off setting) and never touches a byte at or past `total`.
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn pf_ahead(base: *const u8, pos: usize, total: usize, lines: usize) {
+        if lines == 0 {
+            return;
+        }
+        let Some(off) = pos.checked_add(lines.checked_mul(64).unwrap_or(usize::MAX)) else {
+            return;
+        };
+        if off < total {
+            _mm_prefetch(base.add(off) as *const i8, _MM_HINT_T0);
+        }
+    }
+
     /// Q4_K / Q5_K (`q5`): ggml-style, scales by byte shuffle, mins against the Q8_K block sums.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_k45(row: *const u8, y: &[BlockQ8K], q5: bool) -> f32 {
         let m4 = _mm256_set1_epi8(0xF);
         let one = _mm256_set1_epi8(1);
         let bs = if q5 { 176 } else { 144 };
+        let pf = cpu_prefetch_lines();
+        let total = y.len() * bs;
         let mut acc = _mm256_setzero_ps();
         let mut accm = _mm_setzero_ps();
         for (i, yb) in y.iter().enumerate() {
             let b = row.add(i * bs);
+            pf_ahead(row, i * bs, total, pf);
             let d = yb.d * h2f(b);
             let dmin = -yb.d * h2f(b.add(2));
             let ms = k4_scales(b.add(4));
@@ -189,6 +221,7 @@ mod avx {
             let q8 = yb.qs.as_ptr();
             let mut sumi = _mm256_setzero_si256();
             for j in 0..4 {
+                pf_ahead(row, i * bs + if q5 { 48 } else { 16 } + 32 * j, total, pf);
                 let sl = _mm256_shuffle_epi8(scales, _mm256_set1_epi16((((4 * j + 1) << 8) | (4 * j)) as i16));
                 let shh = _mm256_shuffle_epi8(scales, _mm256_set1_epi16((((4 * j + 3) << 8) | (4 * j + 2)) as i16));
                 let bits = _mm256_loadu_si256(qs.add(32 * j) as *const __m256i);
@@ -300,9 +333,12 @@ mod avx {
         let m4 = _mm_set1_epi8(0xF);
         let t128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
         let values = _mm256_set_m128i(t128, t128);
+        let pf = cpu_prefetch_lines();
+        let total = y.len() * 136;
         let mut acc = _mm256_setzero_ps();
         for (i, yb) in y.iter().enumerate() {
             let b = row.add(i * 136);
+            pf_ahead(row, i * 136, total, pf);
             let d = yb.d * h2f(b);
             let sh = u16::from_le_bytes([*b.add(2), *b.add(3)]) as u32;
             let sl = u32::from_le_bytes([*b.add(4), *b.add(5), *b.add(6), *b.add(7)]);
@@ -311,6 +347,7 @@ mod avx {
             let mut s0 = _mm256_setzero_si256();
             let mut s1 = _mm256_setzero_si256();
             for ib in (0..8).step_by(2) {
+                pf_ahead(row, i * 136 + 8 + 16 * ib, total, pf);
                 let ls0 = (((sl >> (4 * ib)) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)) as i16 - 32;
                 let ls1 = (((sl >> (4 * ib + 4)) & 0xF) | (((sh >> (2 * ib + 2)) & 3) << 4)) as i16 - 32;
                 let q0 = _mm_loadu_si128(b.add(8 + 16 * ib) as *const __m128i);
@@ -611,6 +648,27 @@ pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, e
     moe_engine(pool, sc, x, ne, ff, ex)
 }
 
+/// Prefetch up to `QWEN4_CPU_PF` lines starting at byte `off` of a whole weight tensor slice (the first
+/// lines of the next work item). Bounded by the slice end; a no-op when the distance is 0 or off x86_64.
+#[cfg(target_arch = "x86_64")]
+fn pf_next(slice: &[u8], off: usize) {
+    let lines = cpu_prefetch_lines();
+    if lines == 0 || off >= slice.len() {
+        return;
+    }
+    let n = lines.min((slice.len() - off).div_ceil(64));
+    let base = slice.as_ptr();
+    for l in 0..n {
+        // SAFETY: off + l * 64 < slice.len() because l < ceil((len - off) / 64).
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(base.add(off + l * 64) as *const i8, std::arch::x86_64::_MM_HINT_T0);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn pf_next(_slice: &[u8], _off: usize) {}
+
 /// The engine's kernel, used by `moe` while `QWEN4_CPU_DOT` selects no other kernel. Returns the units, as `moe` does.
 pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) -> usize {
     if ex.is_empty() {
@@ -669,6 +727,19 @@ pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: u
                 if r0 >= rows {
                     break;
                 }
+                // Prefetch the first lines of the next work item (its first row's expert, shared rows
+                // read the same weights) while this item computes; bounded inside pf_next by the tensor.
+                let nr = r0 + CHUNK;
+                if nr < rows {
+                    let (u, rr) = (nr / (2 * ff), nr % (2 * ff));
+                    let (st, _) = grp[u];
+                    let e = &ex[mem[st]];
+                    if rr < ff {
+                        pf_next(e.gate, rr * e.tg.row_bytes(ne));
+                    } else {
+                        pf_next(e.up, (rr - ff) * e.tu.row_bytes(ne));
+                    }
+                }
                 for r in r0..(r0 + CHUNK).min(rows) {
                     let (u, rr) = (r / (2 * ff), r % (2 * ff));
                     let (st, cnt) = grp[u];
@@ -711,6 +782,13 @@ pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: u
             let r0 = next.fetch_add(2 * CHUNK, Ordering::Relaxed);
             if r0 >= rows {
                 break;
+            }
+            let nr = r0 + 2 * CHUNK;
+            if nr < rows {
+                let (u, rr) = (nr / ne, nr % ne);
+                let (st, _) = grp[u];
+                let e = &ex[mem[st]];
+                pf_next(e.down, rr * e.td.row_bytes(ff));
             }
             for r in r0..(r0 + 2 * CHUNK).min(rows) {
                 let (u, rr) = (r / ne, r % ne);
