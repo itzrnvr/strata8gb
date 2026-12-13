@@ -121,6 +121,93 @@ fn prof_add(i: usize, t: Instant) {
     PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The counters one serve request changes. The command line prints their totals when it ends; the serve path
+/// takes one snapshot before a request and one after it and prints the difference (`QWEN4_PROF`).
+#[derive(Clone, Copy)]
+pub(crate) struct ProfSnap {
+    prof: [u64; 11],
+    hits: u64,
+    misses: u64,
+    cpu_experts: u64,
+    cpu_distinct: u64,
+    promoted: u64,
+    hist: [u64; HYB_PAIRS + 1],
+    histn: [u64; HYB_PAIRS + 1],
+}
+
+impl ProfSnap {
+    pub(crate) fn take(model: &Model<'_>) -> ProfSnap {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut s = ProfSnap {
+            prof: [0; 11],
+            hits: 0,
+            misses: 0,
+            cpu_experts: 0,
+            cpu_distinct: 0,
+            promoted: 0,
+            hist: [0; HYB_PAIRS + 1],
+            histn: [0; HYB_PAIRS + 1],
+        };
+        for i in 0..11 {
+            s.prof[i] = PROF[i].load(Relaxed);
+        }
+        for m in 0..=HYB_PAIRS {
+            s.hist[m] = CPU_HIST[m].load(Relaxed);
+            s.histn[m] = CPU_HISTN[m].load(Relaxed);
+        }
+        if let Some(c) = model.gpu.as_ref().and_then(|g| g.experts.as_ref()) {
+            if let Ok(c) = c.lock() {
+                s.hits = c.hits;
+                s.misses = c.misses;
+            }
+        }
+        if let Some(cm) = model.gpu.as_ref().and_then(|g| g.cpu.as_ref()) {
+            s.cpu_experts = cm.cpu_experts.load(Relaxed);
+            s.cpu_distinct = cm.cpu_distinct.load(Relaxed);
+            s.promoted = cm.promoted.load(Relaxed);
+        }
+        s
+    }
+}
+
+/// What one serve request added to the counters. Prints nothing unless `QWEN4_PROF` is set.
+pub(crate) fn prof_report(model: &Model<'_>, label: &str, a: &ProfSnap, b: &ProfSnap) {
+    if envv("QWEN4_PROF").is_none() {
+        return;
+    }
+    let _ = model;
+    let d: Vec<u64> = (0..11).map(|i| b.prof[i].saturating_sub(a.prof[i])).collect();
+    let tot: u64 = d[0..7].iter().sum::<u64>().max(1);
+    for i in 0..11 {
+        eprintln!("[prof] {} {:11} {:8.1} ms ({:4.1}%)", label, PROF_NAMES[i], d[i] as f64 / 1e3, 100.0 * d[i] as f64 / tot as f64);
+    }
+    let (h, m) = (b.hits.saturating_sub(a.hits), b.misses.saturating_sub(a.misses));
+    if h + m > 0 {
+        eprintln!("[prof] {} expert cache: {} hits, {} misses ({:.1}% hit)", label, h, m, 100.0 * h as f64 / (h + m) as f64);
+    }
+    eprintln!(
+        "[prof] {} hybrid MoE: {} expert evaluations on the CPU, {} distinct experts, {} promoted to VRAM",
+        label,
+        b.cpu_experts.saturating_sub(a.cpu_experts),
+        b.cpu_distinct.saturating_sub(a.cpu_distinct),
+        b.promoted.saturating_sub(a.promoted)
+    );
+    for m in 1..=HYB_PAIRS {
+        let n = b.histn[m].saturating_sub(a.histn[m]);
+        if n > 0 {
+            let t = b.hist[m].saturating_sub(a.hist[m]);
+            eprintln!(
+                "[prof] {}   {} pairs a call: {} calls, {:.1} us a call, {:.1} us a pair",
+                label,
+                m,
+                n,
+                t as f64 / 1e3 / n as f64,
+                t as f64 / 1e3 / n as f64 / m as f64
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------- GPU time of a decode step (QWEN4_GPUTIME=1)
 // The profile above times the host; these are CUDA events on the main stream, so an interval is GPU timeline time
 // from one record to the next: the kernels queued in between, and idle wherever the stream waits for the host.

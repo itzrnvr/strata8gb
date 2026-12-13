@@ -633,7 +633,9 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     sh.decode_pos.store(0, Ordering::Relaxed);
     sh.decode_tok_s_x10.store(0, Ordering::Relaxed);
     sh.busy.store(true, Ordering::Relaxed);
+    let prof_a = crate::qwen4::ProfSnap::take(model);
     let res = model.serve_generate(&ids, max_new, &sp, seed, use_mtp, drafts, chunk, kv_restore, &mut on_prompt_end, &stop_tokens, &mut on_tok);
+    crate::qwen4::prof_report(model, &format!("request {}", n), &prof_a, &crate::qwen4::ProfSnap::take(model));
     sh.busy.store(false, Ordering::Relaxed);
     sh.phase.store(0, Ordering::Relaxed);
     let (np, ng, pf, dt, mtp_stats) = match res {
