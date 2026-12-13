@@ -73,3 +73,24 @@ Tracking issues: `#137` (Production Readiness Mega Issue), `#81` (Qwen4 umbrella
 | Agentic Turn 2 prefix resume (Tier 0 live RAM) | Prefills only new suffix tokens, `prefix_hits` increments | Turn 2 (`3120` prompt tok): `1.28 s` total, `0.85 s` prefill (`3650 tok/s`), `prefix_hits=1`, `tokens_saved=3094` | Passed (`verify_pr138.py`) |
 | Level 2 Sleep (`POST /api/engine/sleep`) → Auto-Wake | 0 VRAM/RAM while sleeping, `/v1/kv/flush` saves session, auto-wakes & resumes | Sleep: `engine_up=False`, `vram_used=755 MiB` (desktop only); Auto-Wake + SSD resume: `16.2 s` total (`0.08 s` SSD restore of `3121/3141` tok, `3523 tok/s` effective prefill, `MTP 4/4` accepted, `cpu=58.9 C`) | Passed (`verify_pr138.py`) |
 | Chained MTP (`D = 2, 3`) + `QWEN4_PPT=1` (`#120`, `#121`) | Decode tok/s uplift & prefill breakdown | _Pending dedicated cool sweep_ | Pending PC sweep |
+
+## Studio request traces
+
+The Studio proxy captures generation calls through Chat Completions, Messages, and Completions, including failed and cancelled requests. Calls from Studio carry the chat session ID. Other clients can supply `X-Strata-Session-Id` to group calls. Each request has a stable key consisting of the proxy run ID and request number.
+
+The default database is `ui/server/request-traces.sqlite3` next to the deployed proxy. Set `STRATA_TRACE_DB` to move it to a persistent data directory. SQLite stores the original request body and the response body available to the proxy, including the original SSE lines in order. Headers are limited to HTTP metadata such as content type and client version. The database contains private chat text, reasoning, tool arguments, and tool results if clients send them, so handle it like the original session files.
+
+- `requests` holds request identity, session, start/end, outcome, and final metrics.
+- `request_events` holds lifecycle events and periodic snapshots of engine, cache, and machine state while a request is active. Its `data` field is JSON and can be queried with ordinary SQLite JSON functions.
+- `trace_blocks` maps requests to ordered body blocks. `trace_blobs` keeps a single losslessly compressed copy of each distinct block. Long conversation prefixes often repeat across turns, so successive requests can reuse their blocks. Machine snapshots are compressed separately. Retention is indefinite.
+
+Qwen4 emits final measurements for every generation protocol. Chat and buffered Completions include timings in the body. Streaming Messages and streaming Completions carry timings in an SSE comment, and buffered Messages sends an engine response header. The recorder keeps the engine request ID, cached and uncached token counts, disk restore and prefill times, decode time, and the speculation method, draft cap, proposed tokens, and accepted tokens. MTP metrics also include the number of verification passes and target positions evaluated, wall time spent in verification, drafting, and rollback, and tested and accepted draft counts by position. Divide `verify_ms` by `verify_steps` to compare the mean pass cost. Use `verified_positions` to check the effective width before comparing different configured caps. The raw engine state retains its historical `dflash2_*` field names. On Qwen4 with MTP enabled those historical counters count MTP tokens.
+
+A proxy crash can leave the last buffered SSE block unwritten. On restart those unfinished requests are marked `interrupted`. A live request can have missing metrics when the engine has not reported them. Use engine-measured prefill throughput and read cached-token counts separately from prompt progress.
+
+```sh
+python ui/server/trace_query.py /path/to/request-traces.sqlite3 list --session SESSION_ID
+python ui/server/trace_query.py /path/to/request-traces.sqlite3 export RUN_ID REQUEST_ID trace-export
+```
+
+The export writes the exact body bytes in `request.body` and `response.body`, plus request metadata and the decoded event timeline. Export to a new directory. Query the live database in place or use SQLite's backup command for a consistent copy while the proxy is running.

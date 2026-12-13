@@ -14,3 +14,6 @@ parity_*.txt
 server-test.err
 ._*
 ui/dist/
+
+ui/server/request-traces.sqlite3*
+ui/server/__pycache__/
