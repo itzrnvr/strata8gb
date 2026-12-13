@@ -81,6 +81,8 @@ pub struct Info {
 
 struct Shared {
     drafts: AtomicU64,
+    proposals: AtomicU64,
+    verify_steps: AtomicU64,
     accepted: AtomicU64,
     busy: AtomicBool,
     phase: AtomicU8, // 0 = idle, 1 = prefill, 2 = decode
@@ -133,14 +135,14 @@ fn kv_disk_from_env() -> Option<crate::kvstore::Store> {
 /// verifies the file's token prefix against `ids` internally and returns the restored count (0 = no restore).
 /// Returns the state, the restored token count and the saved logits when the whole prompt matched. Any failure
 /// logs and returns `None`; the caller then runs the full prefill.
-fn kv_try_restore(model: &Model<'_>, store: &crate::kvstore::Store, m: &crate::kvstore::Manifest, ids: &[i32]) -> Option<(crate::qwen4::State, usize, Option<Vec<f32>>)> {
+fn kv_try_restore(model: &Model<'_>, store: &crate::kvstore::Store, m: &crate::kvstore::Manifest, ids: &[i32], df2: bool) -> Option<(crate::qwen4::State, usize, Option<Vec<f32>>)> {
     if let Err(e) = model.reset_state() {
         eprintln!("[qwen4-serve] disk cache restore skipped: reset: {}", e);
         return None;
     }
     let mut st = crate::qwen4::State::new(model);
     let path = store.dir.join(&m.file);
-    match model.prompt_cache_load(&mut st, &path.to_string_lossy(), ids) {
+    match model.prompt_cache_load(&mut st, &path.to_string_lossy(), ids, df2) {
         Ok(Some((restored, logits))) if restored > 0 => Some((st, restored, logits)),
         Ok(_) => {
             eprintln!("[qwen4-serve] disk cache restore skipped: prefix mismatch in {}", path.display());
@@ -165,7 +167,8 @@ fn kv_save_prompt(model: &Model<'_>, st: &crate::qwen4::State, logits: Option<&V
         eprintln!("[qwen4-serve] disk cache save skipped: state pos {} != prompt {} tokens", st.pos, prompt_len);
         return;
     }
-    let blocks = crate::kvstore::chain_hashes(ids_u32);
+    let seed = model.prompt_cache_seed(st.df2_ring_ready);
+    let blocks = crate::kvstore::chain_hashes_with_seed(ids_u32, seed);
     if blocks.is_empty() || prompt_len < kv_disk_min_tokens() {
         return;
     }
@@ -173,12 +176,13 @@ fn kv_save_prompt(model: &Model<'_>, st: &crate::qwen4::State, logits: Option<&V
     let last = if prompt_len % crate::kvstore::BLOCK_TOKENS == 0 {
         blocks[full - 1]
     } else {
-        let prev = if full == 0 { [0u8; 32] } else { blocks[full - 1] };
+        let prev = if full == 0 { seed } else { blocks[full - 1] };
         crate::kvstore::partial_hash(&prev, &ids_u32[full * crate::kvstore::BLOCK_TOKENS..])
     };
     let name = crate::kvstore::manifest_name(&last);
     let stem = name.strip_suffix(".kvmanifest").unwrap_or(&name);
-    let data_name = format!("{}.kvdata", stem);
+    let prefix = if st.df2_ring_ready { model.prompt_cache_df2_prefix() } else { String::new() };
+    let data_name = format!("{prefix}{stem}.kvdata");
     if let Err(e) = std::fs::create_dir_all(&store.dir) {
         eprintln!("[qwen4-serve] disk cache save failed: mkdir {}: {}", store.dir.display(), e);
         return;
@@ -262,10 +266,20 @@ fn read_req(s: &mut TcpStream) -> Result<Option<Req>, String> {
 }
 
 fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
-    let h = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+    respond_with_metrics(s, status, ctype, body, None);
+}
+
+fn respond_with_metrics(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8], metrics: Option<&Val>) {
+    let mut h = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n",
         status, ctype, body.len()
     );
+    if let Some(metrics) = metrics {
+        h.push_str("X-Strata-Metrics: ");
+        json::write_compact(metrics, false, &mut h);
+        h.push_str("\r\n");
+    }
+    h.push_str("\r\n");
     let _ = s.write_all(h.as_bytes());
     let _ = s.write_all(body);
     let _ = s.flush();
@@ -405,11 +419,11 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         }
     };
     // the server's --mtp is the default; a request's "mtp" overrides it for this request only
-    let use_mtp = req.get("mtp").and_then(|v| v.as_bool()).unwrap_or(use_mtp);
+    let use_mtp = use_mtp && req.get("mtp").and_then(|v| v.as_bool()).unwrap_or(use_mtp);
     // issue #120: a chat or Messages request lowers the drafts a step with `"spec": {"drafts": N}`. The ceiling is what
     // the process can run: `--mtp-drafts` at load (its snapshot rows are VRAM allocated then, so a request cannot
     // raise it), and 0 when MTP cannot run for this request. `POST /v1/completions` keeps the process value.
-    let drafts_max = if use_mtp && model.has_mtp() { model.mtp_drafts() } else { 0 };
+    let drafts_max = if use_mtp && (model.has_mtp() || model.has_dflash2()) { model.mtp_drafts() } else { 0 };
     let drafts = if job == Job::Raw {
         drafts_max
     } else {
@@ -418,6 +432,8 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
             Err(e) => return respond_api_error(s, "400 Bad Request", e.status, &e.kind, &e.message, anthropic),
         }
     };
+    let df2 = drafts > 0 && model.has_dflash2();
+    let kv_store = kv_store.as_ref().filter(|_| !df2 || crate::qwen4::df2_disk_cache_enabled());
     let stream = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let ids = match tok.encode(&text, true) {
         Ok(v) => v,
@@ -446,10 +462,18 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     if let Some(store) = kv_store {
         let t_restore = Instant::now();
         kv_ids_u32 = ids.iter().map(|&t| t as u32).collect();
-        let hashes = crate::kvstore::chain_hashes(&kv_ids_u32);
-        match store.find_longest(&hashes) {
+        let hashes = crate::kvstore::chain_hashes_with_seed(&kv_ids_u32, model.prompt_cache_seed(df2));
+        let hit = if df2 && model.has_df2_live_prefix(&ids) {
+            None
+        } else if df2 {
+            let prefix = model.prompt_cache_df2_prefix();
+            store.find_longest_matching(&hashes, |m| m.tokens <= ids.len() && m.file.starts_with(&prefix))
+        } else {
+            store.find_longest_matching(&hashes, |m| !m.file.starts_with("df2-"))
+        };
+        match hit {
             Some(m) if m.tokens >= crate::kvstore::BLOCK_TOKENS => {
-                kv_restore = kv_try_restore(model, store, &m, &ids);
+                kv_restore = kv_try_restore(model, store, &m, &ids, df2);
                 match &kv_restore {
                     Some((_, restored, _)) => {
                         restore_s = t_restore.elapsed().as_secs_f32();
@@ -612,7 +636,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     let res = model.serve_generate(&ids, max_new, &sp, seed, use_mtp, drafts, chunk, kv_restore, &mut on_prompt_end, &stop_tokens, &mut on_tok);
     sh.busy.store(false, Ordering::Relaxed);
     sh.phase.store(0, Ordering::Relaxed);
-    let (np, ng, pf, dt, acc, dr) = match res {
+    let (np, ng, pf, dt, mtp_stats) = match res {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[qwen4-serve] request {} failed: {}", n, e);
@@ -655,6 +679,11 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
             refresh_kv_disk_stats(sh, store);
         }
     }
+    let (acc, dr) = (mtp_stats.accepted, mtp_stats.drafted);
+    // Each verification window contains the certain token plus all proposed drafts.
+    let proposed = mtp_stats.verified_positions.saturating_sub(mtp_stats.steps);
+    sh.proposals.fetch_add(proposed as u64, Ordering::Relaxed);
+    sh.verify_steps.fetch_add(mtp_stats.steps as u64, Ordering::Relaxed);
     sh.drafts.fetch_add(dr as u64, Ordering::Relaxed);
     sh.accepted.fetch_add(acc as u64, Ordering::Relaxed);
     let hit_length = ng >= max_new && !scan.should_stop();
@@ -683,7 +712,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         ng,
         dt,
         ng as f32 / dt.max(1e-6),
-        if dr > 0 { format!("; MTP {}/{} drafts accepted", acc, dr) } else { String::new() },
+        if dr > 0 { format!("; {} {}/{} drafts tested and accepted", if df2 { "DFlash2" } else { "MTP" }, acc, dr) } else { String::new() },
         // a request that lowered the drafts with "spec" says so: the proof of its arm, next to the MTP count
         if drafts != drafts_max { format!("; spec.drafts {} a step", drafts) } else { String::new() }
     );
@@ -697,9 +726,37 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     }
     *sh.last.lock().unwrap() = line;
     let timings = obj(vec![
+        ("engine_request_id", Val::Num(n as f64)),
+        ("prompt_tokens", Val::Num(np as f64)),
+        ("completion_tokens", Val::Num(ng as f64)),
+        ("reasoning_tokens", Val::Num(reasoning_tokens as f64)),
         ("prefill_ms", Val::Num(pf_eff as f64 * 1e3)),
+        ("prefill_work_ms", Val::Num(pf as f64 * 1e3)),
+        ("disk_restore_ms", Val::Num(restore_s as f64 * 1e3)),
         ("decode_ms", Val::Num(dt as f64 * 1e3)),
+        ("prefill_tok_s", Val::Num(pf_tps as f64)),
+        ("decode_tok_s", Val::Num((ng as f32 / dt.max(1e-6)) as f64)),
         ("cached_tokens", Val::Num(cached as f64)),
+        ("uncached_tokens", Val::Num(uncached as f64)),
+        ("bell_enabled", Val::Bool(model.bell_enabled())),
+        ("speculation_method", Val::Str(if df2 { "dflash2" } else if drafts > 0 { "mtp" } else { "none" }.into())),
+        ("drafts_per_step_cap", Val::Num(drafts as f64)),
+        ("drafted_tokens", Val::Num(dr as f64)),
+        ("proposed_draft_tokens", Val::Num(proposed as f64)),
+        ("tested_draft_tokens", Val::Num(mtp_stats.by_pos.iter().map(|p| p.0).sum::<usize>() as f64)),
+        ("accepted_draft_tokens", Val::Num(acc as f64)),
+        ("verify_steps", Val::Num(mtp_stats.steps as f64)),
+        ("verified_positions", Val::Num(mtp_stats.verified_positions as f64)),
+        ("verify_ms", Val::Num(mtp_stats.t_verify * 1e3)),
+        ("draft_ms", Val::Num(mtp_stats.t_draft * 1e3)),
+        ("rollback_ms", Val::Num(mtp_stats.t_rollback * 1e3)),
+        ("draft_acceptance_by_position", Val::Arr(mtp_stats.by_pos.iter().take(drafts).map(|&(tested, accepted)| {
+            obj(vec![("tested", Val::Num(tested as f64)), ("accepted", Val::Num(accepted as f64))])
+        }).collect())),
+        ("dflash2_confidence_threshold", Val::Num(if df2 { crate::qwen4::df2_pmin() as f64 } else { 0.0 })),
+        ("dflash2_disk_cache_enabled", Val::Bool(df2 && kv_store.is_some())),
+        ("dflash2_trimmed_drafts", Val::Num(mtp_stats.df2_trimmed_drafts as f64)),
+        ("dflash2_gpu_tap_rows", Val::Num(mtp_stats.df2_gpu_tap_rows as f64)),
         ("dflash2_drafted", Val::Num(dr as f64)),
         ("dflash2_accepted", Val::Num(acc as f64)),
     ]);
@@ -728,6 +785,14 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
     // the Anthropic usage object (section D): `thinking_tokens` only when thinking was on
     let anthropic_usage = || api::anthropic_usage(np, ng, if scan_thinking { Some(reasoning_tokens) } else { None });
     if stream {
+        if anthropic || job == Job::Raw {
+            // SSE clients ignore comments. Studio preserves this one in its raw trace and
+            // reads its metrics without adding an event to the OpenAI or Anthropic protocol.
+            let mut frame = String::from(": strata-metrics ");
+            json::write_compact(&obj(vec![("timings", timings.clone())]), false, &mut frame);
+            frame.push_str("\n\n");
+            let _ = s.write_all(frame.as_bytes());
+        }
         if anthropic {
             for v in astream.finish(api::anthropic_stop_reason(finish), scan.stop_sequence(), anthropic_usage()) {
                 sse_event(s, &v);
@@ -778,7 +843,10 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
             scan.stop_sequence(),
             anthropic_usage(),
         );
-        respond_json(s, "200 OK", &msg);
+        let mut body = String::new();
+        json::write_compact(&msg, false, &mut body);
+        let metrics = obj(vec![("timings", timings)]);
+        respond_with_metrics(s, "200 OK", "application/json; charset=utf-8", body.as_bytes(), Some(&metrics));
     } else {
         let message = api::openai_message(&reasoning, &content, &calls);
         let v = api::openai_completion(&id, created, &model_name, message, api::openai_finish_reason(finish), usage, timings);
@@ -791,6 +859,10 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
     if !loopback && api_key.is_empty() {
         return Err("refusing to bind a non-loopback host without --api-key".into());
     }
+    let df2 = model.has_dflash2();
+    let df2_bytes = model.dflash2_vram_bytes() as u64;
+    let bell = model.bell_enabled();
+    let mtp_drafts_cap = if use_mtp && (model.has_mtp() || model.has_dflash2()) { model.mtp_drafts() } else { 0 };
     let effort_env = std::env::var("QWEN4_EFFORT_DEFAULT").ok();
     let effort_default = api::effort_default_from(effort_env.as_deref()).to_string();
     let kv_store = kv_disk_from_env();
@@ -808,6 +880,8 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
     };
     let sh = Arc::new(Shared {
         drafts: AtomicU64::new(0),
+        proposals: AtomicU64::new(0),
+        verify_steps: AtomicU64::new(0),
         accepted: AtomicU64::new(0),
         busy: AtomicBool::new(false),
         phase: AtomicU8::new(0),
@@ -895,6 +969,7 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                         ("pos", n(pos)),
                         ("prefill_pos", n(crate::qwen4::PREFILL_POS.load(Ordering::Relaxed) as u64)),
                         ("prefill_total", n(crate::qwen4::PREFILL_TOTAL.load(Ordering::Relaxed) as u64)),
+                        ("prefill_cached_tokens", n(crate::qwen4::PREFILL_RESTORED.load(Ordering::Relaxed) as u64)),
                         ("prefill_tok_s", Val::Num(crate::qwen4::PREFILL_TOK_S_X10.load(Ordering::Relaxed) as f64 / 10.0)),
                         ("decode_pos", n(sh2.decode_pos.load(Ordering::Relaxed))),
                         ("decode_tok_s", Val::Num(sh2.decode_tok_s_x10.load(Ordering::Relaxed) as f64 / 10.0)),
@@ -935,12 +1010,18 @@ pub fn run(model: &Model<'_>, tok: &Tokenizer, host: &str, port: u16, api_key: &
                         ("moe_total_experts", n(info.total_experts as u64)),
                         ("moe_swaps", n(0)),
                         ("free_vram_bytes", n(0)),
-                        ("dflash2_enabled", Val::Bool(use_mtp)),
-                        ("dflash2_vram_bytes", n(0)),
+                        ("dflash2_enabled", Val::Bool(df2)),
+                        ("bell_enabled", Val::Bool(bell)),
+                        ("dflash2_vram_bytes", n(df2_bytes)),
                         ("dflash2_drafts", n(sh2.drafts.load(Ordering::Relaxed))),
                         ("dflash2_accepted", n(sh2.accepted.load(Ordering::Relaxed))),
-                        ("dflash2_rounds", n(sh2.drafts.load(Ordering::Relaxed))),
-                        ("mtp", Val::Bool(use_mtp)),
+                        ("proposed_draft_tokens_total", n(sh2.proposals.load(Ordering::Relaxed))),
+                        ("dflash2_rounds", n(sh2.verify_steps.load(Ordering::Relaxed))),
+                        ("mtp", Val::Bool(use_mtp && !df2)),
+                        ("speculation_method", Val::Str(if df2 { "dflash2" } else if mtp_drafts_cap > 0 { "mtp" } else { "none" }.into())),
+                        ("drafts_per_step_cap", n(mtp_drafts_cap as u64)),
+                        ("drafted_tokens_total", n(sh2.drafts.load(Ordering::Relaxed))),
+                        ("accepted_draft_tokens_total", n(sh2.accepted.load(Ordering::Relaxed))),
                         ("requests", n(sh2.requests.load(Ordering::Relaxed))),
                         ("total_prompt_tokens", n(sh2.prompt_tokens.load(Ordering::Relaxed))),
                         ("total_completion_tokens", n(sh2.completion_tokens.load(Ordering::Relaxed))),

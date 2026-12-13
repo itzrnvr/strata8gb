@@ -163,9 +163,12 @@ fn hash_block(prev: &[u8; 32], tokens: &[u32]) -> [u8; 32] {
 /// tokens) gets no hash here; see [`partial_hash`]. Returns
 /// `tokens.len() / BLOCK_TOKENS` hashes.
 pub fn chain_hashes(tokens: &[u32]) -> Vec<[u8; 32]> {
+    chain_hashes_with_seed(tokens, [0; 32])
+}
+
+pub(crate) fn chain_hashes_with_seed(tokens: &[u32], mut prev: [u8; 32]) -> Vec<[u8; 32]> {
     let full = tokens.len() / BLOCK_TOKENS;
     let mut out = Vec::with_capacity(full);
-    let mut prev = [0u8; 32];
     for i in 0..full {
         let block = &tokens[i * BLOCK_TOKENS..(i + 1) * BLOCK_TOKENS];
         prev = hash_block(&prev, block);
@@ -313,6 +316,10 @@ impl Store {
     }
 
     fn manifest_path(&self, m: &Manifest) -> PathBuf {
+        if m.file.starts_with("df2-") {
+            // Keep separate checkpoints for different partial tails in the same full block.
+            return self.dir.join(manifest_name(&sha256(m.file.as_bytes())));
+        }
         match m.blocks.last() {
             Some(last) => self.dir.join(manifest_name(last)),
             None => {
@@ -329,16 +336,20 @@ impl Store {
     /// (chain hashes of the new prompt, e.g. from [`chain_hashes`]).
     ///
     /// Scans `*.kvmanifest` in the store directory (unparsable files are
-    /// ignored). A manifest is a candidate when it shares at least one
-    /// leading block hash with `hashes`, or when `hashes` covers all of
-    /// its blocks and it holds at least one token; in the latter case
+    /// ignored). A manifest must share at least one leading block hash
+    /// with `hashes`. When `hashes` covers all its blocks and it holds at least one token,
     /// the restored token count is `manifest.tokens`, otherwise it is
     /// `common_blocks * BLOCK_TOKENS`. The candidate with the most
     /// restored tokens wins; ties go to the newest `created_unix`.
     pub fn find_longest(&self, hashes: &[[u8; 32]]) -> Option<Manifest> {
+        self.find_longest_matching(hashes, |_| true)
+    }
+
+    pub(crate) fn find_longest_matching(&self, hashes: &[[u8; 32]], matches: impl Fn(&Manifest) -> bool) -> Option<Manifest> {
         let mut best: Option<(Manifest, usize)> = None;
         for loaded in self.load_all() {
             let m = loaded.manifest;
+            if !matches(&m) { continue; }
             let mut common = 0usize;
             while common < m.blocks.len()
                 && common < hashes.len()
@@ -539,6 +550,36 @@ mod tests {
         tail2[0] ^= 1;
         assert_ne!(p1, partial_hash(&a[2], &tail2));
         assert_ne!(p1, partial_hash(&[0u8; 32], tail));
+    }
+
+    #[test]
+    fn draft_checkpoint_lookup_isolated_from_regular_and_other_draft_entries() {
+        let dir = test_dir("draft-namespace");
+        let store = Store::new(&dir, 1_000_000);
+        let input = tokens(BLOCK_TOKENS, 7);
+        let pack_a = sha256(b"pack a");
+        let pack_b = sha256(b"pack b");
+        let hashes_a = chain_hashes_with_seed(&input, pack_a);
+        let hashes_b = chain_hashes_with_seed(&input, pack_b);
+        assert_ne!(hashes_a, hashes_b);
+        assert_ne!(hashes_a, chain_hashes(&input));
+
+        // Keep the prompt and turn in the index even if their partial tails share a block.
+        for m in [
+            manifest(hashes_a.clone(), "normal.kvdata", BLOCK_TOKENS + 80, 10, 100),
+            manifest(hashes_a.clone(), "df2-a-prompt.kvdata", BLOCK_TOKENS + 50, 10, 100),
+            manifest(hashes_a.clone(), "df2-a-turn.kvdata", BLOCK_TOKENS + 70, 10, 100),
+            manifest(hashes_b, "df2-b-example.kvdata", BLOCK_TOKENS + 90, 10, 100),
+        ] {
+            store.record(&m).unwrap();
+        }
+        let restricted = store.find_longest_matching(&hashes_a, |m| {
+            m.file.starts_with("df2-a-") && m.tokens <= BLOCK_TOKENS + 50
+        });
+        assert_eq!(restricted.unwrap().file, "df2-a-prompt.kvdata");
+        let normal = store.find_longest_matching(&hashes_a, |m| !m.file.starts_with("df2-"));
+        assert_eq!(normal.unwrap().file, "normal.kvdata");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
