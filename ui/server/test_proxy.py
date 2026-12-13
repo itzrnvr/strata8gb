@@ -19,10 +19,12 @@ import importlib.util
 import json
 import os
 import socket
+import sqlite3
 import struct
 import tempfile
 import time
 import unittest
+import zlib
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1202,6 +1204,359 @@ class RealtimeMetricsTests(unittest.TestCase):
         self.assertEqual(fin["cached_tokens"], 36102)
         self.assertIsNone(fin["prefill_tok_s"])
         self.assertEqual(fin["decode_tok_s"], 33.5)
+
+
+class RequestTraceTests(unittest.TestCase):
+    """Persisted trace rows behind LiveRequests, in a throwaway SQLite database."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tmp.name, "trace.db")
+        self.trace = proxy.RequestTrace(self.db_path)
+        self._traces = [self.trace]
+        self.live = proxy.LiveRequests(trace=self.trace)
+        self._old_snap = dict(proxy._snap)
+        proxy._snap.update(engine={"busy": False}, trace_test_marker="snap-marker")
+
+    def tearDown(self):
+        proxy._snap.clear()
+        proxy._snap.update(self._old_snap)
+        for trace in self._traces:
+            if trace.db is not None:
+                trace.db.close()
+                trace.db = None
+        self._tmp.cleanup()
+
+    def _rows(self, sql, params=()):
+        db = sqlite3.connect(self.db_path)
+        try:
+            return db.execute(sql, params).fetchall()
+        finally:
+            db.close()
+
+    def _requests(self, run_id=None):
+        rows = self._rows(
+            """SELECT run_id, request_id, session_id, started_at, ended_at, path, state, http_status, result
+               FROM requests WHERE run_id = ? ORDER BY request_id""",
+            (run_id or self.trace.run_id,),
+        )
+        return [
+            {
+                "run_id": row[0], "request_id": row[1], "session_id": row[2],
+                "started_at": row[3], "ended_at": row[4], "path": row[5],
+                "state": row[6], "http_status": row[7],
+                "result": json.loads(row[8]) if row[8] is not None else None,
+            }
+            for row in rows
+        ]
+
+    def _events(self, rid, run_id=None):
+        rows = self._rows(
+            """SELECT kind, at, data, system_zlib FROM request_events
+               WHERE run_id = ? AND request_id = ? ORDER BY id""",
+            (run_id or self.trace.run_id, rid),
+        )
+        return [
+            {
+                "kind": kind, "at": at, "data": json.loads(data),
+                "system_zlib": system_zlib,
+                "system": json.loads(zlib.decompress(system_zlib)) if system_zlib is not None else None,
+            }
+            for kind, at, data, system_zlib in rows
+        ]
+
+    def _assembled(self, rid, direction, run_id=None):
+        rows = self._rows(
+            """SELECT b.bytes_zlib FROM trace_blocks AS t
+               JOIN trace_blobs AS b ON b.digest = t.digest
+               WHERE t.run_id = ? AND t.request_id = ? AND t.direction = ?
+               ORDER BY t.seq""",
+            (run_id or self.trace.run_id, rid, direction),
+        )
+        return b"".join(zlib.decompress(row[0]) for row in rows)
+
+    def _start(self, now, body=b"{}", session_id="sess-1", stream=True):
+        return self.live.start(
+            "/v1/chat/completions", prompt_tokens_est=100, prompt_chars=len(body),
+            stream=stream, now=now, body=body,
+            headers=[("Content-Type", "application/json"), ("X-Strata-Session-Id", session_id)],
+            session_id=session_id,
+        )
+
+    def test_assembled_request_and_response_bytes_are_lossless(self):
+        body = (
+            b"\x00\xffprefix"
+            + b"\x01" * 32768
+            + b"\x02" * 32768
+            + bytes(range(256)) * 5
+            + b"tail\x00\xff"
+        )
+        rid = self._start(100.0, body=body)
+        first = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\x00\xff'
+        second = bytes(range(256)) + b"\x00end"
+        self.trace.chunk(rid, 0, first)
+        self.trace.chunk(rid, 1, second)
+        self.live.finish(rid, http_status=200, now=101.0)
+        self.assertIsNone(self.trace.error)
+        self.assertEqual(self._assembled(rid, "request"), body)
+        self.assertEqual(self._assembled(rid, "response"), first + second)
+        request_seqs = [
+            row[0] for row in self._rows(
+                "SELECT seq FROM trace_blocks WHERE run_id = ? AND request_id = ? AND direction = 'request' ORDER BY seq",
+                (self.trace.run_id, rid),
+            )
+        ]
+        self.assertEqual(request_seqs, [0, 1, 2])
+        response_seqs = [
+            row[0] for row in self._rows(
+                "SELECT seq FROM trace_blocks WHERE run_id = ? AND request_id = ? AND direction = 'response' ORDER BY seq",
+                (self.trace.run_id, rid),
+            )
+        ]
+        self.assertEqual(response_seqs, [0, 1])
+
+    def test_repeated_request_body_is_stored_as_one_blob(self):
+        body = b'{"prompt":"same body"}' + bytes(range(256))
+        rids = []
+        for i in range(3):
+            rid = self._start(100.0 + i, body=body, session_id=f"sess-{i}", stream=False)
+            rids.append(rid)
+            self.live.finish(rid, http_status=200, prompt_tokens=10, completion_tokens=1, now=100.5 + i)
+        blobs = self._rows("SELECT digest, bytes_zlib FROM trace_blobs")
+        self.assertEqual(len(blobs), 1)
+        self.assertEqual(zlib.decompress(blobs[0][1]), body)
+        blocks = self._rows(
+            "SELECT request_id, seq, digest FROM trace_blocks WHERE direction = 'request' ORDER BY request_id, seq"
+        )
+        self.assertEqual([(row[0], row[1]) for row in blocks], [(rid, 0) for rid in rids])
+        self.assertEqual(len({row[2] for row in blocks}), 1)
+        for rid in rids:
+            self.assertEqual(self._assembled(rid, "request"), body)
+
+    def test_state_transitions_snapshot_and_persisted_events(self):
+        rid1 = self._start(100.0, body=b'{"n":1}')
+        rid2 = self._start(100.25, body=b'{"n":2}')
+        snap = self.live.snapshot(now=100.5)
+        self.assertEqual(snap["active"]["id"], rid1)
+        self.assertEqual(snap["active"]["state"], "prefill")
+        self.assertEqual([row["id"] for row in snap["queued"]], [rid2])
+        self.assertEqual(snap["queued"][0]["state"], "queued")
+        self.assertEqual(snap["recent"], [])
+
+        sample_state = {
+            "ts": 100.75,
+            "engine": {"busy": True, "phase": "prefill", "prefill_pos": 250,
+                       "prefill_total": 500, "prefill_tok_s": 512.34},
+        }
+        self.live.sample(sample_state, 100.75)
+        self.live.note_chunk(rid1, gen_est=4, now=101.0)
+        self.live.note_chunk(rid1, gen_est=6, now=101.25)
+        snap = self.live.snapshot(now=101.25)
+        self.assertEqual(snap["active"]["state"], "decode")
+        self.assertEqual(snap["active"]["first_token_s"], 1.0)
+        self.assertEqual(snap["active"]["gen_tokens_est"], 10)
+
+        self.trace.chunk(rid1, 0, b"data: hello\n")
+        fin1 = self.live.finish(
+            rid1, http_status=200, prompt_tokens=500, completion_tokens=10,
+            now=102.0, metrics={"decode_tok_s": 10.0},
+        )
+        self.assertEqual(fin1["state"], "completed")
+        snap = self.live.snapshot(now=102.0)
+        self.assertEqual(snap["active"]["id"], rid2)
+        self.assertEqual(snap["active"]["state"], "prefill")
+        self.assertEqual(snap["queued"], [])
+        self.assertEqual([row["id"] for row in snap["recent"]], [rid1])
+
+        fin2 = self.live.finish(rid2, http_status=500, now=102.5)
+        self.assertEqual(fin2["state"], "error")
+        self.assertEqual(fin2["error"], "HTTP 500")
+        snap = self.live.snapshot(now=102.5)
+        self.assertIsNone(snap["active"])
+        self.assertEqual([row["id"] for row in snap["recent"]], [rid2, rid1])
+
+        rows = self._requests()
+        self.assertEqual(
+            [(row["request_id"], row["session_id"], row["state"]) for row in rows],
+            [(rid1, "sess-1", "completed"), (rid2, "sess-1", "error")],
+        )
+        self.assertTrue(all(row["run_id"] == self.trace.run_id for row in rows))
+        self.assertEqual(rows[0]["ended_at"], 102.0)
+        self.assertEqual(rows[0]["http_status"], 200)
+        self.assertEqual(rows[0]["result"]["id"], rid1)
+        self.assertEqual(rows[0]["result"]["state"], "completed")
+        self.assertEqual(rows[0]["result"]["prompt_tokens"], 500)
+        self.assertEqual(rows[0]["result"]["completion_tokens"], 10)
+        self.assertEqual(rows[0]["result"]["engine_metrics"], {"decode_tok_s": 10.0})
+        self.assertEqual(rows[1]["result"]["state"], "error")
+        self.assertEqual(rows[1]["result"]["http_status"], 500)
+
+        events1 = self._events(rid1)
+        self.assertEqual([event["kind"] for event in events1], ["start", "sample", "first_token", "finish"])
+        self.assertEqual([event["at"] for event in events1], [100.0, 100.75, 101.0, 102.0])
+        self.assertEqual(
+            [event["data"]["state"] for event in events1],
+            ["prefill", "prefill", "decode", "completed"],
+        )
+        self.assertIsNone(events1[0]["system_zlib"])
+        self.assertEqual(events1[1]["system"], sample_state)
+        self.assertEqual(events1[1]["data"]["prefill_tok_s"], 512.3)
+        self.assertEqual(events1[1]["data"]["prefill_done_tokens"], 250)
+        self.assertEqual(events1[1]["data"]["prompt_tokens"], 500)
+        self.assertIsNone(events1[2]["system_zlib"])
+        self.assertEqual(events1[3]["system"]["trace_test_marker"], "snap-marker")
+        self.assertEqual(events1[3]["system"]["engine"], {"busy": False})
+        self.assertEqual(self._assembled(rid1, "response"), b"data: hello\n")
+
+        events2 = self._events(rid2)
+        self.assertEqual([event["kind"] for event in events2], ["start", "promoted", "finish"])
+        self.assertEqual([event["data"]["state"] for event in events2], ["queued", "prefill", "error"])
+        self.assertEqual(events2[1]["at"], 102.0)
+        self.assertIsNone(events2[1]["system_zlib"])
+
+    def test_restart_marks_unfinished_rows_interrupted_and_keeps_events(self):
+        rid1 = self._start(100.0)
+        rid2 = self._start(100.25)
+        old_run = self.trace.run_id
+
+        restarted_trace = proxy.RequestTrace(self.db_path)
+        self._traces.append(restarted_trace)
+        restarted = proxy.LiveRequests(trace=restarted_trace)
+        new_body = b'{"new":true}'
+        new_rid = restarted.start(
+            "/v1/chat/completions", prompt_tokens_est=10, prompt_chars=len(new_body),
+            stream=False, now=200.0, body=new_body,
+            headers=[("Content-Type", "application/json")], session_id="sess-2",
+        )
+
+        rows = self._requests(old_run)
+        self.assertEqual(
+            [(row["request_id"], row["state"], row["ended_at"], row["result"]) for row in rows],
+            [(rid1, "interrupted", None, None), (rid2, "interrupted", None, None)],
+        )
+        self.assertEqual([event["kind"] for event in self._events(rid1, old_run)], ["start"])
+        self.assertEqual([event["kind"] for event in self._events(rid2, old_run)], ["start"])
+
+        new_rows = self._requests(restarted_trace.run_id)
+        self.assertEqual(len(new_rows), 1)
+        self.assertEqual(new_rows[0]["request_id"], new_rid)
+        self.assertEqual(new_rows[0]["session_id"], "sess-2")
+        self.assertEqual(new_rows[0]["state"], "prefill")
+        self.assertEqual(self._assembled(new_rid, "request", restarted_trace.run_id), new_body)
+
+    def test_more_than_twelve_completions_are_preserved_in_the_trace(self):
+        rids = []
+        for i in range(15):
+            rid = self._start(100.0 + i, body=b'{"same":true}', stream=False)
+            rids.append(rid)
+            fin = self.live.finish(
+                rid, http_status=200, prompt_tokens=10 + i, completion_tokens=1,
+                now=100.5 + i, metrics={"i": i},
+            )
+            self.assertEqual(fin["state"], "completed")
+
+        snap = self.live.snapshot(now=200.0)
+        self.assertEqual(len(snap["recent"]), 12)
+        self.assertEqual([row["id"] for row in snap["recent"]], list(reversed(rids))[:12])
+
+        rows = self._requests()
+        self.assertEqual(len(rows), 15)
+        self.assertEqual([row["request_id"] for row in rows], rids)
+        self.assertTrue(all(row["state"] == "completed" for row in rows))
+        self.assertTrue(all(row["result"] is not None for row in rows))
+        self.assertEqual([row["result"]["prompt_tokens"] for row in rows], [10 + i for i in range(15)])
+        finish_count = self._rows(
+            "SELECT COUNT(*) FROM request_events WHERE run_id = ? AND kind = 'finish'",
+            (self.trace.run_id,),
+        )[0][0]
+        self.assertEqual(finish_count, 15)
+
+
+class EngineResponseMetricsTests(unittest.TestCase):
+    def test_engine_metric_envelope_is_identical_in_header_and_sse_comment(self):
+        envelope = {"timings": {
+            "engine_request_id": 42, "prompt_tokens": 1000, "completion_tokens": 20,
+            "cached_tokens": 900, "uncached_tokens": 100, "prefill_ms": 3000,
+            "prefill_work_ms": 2000, "disk_restore_ms": 1000, "prefill_tok_s": 50,
+            "decode_ms": 1000, "decode_tok_s": 20,
+            "speculation_method": "mtp", "drafts_per_step_cap": 1,
+            "drafted_tokens": 14, "accepted_draft_tokens": 6,
+            "verify_steps": 14, "verified_positions": 28,
+            "verify_ms": 700, "draft_ms": 150, "rollback_ms": 50,
+            "draft_acceptance_by_position": [{"tested": 14, "accepted": 6}],
+        }}
+        payload = json.dumps(envelope)
+        for wire in (payload, (": strata-metrics " + payload + "\r\n").encode()):
+            with self.subTest(wire=wire):
+                self.assertEqual(proxy._extract_usage_and_timings(wire), envelope["timings"])
+        self.assertEqual(proxy._extract_usage_and_timings(b": heartbeat\n"), {})
+
+    def test_explicit_missing_prefill_rate_stays_missing(self):
+        for cached in (999, 1000):
+            timings = {"prompt_tokens": 1000, "cached_tokens": cached,
+                       "prefill_ms": 0.9, "prefill_tok_s": 0.0}
+            self.assertNotIn("prefill_tok_s", proxy._extract_usage_and_timings({"timings": timings}))
+
+
+class EnginePrefillMetricsTests(unittest.TestCase):
+    """`_apply_engine_metrics` trusts only a rate the engine published for this phase."""
+
+    def _active(self):
+        return {
+            "state": "prefill", "prompt_tokens": None, "prompt_tokens_est": 1000,
+            "gen_tokens_est": 0, "prefill_tok_s": None, "decode_tok_s": None,
+        }
+
+    def test_big_restored_prefill_pos_does_not_invent_a_prefill_rate(self):
+        active = self._active()
+        proxy._apply_engine_metrics(
+            active,
+            {"busy": True, "phase": "prefill", "prefill_pos": 499000, "prefill_total": 500000},
+        )
+        self.assertIsNone(active["prefill_tok_s"])
+        self.assertEqual(active["prefill_done_tokens"], 499000)
+        self.assertEqual(active["prompt_tokens"], 500000)
+        self.assertEqual(active["prompt_tokens_est"], 500000)
+        self.assertEqual(active["state"], "prefill")
+
+        restored_only = self._active()
+        proxy._apply_engine_metrics(
+            restored_only,
+            {"busy": True, "phase": "prefill", "prefill_pos": 500000},
+        )
+        self.assertIsNone(restored_only["prefill_tok_s"])
+        self.assertNotIn("prefill_done_tokens", restored_only)
+
+    def test_phase_prefill_published_rate_is_accepted(self):
+        active = self._active()
+        proxy._apply_engine_metrics(
+            active,
+            {"busy": True, "phase": "prefill", "prefill_pos": 2500, "prefill_total": 5000,
+             "prefill_tok_s": 512.34, "decode_pos": 999, "decode_tok_s": 31.4},
+        )
+        self.assertEqual(active["prefill_tok_s"], 512.3)
+        self.assertEqual(active["prefill_done_tokens"], 2500)
+        self.assertEqual(active["state"], "prefill")
+        self.assertEqual(active["gen_tokens_est"], 0)
+        self.assertIsNone(active["decode_tok_s"])
+
+        for bad_rate in (0, -1.0, 1000001, "fast"):
+            with self.subTest(prefill_tok_s=bad_rate):
+                rejected = self._active()
+                proxy._apply_engine_metrics(
+                    rejected,
+                    {"busy": True, "phase": "prefill", "prefill_pos": 2500,
+                     "prefill_total": 5000, "prefill_tok_s": bad_rate},
+                )
+                self.assertIsNone(rejected["prefill_tok_s"])
+
+        idle = self._active()
+        proxy._apply_engine_metrics(
+            idle,
+            {"busy": False, "phase": "prefill", "prefill_pos": 2500,
+             "prefill_total": 5000, "prefill_tok_s": 512.34},
+        )
+        self.assertIsNone(idle["prefill_tok_s"])
 
 
 if __name__ == "__main__":

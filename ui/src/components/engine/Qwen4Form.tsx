@@ -501,6 +501,7 @@ export function Qwen4Form({
 const NUMBER_BOUNDS: Record<string, { min?: number; max?: number; step?: string }> = {
   QWEN4_MTP_DRAFTS: { min: 1, max: 7 },
   QWEN4_MTP_PMIN: { min: 0, max: 1, step: "any" },
+  QWEN4_DF2_PMIN: { min: 0, max: 1, step: "any" },
   QWEN4_MTP_MARGIN: { step: "any" },
   QWEN4_HYB_ROWS: { min: 1, max: 8 },
   QWEN4_PRED: { min: 0, max: 16 },
