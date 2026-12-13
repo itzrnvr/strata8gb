@@ -1,5 +1,50 @@
 # Roadmap (machine-readable; the manager updates after every merge)
 
+## DFlash2/DMTP branch at 4 GB VRAM / 14 GB RAM, 14 December 2026
+
+The owner set the targets for this branch: 4 GB VRAM, 14 GB RAM, 1,048,576-token context with nvfp4c KV,
+prefill 3,000+ tok/s, decode 50+ tok/s sustained on prose at temperature 1.0. Worktree on the PC:
+`D:\strata8gb\df2` (branch `wt/issue81-dflash2-dec12`); the build of tip `a747bfd` is 3,924,480 bytes, sha256
+`64541536A16E87934B4331F5A103F1108487880E764FE79707CAFF85B0ABB413`. Window harness: `strata8gb-q4/q_win_df2.ps1`
+(from `q_win_verify5.ps1`: the moved guard path, an unloaded Studio engine passes the gate and stays unloaded,
+`-ExtraEnv`, `-Repeat`). Fixtures `prompt-prose-4k.txt` (4,041 tokens, asks for a 1,200-word essay) and
+`prompt-prose-1k.txt`.
+
+### Measured (4 GB flag, 14 GB RAM, 12 threads, live-tuned profile, BELL on, temperature 1.0, top_p 0.95, top_k 20, seed 42)
+
+| Drafter | Request | Prefill (4,041 tok) | Decode (128 tok) | Drafts accepted | Verify pass |
+| --- | --- | ---: | ---: | ---: | ---: |
+| DFlash2 width 1 | 1 (cold) | 46.52 s (87 tok/s) | 17.6 tok/s | 41/86 | 74.2 ms |
+| DFlash2 width 1 | 2 (warm) | 22.67 s (178 tok/s) | 21.8 tok/s | 31/96 (32%) | 51.0 ms |
+| native MTP width 1 | 1 (cold) | 38.67 s (105 tok/s) | 22.9 tok/s | 45/82 | 57.3 ms |
+| native MTP width 1 | 2 (warm) | 14.23 s (284 tok/s) | 27.3 tok/s | 51/76 (67%) | 50.7 ms |
+
+GPU timeline of one 2-row pass, warm request (ms a step): dense 11.07 (recurrent 6.83, attention 4.24),
+router 1.69, expert kernels 3.73, wait 30.82 (the CPU's experts, then the combine and the next norm), gap 2.28.
+The MTP draft adds 6.38 ms a step and about 4.7 ms is outside both; DFlash2's own draft takes 6.4 ms a step.
+
+### What the numbers say
+
+- At temperature 1.0 the model's own MTP keeps 1.68 tokens a step and DFlash2 1.33. The pass time is the same
+  for both, so MTP is the faster drafter at this temperature today: 27.3 against 21.8 tok/s.
+- The expert store holds 298 slots (DFlash2) or 307 slots (MTP) of 10,240. Two thirds of a pass is the CPU
+  computing the experts the store lacks.
+- The engine's own accounting at the 4 GB flag: dense 2.430 GB, expert cache 0.566 GB, KV 0.105, indexer 0.021,
+  DFlash2 0.163, workspace 1.005 GB: 4.29 GB in total against a plan of 4.00 GB. The planner reserves 0.45 GB
+  for a workspace that measures 1.0 GB.
+- `--cpu-bench` (full sweep): the expert kernel takes 57.6 to 64.4 us an expert at one row and 8 threads
+  (28 to 31 GB/s); the same bytes read alone take 43.9 us (41 GB/s; 45 GB/s at 10 threads). The `QWEN4_CPU_DOT`
+  candidates are bit-identical and within -7% to +19% of the engine kernel at one row.
+- The dense weights are Q8_0 in the model file (the output head is Q6_K): 2.43 GB in VRAM.
+
+### Next experiments, in order
+
+1. A window with `QWEN4_PROF=1` on the new build: misses a pass, CPU time a pair, hit rate (`a747bfd`).
+2. Store size without a quality change: `QWEN4_KVC=0` or 512, and the tight tier. One slot is 1.90 MB.
+3. The CPU kernel toward the read rate (44 us an expert); large pages for the locked experts.
+4. Prefill: one `QWEN4_PPT=2` run to see which stage dominates, then the layer-buffer split for a small store.
+5. With the owner's agreement: 4-bit dense weights in VRAM (about 1.1 GB instead of 2.43 GB) and a quality check.
+
 ## Qwen4 DFlash2 and memory-budget audit, December 12
 
 The Windows tests used the Mix-33G target, the RTX 3070 Ti Laptop, 1,048,576-token context capacity, nvfp4c KV, 4 GB VRAM, temperature 0.55, top_p 0.95, top_k 20, seed 42, and no CUDA graphs. The fixture submitted 4,008 prompt tokens and requested 96 output tokens.
