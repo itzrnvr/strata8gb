@@ -20,7 +20,7 @@ profile, no drafter, the 4,041-token prose prompt, temperature 1.0, warm request
 - Inferred: a piece's exposed upload (1.29 s) could overlap the dense part; not tried.
 
 ## Untested risks
-- No parity check of the windowed path yet: only coherent answers at temperature 1.0. A near-greedy run against the switch-off path would reveal a wrong window (a dropped or doubled expert would derail the text within a few tokens).
+- Parity is statistical: at temperature 0.05 the switch-off and the windowed path agree for 87 characters, as two runs of one path do (the engine's numerics are not reproducible run to run, and the API returns no logprobs). A logit-level comparison in one process is still open; it would show a wrong window as a gap at the first token.
 - Long prompts: nothing ran past 4,041 tokens; a piece at its largest carve is where an overrun would show (the engine returns "expert cache too small" or faults).
 - The unfused gate|up path (`QWEN4_NO_SILUFUSE`) with windows: compiles, never run.
 - `QWEN4_LM_WINBUF=2` ran once (2 pieces); its event handshake between two buffers is exercised only there.

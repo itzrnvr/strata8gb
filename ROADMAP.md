@@ -34,11 +34,17 @@ live-tuned profile of `strata8gb-q4/q_win_df2.ps1`, no drafter, the 4,041-token 
   violation, because the decode warm start stages whole layers in the buffer that had been sized for two windows.
 - **Planner facts** (`lm_required_cache_bytes_for`, tests in `lm_cache_tests`): a Q8_1 row is 36 bytes a block;
   at 4,041 tokens the 64-expert buffer is 0.42 MB short of the store and the 32-expert buffer holds it with 59 MB.
-- **Sampled text is not reproducible run to run** (two windows of one configuration agree for 28 tokens), so text
-  equality is no parity check at temperature 1.0. Every switched-on answer was coherent prose.
+- **Sampled text is not reproducible run to run** (two windows of one configuration agree for 28 tokens at
+  temperature 1.0), so text equality is no parity check. What the text can show at temperature 0.05 (96 tokens,
+  binary `45AC4D3B`): two runs of the switch-off path agree for 87 characters and then split at a near-tie; two
+  runs of the windowed path agree for 87; switch off against windows on agrees for 87 (both requests). The
+  windowed path is inside the engine's own run-to-run noise at every token up to the engine's first near-tie.
+  Every switched-on answer was coherent prose.
+- **Planner tests on the PC** (`strata8gb-q4/q_test_gem.ps1`, release profile, 61 s): `lm_cache_tests` 4 of 4.
 
 ### Open, in order
-1. A parity check of the windowed path at a near-greedy temperature (the window harness refuses 0).
+1. A logit-level parity check inside the engine (the API returns no logprobs): the same prompt through the
+   windowed and the whole-layer path in one process, logits compared.
 2. The exposed upload of a piece (1.29 s): overlap the later windows with the dense part.
 3. The dense part (2.0 s a 4K piece): find its cost a layer-group.
 4. Before it goes live: the owner's quality check of the direct rows (`QWEN4_MOE_IQ4XS` off) and of the windows.
