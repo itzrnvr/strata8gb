@@ -103,9 +103,14 @@ fn pair_mask(cpu_pairs: &[usize]) -> u64 {
     cpu_pairs.iter().fold(0u64, |m, &s| m | (1u64 << s))
 }
 
-/// `QWEN4_BELL=1`: the card decides the misses of a layer and rings a bell in pinned memory; a host thread computes them while
-/// the engine thread queues the rest of the layer. Off: the engine thread waits for the routing and computes them itself.
-fn bell_on() -> bool { envv("QWEN4_BELL").as_deref() == Some("1") }
+/// A switch that is on by default (15 Dec 2026): unset is on, exactly `0` is off, anything else is on.
+fn on_unless_zero(v: Option<&str>) -> bool { v != Some("0") }
+
+/// The bell: the card decides the misses of a layer and rings a bell in pinned memory; a host thread computes them while
+/// the engine thread queues the rest of the layer. `QWEN4_BELL` is on by default; `QWEN4_BELL=0`: the engine thread waits for
+/// the routing and computes them itself.
+fn bell_on() -> bool { bell_on_of(envv("QWEN4_BELL")) }
+fn bell_on_of(v: Option<&str>) -> bool { on_unless_zero(v) }
 
 // coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core, miss_memcpy, miss_dma]
 // CPU_HIST is by CPU-computed pairs a call: one bin a count, up to HYB_PAIRS, since the calls of 1 to 8 rows mix in a run
@@ -1431,7 +1436,9 @@ impl CpuMoe {
             }
         }).map_err(|e| e.to_string())?;
         eprintln!("[qwen4] hybrid MoE: VRAM-missed experts on {} CPU threads (AVX2), async promotion ring {} x {:.2} MB", nt, RING, slot_bytes as f64 / 1e6);
-        if bell.is_some() { eprintln!("[qwen4] bell on (QWEN4_BELL=1): the card rings the misses of a layer, a host thread computes them, the engine thread does not wait"); }
+        // one line either way: a window's proof counts them (bell on ... / bell off ...)
+        if bell.is_some() { eprintln!("[qwen4] bell on (on by default; QWEN4_BELL=0 turns it off): the card rings the misses of a layer, a host thread computes them, the engine thread does not wait"); }
+        else { eprintln!("[qwen4] bell off (QWEN4_BELL=0): the engine thread waits for the routing and computes the missed experts itself"); }
         Ok(Self {
             pool,
             scratch,
@@ -16085,24 +16092,44 @@ impl<'a> Model<'a> {
         let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
         let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
         let check_silu = envv("QWEN4_SILU_CHECK").is_some();
-        let direct_x = moe_sorted && fuse_silu && !check_silu
-            && envv("QWEN4_MMA6").is_none() && envv("QWEN4_MOE_IQ4XS").is_none()
-            && envv("QWEN4_PREFILL_DIRECT_X").as_deref() == Some("1");
-        let compact = envv("QWEN4_PREFILL_COMPACT").is_some();
+        let can_ask = envv("QWEN4_MMA6").is_none() && envv("QWEN4_MOE_IQ4XS").is_none();
+        Self::lm_buffer_flags_of(ne, ff, moe_sorted, fuse_silu, check_silu, can_ask,
+            envv("QWEN4_PREFILL_DIRECT_X"), envv("QWEN4_PREFILL_COMPACT"))
+    }
+
+    /// `lm_buffer_flags` with its switches as arguments. `QWEN4_PREFILL_DIRECT_X` and `QWEN4_PREFILL_COMPACT` are on by
+    /// default (15 Dec 2026) and off at exactly `0`. The direct rows need `can_ask`: the sorted path, the fused activation
+    /// and neither `QWEN4_MMA6` nor `QWEN4_MOE_IQ4XS`.
+    fn lm_buffer_flags_of(
+        ne: usize, ff: usize, moe_sorted: bool, fuse_silu: bool, check_silu: bool, can_ask: bool,
+        direct_x: Option<&str>, compact: Option<&str>,
+    ) -> (bool, usize, usize) {
+        let direct_x = moe_sorted && fuse_silu && !check_silu && can_ask && on_unless_zero(direct_x);
+        let compact = on_unless_zero(compact);
         let gate_up_bytes = if compact && (!moe_sorted || (fuse_silu && !check_silu)) { 0 } else { 2 * ff * 4 };
         let routed_x_bytes = if direct_x && compact { 0 } else { q8b(ne) };
         (direct_x, routed_x_bytes, gate_up_bytes)
     }
 
-    /// Experts a GPU expert buffer of the layer-major prefill holds (`QWEN4_LM_WIN`): a power of two that divides
-    /// the layer. Below the layer's count a layer's experts go through the card in `n_expert / q` windows, one
-    /// buffer of q experts at a time: the buffer is smaller, so the super-chunk is larger and a prompt needs
+    /// Experts a GPU expert buffer of the layer-major prefill holds when no switch says otherwise: a window of this many
+    /// experts (`QWEN4_LM_WIN` unset), measured on the owner's PC at 4 GB.
+    const LM_WIN_DEFAULT: usize = 32;
+
+    /// Experts a GPU expert buffer of the layer-major prefill holds (`QWEN4_LM_WIN`, 32 by default; `0` is a whole layer):
+    /// a power of two that divides the layer. Below the layer's count a layer's experts go through the card in `n_expert / q`
+    /// windows, one buffer of q experts at a time: the buffer is smaller, so the super-chunk is larger and a prompt needs
     /// fewer passes over its experts. A window's pass is selected by the GPU tile list, so it is off with
     /// `QWEN4_HOST_SORT`, `QWEN4_MOE_SUB` (unsorted), `QWEN4_NOTILES`, `QWEN4_MOE_MMA1`, `QWEN4_MMA8` and
     /// `QWEN4_MMA6`, whose launches cover every expert of the layer.
     fn lm_window_experts(n_expert: usize) -> usize {
         let off = ["QWEN4_HOST_SORT", "QWEN4_MOE_SUB", "QWEN4_NOTILES", "QWEN4_MOE_MMA1", "QWEN4_MMA8", "QWEN4_MMA6"].iter().any(|k| envv(k).is_some());
-        let q = envv("QWEN4_LM_WIN").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        Self::lm_window_experts_of(n_expert, envv("QWEN4_LM_WIN"), off)
+    }
+
+    /// `lm_window_experts` with its switch as arguments. Unset and not switched off: the default window; unset and switched
+    /// off, or `0`, or a value that is no power of two dividing the layer: a whole layer.
+    fn lm_window_experts_of(n_expert: usize, v: Option<&str>, off: bool) -> usize {
+        let q = v.and_then(|v| v.parse::<usize>().ok()).unwrap_or(if off { 0 } else { Self::LM_WIN_DEFAULT });
         if off || q < 1 || q > n_expert || !q.is_power_of_two() || n_expert % q != 0 { n_expert } else { q }
     }
 
@@ -16167,26 +16194,43 @@ impl<'a> Model<'a> {
         )
     }
 
-    /// The GPU expert buffers of the layer-major prefill in a cache of `cbytes` bytes, for a super-chunk of at
-    /// least `min_s` tokens: `(buffers, experts a buffer)`. Two when they fit with that super-chunk, else one.
-    /// Without `QWEN4_LM_WIN` a buffer is a layer; with it, a window of `q` experts, one buffer unless
-    /// `QWEN4_LM_WINBUF=2` asks for two.
+    /// The GPU expert buffers of the layer-major prefill in a cache of `cbytes` bytes, for a prompt of `n_tok` tokens:
+    /// `(buffers, experts a buffer)`. Two whole-layer buffers when they fit with a super-chunk of at least `min_s` tokens,
+    /// else one; with expert windows one buffer unless `QWEN4_LM_WINBUF=2` asks for two. Without expert windows
+    /// (`QWEN4_LM_WIN=0`, or a switch that turns them off) a buffer is a layer; with them (the default) a window of `q`
+    /// experts, when the prompt needs it (`lm_plan_for`).
     #[allow(clippy::too_many_arguments)]
     fn lm_buffers(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
-        min_s: usize, routed_x_bytes: usize, gate_up_bytes: usize, cbytes: usize,
+        min_s: usize, n_tok: usize, routed_x_bytes: usize, gate_up_bytes: usize, cbytes: usize,
     ) -> (usize, usize) {
         let comb_res = envv("QWEN4_NO_COMBRES").is_none();
-        let q = Self::lm_window_experts(n_expert);
-        let need = |nb: usize| Self::lm_required_cache_bytes_for(
-            n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
-            min_s.max(1), routed_x_bytes, gate_up_bytes, nb, q, comb_res,
+        let need = |nb: usize, q: usize, s: usize| Self::lm_required_cache_bytes_for(
+            n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used, s, routed_x_bytes, gate_up_bytes, nb, q, comb_res,
         );
-        // two windows only when asked for (QWEN4_LM_WINBUF=2) and they fit: a second buffer is a quarter of a layer
-        // that the super-chunk then cannot use
-        let two = q == n_expert || envv("QWEN4_LM_WINBUF").as_deref() == Some("2");
-        if two && need(2) <= cbytes { (2, q) } else { (1, q) }
+        let fit = |q: usize| {
+            // two windows only when asked for (QWEN4_LM_WINBUF=2) and they fit: a second buffer is a quarter of a layer
+            // that the super-chunk then cannot use
+            let two = q == n_expert || envv("QWEN4_LM_WINBUF").as_deref() == Some("2");
+            if two && need(2, q, min_s.max(1)) <= cbytes { (2, q) } else { (1, q) }
+        };
+        let q = Self::lm_window_experts(n_expert);
+        Self::lm_plan_for(envv("QWEN4_LM_WIN").is_some(), fit(n_expert), fit(q), n_tok, cbytes, need)
+    }
+
+    /// `lm_buffers` with its plans as arguments: `whole` and `window` are `(buffers, experts a buffer)` and `need` the
+    /// bytes a plan needs for `s` tokens. `QWEN4_LM_WIN` set (`asked`): the window's plan, whatever the prompt. With the
+    /// default window the prompt decides: whole layers while its tokens fit one piece with them (one pass a layer is the
+    /// least work; measured on the owner's PC at 4 GB: a 449-token prompt 1.78 s with whole layers against 1.93 s with
+    /// 32-expert windows, a 1,319-token prompt 2.38 s with the windows against 3.62 s in two pieces of whole layers),
+    /// else the window's plan.
+    fn lm_plan_for(
+        asked: bool, whole: (usize, usize), window: (usize, usize), n_tok: usize, cbytes: usize,
+        need: impl Fn(usize, usize, usize) -> usize,
+    ) -> (usize, usize) {
+        if asked || whole == window { return window; }
+        if need(whole.0, whole.1, n_tok.max(1)) <= cbytes { whole } else { window }
     }
 
     /// The super-chunk of the layer-major prefill: the largest multiple of 256 tokens, at least `min_s` and at
@@ -16218,7 +16262,7 @@ impl<'a> Model<'a> {
         let hp = &self.hp;
         let (_, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(hp.n_embd, hp.n_ff_exp);
         let pre_s = n_tok.min(256).max(1);
-        let (n_bufs, q) = Self::lm_buffers(hp.n_layer, hp.n_expert, slot, hp.n_embd, hp.n_ff_exp, hp.n_used, pre_s, routed_x_bytes, gate_up_bytes, cbytes);
+        let (n_bufs, q) = Self::lm_buffers(hp.n_layer, hp.n_expert, slot, hp.n_embd, hp.n_ff_exp, hp.n_used, pre_s, n_tok, routed_x_bytes, gate_up_bytes, cbytes);
         let need = Self::lm_required_cache_bytes_for(
             hp.n_layer, hp.n_expert, slot,
             hp.n_embd, hp.n_ff_exp, hp.n_used,
@@ -16262,7 +16306,8 @@ impl<'a> Model<'a> {
             (c.base, c.slot_bytes, c.slot_bytes * c.n_slots)
         };
         // super-chunk size: two GPU expert buffers when VRAM allows, else one (4 GB budget mode). A buffer holds a
-        // layer's experts, or a window of `QWEN4_LM_WIN` experts: a layer then takes `n_win` windows (issue #81).
+        // layer's experts, or a window of `QWEN4_LM_WIN` experts: a layer then takes `n_win` windows (issue #81). With
+        // the window on by default (15 Dec 2026) a prompt that fits one piece with whole layers takes whole layers.
         let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
         let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
         let mma8_on = envv("QWEN4_MMA8").is_some();   // v8 expert GEMM (bit-identical schedule change, opt-in)
@@ -16270,7 +16315,7 @@ impl<'a> Model<'a> {
         let (direct_x, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(ne, ff);
         let min_s = toks.len().min(256).max(1);
         let comb_res = envv("QWEN4_NO_COMBRES").is_none();
-        let (n_bufs, q_exp) = Self::lm_buffers(hp.n_layer, nx, slot, ne, ff, k, min_s, routed_x_bytes, gate_up_bytes, cbytes);
+        let (n_bufs, q_exp) = Self::lm_buffers(hp.n_layer, nx, slot, ne, ff, k, min_s, toks.len(), routed_x_bytes, gate_up_bytes, cbytes);
         let n_win = nx / q_exp;                     // expert windows a layer takes
         let lbuf = q_exp * slot;                    // bytes of one GPU expert buffer
         let need_for = |pre_s: usize| Self::lm_required_cache_bytes_for(hp.n_layer, nx, slot, ne, ff, k, pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q_exp, comb_res);
@@ -16475,9 +16520,9 @@ impl<'a> Model<'a> {
                 ask(0)?;
                 requested = 1;
                 // both staging halves are free at the start: ask for the second window too, so its copy follows at once.
-                // QWEN4_EARLY1 (opt-in without windows): removes most of the wait for it, but delays the embedding
-                // build (CPU threads compete at the start). With expert windows it is always on.
-                let early1 = hp.n_layer > 1 && (envv("QWEN4_EARLY1").is_some() || n_win > 1);
+                // QWEN4_EARLY1 (on by default since 15 Dec 2026, `0` turns it off): removes most of the wait for it, but
+                // delays the embedding build (CPU threads compete at the start). With expert windows it is always on.
+                let early1 = hp.n_layer > 1 && (on_unless_zero(envv("QWEN4_EARLY1")) || n_win > 1);
                 if early1 && total_win > 1 {
                     ask(1)?;
                     requested = 2;
@@ -18836,6 +18881,85 @@ mod lm_cache_tests {
         assert_eq!(sc(2_500_000, 2_500_000, Some(1024)), 1024);
         assert_eq!(sc(100_000, 100_000, None), 256);
         assert_eq!(Model::lm_super_chunk(32_768, 256, 900_000_000, 1, None, usize::MAX, |_| 0), 32_768);
+    }
+}
+
+/// The switches that are on by default since 15 Dec 2026 (owner: "set them enabled by default"): the bell, the direct rows,
+/// the compact scratch and the expert windows of the prefill. Each is off only at exactly `0`.
+#[cfg(test)]
+mod default_switches_tests {
+    use super::*;
+
+    #[test]
+    fn a_switch_on_by_default_is_off_only_at_zero() {
+        assert!(on_unless_zero(None), "unset is on");
+        assert!(on_unless_zero(Some("1")));
+        assert!(on_unless_zero(Some("yes")), "anything but 0 keeps the default");
+        assert!(!on_unless_zero(Some("0")));
+    }
+
+    #[test]
+    fn the_bell_is_on_unless_it_is_set_to_zero() {
+        assert!(bell_on_of(None), "the default is on");
+        assert!(bell_on_of(Some("1")));
+        assert!(!bell_on_of(Some("0")));
+    }
+
+    #[test]
+    fn the_prefill_uses_the_direct_rows_and_the_compact_scratch_unless_they_are_set_to_zero() {
+        let (ne, ff) = (2048, 512);
+        let both = |dx: Option<&str>, cp: Option<&str>| Model::lm_buffer_flags_of(ne, ff, true, true, false, true, dx, cp);
+        assert_eq!(both(None, None), (true, 0, 0), "unset: direct rows and compact, no routed_x and no gate_up scratch");
+        assert_eq!(both(Some("1"), Some("1")), (true, 0, 0));
+        assert_eq!(both(Some("0"), None), (false, q8b(ne), 0), "direct rows off: the routed rows are stored");
+        assert_eq!(both(None, Some("0")), (true, q8b(ne), 2 * ff * 4), "compact off: both scratches come back");
+        assert_eq!(both(Some("0"), Some("0")), (false, q8b(ne), 2 * ff * 4));
+    }
+
+    #[test]
+    fn a_switch_the_direct_rows_cannot_run_with_beats_their_default() {
+        let (ne, ff) = (2048, 512);
+        let blocked = Model::lm_buffer_flags_of(ne, ff, true, true, false, false, None, None);
+        assert_eq!(blocked, (false, q8b(ne), 0), "QWEN4_MMA6 or QWEN4_MOE_IQ4XS: no direct rows although the switch is on by default");
+        let unsorted = Model::lm_buffer_flags_of(ne, ff, false, true, false, true, None, None);
+        assert_eq!(unsorted, (false, q8b(ne), 0), "QWEN4_MOE_SUB: no direct rows without the sorted path; the compact scratch still goes");
+        let checked = Model::lm_buffer_flags_of(ne, ff, true, true, true, true, None, None);
+        assert_eq!(checked, (false, q8b(ne), 2 * ff * 4), "QWEN4_SILU_CHECK: neither");
+    }
+
+    #[test]
+    fn expert_windows_are_on_by_default_and_off_at_zero() {
+        assert_eq!(Model::lm_window_experts_of(256, None, false), 32, "the default window is 32 experts");
+        assert_eq!(Model::lm_window_experts_of(256, Some("0"), false), 256, "QWEN4_LM_WIN=0: a buffer is a layer");
+        assert_eq!(Model::lm_window_experts_of(256, Some("64"), false), 64);
+        assert_eq!(Model::lm_window_experts_of(256, Some("32"), true), 256, "a switch the windows cannot run with turns them off");
+        assert_eq!(Model::lm_window_experts_of(256, None, true), 256);
+    }
+
+    #[test]
+    fn a_window_that_does_not_fit_the_layer_is_the_layer() {
+        assert_eq!(Model::lm_window_experts_of(256, Some("48"), false), 256, "not a power of two");
+        assert_eq!(Model::lm_window_experts_of(256, Some("512"), false), 256, "above the layer");
+        assert_eq!(Model::lm_window_experts_of(256, Some("abc"), false), 256, "not a number");
+        assert_eq!(Model::lm_window_experts_of(16, None, false), 16, "a layer smaller than the default window");
+        assert_eq!(Model::lm_window_experts_of(48, None, false), 48, "the default window does not divide the layer");
+        assert_eq!(Model::lm_window_experts_of(48, Some("16"), false), 16);
+    }
+
+    #[test]
+    fn the_default_window_is_taken_only_when_the_prompt_needs_it() {
+        // plans are (buffers, experts a buffer); a plan needs 1,000 bytes an expert in its buffers and 100 a token
+        let need = |nb: usize, q: usize, s: usize| nb * q * 1_000 + s * 100;
+        let (whole, window) = ((1usize, 256usize), (1usize, 32usize));
+        let cbytes = 380_000;   // a whole layer holds 1,240 tokens in one piece, the window 3,480
+        assert_eq!(Model::lm_plan_for(false, whole, window, 449, cbytes, need), whole, "a short prompt fits one piece with whole layers: one pass a layer");
+        assert_eq!(Model::lm_plan_for(false, whole, window, 1319, cbytes, need), window, "two pieces of whole layers against one of the window: the window");
+        assert_eq!(Model::lm_plan_for(false, whole, window, 4041, cbytes, need), window);
+        assert_eq!(Model::lm_plan_for(true, whole, window, 449, cbytes, need), window, "QWEN4_LM_WIN set: the window, whatever the prompt");
+        assert_eq!(Model::lm_plan_for(false, whole, whole, 4041, cbytes, need), whole, "windows off or asked off: whole layers");
+        assert_eq!(Model::lm_plan_for(false, whole, window, 0, cbytes, need), whole, "an empty prompt fits with whole layers");
+        assert_eq!(Model::lm_plan_for(false, (2, 256), window, 449, 600_000, need), (2, 256), "two whole-layer buffers when the prompt fits with them: as before the windows");
+        assert_eq!(Model::lm_plan_for(false, (2, 256), window, 449, 380_000, need), window, "the prompt does not fit with them: the window");
     }
 }
 

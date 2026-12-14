@@ -77,10 +77,58 @@ test("inverted toggles write 0 when on and read back correctly", () => {
 });
 
 test("exact-value toggles only count the exact on value", () => {
-  const entry = qwen4EnvVar("QWEN4_BELL")!;
-  assert.equal(envToggleChecked({ QWEN4_BELL: "1" }, entry), true);
-  assert.equal(envToggleChecked({ QWEN4_BELL: "0" }, entry), false);
-  assert.equal(envToggleChecked({ QWEN4_BELL: "yes" }, entry), false);
+  const entry = qwen4EnvVar("QWEN4_PREFILL_DMA_OVERLAP")!;
+  assert.equal(envToggleChecked({ QWEN4_PREFILL_DMA_OVERLAP: "1" }, entry), true);
+  assert.equal(envToggleChecked({ QWEN4_PREFILL_DMA_OVERLAP: "0" }, entry), false);
+  assert.equal(envToggleChecked({ QWEN4_PREFILL_DMA_OVERLAP: "yes" }, entry), false);
+  assert.equal(envToggleChecked({}, entry), false, "an ordinary toggle is off when unset");
+});
+
+test("toggles the engine turns on by default read as on when unset and write 0 when turned off", () => {
+  // the engine reads each of these as on unless it is exactly 0 (15 Dec 2026)
+  for (const key of ["QWEN4_BELL", "QWEN4_PREFILL_DIRECT_X", "QWEN4_PREFILL_COMPACT", "QWEN4_EARLY1"]) {
+    const entry = qwen4EnvVar(key)!;
+    assert.equal(entry.kind, "toggle", key);
+    assert.equal(entry.defaultOn, true, `${key} is on by default in the engine`);
+    assert.equal(entry.exactOnValue, undefined, `${key}: the engine no longer asks for exactly 1`);
+    assert.equal(envToggleChecked({}, entry), true, `${key}: unset is on`);
+    assert.equal(envToggleChecked({ [key]: "1" }, entry), true);
+    assert.equal(envToggleChecked({ [key]: "0" }, entry), false, `${key}: only 0 is off`);
+    assert.equal(envToggleChecked({ [key]: "yes" }, entry), true, `${key}: anything else keeps the default`);
+    const off = withEnvToggle({ CUSTOM: "x" }, entry, false);
+    assert.equal(off[key], "0", `${key}: turning it off must write 0, or the engine would stay on`);
+    assert.equal(envToggleChecked(off, entry), false);
+    assert.equal(off.CUSTOM, "x");
+    const on = withEnvToggle(off, entry, true);
+    assert.equal(on[key], "1");
+    assert.equal(envToggleChecked(on, entry), true);
+    const cleared = withEnvValue(on, key, "");
+    assert.equal(key in cleared, false);
+    assert.equal(envToggleChecked(cleared, entry), true, `${key}: an empty value is the default, which is on`);
+  }
+});
+
+test("a toggle that is on by default carries no onValue of 0", () => {
+  for (const entry of QWEN4_ENV_VARS) {
+    if (entry.defaultOn) {
+      assert.equal(entry.kind, "toggle", entry.key);
+      assert.notEqual(toggleOnValue(entry), "0", entry.key);
+      assert.match(entry.unsetBehavior, /default/i, `${entry.key} says that unset is on`);
+    }
+  }
+});
+
+test("the expert window of the prefill is a known number setting", () => {
+  const entry = qwen4EnvVar("QWEN4_LM_WIN")!;
+  assert.equal(entry.kind, "number");
+  assert.equal(entry.group, "Long prompts (prefill)");
+  assert.equal(entry.placeholder, "32");
+  assert.match(entry.unsetBehavior, /32/);
+  assert.match(entry.unsetBehavior, /0/);
+  assert.equal(isKnownQwen4EnvKey("QWEN4_LM_WINBUF"), true);
+  const custom = splitQwen4Env({ QWEN4_LM_WIN: "64", OTHER: "x" });
+  assert.deepEqual(custom.known, { QWEN4_LM_WIN: "64" });
+  assert.deepEqual(custom.custom, { OTHER: "x" });
 });
 
 test("empty number, path and text values remove the key", () => {
