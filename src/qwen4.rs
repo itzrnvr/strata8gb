@@ -16294,7 +16294,12 @@ impl<'a> Model<'a> {
         let avail = cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192 + kv_stage_bytes);
         let s_cap = Self::lm_super_chunk(PRE_MAX, min_s, avail, per_tok,
             envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()), cbytes, |s| need_for(s) + kv_stage_bytes);
-        let nch = (toks.len() + s_cap - 1) / s_cap;
+        // a piece is as long as the prompt makes it, not a multiple of 256: when one piece fewer fits at that
+        // length (a 4,041-token prompt in one piece where 4,096 do not fit), it is taken
+        let mut nch = (toks.len() + s_cap - 1) / s_cap;
+        while nch > 1 && need_for((toks.len() + nch - 2) / (nch - 1)) + kv_stage_bytes <= cbytes {
+            nch -= 1;
+        }
         let PRE_S = ((toks.len() + nch.max(1) - 1) / nch.max(1)).max(1);
         if envv("QWEN4_PROGRESS").is_some() || n_win > 1 {
             eprintln!("[qwen4] layer-major prefill: {} tokens in {} super-chunk(s) of <= {} (cap {}, {} GPU expert buffer(s) of {} experts, {} window(s) a layer)",
