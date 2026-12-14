@@ -78,6 +78,54 @@ Decode varies about 1.5 tok/s between two requests of one window: differences be
 Not measured: the prompt cache of the live settings (`kv_disk_dir`), `mtp` off in the settings (24 slots and the
 snapshot rows for the drafter), and whether experts stay in RAM under memory pressure (8.3 of 18.25 GB locked).
 
+### The switches are on by default (15 Dec 2026, commits `80a18d6`, `afc2184`, `5fd3487`; binary `0EA1C356`; not deployed)
+
+The owner: "set them enabled by default why tf re they off", "also add yours one".
+
+- **Engine.** `QWEN4_BELL`, `QWEN4_PREFILL_DIRECT_X`, `QWEN4_PREFILL_COMPACT` and `QWEN4_EARLY1` are on unless the variable is
+  exactly `0`. `QWEN4_LM_WIN` unset is a window of 32 experts, `0` is a whole layer, a number always uses windows of that
+  many experts. The load line says `bell on (...)` or `bell off (...)`, so a window can prove either.
+- **With the default window the prompt decides** (`lm_plan_for`): whole layers while the prompt fits one piece with them,
+  else the 32-expert window. Windows alone made a 449-token prompt slower (1.93 s against 1.78 s): eight small passes a
+  layer cost more than they save when one pass with a whole layer already holds the prompt.
+- **Studio.** A toggle that is on by default (`defaultOn`) reads as ON when unset and writes `0` when turned off; without
+  that, turning it off would remove the key and the engine would stay on. `QWEN4_LM_WIN` and `QWEN4_LM_WINBUF` are in the
+  registry. `QWEN4_DMTP_T1_FIXTURE` (added on 12 Dec without a row) is too: the registry's unit test had failed since.
+- **Which switch does what, windows on, 4,041 tokens (sweep D, one warm request each):** windows only 5.60 s; plus direct
+  rows 5.58 s; plus compact 3.95 s. The compact scratch is the one that matters there.
+
+Measured on the new binary with nothing set, in the environment of the live settings file (`NO_KVSTAGE`, `KVC_FUSE`,
+`PLE_CACHE_ROWS=0`, `NO_PREFAULT`), 12 GB RAM, 10 threads, temperature 1.0 (sweeps E0 and F; "before" is the same binary
+before the change with the switch off, or the old one):
+
+| Prompt | Before | Defaults | Decode, no drafter |
+| --- | ---: | ---: | --- |
+| 449 tokens | 1.78 s (whole layers), 1.93 s (windows) | **1.79 s** | 31.4 tok/s (was 26.9 to 29.4) |
+| 1,319 tokens | 3.62 s (two pieces of whole layers) | **2.01 s** (was 2.38 s with windows alone) | 28.0 to 28.7 tok/s |
+| 4,041 tokens | 7.47 s (the live settings), 5.60 s (windows alone) | **3.99 s (1,012 tok/s)** | 32.0 to 33.0 tok/s (was 28.6 to 30.1) |
+| 4,041 tokens at 6 GB VRAM | 3.45 s | **3.39 s** | |
+| 32,652 tokens | 36.75 s (windows asked for) | same path, not run again | |
+
+- **A soak with the defaults** (one process, Bell and the model's drafter on; `q_win_df2.ps1 -Soak`): a 460-token prompt; the
+  same conversation with its earlier turns, thinking off then on (the second turn read 503 of its 526 tokens from the
+  prefix cache: 0.82 s); 1,329 tokens; the 4,041-token fixture again (4.26 s); a tool call (made); a 34-token prompt after
+  the long one. Seven of seven answered with text or the tool call, the answers about the passage were to the point, and
+  the engine log held no late ring and no panic in nine requests.
+- **The same seven on the live engine binary (master `2f1731b`, `43B7BB62`) with the four switches set to `1`**: seven of
+  seven, no late ring, no panic. That binary does not report `drafts_per_step_cap` or `speculation_method`, so a window on
+  it needs `-NoDraftCapProof` and takes its measured request as failed.
+- **The owner's live settings have the four switches since 15 Dec 02:37** (`strata8gb-q4/q_live_env_gem.ps1`, through
+  `POST /api/config`: the proxy keeps the settings in memory and writes the file itself). The engine was unloaded before
+  and after. Nothing is deployed: the live binary is the master line, so the windows (3.99 s) are not live.
+- **Checks:** the engine's own tests of these functions run on the PC (`puretest`, cut verbatim out of `src/qwen4.rs`: 7 of 7)
+  and in the engine's test suite; Studio's registry test passes; the release build took 2 min 02 s.
+- **Older harnesses turn the bell off by removing the variable** (`q_win_n.ps1`, `q_win_verify5.ps1`): on this binary that
+  leaves it on. Use `q_win_df2.ps1`, whose Bell argument is `on`, `off` (writes `0`) or `default`.
+
+Not measured: a prompt between 1,300 and 4,000 tokens on the defaults (the rule switches to windows where whole layers no
+longer hold the prompt in one piece); the Bell under a CPU that is busy for more than a second (a late ring ends the step,
+and the proxy's guard starts the engine again).
+
 ### Open, in order
 1. A logit-level parity check inside the engine (the API returns no logprobs): the same prompt through the
    windowed and the whole-layer path in one process, logits compared.
