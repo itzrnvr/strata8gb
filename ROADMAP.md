@@ -47,6 +47,11 @@ live-tuned profile of `strata8gb-q4/q_win_df2.ps1`, no drafter, the 4,041-token 
   A piece holds about 4K tokens, so every further piece pays the upload again. A cold file cache costs the windowed
   path 11 s on its first piece (50.2 s for that request) and the baseline 2.3 s. Decode at 32K context, 16 tokens:
   28.9 to 29.5 tok/s with the windows.
+- **Decode with the windows (15 Dec, 256 tokens, temperature 1.0): 30.9 tok/s with no drafter, 29.9 with MTP (96 of
+  160 drafts), 29.0 with `QWEN4_CPU_DOT=hidden`.** A step of one token is 30 ms: CPU experts 14.6 ms (201 of the
+  320 experts a step, 72.6 us each), dense weights 9.4 ms (259 GB/s), GPU expert kernels 3.1 ms (about 74 GB/s),
+  router 1.2 ms, gap 1.85 ms. The store's 307 slots hold 37% of a step's experts; the default plan's ~1,700 slots
+  held 71 to 75% on 6 Dec and decoded at 46 to 48 tok/s.
 - **Planner tests on the PC** (`strata8gb-q4/q_test_gem.ps1`, release profile, 61 s): `lm_cache_tests` 4 of 4.
 
 ### Open, in order
@@ -56,6 +61,9 @@ live-tuned profile of `strata8gb-q4/q_win_df2.ps1`, no drafter, the 4,041-token 
 3. The dense part (2.0 s a 4K piece): find its cost a layer-group.
 4. Before it goes live: the owner's quality check of the direct rows (`QWEN4_MOE_IQ4XS` off) and of the windows.
 5. Longer prompts: a piece holds about 4K tokens (114 KB of scratch a token), so the upload passes return.
+6. Decode at 4 GB: measure the GB/s of every dense and expert kernel of a one-token step (`QWEN4_BENCHMV`,
+   `QWEN4_BENCHGEMM`: dense 259, expert hits about 74, the card 448 on paper); then the kernels far from the bus.
+   At the store size of 4 GB that is the last lever inside the cap; 50 tok/s needs about 1,700 slots.
 
 
 ## DFlash2/DMTP branch at 4 GB VRAM / 14 GB RAM, 14 December 2026
