@@ -18819,6 +18819,9 @@ mod lm_cache_tests {
         let need = |pre_s: usize, q: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, q, true);
         assert!(need(3840, 64) <= cbytes && need(4096, 64) > cbytes);
         assert!(need(4096, 32) <= cbytes);
+        // at the prompt's own length the 64-expert buffer is 0.42 MB short (a Q8_1 row is 36 bytes a block of 32)
+        // and the 32-expert buffer holds it with 59 MB to spare
+        assert!(need(4041, 64) > cbytes && need(4041, 32) <= cbytes, "{} {}", need(4041, 64), need(4041, 32));
         assert!(need(768, n_expert) <= cbytes && need(1024, n_expert) > cbytes);
     }
 
