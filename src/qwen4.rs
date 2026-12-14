@@ -16126,8 +16126,8 @@ impl<'a> Model<'a> {
         Self::lm_window_experts_of(n_expert, envv("QWEN4_LM_WIN"), off)
     }
 
-    /// `lm_window_experts` with its switch as arguments. Unset and not switched off: the default window; unset and switched
-    /// off, or `0`, or a value that is no power of two dividing the layer: a whole layer.
+    /// `lm_window_experts` with its switch as arguments. Unset, empty or not a number, and not switched off: the default
+    /// window; switched off, or `0`, or a number that is no power of two dividing the layer: a whole layer.
     fn lm_window_experts_of(n_expert: usize, v: Option<&str>, off: bool) -> usize {
         let q = v.and_then(|v| v.parse::<usize>().ok()).unwrap_or(if off { 0 } else { Self::LM_WIN_DEFAULT });
         if off || q < 1 || q > n_expert || !q.is_power_of_two() || n_expert % q != 0 { n_expert } else { q }
@@ -18940,7 +18940,8 @@ mod default_switches_tests {
     fn a_window_that_does_not_fit_the_layer_is_the_layer() {
         assert_eq!(Model::lm_window_experts_of(256, Some("48"), false), 256, "not a power of two");
         assert_eq!(Model::lm_window_experts_of(256, Some("512"), false), 256, "above the layer");
-        assert_eq!(Model::lm_window_experts_of(256, Some("abc"), false), 256, "not a number");
+        assert_eq!(Model::lm_window_experts_of(256, Some("abc"), false), 32, "not a number is the default");
+        assert_eq!(Model::lm_window_experts_of(256, Some(""), false), 32, "an empty value is the default");
         assert_eq!(Model::lm_window_experts_of(16, None, false), 16, "a layer smaller than the default window");
         assert_eq!(Model::lm_window_experts_of(48, None, false), 48, "the default window does not divide the layer");
         assert_eq!(Model::lm_window_experts_of(48, Some("16"), false), 16);

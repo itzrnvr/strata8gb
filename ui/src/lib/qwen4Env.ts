@@ -371,6 +371,7 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     unsetBehavior: "Unset: on (the engine's default since 15 Dec 2026). Only the exact value 0 turns it off.",
     explanation:
       "Experts are small parts of the model that live in RAM when they do not fit on the GPU. The GPU works out which of them a layer is missing and rings a bell in shared memory; a separate CPU thread then computes them while the GPU carries on with the rest of the layer. Off, the engine thread waits and computes them itself, which is slower. Turn it off only to compare the two ways.",
+  },
   {
     key: "QWEN4_HYB_ROWS",
     label: "Rows per hybrid step (1 to 8)",
@@ -707,6 +708,7 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     unsetBehavior: "Unset: on (the engine's default since 15 Dec 2026). Only the exact value 0 turns it off.",
     explanation:
       "Prefill is the first read of a prompt. During it, tokens are grouped by the expert they need. Turning this on packs those groups tighter and drops a scratch buffer, so a prompt needs fewer passes over the experts. Turn it off only to compare the two ways.",
+  },
   {
     key: "QWEN4_PREFILL_DMA_OVERLAP",
     label: "Overlap expert transfers with prefill",
@@ -726,6 +728,7 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     unsetBehavior: "Unset: on (the engine's default since 15 Dec 2026). Only the exact value 0 turns it off.",
     explanation:
       "During prefill, the expert step can read each token's input row straight from the buffer it was written to, instead of keeping a second packed copy. That copy costs GPU memory, and without it a prompt needs fewer passes over the experts. It needs the compact expert lists, and the engine leaves it off on its own with QWEN4_MMA6 or QWEN4_MOE_IQ4XS.",
+  },
   {
     key: "QWEN4_PREFILL_LDMATRIX",
     label: "Prefill matrix-load mode (advanced)",
@@ -745,6 +748,7 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     unsetBehavior: "Unset: on (the engine's default since 15 Dec 2026; with expert windows it is always on). Only the exact value 0 turns it off.",
     explanation:
       "Uploading means copying expert weights from RAM to the GPU. Turning this on asks for the second transfer at the very start, so it follows the first without a pause. The cost is a slightly slower start of the token-embedding build, because the CPU threads share the work.",
+  },
   {
     key: "QWEN4_MOE_SUB",
     label: "Turn off sorted prefill expert batches",
