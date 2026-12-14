@@ -1009,6 +1009,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "The trace appends one line per token, per layer: which experts were picked and whether each was already in GPU memory. It is the raw material for cache simulations. A file that cannot be opened is reported once and the engine carries on.",
   },
   {
+    key: "QWEN4_DMTP_T1_FIXTURE",
+    label: "DMTP test fixture output file",
+    kind: "path",
+    group: INTERNAL,
+    placeholder: "D:\\dmtp-t1.bin",
+    unsetBehavior: "Unset: no fixture file is written.",
+    explanation:
+      "For testing the DMTP drafter, a separate small model that guesses the next tokens. When this is set, the engine writes one test file with its inner state at the first sampled token of a one-draft answer, then carries on as usual. The file must not exist yet.",
+  },
+  {
     key: "QWEN4_PPT",
     label: "Time each prefill part (0, 1 or 2)",
     kind: "number",
