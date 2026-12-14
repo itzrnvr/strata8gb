@@ -16073,7 +16073,7 @@ impl<'a> Model<'a> {
         let Some(ex) = g.experts.as_ref() else { return };
         let slot = ex.lock().unwrap().slot_bytes;
         PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PF_PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
-        pf_stage(g, Self::lm_buffer_bytes(self.hp.n_expert, slot));
+        pf_stage(g, self.hp.n_expert * slot);
     }
 
     pub fn prefill_lm(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
@@ -16104,12 +16104,6 @@ impl<'a> Model<'a> {
         let off = ["QWEN4_HOST_SORT", "QWEN4_MOE_SUB", "QWEN4_NOTILES", "QWEN4_MOE_MMA1", "QWEN4_MMA8", "QWEN4_MMA6"].iter().any(|k| envv(k).is_some());
         let q = envv("QWEN4_LM_WIN").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         if off || q < 1 || q > n_expert || !q.is_power_of_two() || n_expert % q != 0 { n_expert } else { q }
-    }
-
-    /// Bytes of one GPU expert buffer of the layer-major prefill (a layer, or a window of it). `prefill_prealloc`
-    /// and `prefill_lm2` both take the pinned staging (two of them) from it.
-    fn lm_buffer_bytes(n_expert: usize, slot_bytes: usize) -> usize {
-        Self::lm_window_experts(n_expert) * slot_bytes
     }
 
     /// Expert-cache bytes `prefill_lm2` carves for a super-chunk of `pre_s` tokens: `n_bufs` GPU expert buffers
@@ -16331,7 +16325,8 @@ impl<'a> Model<'a> {
         }
         // pinned staging for the experts of one GPU buffer, two halves
         let tabh = *PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
-        let (hst, _) = pf_stage(g, Self::lm_buffer_bytes(nx, slot));
+        // the staging holds two whole layers: the decode warm start after this prefill stages whole layers in it
+        let (hst, _) = pf_stage(g, nx * slot);
         if PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed) < 2 * lbuf {
             return Err(format!("prefill staging holds {} bytes, below the two expert buffers of {} bytes", PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed), 2 * lbuf));
         }
