@@ -17,6 +17,8 @@ live-tuned profile of `strata8gb-q4/q_win_df2.ps1`, no drafter, the 4,041-token 
 | `QWEN4_LM_WIN=64`, one buffer | win `45AC4D3B` (bb80f19) | 5.30 s | 762 | 2 of 2,021 |
 | **`QWEN4_LM_WIN=32`, one buffer** | win `45AC4D3B` (bb80f19) | **3.99 s** | **1,014** | **1 of 4,041** |
 | `--chunk 512` on the old binary | df2 | 17.77 s | 227 | store 177 slots, chunked path |
+| **32,652-token prompt, `QWEN4_LM_WIN=32`** (15 Dec, `45AC4D3B`) | win | **36.75 s** (warm), 39.15 s first request | **888** | 8 of 4,082 |
+| 32,652-token prompt, switch off (two windows) | win | 74.25 s, 74.36 s | 440, 439 | 39 of 838 |
 | `--chunk 256` on the old binary | df2 | 27.27 s | 148 | |
 
 - **The live profile turns its own `QWEN4_PREFILL_DIRECT_X` off.** It sets `QWEN4_MOE_IQ4XS=1` too, and
@@ -40,6 +42,11 @@ live-tuned profile of `strata8gb-q4/q_win_df2.ps1`, no drafter, the 4,041-token 
   runs of the windowed path agree for 87; switch off against windows on agrees for 87 (both requests). The
   windowed path is inside the engine's own run-to-run noise at every token up to the engine's first near-tie.
   Every switched-on answer was coherent prose.
+- **32K tokens (15 Dec): 2.0x.** With the windows 36.75 s (dense 21.1 s, upload wait 10.45 s, expert GEMMs 3.96 s);
+  without 74.3 s. The dense part grows with position (1.98 s a piece for the first 4K tokens, 3.13 s for the last).
+  A piece holds about 4K tokens, so every further piece pays the upload again. A cold file cache costs the windowed
+  path 11 s on its first piece (50.2 s for that request) and the baseline 2.3 s. Decode at 32K context, 16 tokens:
+  28.9 to 29.5 tok/s with the windows.
 - **Planner tests on the PC** (`strata8gb-q4/q_test_gem.ps1`, release profile, 61 s): `lm_cache_tests` 4 of 4.
 
 ### Open, in order
