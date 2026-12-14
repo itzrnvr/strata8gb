@@ -1,4 +1,49 @@
 # Roadmap (machine-readable; the manager updates after every merge)
+## Expert windows in the prefill at 4 GB (the Gemini round), 15 December 2026
+
+Branch `wt/issue81-gemini-prefill` (PC worktree `D:\strata8gb\win`), from `wt/issue81-dflash2-dec12` at `8525220`.
+Measured on the owner's PC: 4 GB VRAM flag, 14 GB RAM, 12 threads, 1,048,576-token context, nvfp4c KV, the
+live-tuned profile of `strata8gb-q4/q_win_df2.ps1`, no drafter, the 4,041-token prose prompt, temperature 1.0,
+64 output tokens; "warm" is the second request of a window. Windows start detached through
+`strata8gb-q4/q_launch_gem.ps1` (WMI: a process started from ssh dies with the session) and are read with
+`q_gem_read.ps1`; the notes of the round are `strata8gb-q4/gemini/ROUND1-NOTES.md`.
+
+| Prefill, warm request | Binary (commit) | Time | tok/s | Pieces |
+| --- | --- | ---: | ---: | --- |
+| live profile as it is (`QWEN4_MOE_IQ4XS` on) | df2 `506B6F2C` (f0cfa2c) | 13.70 to 14.37 s | 281 to 295 | 8 of 506 |
+| live profile, `QWEN4_MOE_IQ4XS` removed | df2 | 10.75 s | 376 | 6 of 674 |
+| same, `QWEN4_LM_WIN` off | win `EBBB301A` (5d7d974) | 10.50 s | 385 | 6 of 674 |
+| `QWEN4_LM_WIN=64`, two buffers | win `285594F4` (11224e9) | 5.40 s | 748 | 2 of 2,021 |
+| `QWEN4_LM_WIN=64`, one buffer | win `45AC4D3B` (bb80f19) | 5.30 s | 762 | 2 of 2,021 |
+| **`QWEN4_LM_WIN=32`, one buffer** | win `45AC4D3B` (bb80f19) | **3.99 s** | **1,014** | **1 of 4,041** |
+| `--chunk 512` on the old binary | df2 | 17.77 s | 227 | store 177 slots, chunked path |
+| `--chunk 256` on the old binary | df2 | 27.27 s | 148 | |
+
+- **The live profile turns its own `QWEN4_PREFILL_DIRECT_X` off.** It sets `QWEN4_MOE_IQ4XS=1` too, and
+  `lm_buffer_flags` requires that switch off for the direct rows. Removing it: 6 pieces instead of 8, +27%.
+- **A piece is one pass over the 18 GB of experts**: 1.70 s for 506 tokens (upload wait 0.9 s, dense part 0.6 s,
+  expert GEMMs 0.13 s). Per part of the 10.46 s prefill with direct rows (`QWEN4_PPT=2`): upload 2.60 s; norm and
+  hyper-connection mix 2.27 s; GDN 1.49 s; router, copies and launches 1.60 s; attention 1.04 s; expert GEMMs
+  0.99 s; PLE 0.27 s; embeddings 0.12 s.
+- **Expert windows (`QWEN4_LM_WIN=<experts>`, a power of two below 256).** A GPU buffer holds a window of a layer;
+  every layer's experts come up window by window and the routed GEMMs run once per window on the tile list of that
+  window (`q4_tiles_window`, new; the GEMM kernels are unchanged). One buffer unless `QWEN4_LM_WINBUF=2`. The
+  piece of the 4,041-token prompt: 3.93 s = dense 1.99 s + upload wait 1.29 s + expert GEMMs 0.51 s. Decode is
+  unchanged (29.5 to 31.7 tok/s, 307 expert slots).
+- **The pinned staging must stay two whole layers** (11224e9): the first switched-on run died in an access
+  violation, because the decode warm start stages whole layers in the buffer that had been sized for two windows.
+- **Planner facts** (`lm_required_cache_bytes_for`, tests in `lm_cache_tests`): a Q8_1 row is 36 bytes a block;
+  at 4,041 tokens the 64-expert buffer is 0.42 MB short of the store and the 32-expert buffer holds it with 59 MB.
+- **Sampled text is not reproducible run to run** (two windows of one configuration agree for 28 tokens), so text
+  equality is no parity check at temperature 1.0. Every switched-on answer was coherent prose.
+
+### Open, in order
+1. A parity check of the windowed path at a near-greedy temperature (the window harness refuses 0).
+2. The exposed upload of a piece (1.29 s): overlap the later windows with the dense part.
+3. The dense part (2.0 s a 4K piece): find its cost a layer-group.
+4. Before it goes live: the owner's quality check of the direct rows (`QWEN4_MOE_IQ4XS` off) and of the windows.
+5. Longer prompts: a piece holds about 4K tokens (114 KB of scratch a token), so the upload passes return.
+
 
 ## DFlash2/DMTP branch at 4 GB VRAM / 14 GB RAM, 14 December 2026
 
