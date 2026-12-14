@@ -16169,7 +16169,8 @@ impl<'a> Model<'a> {
 
     /// The GPU expert buffers of the layer-major prefill in a cache of `cbytes` bytes, for a super-chunk of at
     /// least `min_s` tokens: `(buffers, experts a buffer)`. Two when they fit with that super-chunk, else one.
-    /// Without `QWEN4_LM_WIN` a buffer is a layer; with it, a window of `q` experts.
+    /// Without `QWEN4_LM_WIN` a buffer is a layer; with it, a window of `q` experts, one buffer unless
+    /// `QWEN4_LM_WINBUF=2` asks for two.
     #[allow(clippy::too_many_arguments)]
     fn lm_buffers(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
@@ -16182,7 +16183,10 @@ impl<'a> Model<'a> {
             n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
             min_s.max(1), routed_x_bytes, gate_up_bytes, nb, q, comb_res,
         );
-        if need(2) <= cbytes { (2, q) } else { (1, q) }
+        // two windows only when asked for (QWEN4_LM_WINBUF=2) and they fit: a second buffer is a quarter of a layer
+        // that the super-chunk then cannot use
+        let two = q == n_expert || envv("QWEN4_LM_WINBUF").as_deref() == Some("2");
+        if two && need(2) <= cbytes { (2, q) } else { (1, q) }
     }
 
     /// The super-chunk of the layer-major prefill: the largest multiple of 256 tokens, at least `min_s` and at
