@@ -54,6 +54,30 @@ live-tuned profile of `strata8gb-q4/q_win_df2.ps1`, no drafter, the 4,041-token 
   held 71 to 75% on 6 Dec and decoded at 46 to 48 tok/s.
 - **Planner tests on the PC** (`strata8gb-q4/q_test_gem.ps1`, release profile, 61 s): `lm_cache_tests` 4 of 4.
 
+### Switches measured on 15 Dec (one window each: two requests, 256 or 16 output tokens, temperature 1.0; `strata8gb-q4/q_sweep_gem.ps1`)
+
+The live Studio settings (`studio-qwen4.json`, read on 15 Dec): 4 GB VRAM, 12 GB RAM, 10 threads, `mtp` on, and the
+environment `QWEN4_NO_KVSTAGE=1`, `QWEN4_KVC_FUSE=1`, `QWEN4_KV_DISK_DIR`, `QWEN4_PLE_CACHE_ROWS=0`,
+`QWEN4_NO_PREFAULT=1`. None of the "live-tuned" switches of the window harness are in it.
+
+| Change, each on its own | Before | After | What it is |
+| --- | ---: | ---: | --- |
+| prefill, the live settings as they are (warm / cold) | 7.47 s / 13.35 s | | 359 expert slots (`kvc=1024`) |
+| + `QWEN4_PREFILL_DIRECT_X=1`, `QWEN4_PREFILL_COMPACT=1`, `QWEN4_EARLY1=1`, Bell on | 7.47 s | 6.21 s | -17% |
+| + `QWEN4_LM_WIN=32`, `QWEN4_NO_KVSTAGE` unset | | **3.79 s (1,066 tok/s)**; decode 32.1 tok/s | -49% against the live settings |
+| decode, `QWEN4_BELL` off against on (307 slots) | 27.9 tok/s | 30.9 tok/s | +10%; on the live settings 29.4 against 31.0 (means of two requests) |
+| `QWEN4_KVC=4096` (in the live-tuned profile) against the default 1024 | 359 slots | 307 slots | 98 MB of VRAM; decode about 2 to 3% slower at 4K context |
+| `QWEN4_NO_KVSTAGE` unset (windows on) | 3.99 s | 3.85 s | -3% |
+| `QWEN4_GDN6`, `QWEN4_GDN_CK`, `QWEN4_GDN_CK_TC` unset | 3.99 s | 3.77 s | -5%: the tuned linear-attention kernels are slower here |
+| MTP drafter with `QWEN4_MTP_CPU=1` | 29.9 tok/s | 30.8 (307 slots), 32.4 (359 slots) | level with no drafter (32.1) |
+| `QWEN4_PREFILL_LDMATRIX=3`, `QWEN4_FPTC=1` | 3.99 s | 4.00 s, 3.99 s | nothing |
+| `QWEN4_CPU_DOT=hidden` | 30.9 tok/s | 29.0 tok/s | slower |
+| the combined settings on the 32,652-token prompt | 36.75 s | 36.69 s (first request) | nothing at 32K |
+
+Decode varies about 1.5 tok/s between two requests of one window: differences below that are noise.
+Not measured: the prompt cache of the live settings (`kv_disk_dir`), `mtp` off in the settings (24 slots and the
+snapshot rows for the drafter), and whether experts stay in RAM under memory pressure (8.3 of 18.25 GB locked).
+
 ### Open, in order
 1. A logit-level parity check inside the engine (the API returns no logprobs): the same prompt through the
    windowed and the whole-layer path in one process, logits compared.
