@@ -117,8 +117,10 @@ before the change with the switch off, or the old one):
 - **The owner's live settings have the four switches since 15 Dec 02:37** (`strata8gb-q4/q_live_env_gem.ps1`, through
   `POST /api/config`: the proxy keeps the settings in memory and writes the file itself). The engine was unloaded before
   and after. Nothing is deployed: the live binary is the master line, so the windows (3.99 s) are not live.
-- **Checks:** the engine's own tests of these functions run on the PC (`puretest`, cut verbatim out of `src/qwen4.rs`: 7 of 7)
-  and in the engine's test suite; Studio's registry test passes; the release build took 2 min 02 s.
+- **Checks on the PC at `5fd3487`:** the engine's test suite in the release profile: 265 passed, 0 failed, 9 ignored
+  (274 in all; the seven new ones are `default_switches_tests`); Studio's registry test passes (151 switches); the pure
+  switch functions also run on their own (`strata8gb-q4/puretest`, cut verbatim out of `src/qwen4.rs`: 7 of 7); the release
+  build took 2 min 02 s. This Mac was too loaded for its `cargo check` (load 80 from other work), so the checks ran there.
 - **Older harnesses turn the bell off by removing the variable** (`q_win_n.ps1`, `q_win_verify5.ps1`): on this binary that
   leaves it on. Use `q_win_df2.ps1`, whose Bell argument is `on`, `off` (writes `0`) or `default`.
 
