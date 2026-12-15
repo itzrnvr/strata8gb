@@ -164,6 +164,15 @@ the host gather of the experts 1,601 ms and their upload 1,377 ms. Unsynced the 
   The clean measurement of the pass width is at 6 GB with the batch at 128, switch off against 512.
 - Sweep M (19:31) sent no request: with the stop at 80 C and the PC at 79 to 81 C from other work, the watchdog stopped
   three windows before their first request and one was not judged.
+- **Measured** (binary `EBABB916`; the engine's test suite at `14db53c`: 269 passed, 0 failed, 9 ignored):
+  - At 6 GB with the batch at 128 (whole layers, two buffers, one piece, 869 slots), one session: switch off 2.92 s;
+    `QWEN4_PF_SUB=512` **2.27 s** (1,782 tok/s), 22% faster. The pass width is worth that much when the scratch is there.
+  - At 4 GB, interleaved: `QWEN4_PF_SUB=256` 3.63 s and 3.61 s (the arena leaves one window buffer; cap 4,352) against
+    the defaults 3.43 s (two buffers). The wider pass and the second buffer take the same VRAM; one without the other is
+    the slower combination. Both together need about 15 to 20 MB less arena at 256 rows.
+  - The first run of the 256 arm (19:39) met a busy PC (decode 6.7 tok/s) and is not a number.
+- Still to do on this switch: a load line that says the pass width and the arena (a window must be able to prove the arm),
+  and the direct rows for `res`, `mq8` and `inj` (no copies in and out of the resident buffers: 8.8 MB less arena at 256 rows).
 
 ### Open, in order
 1. A logit-level parity check inside the engine (the API returns no logprobs): the same prompt through the
