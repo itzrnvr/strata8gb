@@ -690,6 +690,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "The dense part of the prefill (everything except the experts) reads the prompt in passes. A pass has a fixed cost, so fewer, longer passes are faster. Longer passes need bigger work buffers. They are borrowed from the expert cache only while the prompt is read, so a piece of the prompt then holds fewer tokens. Measured so far only as a direction: halving the batch made the prefill 34% slower.",
   },
   {
+    key: "QWEN4_PF_ATTN2",
+    label: "Attention of a piece in two halves (experimental)",
+    kind: "toggle",
+    group: PREFILL,
+    exactOnValue: true,
+    unsetBehavior: "Unset, or any value other than exactly 1: one pass a sub-chunk, as before.",
+    explanation:
+      "For a long prompt read in pieces, this runs the projection and the position-picking of every token of a piece first, and the attention of every token after that. It changes no result and is not faster by itself. It prepares a later change that reads the context's data from RAM once a layer instead of many times. It costs about 61 KB of GPU memory a token of the piece, so a piece holds fewer tokens.",
+  },
+  {
     key: "QWEN4_LM_WINBUF",
     label: "Expert window buffers in the prefill",
     kind: "number",
