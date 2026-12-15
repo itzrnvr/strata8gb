@@ -33,6 +33,34 @@ everything else were free.
   that is 0.9 ms. The next step is to split `r_attn` (indexer score, K/V fetch, attention) to confirm it.
 - The owner's own sessions (live log): each turn has a floor of about 3.4 s of reading even for 22 new tokens; a saved
   state is 9.1 KB a token (590.9 MB for 64,612 tokens), so a 1M-token state is about 9 GB.
+**The read at long context is bound by the PCIe bus.** `nvidia-smi dmon -s t` sampled during the read of 10,851 fresh tokens
+at 248K (31.5 s): the GPU received 16,000 to 18,500 MB/s for 24 s of it, about 318 GB in all, 29 MB for each new token. The
+experts are 3.4 MB of that; attention is the rest, about 26 MB a token (2.6 MB a layer), where a token needs the K and V
+of its 2,048 selected cells only: 1.3 MB a layer. Three arms on the same prompt (`QWEN4_PPT=2`; attention 14.9 s before):
+
+| Arm | Attention | Whole piece with the timing on | Reading without the timing |
+| --- | ---: | ---: | ---: |
+| `QWEN4_PF_SUB=512` (passes of 512) | 14.3 s | 24.2 s | 29.7 s against 34.6 s |
+| `QWEN4_NO_KVSTAGE` unset | 14.9 s | 29.7 s | 36.6 s; the staging did not engage (no room beside a piece) |
+| `QWEN4_KVC=8192` (8,192 blocks a layer, 359 to 253 expert slots) | 14.3 s | 28.4 s | 34.1 s; too small for a 248K context (62K blocks) |
+
+From the code (`r_attn`, a read-only study): the attention kernel takes 16 new tokens at a time, marks the blocks their
+selections need, and loads each block from the VRAM block cache if it is there, else from host RAM; a block needed by
+tokens of several tiles is fetched again for each. The cache holds 1,024 blocks a layer (4,096 cells); at 4K the whole
+context fits it, which is why attention costs 0.12 ms a token there.
+
+**The change this asks for: stream the context once a layer a piece.** A piece's selections and K/V are complete before
+any attention is computed (the attention layers of Phase A in two halves: projections, K/V and indexer writes, scoring and
+selection for every sub-chunk of the piece; then the attention of every sub-chunk, and the rest as today). Then, per
+attention layer and piece, the context's K and V go from host RAM to VRAM in tiles (say 32K cells, 20 MB), and every
+(token, selected cell) pair whose cell falls in the tile is accumulated into the token's running softmax state
+(5,385 tokens x 16 heads x 256 x 4 B = 89 MB, carved). Traffic at 248K: 10 layers x 159 MB = 1.6 GB a piece against about
+140 GB today. Estimate, not a measurement: attention 1.38 ms to about 0.05 ms a token; reading at 248K from 345 tok/s to
+about 1,400; at 1M a piece would stream 6.4 GB (0.4 s) instead of about 140 GB (8 s). The order of additions changes
+(running softmax across tiles), so the result is not bit-identical to today's path; the check is the two paths on one input.
+Writing at long context has its own growing cost: each step re-reads the indexer keys from host RAM, 186 MB a step at 291K
+(`QWEN4_PK_HOST=0` keeps them in VRAM: 640 B a context token).
+
 - Tools: `strata8gb-q4/lc_next.ps1` builds the next prompt of a step; the fixtures `lc-*.txt` are 4,041-token copies of
   the prose fixture with their lines shuffled; `q_win_df2.ps1 -CoolSec N` waits for a cool CPU inside the window's slot;
   every window runs in the foreground inside the shared queue (`moon-slot run inference --seconds 300 -- ssh winpc ...`)
