@@ -58,6 +58,15 @@ attention layer and piece, the context's K and V go from host RAM to VRAM in til
 140 GB today. Estimate, not a measurement: attention 1.38 ms to about 0.05 ms a token; reading at 248K from 345 tok/s to
 about 1,400; at 1M a piece would stream 6.4 GB (0.4 s) instead of about 140 GB (8 s). The order of additions changes
 (running softmax across tiles), so the result is not bit-identical to today's path; the check is the two paths on one input.
+**Step A of that change is built** (`QWEN4_PF_ATTN2`, `93aac12`, off by default; binary `5EA304E2` at `ae714ed`; engine
+test suite 273 passed, 0 failed): for attention layers a piece runs in two halves, first every sub-chunk's projections, K/V
+and indexer writes, scoring and selection, then every sub-chunk's attention and the rest. It keeps Q, the gate slice of the
+packed projections, the selections and their counts for the whole piece: 61,460 B a token, so a piece shrinks (a 4,041-token
+prompt: 11.67 s against 7.13 s, two pieces instead of one; at 248K: 36.8 s against 31.5 s). Parity at temperature 0.05, 128
+tokens, 4,041-token prompt: two default runs agree for 179 characters; the two-half runs agree with each other for 132 and
+with the defaults for 87; all three texts are plain prose on the passage. So the two-half path is not shown to be
+bit-identical; the acceptance test of the streamed path is a direct comparison of its output with the existing path.
+
 Writing at long context has its own growing cost: each step re-reads the indexer keys from host RAM, 186 MB a step at 291K
 (`QWEN4_PK_HOST=0` keeps them in VRAM: 640 B a context token).
 
