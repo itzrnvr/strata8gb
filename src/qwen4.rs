@@ -12086,6 +12086,142 @@ impl ABufs {
     }
 }
 
+/// Per-row work-buffer sizes of `Resident` for `t` rows, copied from `enable_resident`:
+/// PLE buffers 12467, `iqf`/`iqv` 12487, `apart`/`selc`/`selcnt` 12491, `res`..`rstd` 12492,
+/// `gate`/`mixed`/`mq8`/`out` 12493, `qkvz`/`co`/`o`/`oq8` 12494, `qf`/`qbuf` 12495,
+/// `logits` 12509 (`hcd = HC * n_embd`, `ch` at 12331). `ple_heads` is the PLE hash head
+/// count (`p.hash.head_count()`, 12465): `Hp` does not carry it. The `*_bytes` fields of
+/// `ABufs` have no allocation of their own and contribute nothing here.
+struct ABufSizes {
+    res: usize, xn: usize, lo: usize, act: usize, inj: usize, rstd: usize, gate: usize,
+    mixed: usize, mq8: usize, out: usize,
+    qkvz: usize, co: usize, o: usize, oq8: usize,
+    qf: usize, qbuf: usize, iqf: usize, iqv: usize, selc: usize, selcnt: usize, apart: usize,
+    logits: usize,
+    ple_emb: usize, ple_key: usize, ple_value: usize, ple_pg: usize, ple_pmv: usize,
+}
+
+fn abufs_sizes(hp: &Hp, ple_heads: usize, t: usize) -> ABufSizes {
+    let ne = hp.n_embd;
+    let hcd = HC * ne;
+    let ch = hp.ssm_state * (2 * hp.ssm_groups + hp.ssm_vheads);
+    let ple_on = hp.ple_layer.is_some();
+    ABufSizes {
+        res: t * hcd * 4, xn: t * hcd * 4, lo: t * 512 * 4, act: t * 512 * 4, inj: t * HC * 4, rstd: t * HC * 4, gate: t * hcd * 4,
+        mixed: t * ne * 4, mq8: t * q8b(ne), out: t * ne * 4,
+        qkvz: t * 16384 * 4, co: t * ch * 4, o: t * 8192 * 4, oq8: t * q8b(8192),
+        qf: t * (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4, qbuf: t * hp.n_head * hp.head_dim * 4,
+        iqf: t * (hp.idx_heads + 1) * hp.idx_dim * 4, iqv: t * hp.idx_heads * hp.idx_dim * 4,
+        selc: t * (hp.idx_topk + hp.kpool) * 4, selcnt: t * 4,
+        apart: 2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4,
+        logits: t * hp.n_expert * 4 + 256,
+        ple_emb: if ple_on { t * ple_heads * hp.ple_dim * 4 } else { 0 },
+        ple_key: if ple_on { t * hcd * 4 } else { 0 },
+        ple_value: if ple_on { t * ne * 4 } else { 0 },
+        ple_pg: if ple_on { t * HC * 4 } else { 0 },
+        ple_pmv: if ple_on { t * 4 } else { 0 },
+    }
+}
+
+/// Bytes of one wide Phase A arena for `t` rows: every work buffer aligned up to 256.
+fn abufs_bytes(hp: &Hp, ple_heads: usize, t: usize) -> usize {
+    let s = abufs_sizes(hp, ple_heads, t);
+    let a = |n: usize| (n + 255) / 256 * 256;
+    a(s.res) + a(s.xn) + a(s.lo) + a(s.act) + a(s.inj) + a(s.rstd) + a(s.gate)
+        + a(s.mixed) + a(s.mq8) + a(s.out)
+        + a(s.qkvz) + a(s.co) + a(s.o) + a(s.oq8)
+        + a(s.qf) + a(s.qbuf) + a(s.iqf) + a(s.iqv) + a(s.selc) + a(s.selcnt) + a(s.apart)
+        + a(s.logits)
+        + a(s.ple_emb) + a(s.ple_key) + a(s.ple_value) + a(s.ple_pg) + a(s.ple_pmv)
+}
+
+/// `QWEN4_PF_SUB`: 0 (off) unless the value is a number wider than the resident tile batch `tb`.
+fn lm_wide_sub_of(tb: usize, v: Option<&str>) -> usize {
+    match v.and_then(|v| v.parse::<usize>().ok()) {
+        Some(n) if n > tb => n,
+        _ => 0,
+    }
+}
+
+/// The wide bundle: `ABufs::from_resident(r)` with every work address moved into the arena at
+/// `base` (each buffer aligned to 256, in `ABufs` field order) and the size fields set to the
+/// `n`-row sizes. Called once a prefill, only when the switch is on; the asserts compare each
+/// arena slice with the resident allocation scaled to `n` rows, so a wrong size formula
+/// panics here instead of corrupting the expert buffers beside the arena. `apart` and
+/// `logits` keep their `max(..)` / `+ 256` terms in that scaling: the plain
+/// `r.bytes / r.tb * n` would overshoot `logits` by `256 / r.tb` a row (768 bytes at
+/// `r.tb = 128`, `n = 512`) and could never hold.
+fn abufs_wide(r: &Resident, hp: &Hp, ple_heads: usize, n: usize, base: u64) -> ABufs {
+    let s = abufs_sizes(hp, ple_heads, n);
+    let exact = |name: &str, sz: usize, rb: usize| {
+        assert!(sz == rb / r.tb * n, "QWEN4_PF_SUB arena {}: {} != resident {} / {} * {}", name, sz, rb, r.tb, n);
+    };
+    exact("res", s.res, r.res.bytes);
+    exact("xn", s.xn, r.xn.bytes);
+    exact("lo", s.lo, r.lo.bytes);
+    exact("act", s.act, r.act.bytes);
+    exact("inj", s.inj, r.inj.bytes);
+    exact("rstd", s.rstd, r.rstd.bytes);
+    exact("gate", s.gate, r.gate.bytes);
+    exact("mixed", s.mixed, r.mixed.bytes);
+    exact("mq8", s.mq8, r.mq8.bytes);
+    exact("out", s.out, r.out.bytes);
+    exact("qkvz", s.qkvz, r.qkvz.bytes);
+    exact("co", s.co, r.co.bytes);
+    exact("o", s.o, r.o.bytes);
+    exact("oq8", s.oq8, r.oq8.bytes);
+    exact("qf", s.qf, r.qf.bytes);
+    exact("qbuf", s.qbuf, r.qbuf.bytes);
+    exact("iqf", s.iqf, r.iqf.bytes);
+    exact("iqv", s.iqv, r.iqv.bytes);
+    exact("selc", s.selc, r.selc.bytes);
+    exact("selcnt", s.selcnt, r.selcnt.bytes);
+    assert!(s.apart >= r.apart.bytes / r.tb.max(64) * n.max(64), "QWEN4_PF_SUB arena apart: {} < resident {} scaled to {n} rows", s.apart, r.apart.bytes);
+    assert!(s.logits >= (r.logits.bytes - 256) / r.tb * n + 256, "QWEN4_PF_SUB arena logits: {} < resident {} scaled to {n} rows", s.logits, r.logits.bytes);
+    if let Some((emb, key, value, pg, pmv, _, _, _, _, _, _)) = r.ple.as_ref() {
+        exact("ple_emb", s.ple_emb, emb.bytes);
+        exact("ple_key", s.ple_key, key.bytes);
+        exact("ple_value", s.ple_value, value.bytes);
+        exact("ple_pg", s.ple_pg, pg.bytes);
+        exact("ple_pmv", s.ple_pmv, pmv.bytes);
+    }
+    let mut a = ABufs::from_resident(r);
+    let mut o = base;
+    let mut take = |sz: usize| { let p = o; o += ((sz + 255) / 256 * 256) as u64; p };
+    a.res = take(s.res);
+    a.xn = take(s.xn);
+    a.lo = take(s.lo);
+    a.act = take(s.act);
+    a.inj = take(s.inj);
+    a.rstd = take(s.rstd);
+    a.gate = take(s.gate);
+    a.mixed = take(s.mixed);
+    a.mq8 = take(s.mq8);
+    a.out = take(s.out);
+    a.qkvz = take(s.qkvz);
+    a.co = take(s.co);
+    a.o = take(s.o);
+    a.oq8 = take(s.oq8);
+    a.qf = take(s.qf);
+    a.qbuf = take(s.qbuf);
+    a.iqf = take(s.iqf);
+    a.iqv = take(s.iqv);
+    a.selc = take(s.selc);
+    a.selcnt = take(s.selcnt);
+    a.apart = take(s.apart);
+    a.logits = take(s.logits);
+    a.ple_emb = take(s.ple_emb);
+    a.ple_key = take(s.ple_key);
+    a.ple_value = take(s.ple_value);
+    a.ple_pg = take(s.ple_pg);
+    a.ple_pmv = take(s.ple_pmv);
+    a.gate_bytes = s.gate;
+    a.apart_bytes = s.apart;
+    a.qf_bytes = s.qf;
+    assert!(o == base + (abufs_bytes(hp, ple_heads, n) as u64), "QWEN4_PF_SUB arena: bundle takes {} bytes, abufs_bytes says {}", o - base, abufs_bytes(hp, ple_heads, n));
+    a
+}
+
 fn q8b(n: usize) -> usize {
     n / 32 * 36
 }
@@ -16175,15 +16311,28 @@ impl<'a> Model<'a> {
         if off || q < 1 || q > n_expert || !q.is_power_of_two() || n_expert % q != 0 { n_expert } else { q }
     }
 
+    /// The `QWEN4_PF_SUB` arena of this model: `(rows, bytes)`, both 0 when the switch is off
+    /// (unset, empty, not a number, or not wider than the resident tile batch), with no
+    /// resident buffers, or while DFlash2 taps capture rows through `&Resident`. Read once a
+    /// prefill (and once in `can_prefill_lm`); the pure planners take the bytes as an argument.
+    fn lm_wide(&self) -> (usize, usize) {
+        if df2_taps_enabled() { return (0, 0); }
+        let Some(r) = self.res_gpu.as_ref() else { return (0, 0); };
+        let n = lm_wide_sub_of(r.tb, envv("QWEN4_PF_SUB"));
+        if n == 0 { return (0, 0); }
+        let ple_heads = self.ple.as_ref().map(|p| p.hash.head_count()).unwrap_or(0);
+        (n, abufs_bytes(&self.hp, ple_heads, n))
+    }
+
     /// Expert-cache bytes `prefill_lm2` carves for a super-chunk of `pre_s` tokens: `n_bufs` GPU expert buffers
     /// of `buf_experts` experts, the per-token arrays of the super-chunk, the per-pair scratch of its phase-B
     /// pass (`out_all` only without the fused combine), and the tables (a slot table for every window of every
-    /// layer, and the tile list of one window).
+    /// layer, and the tile list of one window). `wide_bytes` is the `QWEN4_PF_SUB` arena (0 when off).
     fn lm_required_cache_bytes_for(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
         pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
-        n_bufs: usize, buf_experts: usize, comb_res: bool,
+        n_bufs: usize, buf_experts: usize, comb_res: bool, wide_bytes: usize,
     ) -> usize {
         let align256 = |n: usize| (n + 255) / 256 * 256;
         let hcd = HC * n_embd;
@@ -16208,6 +16357,7 @@ impl<'a> Model<'a> {
             + align256(n_layer * n_expert * 4)
             + align256(n_layer * n_win * 3 * n_expert * 8)
             + align256(n_layer * 16)
+            + wide_bytes
     }
 
     /// Total expert-cache bytes required by `prefill_lm2` for a super-chunk of `pre_s` tokens
@@ -16216,11 +16366,11 @@ impl<'a> Model<'a> {
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
         pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
-        n_lay_bufs: usize,
+        n_lay_bufs: usize, wide_bytes: usize,
     ) -> usize {
         Self::lm_required_cache_bytes_for(
             n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
-            pre_s, routed_x_bytes, gate_up_bytes, n_lay_bufs, n_expert, true,
+            pre_s, routed_x_bytes, gate_up_bytes, n_lay_bufs, n_expert, true, wide_bytes,
         )
     }
 
@@ -16228,11 +16378,11 @@ impl<'a> Model<'a> {
     fn lm_required_cache_bytes(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
-        pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
+        pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize, wide_bytes: usize,
     ) -> usize {
         Self::lm_required_cache_bytes_nbufs(
             n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
-            pre_s, routed_x_bytes, gate_up_bytes, 2,
+            pre_s, routed_x_bytes, gate_up_bytes, 2, wide_bytes,
         )
     }
 
@@ -16245,11 +16395,11 @@ impl<'a> Model<'a> {
     fn lm_buffers(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
-        min_s: usize, n_tok: usize, routed_x_bytes: usize, gate_up_bytes: usize, cbytes: usize,
+        min_s: usize, n_tok: usize, routed_x_bytes: usize, gate_up_bytes: usize, cbytes: usize, wide_bytes: usize,
     ) -> (usize, usize) {
         let comb_res = envv("QWEN4_NO_COMBRES").is_none();
         let need = |nb: usize, q: usize, s: usize| Self::lm_required_cache_bytes_for(
-            n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used, s, routed_x_bytes, gate_up_bytes, nb, q, comb_res,
+            n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used, s, routed_x_bytes, gate_up_bytes, nb, q, comb_res, wide_bytes,
         );
         let two_fit = |q: usize| need(2, q, min_s.max(1)) <= cbytes;
         // whole layers: two buffers when they fit, as before the expert windows
@@ -16313,12 +16463,13 @@ impl<'a> Model<'a> {
         };
         let hp = &self.hp;
         let (_, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(hp.n_embd, hp.n_ff_exp);
+        let (_, wide_bytes) = self.lm_wide();
         let pre_s = n_tok.min(256).max(1);
-        let (n_bufs, q) = Self::lm_buffers(hp.n_layer, hp.n_expert, slot, hp.n_embd, hp.n_ff_exp, hp.n_used, pre_s, n_tok, routed_x_bytes, gate_up_bytes, cbytes);
+        let (n_bufs, q) = Self::lm_buffers(hp.n_layer, hp.n_expert, slot, hp.n_embd, hp.n_ff_exp, hp.n_used, pre_s, n_tok, routed_x_bytes, gate_up_bytes, cbytes, wide_bytes);
         let need = Self::lm_required_cache_bytes_for(
             hp.n_layer, hp.n_expert, slot,
             hp.n_embd, hp.n_ff_exp, hp.n_used,
-            pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q, envv("QWEN4_NO_COMBRES").is_none(),
+            pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q, envv("QWEN4_NO_COMBRES").is_none(), wide_bytes,
         );
         if cbytes < need { Some((cbytes, need)) } else { None }
     }
@@ -16350,7 +16501,12 @@ impl<'a> Model<'a> {
             cm.warm_cancel(g, &mut c);
             cm.drain(g, &mut c);
         }
-        let sub = r.tb.min(envv("QWEN4_SUBMAX").and_then(|v| v.parse().ok()).unwrap_or(512));
+        // QWEN4_PF_SUB: Phase A runs wider sub-chunks on an arena carved from the expert cache
+        // (below). With DFlash2 taps on, `df2_capture_residual` reads `r.mixed` through
+        // `&Resident` inside the Phase A loop, so the arena would read the wrong rows: the
+        // switch stays off then (`lm_wide` checks the taps too, for `can_prefill_lm`).
+        let (wide_n, wide_bytes) = if df2_on { (0, 0) } else { self.lm_wide() };
+        let sub = if wide_n > 0 { wide_n } else { r.tb.min(envv("QWEN4_SUBMAX").and_then(|v| v.parse().ok()).unwrap_or(512)) };
         let api = &g.cu.api;
         // carve the VRAM expert cache: [expert buffer 0][expert buffer 1][res][mq8][inj][ids][wts][sg]
         let (cbase, slot, cbytes) = {
@@ -16367,10 +16523,10 @@ impl<'a> Model<'a> {
         let (direct_x, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(ne, ff);
         let min_s = toks.len().min(256).max(1);
         let comb_res = envv("QWEN4_NO_COMBRES").is_none();
-        let (n_bufs, q_exp) = Self::lm_buffers(hp.n_layer, nx, slot, ne, ff, k, min_s, toks.len(), routed_x_bytes, gate_up_bytes, cbytes);
+        let (n_bufs, q_exp) = Self::lm_buffers(hp.n_layer, nx, slot, ne, ff, k, min_s, toks.len(), routed_x_bytes, gate_up_bytes, cbytes, wide_bytes);
         let n_win = nx / q_exp;                     // expert windows a layer takes
         let lbuf = q_exp * slot;                    // bytes of one GPU expert buffer
-        let need_for = |pre_s: usize| Self::lm_required_cache_bytes_for(hp.n_layer, nx, slot, ne, ff, k, pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q_exp, comb_res);
+        let need_for = |pre_s: usize| Self::lm_required_cache_bytes_for(hp.n_layer, nx, slot, ne, ff, k, pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q_exp, comb_res, wide_bytes);
         let overlap_experts = match envv("QWEN4_PREFILL_DMA_OVERLAP").as_deref() {
             Some("1") => true,
             Some("0") => false,
@@ -16385,10 +16541,10 @@ impl<'a> Model<'a> {
         self.kv_grow(cells_end + 64)?;           // before the host K/V is staged and written
         let stage_kv = r.kv_host && envv("QWEN4_NO_KVSTAGE").is_none() && {
             let need = cells_end * (krow + vrow) + 4096;
-            cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192) >= need + 4096 * per_tok
+            cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192 + wide_bytes) >= need + 4096 * per_tok
         };
         let kv_stage_bytes = if stage_kv { (cells_end * krow + 255) / 256 * 256 + (cells_end * vrow + 255) / 256 * 256 } else { 0 };
-        let avail = cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192 + kv_stage_bytes);
+        let avail = cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192 + kv_stage_bytes + wide_bytes);
         let s_cap = Self::lm_super_chunk(PRE_MAX, min_s, avail, per_tok,
             envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()), cbytes, |s| need_for(s) + kv_stage_bytes);
         // a piece is as long as the prompt makes it, not a multiple of 256: when one piece fewer fits at that
@@ -16426,9 +16582,19 @@ impl<'a> Model<'a> {
         let shp = carve(hp.n_layer * 16);                          // per layer: shared gate|up, shared down
         let gpu_sort = envv("QWEN4_HOST_SORT").is_none();
         let (kst, vst) = if stage_kv { (carve(cells_end * krow), carve(cells_end * vrow)) } else { (0u64, 0u64) }; // [u64 shared gate|up, u64 shared down][seg_start 256][seg_cnt 256][sh start, sh cnt][perm][inv]
+        let wide_base = if wide_n > 0 { carve(wide_bytes) } else { 0 };
+        if wide_n > 0 {
+            assert!(wide_base + (wide_bytes as u64) <= cbase + (cbytes as u64), "QWEN4_PF_SUB arena {wide_base}+{wide_bytes} outside the expert cache {cbase}+{cbytes}");
+        }
         if off > cbytes {
             return Err("expert cache too small for layer-major prefill".into());
         }
+        let a_wide = if wide_n > 0 {
+            let ple_heads = self.ple.as_ref().map(|p| p.hash.head_count()).unwrap_or(0);
+            abufs_wide(r, hp, ple_heads, wide_n, wide_base)
+        } else {
+            ABufs::from_resident(r)
+        };
         // pinned staging for the experts of one GPU buffer, two halves
         let tabh = *PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
         // the staging holds two whole layers: the decode warm start after this prefill stages whole layers in it
@@ -16701,7 +16867,8 @@ impl<'a> Model<'a> {
                     let mut c0 = 0;
                     while c0 < n {
                         let len = (n - c0).min(sub);
-                        let a = ABufs::from_resident(r);
+                        // the wide arena bundle when QWEN4_PF_SUB is on, the resident buffers as before when it is off
+                        let a = if wide_n > 0 { a_wide } else { ABufs::from_resident(r) };
                         let rs = res_all + (c0 * hcd * 4) as u64;
                         g.cu.dtod_async(a.res, rs, len * hcd * 4, g.cu.st_main)?;
                         if df2_on {
@@ -16754,7 +16921,7 @@ impl<'a> Model<'a> {
                             self.r_hc_mix(r, &a, &l.hc_ffn, len);
                         }
                         if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_FFN, t, Some(hp.recr[il])); }
-                        self.rmv(&l.gate_inp, a.mixed, a.mq8, a.logits, len);
+                        self.rmv_a(&l.gate_inp, &a, a.mixed, a.mq8, a.logits, len);
                         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
                             (a.logits, nx as i32, k as i32, ids_all + (c0 * k * 4) as u64, wts_all + (c0 * k * 4) as u64, gl.gsh.ptr, a.mixed, ne as i32, sg_all + (c0 * 4) as u64);
                         self.rl(r.f.route2, (len as u32, 1, 1), nx as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
@@ -18871,8 +19038,8 @@ mod lm_cache_tests {
     fn small_expert_cache_triggers_chunked_fallback_and_large_allows_lm() {
         // Qwen4-35B-A3B geometry
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_000, 2048, 512, 8);
-        let need_2buf = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4);
-        let need_1buf = Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 1);
+        let need_2buf = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 0);
+        let need_1buf = Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 1, 0);
         // 250 slots (0.475 GB) is below 1-buffer minimum and falls back to chunked
         assert!(250 * slot < need_1buf, "250 slots ({}) must be below 1-buf need ({})", 250 * slot, need_1buf);
         // 360 slots (0.684 GB, 4.0 GB VRAM budget!) fits 1-buffer layer-major prefill
@@ -18892,7 +19059,7 @@ mod lm_cache_tests {
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
         let (rx, gu) = (q8b(ne), 0);      // compact gate|up, routed rows gathered
         let a = |n: usize| (n + 255) / 256 * 256;
-        let for_ = |pre_s: usize, nb: usize, q: usize, comb_res: bool| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, rx, gu, nb, q, comb_res);
+        let for_ = |pre_s: usize, nb: usize, q: usize, comb_res: bool| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, rx, gu, nb, q, comb_res, 0);
         let (whole, win) = (for_(2021, 1, n_expert, true), for_(2021, 1, 64, true));
         let ntile = (2021 * k + 63) / 64 + n_expert + 1;
         // 192 experts less in the buffer, three slot tables more a layer, and the tile list of a window
@@ -18900,8 +19067,8 @@ mod lm_cache_tests {
         let cbytes = 307 * slot;
         assert!(whole > cbytes && win <= cbytes, "a 2,021-token super-chunk: whole layer {whole}, 64-expert window {win}, cache {cbytes}");
         // the whole-layer functions keep their numbers
-        assert_eq!(Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 1), for_(256, 1, n_expert, true));
-        assert_eq!(Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu), for_(256, 2, n_expert, true));
+        assert_eq!(Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 1, 0), for_(256, 1, n_expert, true));
+        assert_eq!(Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 0), for_(256, 2, n_expert, true));
         // two 64-expert buffers are 128 experts: still less than one layer buffer
         assert!(for_(256, 2, 64, true) < for_(256, 1, n_expert, true));
         // without the fused combine the unfused output rows are back
@@ -18914,7 +19081,7 @@ mod lm_cache_tests {
     fn expert_windows_hold_a_4k_prompt_in_one_super_chunk() {
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
         let cbytes = 307 * slot;
-        let need = |pre_s: usize, q: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, q, true);
+        let need = |pre_s: usize, q: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, q, true, 0);
         assert!(need(3840, 64) <= cbytes && need(4096, 64) > cbytes);
         assert!(need(4096, 32) <= cbytes);
         // at the prompt's own length the 64-expert buffer is 0.42 MB short (a Q8_1 row is 36 bytes a block of 32)
@@ -18934,6 +19101,20 @@ mod lm_cache_tests {
         assert_eq!(sc(2_500_000, 2_500_000, Some(1024)), 1024);
         assert_eq!(sc(100_000, 100_000, None), 256);
         assert_eq!(Model::lm_super_chunk(32_768, 256, 900_000_000, 1, None, usize::MAX, |_| 0), 32_768);
+    }
+
+    /// The `QWEN4_PF_SUB` arena enters the scratch whole: a super-chunk that fitted the cache
+    /// without it steps down with it.
+    #[test]
+    fn wide_arena_bytes_are_part_of_the_scratch() {
+        let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
+        let arena = 5_000_000usize;
+        let need = |pre_s: usize, wide: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, q8b(ne), 0, 1, 32, true, wide);
+        assert_eq!(need(256, arena) - need(256, 0), arena, "the arena adds exactly its bytes");
+        let cbytes = need(4096, 0);
+        let sc = |wide: usize| Model::lm_super_chunk(32_768, 256, 10_000_000_000, 1, None, cbytes, |s| need(s, wide));
+        assert_eq!(sc(0), 4096, "without the arena 4,096 tokens fit exactly");
+        assert!(sc(arena) < sc(0), "with the arena the piece shrinks ({} tokens)", sc(arena));
     }
 }
 
@@ -19029,6 +19210,37 @@ mod default_switches_tests {
         assert!(!Model::lm_two_window_buffers(Some("0"), true, true), "QWEN4_LM_WINBUF=0 asks for one");
         assert!(!Model::lm_two_window_buffers(Some("1"), true, true));
         assert!(!Model::lm_two_window_buffers(Some("abc"), true, true), "a value that is not 2 is one buffer, as before");
+    }
+
+    #[test]
+    fn pf_sub_is_off_unless_wider_than_the_resident_batch() {
+        assert_eq!(lm_wide_sub_of(128, None), 0);
+        assert_eq!(lm_wide_sub_of(128, Some("0")), 0);
+        assert_eq!(lm_wide_sub_of(128, Some("128")), 0, "not wider than the resident tile batch");
+        assert_eq!(lm_wide_sub_of(128, Some("512")), 512);
+        assert_eq!(lm_wide_sub_of(128, Some("abc")), 0);
+        assert_eq!(lm_wide_sub_of(128, Some("")), 0);
+        assert_eq!(lm_wide_sub_of(512, Some("256")), 0);
+    }
+
+    #[test]
+    fn wide_arena_bytes_scale_with_rows() {
+        // the real model's shape (built as in `budget_tests::qwen4_hp`); 16 PLE heads
+        let hp = Hp {
+            n_layer: 40, n_embd: 2048, n_ff_exp: 512,
+            n_head: 16, n_head_kv: 2, head_dim: 256, n_rot: 64,
+            n_expert: 256, n_used: 8, rope_base: 1e6, eps: 1e-6,
+            ssm_conv: 4, ssm_state: 128, ssm_groups: 16, ssm_vheads: 32,
+            recr: vec![true; 40], ple_layer: Some(1),
+            ple_ngram: 2, ple_conv: 4, ple_dim: 256,
+            idx_heads: 4, idx_dim: 128, idx_topk: 2048, kpool: 4,
+        };
+        assert!(abufs_bytes(&hp, 16, 256) > 0);
+        // every buffer is linear in the rows and a multiple of 256 at 256 rows or more,
+        // except `logits`, whose allocation carries a constant +256 (12509): doubling the
+        // rows drops that one 256, so the plain `2 *` identity is out by exactly 256
+        assert_eq!(abufs_bytes(&hp, 16, 512) + 256, 2 * abufs_bytes(&hp, 16, 256));
+        assert_eq!(abufs_bytes(&hp, 16, 1024) + 256, 2 * abufs_bytes(&hp, 16, 512));
     }
 }
 
