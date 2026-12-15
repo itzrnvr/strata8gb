@@ -12052,6 +12052,40 @@ pub struct Resident {
     d_ple: u64,
 }
 
+/// Raw device addresses of `Resident`'s per-token work buffers (the ones sized for `tb` rows):
+/// Phase A's functions take these addresses instead of reading them out of `&Resident`, so a
+/// wider Phase A can run on scratch carved elsewhere. Everything else (per-layer state, the
+/// function table, `tb`) still comes from `&Resident`. `apart_bytes`/`qf_bytes` ride along
+/// because the attention and GDN kernels size their splits from those buffers' byte counts.
+#[derive(Clone, Copy)]
+pub struct ABufs {
+    res: u64, xn: u64, lo: u64, act: u64, inj: u64, rstd: u64, gate: u64,
+    mixed: u64, mq8: u64, out: u64,
+    qkvz: u64, co: u64, o: u64, oq8: u64,
+    qf: u64, qbuf: u64, iqf: u64, iqv: u64, selc: u64, selcnt: u64, apart: u64,
+    logits: u64,
+    ple_emb: u64, ple_key: u64, ple_value: u64, ple_pg: u64, ple_pmv: u64,
+    gate_bytes: usize, apart_bytes: usize, qf_bytes: usize,
+}
+
+impl ABufs {
+    pub fn from_resident(r: &Resident) -> ABufs {
+        let (ple_emb, ple_key, ple_value, ple_pg, ple_pmv) = match r.ple.as_ref() {
+            Some((emb, key, value, pg, pmv, _, _, _, _, _, _)) => (emb.ptr, key.ptr, value.ptr, pg.ptr, pmv.ptr),
+            None => (0, 0, 0, 0, 0),
+        };
+        ABufs {
+            res: r.res.ptr, xn: r.xn.ptr, lo: r.lo.ptr, act: r.act.ptr, inj: r.inj.ptr, rstd: r.rstd.ptr, gate: r.gate.ptr,
+            mixed: r.mixed.ptr, mq8: r.mq8.ptr, out: r.out.ptr,
+            qkvz: r.qkvz.ptr, co: r.co.ptr, o: r.o.ptr, oq8: r.oq8.ptr,
+            qf: r.qf.ptr, qbuf: r.qbuf.ptr, iqf: r.iqf.ptr, iqv: r.iqv.ptr, selc: r.selc.ptr, selcnt: r.selcnt.ptr, apart: r.apart.ptr,
+            logits: r.logits.ptr,
+            ple_emb, ple_key, ple_value, ple_pg, ple_pmv,
+            gate_bytes: r.gate.bytes, apart_bytes: r.apart.bytes, qf_bytes: r.qf.bytes,
+        }
+    }
+}
+
 fn q8b(n: usize) -> usize {
     n / 32 * 36
 }
@@ -12544,6 +12578,16 @@ impl<'a> Model<'a> {
 
     /// y[nc][n_out] = W x for nc columns; x is f32 (float weights) or Q8_1 (quantized weights).
     fn rmv(&self, w: &Mat, x_f32: u64, x_q8: u64, y: u64, nc: usize) {
+        let a = match self.res_gpu.as_ref() {
+            Some(r) => ABufs::from_resident(r),
+            // No resident buffers: rmv_a still expects the resident path for Q8R weights and
+            // otherwise falls through to the matvec kernel, exactly as rmv did.
+            None => ABufs { res: 0, xn: 0, lo: 0, act: 0, inj: 0, rstd: 0, gate: 0, mixed: 0, mq8: 0, out: 0, qkvz: 0, co: 0, o: 0, oq8: 0, qf: 0, qbuf: 0, iqf: 0, iqv: 0, selc: 0, selcnt: 0, apart: 0, logits: 0, ple_emb: 0, ple_key: 0, ple_value: 0, ple_pg: 0, ple_pmv: 0, gate_bytes: 0, apart_bytes: 0, qf_bytes: 0 },
+        };
+        self.rmv_a(w, &a, x_f32, x_q8, y, nc);
+    }
+
+    fn rmv_a(&self, w: &Mat, a: &ABufs, x_f32: u64, x_q8: u64, y: u64, nc: usize) {
         let g = self.gpu.as_ref().unwrap();
         assert!(w.dev != 0 && nc >= 1);
         if w.dev_ty == Q8R {
@@ -12565,13 +12609,13 @@ impl<'a> Model<'a> {
                 // f16 tensor cores; split K when the output is narrow (HC down-projection: 8192 -> 260)
                 let nblk = ((w.n_out + 127) / 128) * ((nc + 63) / 64);
                 let mut ks = 1usize;
-                while nblk * ks < 184 && ks < 16 && w.n_in / 32 >= ks * 2 * 4 && (ks * 2) * nc * w.n_out * 4 <= r.gate.bytes { ks *= 2; }
-                let yp0 = if ks > 1 { r.gate.ptr } else { y };
+                while nblk * ks < 184 && ks < 16 && w.n_in / 32 >= ks * 2 * 4 && (ks * 2) * nc * w.n_out * 4 <= a.gate_bytes { ks *= 2; }
+                let yp0 = if ks > 1 { a.gate } else { y };
                 let (mut xp, mut wq, mut wdp, mut yp, mut t, mut n, mut kk) = (x_f32, w.dev, wd, yp0, nc as i32, w.n_out as i32, w.n_in as i32);
                 self.rl(r.f.gemm_q8r_h, (((w.n_out + 127) / 128) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut 0u64), cp(&mut 0u64), cp(&mut 0i32)]);
                 if ks > 1 {
                     let tot = nc * w.n_out;
-                    let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                    let (mut q0, mut q1, mut q2, mut q3) = (a.gate, y, tot as i32, ks as i32);
                     self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                 }
                 return;
@@ -12580,11 +12624,11 @@ impl<'a> Model<'a> {
                 let nblk = ((w.n_out + 63) / 64) * ((nc + 63) / 64);
                 if nblk < 128 && w.n_in >= 2048 {
                     let mut ks = 8usize;
-                    while ks > 1 && (w.n_in % (ks * 16) != 0 || ks * nc * w.n_out * 4 > r.gate.bytes) { ks /= 2; }
-                    let (mut xp, mut wq, mut wdp, mut pp, mut t, mut n, mut kk, mut kz) = (x_f32, w.dev, wd, r.gate.ptr, nc as i32, w.n_out as i32, w.n_in as i32, ks as i32);
+                    while ks > 1 && (w.n_in % (ks * 16) != 0 || ks * nc * w.n_out * 4 > a.gate_bytes) { ks /= 2; }
+                    let (mut xp, mut wq, mut wdp, mut pp, mut t, mut n, mut kk, mut kz) = (x_f32, w.dev, wd, a.gate, nc as i32, w.n_out as i32, w.n_in as i32, ks as i32);
                     self.rl(r.f.gemm_q8r_sk, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 128, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut pp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut kz)]);
                     let tot = nc * w.n_out;
-                    let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                    let (mut q0, mut q1, mut q2, mut q3) = (a.gate, y, tot as i32, ks as i32);
                     self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                 } else {
                     let (mut xp, mut wq, mut wdp, mut yp, mut t, mut n, mut kk) = (x_f32, w.dev, wd, y, nc as i32, w.n_out as i32, w.n_in as i32);
@@ -12624,11 +12668,11 @@ impl<'a> Model<'a> {
                 let nblk = ((w.n_out + 63) / 64) * ((nc + 63) / 64);
                 if matches!(w.dev_ty, GgmlType::F16) && x_f32 != 0 && nblk < 128 && w.n_in >= 2048 {
                     let mut ks = 8usize;
-                    while ks > 1 && (w.n_in % (ks * 16) != 0 || ks * nc * w.n_out * 4 > r.gate.bytes) { ks /= 2; }
-                    let (mut xp, mut wp, mut pp, mut t, mut n, mut kk, mut kz) = (x_f32, w.dev, r.gate.ptr, nc as i32, w.n_out as i32, w.n_in as i32, ks as i32);
+                    while ks > 1 && (w.n_in % (ks * 16) != 0 || ks * nc * w.n_out * 4 > a.gate_bytes) { ks /= 2; }
+                    let (mut xp, mut wp, mut pp, mut t, mut n, mut kk, mut kz) = (x_f32, w.dev, a.gate, nc as i32, w.n_out as i32, w.n_in as i32, ks as i32);
                     self.rl(r.f.gemm_f16_sk, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 128, &mut [cp(&mut xp), cp(&mut wp), cp(&mut pp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut kz)]);
                     let tot = nc * w.n_out;
-                    let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                    let (mut q0, mut q1, mut q2, mut q3) = (a.gate, y, tot as i32, ks as i32);
                     self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                     return;
                 }
@@ -12637,8 +12681,8 @@ impl<'a> Model<'a> {
                     let (mut xp, mut wp, mut yp, mut t, mut n, mut kk, mut wt) = (x_f32, w.dev, y, nc as i32, w.n_out as i32, w.n_in as i32, wty);
                     let nblk = ((w.n_out + 63) / 64) * ((nc + 63) / 64);
                     let mut ks = 1usize;
-                    while nblk * ks < 184 && ks < 8 && w.n_in >= ks * 2 * 256 && (ks * 2) * nc * w.n_out * 4 <= r.gate.bytes && envv("QWEN4_FP_NOSPLIT").is_none() { ks *= 2; }
-                    if ks > 1 { yp = r.gate.ptr; }
+                    while nblk * ks < 184 && ks < 8 && w.n_in >= ks * 2 * 256 && (ks * 2) * nc * w.n_out * 4 <= a.gate_bytes && envv("QWEN4_FP_NOSPLIT").is_none() { ks *= 2; }
+                    if ks > 1 { yp = a.gate; }
                     let use_tc = envv("QWEN4_FPTC").is_some() && w.n_in % 32 == 0;
                     let fp_check = use_tc && envv("QWEN4_FPTC_CHECK").is_some() && FPTC_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6;
                     if fp_check {
@@ -12647,7 +12691,7 @@ impl<'a> Model<'a> {
                         self.rl(r.f.gemm_fp, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut wt)]);
                         if ks > 1 {
                             let tot = nc * w.n_out;
-                            let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                            let (mut q0, mut q1, mut q2, mut q3) = (a.gate, y, tot as i32, ks as i32);
                             self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                         }
                         g.cu.sync().unwrap();
@@ -12674,7 +12718,7 @@ impl<'a> Model<'a> {
                     }
                     if ks > 1 {
                         let tot = nc * w.n_out;
-                        let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                        let (mut q0, mut q1, mut q2, mut q3) = (a.gate, y, tot as i32, ks as i32);
                         self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                     }
                     if let Some((ex, rows, cols)) = FPTC_REF.with(|c| c.borrow_mut().take()) {
@@ -12862,11 +12906,11 @@ impl<'a> Model<'a> {
         self.rl(r.f.mtp_in, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
         self.rmv(&mt.eh, r.mx.ptr, r.mxq.ptr, r.res.ptr, t * HC); // per stream: eh_proj([e ; h_s]) -> the MTP residual
         let l = &mt.layer;
-        self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, t);
-        self.r_hc_mix(r, &l.hc_attn, t);
-        self.r_attn(r, l, gl, pos0, t)?;
-        self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
-        self.r_hc_mix(r, &l.hc_ffn, t);
+        self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
+        self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_attn, t);
+        self.r_attn(r, &ABufs::from_resident(r), l, gl, pos0, t)?;
+        self.r_post_norm(r, &ABufs::from_resident(r), gl.hc_ffn_norm.ptr, t);
+        self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_ffn, t);
         self.r_moe(r, hp.n_layer, l, gl, t, pos0);
         self.r_moe_post_norm(r, 0, t);
         st.mtp_pos = pos0 + t;
@@ -12874,13 +12918,13 @@ impl<'a> Model<'a> {
             g.cu.sync()?;
             return Ok(None);
         }
-        self.r_norm(r, r.res.ptr + ((t - 1) * hcd * 4) as u64, headn.ptr, 1);
+        self.r_norm(r, &ABufs::from_resident(r), r.res.ptr + ((t - 1) * hcd * 4) as u64, headn.ptr, 1);
         if chain {
             // the seed of the next chained draft: this row after its head norm, which the next call's hnorm takes again
             // (the reference's forward_mtp does the same with its seeds)
             g.cu.dtod_async(r.mtp_seed.ptr, r.xn.ptr, hcd * 4, g.cu.st_main)?;
         }
-        self.r_hc_mix(r, &mt.head, 1);
+        self.r_hc_mix(r, &ABufs::from_resident(r), &mt.head, 1);
         // Match the native head over the full vocabulary by default. An explicit shortlist trades proposal coverage for cost.
         let nv: usize = match envv("QWEN4_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(0usize) { 0 => self.output.n_out, v => v };
         let out = self.head_logits_n(r, 1, nv, mtp_pmin() == 0.0);
@@ -12923,9 +12967,9 @@ impl<'a> Model<'a> {
         self.rl(r.f.mtp_in, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
         self.rmv(&mt.eh, r.mx.ptr, r.mxq.ptr, r.res.ptr, t * HC);
         let l = &mt.layer;
-        self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, t);
-        self.r_hc_mix(r, &l.hc_attn, t);
-        self.r_attn(r, l, gl, pos0, t)?;
+        self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
+        self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_attn, t);
+        self.r_attn(r, &ABufs::from_resident(r), l, gl, pos0, t)?;
         st.mtp_pos = pos0 + t;
         Ok(())
     }
@@ -13008,8 +13052,8 @@ impl<'a> Model<'a> {
         let mut row0 = 0usize;
         while row0 <= k {
             let nl = (k + 1 - row0).min(4);
-            self.r_norm(r, r.res.ptr + (row0 * hcd * 4) as u64, r.head_norm.ptr, nl);
-            self.r_hc_mix(r, &self.head, nl);
+            self.r_norm(r, &ABufs::from_resident(r), r.res.ptr + (row0 * hcd * 4) as u64, r.head_norm.ptr, nl);
+            self.r_hc_mix(r, &ABufs::from_resident(r), &self.head, nl);
             let part = self.head_logits(r, nl)?.ok_or("the verify pass gave no logits")?;
             if w == 0 {
                 w = part.len() / nl;
@@ -13561,8 +13605,8 @@ impl<'a> Model<'a> {
             let (conv, dt, a, norm, cs, s) = match &r.layers[il].mix { GMix::Gdn { conv, dt, a, norm, st, s } => (conv, dt, a, norm, st, s), _ => unreachable!() };
             let nq = self.layers[il].cat_mix.n_out;
             let qk = self.keep_ptr(r, il);
-            self.rl_gdn_conv(qk, nq, conv, cs.current().ptr, n, 0, 0);
-            self.rl_gdn_rec(qk, nq, dt, a, norm, s.ptr, n, 0, 0);
+            self.rl_gdn_conv(r, &ABufs::from_resident(r), qk, nq, conv, cs.current().ptr, n, 0, 0);
+            self.rl_gdn_rec(r, &ABufs::from_resident(r), qk, nq, dt, a, norm, s.ptr, n, 0, 0);
         }
         if let Some((_, _, value, pg, pmv, _, _, ncw, convw, hist, _)) = r.ple.as_ref() {
             // the history over the same rows; the kernel's add to the residual lands in scratch (the pass's rows are spent)
@@ -13671,9 +13715,9 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    fn r_norm(&self, r: &Resident, res: u64, norm: u64, t: usize) {
+    fn r_norm(&self, r: &Resident, a: &ABufs, res: u64, norm: u64, t: usize) {
         let ne = self.hp.n_embd;
-        let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps) = (res, norm, r.xn.ptr, ne as i32, HC as i32, self.hp.eps);
+        let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps) = (res, norm, a.xn, ne as i32, HC as i32, self.hp.eps);
         self.rl(r.f.hc_norm, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut pres), cp(&mut pw), cp(&mut pxn), cp(&mut ine), cp(&mut ihc), cp(&mut eps), cp(&mut 0u64)]);
     }
 
@@ -13683,70 +13727,70 @@ impl<'a> Model<'a> {
         t >= 32 && HC == 4 && hc_perm() && w.down.dev_ty == Q8R && w.up.dev_ty == Q8R && w.down.n_in % 32 == 0
             && (HC * self.hp.n_embd) % 128 == 0 && envv("QWEN4_XN_EAGER").is_none() && envv("QWEN4_NO_GEMM").is_none() && envv("QWEN4_NO_Q8RH").is_none()
     }
-    fn r_norm_lazy(&self, r: &Resident, res: u64, norm: u64, t: usize) {
+    fn r_norm_lazy(&self, r: &Resident, a: &ABufs, res: u64, norm: u64, t: usize) {
         let ne = self.hp.n_embd;
-        let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps, mut prs) = (res, norm, 0u64, ne as i32, HC as i32, self.hp.eps, r.rstd.ptr);
+        let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps, mut prs) = (res, norm, 0u64, ne as i32, HC as i32, self.hp.eps, a.rstd);
         self.rl(r.f.hc_norm, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut pres), cp(&mut pw), cp(&mut pxn), cp(&mut ine), cp(&mut ihc), cp(&mut eps), cp(&mut prs)]);
     }
-    fn r_post_norm_lazy(&self, r: &Resident, norm: u64, t: usize) {
+    fn r_post_norm_lazy(&self, r: &Resident, a: &ABufs, norm: u64, t: usize) {
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
-            (r.res.ptr, r.out.ptr, r.inj.ptr, norm, 0u64, self.hp.n_embd as i32, HC as i32, self.hp.eps, r.rstd.ptr);
+            (a.res, a.out, a.inj, norm, 0u64, self.hp.n_embd as i32, HC as i32, self.hp.eps, a.rstd);
         self.rl(r.f.post_norm, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
     }
-    fn r_hc_mix_lazy(&self, r: &Resident, w: &HcW, norm: u64, t: usize) {
+    fn r_hc_mix_lazy(&self, r: &Resident, a: &ABufs, w: &HcW, norm: u64, t: usize) {
         let ne = self.hp.n_embd;
         let dw = &w.down;
-        // down-projection exactly as rmv routes it (split K into r.gate when the output is narrow), xn formed on load
+        // down-projection exactly as rmv_a routes it (split K into a.gate when the output is narrow), xn formed on load
         let nblk = ((dw.n_out + 127) / 128) * ((t + 63) / 64);
         let mut ks = 1usize;
-        while nblk * ks < 184 && ks < 16 && dw.n_in / 32 >= ks * 2 * 4 && (ks * 2) * t * dw.n_out * 4 <= r.gate.bytes { ks *= 2; }
-        let yp0 = if ks > 1 { r.gate.ptr } else { r.lo.ptr };
+        while nblk * ks < 184 && ks < 16 && dw.n_in / 32 >= ks * 2 * 4 && (ks * 2) * t * dw.n_out * 4 <= a.gate_bytes { ks *= 2; }
+        let yp0 = if ks > 1 { a.gate } else { a.lo };
         let (mut xp, mut wq, mut wdp, mut yp, mut tt, mut n, mut kk, mut prs, mut pnw, mut nne) =
-            (r.res.ptr, dw.dev, dw.dev + (dw.n_out * dw.n_in) as u64, yp0, t as i32, dw.n_out as i32, dw.n_in as i32, r.rstd.ptr, norm, ne as i32);
+            (a.res, dw.dev, dw.dev + (dw.n_out * dw.n_in) as u64, yp0, t as i32, dw.n_out as i32, dw.n_in as i32, a.rstd, norm, ne as i32);
         self.rl(r.f.gemm_q8r_h, (((dw.n_out + 127) / 128) as u32, ((t + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut tt), cp(&mut n), cp(&mut kk),
             cp(&mut prs), cp(&mut pnw), cp(&mut nne)]);
         if ks > 1 {
             let tot = t * dw.n_out;
-            let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, r.lo.ptr, tot as i32, ks as i32);
+            let (mut q0, mut q1, mut q2, mut q3) = (a.gate, a.lo, tot as i32, ks as i32);
             self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
         }
-        let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (r.lo.ptr, r.act.ptr, r.inj.ptr, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
+        let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (a.lo, a.act, a.inj, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
         self.rl(r.f.hc_act, (t as u32, 1, 1), 256, &mut [cp(&mut plo), cp(&mut pact), cp(&mut pinj), cp(&mut nd), cp(&mut nlo), cp(&mut ihc2)]);
         let (n, kk) = (w.up.n_out, w.up.n_in);
         let (mut xp, mut wq, mut wdp, mut px, mut pm, mut pq, mut tt, mut nn, mut ki, mut prs, mut pnw) =
-            (r.act.ptr, w.up.dev, w.up.dev + (n * kk) as u64, r.res.ptr, r.mixed.ptr, r.mq8.ptr, t as i32, n as i32, kk as i32, r.rstd.ptr, norm);
+            (a.act, w.up.dev, w.up.dev + (n * kk) as u64, a.res, a.mixed, a.mq8, t as i32, n as i32, kk as i32, a.rstd, norm);
         self.rl(r.f.gemm_q8r_hmix, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut px), cp(&mut pm), cp(&mut pq), cp(&mut tt), cp(&mut nn), cp(&mut ki),
             cp(&mut prs), cp(&mut pnw)]);
     }
 
     /// HC mixer from r.xn (already normalised): F16 down-projection, then the fused up/mix/quantize kernel.
-    fn r_hc_mix(&self, r: &Resident, w: &HcW, t: usize) {
+    fn r_hc_mix(&self, r: &Resident, a: &ABufs, w: &HcW, t: usize) {
         let ne = self.hp.n_embd;
-        self.rmv(&w.down, r.xn.ptr, 0, r.lo.ptr, t);
+        self.rmv_a(&w.down, a, a.xn, 0, a.lo, t);
         if t >= 32 && (matches!(w.up.dev_ty, GgmlType::F16) || w.up.dev_ty == Q8R) && envv("QWEN4_NO_GEMM").is_none() {
             // prefill: silu(lo/hc) -> tensor-core up-projection -> gated mean over streams -> Q8_1
-            let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (r.lo.ptr, r.act.ptr, r.inj.ptr, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
+            let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (a.lo, a.act, a.inj, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
             self.rl(r.f.hc_act, (t as u32, 1, 1), 256, &mut [cp(&mut plo), cp(&mut pact), cp(&mut pinj), cp(&mut nd), cp(&mut nlo), cp(&mut ihc2)]);
             if w.up.dev_ty == Q8R && hc_perm() && HC == 4 && (HC * ne) % 128 == 0 && w.up.n_in % 32 == 0 {
                 // up-projection, gated mean over the streams and Q8_1 in one tensor-core kernel
                 let (n, kk) = (w.up.n_out, w.up.n_in);
-                let (mut xp, mut wq, mut wdp, mut px, mut pm, mut pq, mut tt, mut nn, mut ki) = (r.act.ptr, w.up.dev, w.up.dev + (n * kk) as u64, r.xn.ptr, r.mixed.ptr, r.mq8.ptr, t as i32, n as i32, kk as i32);
+                let (mut xp, mut wq, mut wdp, mut px, mut pm, mut pq, mut tt, mut nn, mut ki) = (a.act, w.up.dev, w.up.dev + (n * kk) as u64, a.xn, a.mixed, a.mq8, t as i32, n as i32, kk as i32);
                 self.rl(r.f.gemm_q8r_hmix, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut px), cp(&mut pm), cp(&mut pq), cp(&mut tt), cp(&mut nn), cp(&mut ki), cp(&mut 0u64), cp(&mut 0u64)]);
                 return;
             }
-            self.rmv(&w.up, r.act.ptr, 0, r.gate.ptr, t);
-            let (mut pxn2, mut pg, mut pm, mut ine2, mut ihc3) = (r.xn.ptr, r.gate.ptr, r.mixed.ptr, ne as i32, HC as i32);
+            self.rmv_a(&w.up, a, a.act, 0, a.gate, t);
+            let (mut pxn2, mut pg, mut pm, mut ine2, mut ihc3) = (a.xn, a.gate, a.mixed, ne as i32, HC as i32);
             if ne % 256 == 0 && envv("QWEN4_NO_MIXQ8").is_none() {
-                let mut pq = r.mq8.ptr;
+                let mut pq = a.mq8;
                 self.rl(r.f.hc_mixout_q8, (t as u32, 1, 1), 256, &mut [cp(&mut pxn2), cp(&mut pg), cp(&mut pm), cp(&mut pq), cp(&mut ine2), cp(&mut ihc3)]);
             } else {
                 self.rl(r.f.hc_mixout, (t as u32, 1, 1), 256, &mut [cp(&mut pxn2), cp(&mut pg), cp(&mut pm), cp(&mut ine2), cp(&mut ihc3)]);
-                self.rq8(r.mixed.ptr, r.mq8.ptr, ne, t);
+                self.rq8(a.mixed, a.mq8, ne, t);
             }
             return;
         }
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
-            (r.lo.ptr, w.down.n_out as i32, w.up.n_in as i32, w.up.dev, r.xn.ptr, r.mixed.ptr, r.mq8.ptr, r.inj.ptr);
+            (a.lo, w.down.n_out as i32, w.up.n_in as i32, w.up.dev, a.xn, a.mixed, a.mq8, a.inj);
         let (mut b0, mut b1, mut b2, mut b3) = (ne as i32, HC as i32, t as i32, (w.up.dev_ty == Q8R && hc_perm()) as i32);
         let v1 = (envv("QWEN4_V1").is_some() || envv("QWEN4_V1MIX").is_some() || w.up.n_in != 256) && w.up.dev_ty != Q8R;
         assert!(w.up.dev_ty != Q8R || w.up.n_in == 256);
@@ -13755,9 +13799,9 @@ impl<'a> Model<'a> {
     }
 
     /// res += out * 2 sigmoid(inject); xn = grouped RMSNorm(res) with `norm` (0 = no norm)
-    fn r_post_norm(&self, r: &Resident, norm: u64, t: usize) {
+    fn r_post_norm(&self, r: &Resident, a: &ABufs, norm: u64, t: usize) {
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
-            (r.res.ptr, r.out.ptr, r.inj.ptr, norm, r.xn.ptr, self.hp.n_embd as i32, HC as i32, self.hp.eps);
+            (a.res, a.out, a.inj, norm, a.xn, self.hp.n_embd as i32, HC as i32, self.hp.eps);
         self.rl(r.f.post_norm, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut 0u64)]);
     }
 
@@ -13791,7 +13835,7 @@ impl<'a> Model<'a> {
             let ne = self.hp.n_embd;
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6) = (r.ed.ptr, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.out.ptr, ne as i32);
             self.rl(r.f.moe_combine2, (((ne + 255) / 256) as u32, t as u32, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6)]);
-            return self.r_post_norm(r, norm, t);
+            return self.r_post_norm(r, &ABufs::from_resident(r), norm, t);
         }
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
             (r.res.ptr, r.ed.ptr, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.inj.ptr, norm, r.xn.ptr);
@@ -13801,36 +13845,34 @@ impl<'a> Model<'a> {
     }
 
     /// `q4_gdn_conv_l2`: the conv state in place through `t` rows of `qk` ([qkvz | beta alpha], `nq` floats a row), silu,
-    /// and the L2 norm of the q and k heads, into `r.co`. `snap_st` with `nsnap >= 0`: a slot a row, the state after it;
+    /// and the L2 norm of the q and k heads, into `ab.co`. `snap_st` with `nsnap >= 0`: a slot a row, the state after it;
     /// `nsnap < 0`: slot 0 alone, the state before the first row (`snap_mode`).
-    fn rl_gdn_conv(&self, qk: u64, nq: usize, conv_w: &GpuAlloc, conv_state: u64, t: usize, snap_st: u64, nsnap: i32) {
+    fn rl_gdn_conv(&self, r: &Resident, ab: &ABufs, qk: u64, nq: usize, conv_w: &GpuAlloc, conv_state: u64, t: usize, snap_st: u64, nsnap: i32) {
         let hp = &self.hp;
-        let r = self.res_gpu.as_ref().unwrap();
         let (nk, nv, d) = (hp.ssm_groups, hp.ssm_vheads, hp.ssm_state);
         let ch = d * (2 * nk + nv);
         let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn, mut nsn) =
-            (qk, nq as i32, conv_state, conv_w.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps, snap_st, nsnap);
+            (qk, nq as i32, conv_state, conv_w.ptr, ab.co, ch as i32, t as i32, (2 * nk) as i32, hp.eps, snap_st, nsnap);
         self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn), cp(&mut nsn)]);
     }
 
     /// `q4_gdn_rec2`: the gated delta rule from the recurrent state `s` in place over the `t` rows of `qk`, their conv
-    /// output in `r.co`, into `r.o` and `r.oq8`. `snap_s` and `nsnap` as in `rl_gdn_conv`.
-    fn rl_gdn_rec(&self, qk: u64, nq: usize, dt: &GpuAlloc, a: &GpuAlloc, norm: &GpuAlloc, s: u64, t: usize, snap_s: u64, nsnap: i32) {
+    /// output in `ab.co`, into `ab.o` and `ab.oq8`. `snap_s` and `nsnap` as in `rl_gdn_conv`.
+    fn rl_gdn_rec(&self, r: &Resident, ab: &ABufs, qk: u64, nq: usize, dt: &GpuAlloc, a: &GpuAlloc, norm: &GpuAlloc, s: u64, t: usize, snap_s: u64, nsnap: i32) {
         let hp = &self.hp;
-        let r = self.res_gpu.as_ref().unwrap();
         let (nk, nv, d) = (hp.ssm_groups, hp.ssm_vheads, hp.ssm_state);
         let ch = d * (2 * nk + nv);
         let ba_off = (nq - 2 * nv) as u64 * 4;
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
-            (r.co.ptr, qk, nq as i32, qk + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s, r.o.ptr);
-        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr, snap_s, nsnap);
+            (ab.co, qk, nq as i32, qk + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s, ab.o);
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, ab.oq8, snap_s, nsnap);
         self.rl(r.f.gdn_rec2, (nv as u32, 1, 1), 4 * d as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
             cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8)]);
     }
 
     /// One recurrent trunk layer `il` over `t` rows. `snap`: a verify window, the kernels keep what `Resident::snap_n`
     /// says of the state.
-    fn r_gdn(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, snap: bool) {
+    fn r_gdn(&self, r: &Resident, ab: &ABufs, il: usize, l: &Layer, gl: &GLayer, t: usize, snap: bool) {
         let hp = &self.hp;
         let outw = match &l.mixer { Mixer::Gdn { out, .. } => out, _ => unreachable!() };
         let (conv, dt, a, norm, st, s) = match &gl.mix { GMix::Gdn { conv, dt, a, norm, st, s } => (conv, dt, a, norm, st, s), _ => unreachable!() };
@@ -13842,9 +13884,9 @@ impl<'a> Model<'a> {
         let nsnap = if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
         // a commit window (with the check or without) writes its projection rows to this layer's rows of `keep` instead
         // of the buffer every layer shares: the pass reads them there, and they are all the replay of the kept rows
-        // needs (r.co is computed again)
-        let qk = if snap && r.roll.commit() { self.keep_ptr(r, il) } else { r.qkvz.ptr };
-        self.rmv(cat, r.mixed.ptr, r.mq8.ptr, qk, t);
+        // needs (ab.co is computed again)
+        let qk = if snap && r.roll.commit() { self.keep_ptr(r, il) } else { ab.qkvz };
+        self.rmv_a(cat, ab, ab.mixed, ab.mq8, qk, t);
         let active = st.current();
         if t == 1 && !snap {
             if let Some(spare) = st.spare.as_ref() {
@@ -13853,7 +13895,7 @@ impl<'a> Model<'a> {
                 let (mut qkvz, mut width, mut src, mut weights, mut dst) =
                     (qk, nq as i32, active.ptr, conv.ptr, next.ptr);
                 let (mut dt, mut a, mut norm, mut state, mut out, mut quant) =
-                    (dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr, r.oq8.ptr);
+                    (dt.ptr, a.ptr, norm.ptr, s.ptr, ab.o, ab.oq8);
                 let (mut nk, mut nv_i, mut d_i, mut ch, mut eps) = (nk as i32, nv as i32, d as i32, ch as i32, hp.eps);
                 self.rl(r.f.gdn_conv_rec, (nv as u32, 1, 1), 4 * d as u32, &mut [
                     cp(&mut qkvz), cp(&mut width), cp(&mut src), cp(&mut weights), cp(&mut dst),
@@ -13862,22 +13904,22 @@ impl<'a> Model<'a> {
                 ]);
                 // Future reads of the new state are queued on this same stream.
                 st.use_spare.fetch_xor(true, Relaxed);
-                self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
+                self.rmv_a(outw, ab, ab.o, ab.oq8, ab.out, t);
                 return;
             }
         }
         let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps) =
-            (qk, nq as i32, active.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps);
+            (qk, nq as i32, active.ptr, conv.ptr, ab.co, ch as i32, t as i32, (2 * nk) as i32, hp.eps);
         if t > 8 && !snap && envv("QWEN4_CONV_SEQ").is_none() {
             self.rl(r.f.gdn_conv_par, ((ch / d) as u32, t as u32, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps)]);
             self.rl(r.f.gdn_conv_state, (((ch + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut ich), cp(&mut it)]);
         } else {
-            self.rl_gdn_conv(qk, nq, conv, active.ptr, t, if snap { gl.snap_st.ptr + (r.snap_off * 3 * ch * 4) as u64 } else { 0u64 }, nsnap);
+            self.rl_gdn_conv(r, ab, qk, nq, conv, active.ptr, t, if snap { gl.snap_st.ptr + (r.snap_off * 3 * ch * 4) as u64 } else { 0u64 }, nsnap);
         }
         let ba_off = (nq - 2 * nv) as u64 * 4;
         if t > 2 && !snap && d == 128 && envv("QWEN4_GDN2").is_none() {
             // prefill: warp-per-32-columns recurrence (state in registers, no per-token barriers), then the norm
-            let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_, mut c6_) = (r.co.ptr, qk + ba_off, nq as i32, dt.ptr, a.ptr, s.ptr, r.o.ptr);
+            let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_, mut c6_) = (ab.co, qk + ba_off, nq as i32, dt.ptr, a.ptr, s.ptr, ab.o);
             let (mut c7_, mut c8_, mut c9_, mut c10_) = (t as i32, nk as i32, nv as i32, ch as i32);
             let g4 = envv("QWEN4_GDN5").is_none();
             const CK: usize = 32;
@@ -13886,26 +13928,26 @@ impl<'a> Model<'a> {
             // opt-in: correct (rel err ~1.6e-5 vs the token loop) but slower in f32 on CUDA cores (1.5x the FMAs); needs tensor cores
             let chunked_tc = envv("QWEN4_GDN_CK_TC").as_deref() == Some("1");
             let chunked_tc1 = envv("QWEN4_GDN_CK_TC1").as_deref() == Some("1");
-            let chunked = (chunked_tc || chunked_tc1 || envv("QWEN4_GDN_CK").is_some()) && 2 * wb <= r.gate.bytes && pb <= r.qf.bytes;
+            let chunked = (chunked_tc || chunked_tc1 || envv("QWEN4_GDN_CK").is_some()) && 2 * wb <= ab.gate_bytes && pb <= ab.qf_bytes;
             let check = chunked && envv("QWEN4_GDN_CHECK").is_some() && GDN_CK_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4;
             let g = self.gpu.as_ref().unwrap();
             let s_save = if check { g.cu.sync().unwrap(); let mut b = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut b, s.ptr).unwrap(); Some(b) } else { None };
             if chunked {
-                let (wg, ug, pg, lgg) = (r.gate.ptr, r.gate.ptr + wb as u64, r.qf.ptr, r.qf.ptr + (nch * nv * CK * CK * 4) as u64);
+                let (wg, ug, pg, lgg) = (ab.gate, ab.gate + wb as u64, ab.qf, ab.qf + (nch * nv * CK * CK * 4) as u64);
                 let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5, mut e6, mut e7, mut e8, mut e9, mut e10, mut e11, mut e12) =
-                    (r.co.ptr, qk + ba_off, nq as i32, dt.ptr, a.ptr, wg, ug, pg, lgg, t as i32, nk as i32, nv as i32, ch as i32);
+                    (ab.co, qk + ba_off, nq as i32, dt.ptr, a.ptr, wg, ug, pg, lgg, t as i32, nk as i32, nv as i32, ch as i32);
                 let (phase1, phase1_threads) = if chunked_tc1 { (r.f.gdn_ck1_tc, 128) } else { (r.f.gdn_ck1, 256) };
                 self.rl(phase1, (nch as u32, nv as u32, 1), phase1_threads, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4), cp(&mut e5), cp(&mut e6), cp(&mut e7), cp(&mut e8),
                     cp(&mut e9), cp(&mut e10), cp(&mut e11), cp(&mut e12)]);
                 let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut f8, mut f9, mut f10) =
-                    (r.co.ptr, wg, ug, pg, lgg, s.ptr, r.o.ptr, t as i32, nk as i32, nv as i32, ch as i32);
+                    (ab.co, wg, ug, pg, lgg, s.ptr, ab.o, t as i32, nk as i32, nv as i32, ch as i32);
                 let phase2 = if chunked_tc { r.f.gdn_ck2_tc } else { r.f.gdn_ck2 };
                 self.rl(phase2, (nv as u32, (d / 32) as u32, 1), 128, &mut [cp(&mut f0), cp(&mut f1), cp(&mut f2), cp(&mut f3), cp(&mut f4), cp(&mut f5), cp(&mut f6), cp(&mut f7), cp(&mut f8),
                     cp(&mut f9), cp(&mut f10)]);
             }
             let ck_out = if let Some(sv) = s_save.as_ref() {
                 g.cu.sync().unwrap();
-                let mut oc = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut oc, r.o.ptr).unwrap();
+                let mut oc = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut oc, ab.o).unwrap();
                 let mut sc = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut sc, s.ptr).unwrap();
                 g.cu.htod(s.ptr, sv).unwrap();
                 Some((oc, sc))
@@ -13922,13 +13964,13 @@ impl<'a> Model<'a> {
                     self.rl(r.f.gdn_rec4, (nv as u32, (d / 32) as u32, 1), 128, &mut [cp(&mut c0_), cp(&mut c1_), cp(&mut c2_), cp(&mut c3_), cp(&mut c4_), cp(&mut c5_), cp(&mut c6_),
                         cp(&mut c7_), cp(&mut c8_), cp(&mut c9_), cp(&mut c10_)]);
                     g.cu.sync().unwrap();
-                    let mut o4 = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut o4, r.o.ptr).unwrap();
+                    let mut o4 = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut o4, ab.o).unwrap();
                     let mut s4 = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut s4, s.ptr).unwrap();
                     g.cu.htod(s.ptr, &s0).unwrap();
                     self.rl(r.f.gdn_rec6, (nv as u32, (d / 32) as u32, 1), 32, &mut [cp(&mut c0_), cp(&mut c1_), cp(&mut c2_), cp(&mut c3_), cp(&mut c4_), cp(&mut c5_), cp(&mut c6_),
                         cp(&mut c7_), cp(&mut c8_), cp(&mut c9_), cp(&mut c10_)]);
                     g.cu.sync().unwrap();
-                    let mut o6 = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut o6, r.o.ptr).unwrap();
+                    let mut o6 = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut o6, ab.o).unwrap();
                     let mut s6 = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut s6, s.ptr).unwrap();
                     let cmp = |a: &[u8], b: &[u8]| -> (usize, f64) {
                         let (mut nd, mut dmax, mut bmax) = (0usize, 0f64, 0f64);
@@ -13948,7 +13990,7 @@ impl<'a> Model<'a> {
             }
             if let Some((oc, sc)) = ck_out {
                 g.cu.sync().unwrap();
-                let mut orf = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut orf, r.o.ptr).unwrap();
+                let mut orf = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut orf, ab.o).unwrap();
                 let mut srf = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut srf, s.ptr).unwrap();
                 let rel = |a: &[u8], b: &[u8]| -> f64 {
                     let (mut dmax, mut bmax) = (0f64, 0f64);
@@ -13960,12 +14002,12 @@ impl<'a> Model<'a> {
                 };
                 eprintln!("[check] GDN chunked vs token loop, {} tokens: output rel err {:.2e}, state rel err {:.2e}", t, rel(&oc, &orf), rel(&sc, &srf));
             }
-            let (mut n0_, mut n1_, mut n2_, mut n3_, mut n4_, mut n5_, mut n6_, mut n7_) = (r.o.ptr, qk, nq as i32, ch as i32, norm.ptr, nv as i32, hp.eps, r.oq8.ptr);
+            let (mut n0_, mut n1_, mut n2_, mut n3_, mut n4_, mut n5_, mut n6_, mut n7_) = (ab.o, qk, nq as i32, ch as i32, norm.ptr, nv as i32, hp.eps, ab.oq8);
             self.rl(r.f.gdn_onorm, ((t * nv) as u32, 1, 1), 128, &mut [cp(&mut n0_), cp(&mut n1_), cp(&mut n2_), cp(&mut n3_), cp(&mut n4_), cp(&mut n5_), cp(&mut n6_), cp(&mut n7_)]);
         } else {
-            self.rl_gdn_rec(qk, nq, dt, a, norm, s.ptr, t, if snap { gl.snap_s.ptr + (r.snap_off * hp.ssm_vheads * d * d * 4) as u64 } else { 0u64 }, nsnap);
+            self.rl_gdn_rec(r, ab, qk, nq, dt, a, norm, s.ptr, t, if snap { gl.snap_s.ptr + (r.snap_off * hp.ssm_vheads * d * d * 4) as u64 } else { 0u64 }, nsnap);
         }
-        self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
+        self.rmv_a(outw, ab, ab.o, ab.oq8, ab.out, t);
     }
 
     /// Give the page-locked K/V stores room for `cells` cells (see KvStore): every store is replaced by one twice
@@ -14196,7 +14238,7 @@ impl<'a> Model<'a> {
             done as f64 / 1e9, budget as f64 / 1e9, crate::win::available_ram_bytes() as f64 / 1e9);
     }
 
-    fn r_attn(&self, r: &Resident, l: &Layer, gl: &GLayer, pos0: usize, t: usize) -> Result<(), String> {
+    fn r_attn(&self, r: &Resident, a: &ABufs, l: &Layer, gl: &GLayer, pos0: usize, t: usize) -> Result<(), String> {
         let hp = &self.hp;
         if r.kv_host {
             self.kv_grow(pos0 + t + 64)?;       // before this call reads and writes K/V that far
@@ -14212,10 +14254,10 @@ impl<'a> Model<'a> {
         }
         let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
         let qs = l.cat_mix.n_out; // [q|gate per head | k | v] per token
-        self.rmv(&l.cat_mix, r.mixed.ptr, r.mq8.ptr, r.qf.ptr, t);
+        self.rmv_a(&l.cat_mix, a, a.mixed, a.mq8, a.qf, t);
         let koff = (2 * nh * hd * 4) as u64;
         let voff = koff + (nkv * hd * 4) as u64;
-        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (r.qf.ptr, r.qf.ptr + koff, r.qf.ptr + voff, qn.ptr, kn.ptr, r.qbuf.ptr, kc.ptr, vc.ptr);
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (a.qf, a.qf + koff, a.qf + voff, qn.ptr, kn.ptr, a.qbuf, kc.ptr, vc.ptr);
         let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, hp.n_rot as i32, hp.rope_base, hp.eps);
         let (mut s0q, mut s1q, mut s2q, mut kf, mut vf) = (qs as i32, qs as i32, qs as i32, self.kv_fmt.0, self.kv_fmt.1);
         self.rl(r.f.attn_prep, ((t * (nh + nkv)) as u32, 1, 1), hd as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
@@ -14223,8 +14265,8 @@ impl<'a> Model<'a> {
         // QSA indexer: always maintained (pooled keys must exist once the context passes top_k), selection only past it
         let (idh, idd, kp) = (hp.idx_heads, hp.idx_dim, hp.kpool);
         let iqs = l.cat_idx.n_out;
-        self.rmv(&l.cat_idx, r.mixed.ptr, 0, r.iqf.ptr, t);
-        let (mut e0, mut e1, mut e2, mut e3, mut e4) = (r.iqf.ptr, r.iqf.ptr + (idh * idd * 4) as u64, iqn.ptr, rk.ptr, r.iqv.ptr);
+        self.rmv_a(&l.cat_idx, a, a.mixed, 0, a.iqf, t);
+        let (mut e0, mut e1, mut e2, mut e3, mut e4) = (a.iqf, a.iqf + (idh * idd * 4) as u64, iqn.ptr, rk.ptr, a.iqv);
         let (mut e5, mut e6, mut e7, mut e8, mut e9, mut e10, mut e11, mut e12) = (pos0 as i32, idh as i32, idd as i32, hp.n_rot as i32, hp.rope_base, hp.eps, iqs as i32, iqs as i32);
         self.rl(r.f.idx_prep, ((t * (idh + 1)) as u32, 1, 1), idd as u32, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4),
             cp(&mut e5), cp(&mut e6), cp(&mut e7), cp(&mut e8), cp(&mut e9), cp(&mut e10), cp(&mut e11), cp(&mut e12)]);
@@ -14243,7 +14285,7 @@ impl<'a> Model<'a> {
                 // the look-ahead below reads r.isc on the side stream: wait until it has
                 if t <= 2 { if let Some(&e) = KVC_PF_EV.get().map(|v| &v[0]) { let g = self.gpu.as_ref().unwrap(); unsafe { let _ = (g.cu.api.cu_stream_wait_event)(g.cu.st_main, e as crate::cu::CuEvent, 0); } } }
                 let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) =
-                    (r.iqv.ptr + (c0 * idh * idd * 4) as u64, pk.ptr(), r.isc.ptr, max_pools as i32, (pos0 + c0) as i32, kp as i32, idh as i32, idd as i32);
+                    (a.iqv + (c0 * idh * idd * 4) as u64, pk.ptr(), r.isc.ptr, max_pools as i32, (pos0 + c0) as i32, kp as i32, idh as i32, idd as i32);
                 let nvb = (pos0 + c0 + tn) / kp;
                 if idh == 4 && idd == 128 && envv("QWEN4_NO_IDXTC").is_none() {
                     let (mut z0, mut z1, mut z2, mut z3, mut z4, mut z5, mut z6) = (s0, s1, s2, s3, s4, s5, tn as i32);
@@ -14267,7 +14309,7 @@ impl<'a> Model<'a> {
                 self.rl(r.f.idx_score, (((nvb * 32 + 255) / 256) as u32, tn as u32, 1), 256, &mut [cp(&mut s0), cp(&mut s1), cp(&mut s2), cp(&mut s3), cp(&mut s4), cp(&mut s5), cp(&mut s6), cp(&mut s7)]);
                 }
                 let (mut u0, mut u1, mut u2, mut u3, mut u4, mut u5, mut u6, mut u7) =
-                    (r.isc.ptr, max_pools as i32, r.selc.ptr + (c0 * r.max_sel * 4) as u64, r.max_sel as i32, r.selcnt.ptr + (c0 * 4) as u64, (pos0 + c0) as i32, kp as i32, ntop as i32);
+                    (r.isc.ptr, max_pools as i32, a.selc + (c0 * r.max_sel * 4) as u64, r.max_sel as i32, a.selcnt + (c0 * 4) as u64, (pos0 + c0) as i32, kp as i32, ntop as i32);
                 let nv_max = (pos0 + c0 + tn) / kp;
                 // equal to the one-block kernel at 58K (24 us each); it scales with the chunk count, so it takes over from 128K on
                 if tn <= ISEL_TN && nv_max > 32768 && envv("QWEN4_ISEL1").is_none() {
@@ -14313,7 +14355,7 @@ impl<'a> Model<'a> {
                 // this layer's look-ahead from the previous token must have finished with the cache tables
                 unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, lev, 0), "kvc pf wait").unwrap(); }
                 let ep = kv.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let (mut n0, mut n1, mut n2, mut n3, mut n4) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, pos0 as i32, hp.kpool as i32);
+                let (mut n0, mut n1, mut n2, mut n3, mut n4) = (a.selc, r.max_sel as i32, if use_sel { a.selcnt } else { 0u64 }, pos0 as i32, hp.kpool as i32);
                 let (mut n5, mut n6, mut n7, mut n8, mut n9, mut n10) = (kv.bneed.ptr, kv.btab.ptr, ep, kv.mlist.ptr, kv.ctr.ptr, kv.c as i32);
                 if t <= 2 && envv("QWEN4_KVC_FUSE").as_deref() == Some("1") {
                     let (mut slots, mut owners, mut rows) = (kv.mslot.ptr, kv.sown.ptr, t as i32);
@@ -14361,9 +14403,9 @@ impl<'a> Model<'a> {
             }
             None => (0u64, 0u64, 0u64),
         };
-        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (r.qbuf.ptr, r.qf.ptr, kc.ptr, vc.ptr, r.sc.ptr, r.max_ctx as i32, r.o.ptr);
+        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (a.qbuf, a.qf, kc.ptr, vc.ptr, r.sc.ptr, r.max_ctx as i32, a.o);
         let (mut d0, mut d1, mut d2, mut d3, mut d4) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
-        let (mut x0, mut x1, mut x2, mut x3, mut x4) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, qs as i32, r.oq8.ptr);
+        let (mut x0, mut x1, mut x2, mut x3, mut x4) = (a.selc, r.max_sel as i32, if use_sel { a.selcnt } else { 0u64 }, qs as i32, a.oq8);
         let (mut kf2, mut vf2) = (self.kv_fmt.0, self.kv_fmt.1);
         if nh / nkv == 8 && envv("QWEN4_ATTN_HEAD").is_none() {
             // grouped attention: one K/V read serves the 8 query heads; split the cells over blocks when tokens are few
@@ -14372,10 +14414,10 @@ impl<'a> Model<'a> {
             let per = envv("QWEN4_ATTN_PER").and_then(|v| v.parse().ok()).unwrap_or(32usize);
             let mut ns = ((n_cells + per - 1) / per).min(64).max(1);
             while t * ns > 64 && ns > 1 { ns /= 2; }
-            while t * nkv * ns * nh / nkv * (hd + 2) * 4 > r.apart.bytes && ns > 1 { ns /= 2; }
-            let (mut g0, mut g1, mut g2, mut g3) = (r.qbuf.ptr, kc.ptr, vc.ptr, r.apart.ptr);
+            while t * nkv * ns * nh / nkv * (hd + 2) * 4 > a.apart_bytes && ns > 1 { ns /= 2; }
+            let (mut g0, mut g1, mut g2, mut g3) = (a.qbuf, kc.ptr, vc.ptr, a.apart);
             let (mut g4, mut g5, mut g6, mut g7, mut g8) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
-            let (mut g9, mut g10, mut g11, mut g12, mut g13, mut g14) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, kf2, vf2, ns as i32);
+            let (mut g9, mut g10, mut g11, mut g12, mut g13, mut g14) = (a.selc, r.max_sel as i32, if use_sel { a.selcnt } else { 0u64 }, kf2, vf2, ns as i32);
             let gc = 512; // at most this many tokens a launch (the partial buffer holds them)
             let mut c0 = 0;
             while c0 < t {
@@ -14391,11 +14433,11 @@ impl<'a> Model<'a> {
                     let (mut x0, mut x1, mut x2, mut x3, mut x4, mut x5, mut x6, mut x7) = (q0, g1, g2, p0, pp, tn as i32, g5, g6);
                     let (mut x8, mut x9, mut x10) = (s9, g10, s11);
                     let mut tns = envv("QWEN4_ATC_NS").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).max(1);
-                    while tns > 1 && tn * nh * tns * (hd + 2) * 4 > r.apart.bytes { tns /= 2; }
+                    while tns > 1 && tn * nh * tns * (hd + 2) * 4 > a.apart_bytes { tns /= 2; }
                     let atc = if kf2 == 0 && vf2 == 0 && envv("QWEN4_ATC1").is_none() { r.f.attn_tc2 } else { r.f.attn_tc };
                     self.rl(atc, (nkv as u32, ((tn + 15) / 16) as u32, tns as u32), 256, &mut [cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut x5), cp(&mut x6), cp(&mut x7),
                         cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0), cp(&mut kf2), cp(&mut vf2)]);
-                    let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, r.qf.ptr + (c0 * qs * 4) as u64, qs as i32, r.o.ptr + (c0 * nh * hd * 4) as u64, r.oq8.ptr + (c0 * q8b(nh * hd)) as u64);
+                    let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, a.qf + (c0 * qs * 4) as u64, qs as i32, a.o + (c0 * nh * hd * 4) as u64, a.oq8 + (c0 * q8b(nh * hd)) as u64);
                     let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, tns as i32);
                     self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
                     if tns > 1 && envv("QWEN4_ATC_CHECK").is_some() && pos0 > 8192 {
@@ -14424,18 +14466,18 @@ impl<'a> Model<'a> {
                 }
                 self.rl(r.f.attn_g, (nkv as u32, tn as u32, ns as u32), 256, &mut [cp(&mut q0), cp(&mut g1), cp(&mut g2), cp(&mut p0), cp(&mut pp), cp(&mut g5), cp(&mut g6), cp(&mut g7), cp(&mut g8),
                     cp(&mut s9), cp(&mut g10), cp(&mut s11), cp(&mut g12), cp(&mut g13), cp(&mut g14), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0)]);
-                let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, r.qf.ptr + (c0 * qs * 4) as u64, qs as i32, r.o.ptr + (c0 * nh * hd * 4) as u64, r.oq8.ptr + (c0 * q8b(nh * hd)) as u64);
+                let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, a.qf + (c0 * qs * 4) as u64, qs as i32, a.o + (c0 * nh * hd * 4) as u64, a.oq8 + (c0 * q8b(nh * hd)) as u64);
                 let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, ns as i32);
                 self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
                 c0 += tn;
             }
             let _ = (&mut c0, &mut c1, &mut c2, &mut c3, &mut c4, &mut c5, &mut c6, &mut d0, &mut d1, &mut d2, &mut d3, &mut d4, &mut x0, &mut x1, &mut x2, &mut x3, &mut x4);
-            self.rmv(ow, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
+            self.rmv_a(ow, a, a.o, a.oq8, a.out, t);
             return Ok(());
         }
         self.rl(r.f.attn, (nh as u32, t as u32, 1), hd as u32, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6),
             cp(&mut d0), cp(&mut d1), cp(&mut d2), cp(&mut d3), cp(&mut d4), cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut kf2), cp(&mut vf2)]);
-        self.rmv(ow, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
+        self.rmv_a(ow, a, a.o, a.oq8, a.out, t);
         Ok(())
     }
 
@@ -16659,8 +16701,9 @@ impl<'a> Model<'a> {
                     let mut c0 = 0;
                     while c0 < n {
                         let len = (n - c0).min(sub);
+                        let a = ABufs::from_resident(r);
                         let rs = res_all + (c0 * hcd * 4) as u64;
-                        g.cu.dtod_async(r.res.ptr, rs, len * hcd * 4, g.cu.st_main)?;
+                        g.cu.dtod_async(a.res, rs, len * hcd * 4, g.cu.st_main)?;
                         if df2_on {
                             if let Some(tap_idx) = df2_tap_index(il) {
                                 let abs0 = pos_base + c0;
@@ -16684,40 +16727,40 @@ impl<'a> Model<'a> {
                                 },
                             };
                             if prog { eprintln!("[qwen4] PLE gather layer {} tokens {}..{}: {:.1} ms", il, pos_base + c0, pos_base + c0 + len, tpg.elapsed().as_secs_f64() * 1e3); }
-                            self.r_ple(r, e, len, false)?;
+                            self.r_ple(r, &a, e, len, false)?;
                         }
                         if let Some(t) = tp_ple { g.cu.sync()?; ppt_add(PPT_PLE, t, Some(hp.recr[il])); }
                         let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if self.xn_lazy(&l.hc_attn, len) {
-                            self.r_norm_lazy(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
-                            self.r_hc_mix_lazy(r, &l.hc_attn, gl.hc_attn_norm.ptr, len);
+                            self.r_norm_lazy(r, &a, a.res, gl.hc_attn_norm.ptr, len);
+                            self.r_hc_mix_lazy(r, &a, &l.hc_attn, gl.hc_attn_norm.ptr, len);
                         } else {
-                            self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
-                            self.r_hc_mix(r, &l.hc_attn, len);
+                            self.r_norm(r, &a, a.res, gl.hc_attn_norm.ptr, len);
+                            self.r_hc_mix(r, &a, &l.hc_attn, len);
                         }
                         if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_ATTN, t, Some(hp.recr[il])); }
                         let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
-                        if hp.recr[il] { self.r_gdn(r, il, l, gl, len, false); } else { self.r_attn(r, l, gl, pos_base + c0, len)?; }
+                        if hp.recr[il] { self.r_gdn(r, &a, il, l, gl, len, false); } else { self.r_attn(r, &a, l, gl, pos_base + c0, len)?; }
                         if let Some(t) = tp {
                             g.cu.sync()?;
                             if hp.recr[il] { ppt_add(PPT_GDN, t, Some(true)) } else { ppt_add(PPT_ATTN, t, Some(false)) }
                         }
                         let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if self.xn_lazy(&l.hc_ffn, len) {
-                            self.r_post_norm_lazy(r, gl.hc_ffn_norm.ptr, len);
-                            self.r_hc_mix_lazy(r, &l.hc_ffn, gl.hc_ffn_norm.ptr, len);
+                            self.r_post_norm_lazy(r, &a, gl.hc_ffn_norm.ptr, len);
+                            self.r_hc_mix_lazy(r, &a, &l.hc_ffn, gl.hc_ffn_norm.ptr, len);
                         } else {
-                            self.r_post_norm(r, gl.hc_ffn_norm.ptr, len);
-                            self.r_hc_mix(r, &l.hc_ffn, len);
+                            self.r_post_norm(r, &a, gl.hc_ffn_norm.ptr, len);
+                            self.r_hc_mix(r, &a, &l.hc_ffn, len);
                         }
                         if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_FFN, t, Some(hp.recr[il])); }
-                        self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, len);
+                        self.rmv(&l.gate_inp, a.mixed, a.mq8, a.logits, len);
                         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
-                            (r.logits.ptr, nx as i32, k as i32, ids_all + (c0 * k * 4) as u64, wts_all + (c0 * k * 4) as u64, gl.gsh.ptr, r.mixed.ptr, ne as i32, sg_all + (c0 * 4) as u64);
+                            (a.logits, nx as i32, k as i32, ids_all + (c0 * k * 4) as u64, wts_all + (c0 * k * 4) as u64, gl.gsh.ptr, a.mixed, ne as i32, sg_all + (c0 * 4) as u64);
                         self.rl(r.f.route2, (len as u32, 1, 1), nx as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
-                        g.cu.dtod_async(mq8_all + (c0 * q8b(ne)) as u64, r.mq8.ptr, len * q8b(ne), g.cu.st_main)?;
-                        g.cu.dtod_async(inj_all + (c0 * HC * 4) as u64, r.inj.ptr, len * HC * 4, g.cu.st_main)?;
-                        g.cu.dtod_async(rs, r.res.ptr, len * hcd * 4, g.cu.st_main)?;
+                        g.cu.dtod_async(mq8_all + (c0 * q8b(ne)) as u64, a.mq8, len * q8b(ne), g.cu.st_main)?;
+                        g.cu.dtod_async(inj_all + (c0 * HC * 4) as u64, a.inj, len * HC * 4, g.cu.st_main)?;
+                        g.cu.dtod_async(rs, a.res, len * hcd * 4, g.cu.st_main)?;
                         c0 += len;
                     }
                     if staged {
@@ -17070,7 +17113,7 @@ impl<'a> Model<'a> {
                         self.rmv(&l.down_sh, 0, r.eq8.ptr + (pairs * q8b(ff)) as u64, r.dsh.ptr, len);
                         let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7) = (r.ed.ptr, dinv, r.wts.ptr, k as i32, r.dsh.ptr, r.sg.ptr, r.out.ptr, ne as i32);
                         self.rl(r.f.combine_perm, (((ne + 255) / 256) as u32, len as u32, 1), 256, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7)]);
-                        self.r_post_norm(r, 0, len);
+                        self.r_post_norm(r, &ABufs::from_resident(r), 0, len);
                         g.cu.dtod_async(rs, r.res.ptr, len * hcd * 4, g.cu.st_main)?;
                         c0 += len;
                     }
@@ -17106,8 +17149,8 @@ impl<'a> Model<'a> {
                 let tp_head = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                 if want_logits && c_start + n == toks.len() {
                     let last = res_all + ((n - 1) * hcd * 4) as u64;
-                    self.r_norm(r, last, r.head_norm.ptr, 1);
-                    self.r_hc_mix(r, &self.head, 1);
+                    self.r_norm(r, &ABufs::from_resident(r), last, r.head_norm.ptr, 1);
+                    self.r_hc_mix(r, &ABufs::from_resident(r), &self.head, 1);
                     logits = self.head_logits(r, 1)?;
                 }
                 if let Some(t) = tp_head { g.cu.sync()?; ppt_add(PPT_LOGITS, t, None); }
@@ -17467,10 +17510,10 @@ impl<'a> Model<'a> {
         Ok(e)
     }
 
-    fn r_ple(&self, r: &Resident, e: Vec<f32>, t: usize, snap: bool) -> Result<(), String> {
+    fn r_ple(&self, r: &Resident, a: &ABufs, e: Vec<f32>, t: usize, snap: bool) -> Result<(), String> {
         let hp = &self.hp;
         let p = self.ple.as_ref().unwrap();
-        let (emb, key, value, pg, pmv, nkw, nqw, ncw, convw, hist, hsnap) = r.ple.as_ref().unwrap();
+        let (_, _, _, _, _, nkw, nqw, ncw, convw, hist, hsnap) = r.ple.as_ref().unwrap();
         let g = self.gpu.as_ref().unwrap();
         let ne = hp.n_embd;
         let _ = p;
@@ -17489,27 +17532,27 @@ impl<'a> Model<'a> {
             unsafe { api.ck((api.cu_event_sync)(evs[k] as crate::cu::CuEvent), "ple stage")? };
             let dst = hb + k * PLE_HALF;
             unsafe { std::ptr::copy_nonoverlapping(e.as_ptr(), dst as *mut f32, e.len()) };
-            g.cu.htod_async(emb.ptr, unsafe { std::slice::from_raw_parts(dst as *const u8, e.len() * 4) }, g.cu.st_main)?;
+            g.cu.htod_async(a.ple_emb, unsafe { std::slice::from_raw_parts(dst as *const u8, e.len() * 4) }, g.cu.st_main)?;
             unsafe { api.ck((api.cu_event_record)(evs[k] as crate::cu::CuEvent, g.cu.st_main), "ple rec")? };
         } else if t > 2 || e.len() * 4 > 4 << 20 {
-            g.cu.htod_async(emb.ptr, unsafe { std::slice::from_raw_parts(e.as_ptr() as *const u8, e.len() * 4) }, g.cu.st_main)?;
+            g.cu.htod_async(a.ple_emb, unsafe { std::slice::from_raw_parts(e.as_ptr() as *const u8, e.len() * 4) }, g.cu.st_main)?;
             g.cu.sync()?; // `e` is pageable and dropped below
         } else {
         // stage in mapped pinned memory and copy by kernel: no sync, no copy-engine queueing (the previous step's
         // kernels are long done reading the staging when the next step overwrites it)
         unsafe { std::ptr::copy_nonoverlapping(e.as_ptr(), r.h_ple.get(), e.len()) };
         {
-            let (mut a0, mut a1, mut a2) = (emb.ptr, r.d_ple, e.len() as i32);
+            let (mut a0, mut a1, mut a2) = (a.ple_emb, r.d_ple, e.len() as i32);
             self.rl(r.f.copy_f32, (((e.len() + 255) / 256).min(64) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
         }
         }
-        self.rmv(&p.key, emb.ptr, 0, key.ptr, t);
-        self.rmv(&p.value, emb.ptr, 0, value.ptr, t);
+        self.rmv_a(&p.key, a, a.ple_emb, 0, a.ple_key, t);
+        self.rmv_a(&p.value, a, a.ple_emb, 0, a.ple_value, t);
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
-            (key.ptr, r.res.ptr, value.ptr, nkw.ptr, nqw.ptr, pg.ptr, pmv.ptr, ne as i32, HC as i32, hp.eps);
+            (a.ple_key, a.res, a.ple_value, nkw.ptr, nqw.ptr, a.ple_pg, a.ple_pmv, ne as i32, HC as i32, hp.eps);
         self.rl(r.f.ple_gate, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9)]);
         let hcd = HC * ne;
-        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (r.res.ptr, value.ptr, pg.ptr, pmv.ptr, ncw.ptr, convw.ptr, hist.ptr);
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (a.res, a.ple_value, a.ple_pg, a.ple_pmv, ncw.ptr, convw.ptr, hist.ptr);
         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps,
             if snap { hsnap.ptr + (r.snap_off * hist.bytes.min(hsnap.bytes)) as u64 } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 });
         self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
@@ -17679,22 +17722,22 @@ impl<'a> Model<'a> {
                 } else {
                     ple_job.take().unwrap().join().map_err(|_| "PLE thread panicked".to_string())??
                 };
-                self.r_ple(r, e, t, snap)?;
+                self.r_ple(r, &ABufs::from_resident(r), e, t, snap)?;
                 prof_add(5, t0);
                 normed = false;
             }
             self.gt_layer(il, GT_L0);
             if !normed {
-                self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, t);
+                self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
             }
-            self.r_hc_mix(r, &l.hc_attn, t);
+            self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_attn, t);
             if hp.recr[il] {
-                self.r_gdn(r, il, l, gl, t, snap);
+                self.r_gdn(r, &ABufs::from_resident(r), il, l, gl, t, snap);
             } else {
-                self.r_attn(r, l, gl, st.pos, t)?;
+                self.r_attn(r, &ABufs::from_resident(r), l, gl, st.pos, t)?;
             }
-            self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
-            self.r_hc_mix(r, &l.hc_ffn, t);
+            self.r_post_norm(r, &ABufs::from_resident(r), gl.hc_ffn_norm.ptr, t);
+            self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_ffn, t);
             self.gt_layer(il, GT_L1);
             let t0 = Instant::now();
             self.r_moe(r, il, l, gl, t, st.pos);
@@ -17722,8 +17765,8 @@ impl<'a> Model<'a> {
             return Ok(None);
         }
         let (first, nl) = if all_logits { (0, t) } else { (t - 1, 1) };
-        self.r_norm(r, r.res.ptr + (first * hcd * 4) as u64, r.head_norm.ptr, nl);
-        self.r_hc_mix(r, &self.head, nl);
+        self.r_norm(r, &ABufs::from_resident(r), r.res.ptr + (first * hcd * 4) as u64, r.head_norm.ptr, nl);
+        self.r_hc_mix(r, &ABufs::from_resident(r), &self.head, nl);
         let out = self.head_logits(r, nl);
         // a failed head never reached its sync: nothing is read (the guard closes the step)
         if out.is_ok() {
