@@ -111,6 +111,27 @@ a wrong kernel and are not used. The check did what it is for; nothing of it is 
 token, every warp walking all the token's cells of the tile (the per-head arithmetic of the second mapping), and
 `QWEN4_KERNEL_INFO=1` to print registers and spills of every kernel, which no reading of the source can give.
 
+**The fourth kernel is correct and slower still** (`dad228c`, binary `30D98045`; engine tests 276 passed, 0 failed): a warp
+a head, every warp walking all the token's cells. The check: largest absolute 4.5e-4 to 6.6e-4, mean difference 8e-6 to 1e-5.
+Per attention layer and piece of 4,894 tokens the span takes 0.99 to 1.35 s (at contexts from 0 to 39K); the 68,506-token
+prompt did not finish in the 150 s limit (8 of 14 pieces). The old path in the same session: 93.07 s.
+
+What the compiler made of the kernels (`QWEN4_KERNEL_INFO=1`, first facts of this kind in the project):
+
+| Kernel | Registers a thread | Local memory a thread | Shared memory a CTA | Max threads |
+| --- | ---: | ---: | ---: | ---: |
+| `q4_attn_tc` (the old attention) | 255 | 40 B | 42,288 B | 256 |
+| `q4_attn_tc2` | 243 | 0 | 43,056 B | 256 |
+| `q4_idx_score_tc` | 128 | 0 | 34,816 B | 256 |
+| `q4_pf_stream_tile` (the fourth kernel) | 72 | 0 | 0 | 512 |
+| `q4_pf_stream_finish` | 25 | 0 | 0 | 1,024 |
+
+So the streamed kernels do not spill: they are slow because a scalar loop over 2,048 cells a head is bound by latency and
+repeats the dequantization 16 times, while the old kernel computes on tensor cores. The old kernel is fast whenever its
+blocks are in VRAM (0.12 ms a token at 4K). Fifth step in work: run the old tensor-core kernel on a staged tile (a
+contiguous range of cells has the block cache's own layout), with a small merge of each tile's partials into the running
+state, and keep the rest of the streamed path.
+
 **Writing at 248K is 11 to 16 tok/s, and 96% of a step is attention.** Two windows of 256 tokens at a context of 258,891
 (10,851 fresh, or the whole prompt restored): 15.6 tok/s and 11.2 tok/s, against 30 to 32 at 4K. Decode profile of the
 second (`QWEN4_PROF=1`, 256 steps): `attn` 19,866 ms (95.7%: 77.6 ms a step, against about 2.5 ms at 4K), `moe` 807 ms,
