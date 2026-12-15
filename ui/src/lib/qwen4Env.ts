@@ -690,6 +690,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "The dense part of the prefill (everything except the experts) reads the prompt in passes. A pass has a fixed cost, so fewer, longer passes are faster. Longer passes need bigger work buffers. They are borrowed from the expert cache only while the prompt is read, so a piece of the prompt then holds fewer tokens. Measured so far only as a direction: halving the batch made the prefill 34% slower.",
   },
   {
+    key: "QWEN4_KERNEL_INFO",
+    label: "Print what the compiler made of each kernel",
+    kind: "toggle",
+    group: DIAG,
+    exactOnValue: true,
+    unsetBehavior: "Unset, or any value other than exactly 1: nothing is printed.",
+    explanation:
+      "For every GPU kernel the engine loads, prints one line with its name, how many registers it uses a thread, how many bytes it spills to local memory, and its shared memory. For finding a kernel that is slow because it spills. It is a test aid.",
+  },
+  {
     key: "QWEN4_PF_STREAM",
     label: "Stream the context once a layer during prefill (experimental)",
     kind: "number",
