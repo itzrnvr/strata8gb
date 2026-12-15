@@ -680,6 +680,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "A long prompt is read in pieces, and each piece reads every expert of every layer. Reading a layer in small windows takes less GPU memory per piece, so one piece holds more tokens and the prompt needs fewer pieces. A short prompt does not need this and is a little faster with whole layers, so the engine chooses by prompt length. A number here (16, 32, 64, 128) always uses windows of that size; one that does not divide the layer's expert count is ignored.",
   },
   {
+    key: "QWEN4_PF_SUB",
+    label: "Dense tokens a pass in the prefill",
+    kind: "number",
+    group: PREFILL,
+    placeholder: "0",
+    unsetBehavior: "Unset, 0, empty, or a number up to the engine's own batch (128 at 4 GB): the engine's own batch, as before. A larger number makes each pass longer, with work buffers borrowed from the expert cache while the prompt is read.",
+    explanation:
+      "The dense part of the prefill (everything except the experts) reads the prompt in passes. A pass has a fixed cost, so fewer, longer passes are faster. Longer passes need bigger work buffers. They are borrowed from the expert cache only while the prompt is read, so a piece of the prompt then holds fewer tokens. Measured so far only as a direction: halving the batch made the prefill 34% slower.",
+  },
+  {
     key: "QWEN4_LM_WINBUF",
     label: "Expert window buffers in the prefill",
     kind: "number",
