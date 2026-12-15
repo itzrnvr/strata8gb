@@ -344,15 +344,7 @@ export function MetricsPanel() {
     livePrefillDone != null && livePrefillTotal > 0
       ? Math.min(100, Math.round((livePrefillDone / livePrefillTotal) * 100))
       : null;
-  const livePrefillTps =
-    engine?.busy && (engine.prefill_tok_s ?? 0) > 0
-      ? engine.prefill_tok_s!
-      : bl?.prefill_tok_s ??
-        (livePrefillDone && liveElapsedMs > 0 && liveState === "Prefill"
-          ? livePrefillDone / (liveElapsedMs / 1000)
-          : bl?.first_token_s && bl.first_token_s >= 0.01 && livePrefillTotal > 0
-            ? livePrefillTotal / bl.first_token_s
-            : null);
+  const livePrefillTps = bl?.prefill_tok_s ?? null;
 
   return (
     <ScrollArea className="min-h-0 flex-1">
@@ -430,10 +422,7 @@ export function MetricsPanel() {
                     const cachedPct = cached != null && cached > 0 && prompt > 0 ? Math.min(100, Math.round((cached / prompt) * 100)) : null;
                     const fullyCached = cached != null && prompt > 0 && cached >= prompt && !rec.prefill_tok_s;
                     const gen = rec.completion_tokens ?? rec.completion_tokens_est ?? rec.gen_tokens_est;
-                    const prefillTps = isErr || fullyCached
-                      ? null
-                      : rec.prefill_tok_s ??
-                        (rec.stream && rec.first_token_s && rec.first_token_s >= 0.01 && prompt > 0 ? prompt / rec.first_token_s : null);
+                    const prefillTps = isErr || fullyCached ? null : rec.prefill_tok_s ?? null;
                     const decodeTps = isErr
                       ? null
                       : rec.decode_tok_s ??
@@ -619,7 +608,7 @@ export function MetricsPanel() {
               detail={engine?.moe_gpu_slots != null ? `${n(engine.moe_gpu_slots)} / ${n(engine.moe_total_experts)}` : null} />
             <div className="grid grid-cols-2 gap-2">
               <Stat label={info.mtpReported ? "MTP" : "Drafting"} value={(info.mtpReported ? info.mtp : engine?.dflash2_enabled) ? "On" : "Off"} />
-              <Stat label="Drafts accepted" value={engine?.dflash2_drafts ? `${n(engine.dflash2_accepted)} / ${n(engine.dflash2_drafts)}` : null} />
+              <Stat label="Drafts accepted" value={engine?.dflash2_drafts ? `${n(engine.dflash2_accepted)} / ${n(engine.proposed_draft_tokens_total ?? engine.dflash2_drafts)}` : null} />
               {info.supportsSessionCache && (
                 <>
                   <Stat label="Prefix hits" value={n(engine?.prefix_hits)} />

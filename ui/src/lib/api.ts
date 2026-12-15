@@ -55,12 +55,13 @@ export async function streamChat(
   family: ModelFamily,
   h: StreamHandlers,
   signal?: AbortSignal,
+  sessionId?: string,
 ): Promise<void> {
   let resp: Response;
   try {
     resp = await fetch("/v1/chat/completions", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...(sessionId ? { "X-Strata-Session-Id": sessionId } : {}) },
       body: JSON.stringify({ messages, stream: true, stream_options: { include_usage: true }, ...paramBody(params, family) }),
       signal,
     });

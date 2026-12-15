@@ -247,7 +247,7 @@ export function StudioShell() {
                     : "idle";
             if (hdrPhase === "idle") return null;
             const hdrTps = phase === "decode" ? liveTps : (eng?.busy && (eng.decode_tok_s ?? 0) > 0 ? eng.decode_tok_s! : (bl?.decode_tok_s ?? 0));
-            const pfRate = eng?.busy && (eng.prefill_tok_s ?? 0) > 0 ? eng.prefill_tok_s! : (bl?.prefill_tok_s ?? 0);
+            const pfRate = bl?.prefill_tok_s ?? 0;
             const pfDone = bl?.prefill_done_tokens ?? (eng?.busy ? (eng.prefill_pos ?? 0) : 0);
             const pfTot = eng?.busy && (eng.prefill_total ?? 0) > 0
               ? eng.prefill_total!

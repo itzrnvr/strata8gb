@@ -1,5 +1,140 @@
 # Roadmap (machine-readable; the manager updates after every merge)
 
+## DFlash2/DMTP branch at 4 GB VRAM / 14 GB RAM, 14 December 2026
+
+The owner set the targets for this branch: 4 GB VRAM, 14 GB RAM, 1,048,576-token context with nvfp4c KV,
+prefill 3,000+ tok/s, decode 50+ tok/s sustained on prose at temperature 1.0. Worktree on the PC:
+`D:\strata8gb\df2` (branch `wt/issue81-dflash2-dec12`); the build of tip `a747bfd` is 3,924,480 bytes, sha256
+`64541536A16E87934B4331F5A103F1108487880E764FE79707CAFF85B0ABB413`. Window harness: `strata8gb-q4/q_win_df2.ps1`
+(from `q_win_verify5.ps1`: the moved guard path, an unloaded Studio engine passes the gate and stays unloaded,
+`-ExtraEnv`, `-Repeat`). Fixtures `prompt-prose-4k.txt` (4,041 tokens, asks for a 1,200-word essay) and
+`prompt-prose-1k.txt`.
+
+### Measured (4 GB flag, 14 GB RAM, 12 threads, live-tuned profile, BELL on, temperature 1.0, top_p 0.95, top_k 20, seed 42)
+
+| Drafter | Request | Prefill (4,041 tok) | Decode (128 tok) | Drafts accepted | Verify pass |
+| --- | --- | ---: | ---: | ---: | ---: |
+| DFlash2 width 1 | 1 (cold) | 46.52 s (87 tok/s) | 17.6 tok/s | 41/86 | 74.2 ms |
+| DFlash2 width 1 | 2 (warm) | 22.67 s (178 tok/s) | 21.8 tok/s | 31/96 (32%) | 51.0 ms |
+| native MTP width 1 | 1 (cold) | 38.67 s (105 tok/s) | 22.9 tok/s | 45/82 | 57.3 ms |
+| native MTP width 1 | 2 (warm) | 14.23 s (284 tok/s) | 27.3 tok/s | 51/76 (67%) | 50.7 ms |
+
+GPU timeline of one 2-row pass, warm request (ms a step): dense 11.07 (recurrent 6.83, attention 4.24),
+router 1.69, expert kernels 3.73, wait 30.82 (the CPU's experts, then the combine and the next norm), gap 2.28.
+The MTP draft adds 6.38 ms a step and about 4.7 ms is outside both; DFlash2's own draft takes 6.4 ms a step.
+
+### What the numbers say
+
+- At temperature 1.0 the model's own MTP keeps 1.68 tokens a step and DFlash2 1.33. The pass time is the same
+  for both, so MTP is the faster drafter at this temperature today: 27.3 against 21.8 tok/s.
+- The expert store holds 298 slots (DFlash2) or 307 slots (MTP) of 10,240. Two thirds of a pass is the CPU
+  computing the experts the store lacks.
+- The engine's own accounting at the 4 GB flag: dense 2.430 GB, expert cache 0.566 GB, KV 0.105, indexer 0.021,
+  DFlash2 0.163, workspace 1.005 GB: 4.29 GB in total against a plan of 4.00 GB. The planner reserves 0.45 GB
+  for a workspace that measures 1.0 GB.
+- `--cpu-bench` (full sweep): the expert kernel takes 57.6 to 64.4 us an expert at one row and 8 threads
+  (28 to 31 GB/s); the same bytes read alone take 43.9 us (41 GB/s; 45 GB/s at 10 threads). The `QWEN4_CPU_DOT`
+  candidates are bit-identical and within -7% to +19% of the engine kernel at one row.
+- The dense weights are Q8_0 in the model file (the output head is Q6_K): 2.43 GB in VRAM.
+- Profile of the warm request (`QWEN4_PROF`, build `a747bfd`): 84 steps, 38,188 expert evaluations on the CPU
+  (29% store hit), 29,814 distinct experts, 2.31 s of CPU expert time: 27.5 ms a step, 77.5 us a distinct expert.
+  A step is 55.9 ms: 27.5 CPU experts, 11.1 dense, 1.5 router, 3.6 GPU expert kernels, 1.8 gap, 6.4 drafter, 4.9 other.
+- CPU prefetch (`f0cfa2c`, reverted): `QWEN4_CPU_PF` at 4, 16 and 64 lines, interleaved over two rounds, gave
+  57.9, 61.5/65.6 and 65.5/64.9 us an expert at E=13 R=1 T=8 against 53.7/54.7 with it off. No gain.
+- DFlash2 acceptance moved between two runs of the same request: 31/96 and 43/84. Single runs do not settle the
+  comparison with MTP (51/76 in one run).
+
+### Next experiments, in order
+
+1. A window with `QWEN4_PROF=1` on the new build: misses a pass, CPU time a pair, hit rate (`a747bfd`).
+2. Store size without a quality change: `QWEN4_KVC=0` or 512, and the tight tier. One slot is 1.90 MB.
+3. The CPU kernel: software prefetch is measured and gives nothing (see above). Left to try, each small: the
+   hidden stage on the pool (`QWEN4_CPU_DOT=hidden`, -7% at one row in `--cpu-dot-check`), pinned pool threads,
+   large pages for the locked experts.
+4. Prefill: one `QWEN4_PPT=2` run to see which stage dominates, then the layer-buffer split for a small store.
+5. Dropped: 4-bit dense weights. The owner keeps attention projections, routers, embeddings and output heads in
+   higher precision. Outside that list are the shared expert, the hyper-connection matrices and the PLE
+   key/value: 0.54 GB, a 4-bit saving of about 0.2 GB (about 115 slots).
+
+## Qwen4 DFlash2 and memory-budget audit, December 12
+
+The Windows tests used the Mix-33G target, the RTX 3070 Ti Laptop, 1,048,576-token context capacity, nvfp4c KV, 4 GB VRAM, temperature 0.55, top_p 0.95, top_k 20, seed 42, and no CUDA graphs. The fixture submitted 4,008 prompt tokens and requested 96 output tokens.
+
+| MTP profile at 12 GB RAM, 12 threads, BELL on | Request order | Prefill | Decode |
+| --- | --- | ---: | ---: |
+| Lean | 1 draft, first request | 23.48 s | 28.99 tok/s |
+| Live tuned | 1 draft, first request | 22.56 s | 28.65 tok/s |
+| Lean | 2 drafts, second request | 11.06 s | 17.97 tok/s |
+| Live tuned | 2 drafts, second request | 13.95 s | 27.66 tok/s |
+
+The two-draft requests came second in both processes. Compare prefill by request order. The live-tuned profile tested an early-stop threshold of 0.50 and recurrent commit replay. Its two-draft request verified 127 positions in 2.78 s. The lean profile verified 144 positions in 4.53 s. The profiles also differed in prefill flags and memory allocation, so these measurements do not isolate a single toggle. The live-tuned profile requested Direct X while enabling IQ4_XS, which disables Direct X in the layer-major planner. The benchmark verified context capacity, with about 4K used by this request.
+
+The Q4 DFlash2 projection read stale quantized activations after uploading only its floating-point rows. It always ran the full seven-proposal block and transferred hidden states and candidates across PCIe. The patched pipeline quantizes current hidden rows and uses the resident target head and GPU top-k, visiting only the requested causal prefix. In the 4 GB VRAM / 14 GB RAM lean arm with BELL off and width 1, the unchanged head accepted 0/95 drafts at 13.58 tok/s. The head-only fix accepted 31/64 at 16.5 tok/s in the engine log. That request finished just after the benchmark client timed out, so its log is the source for that result.
+
+The tap capture now averages the completed residual streams, matching PolyStrata's verifier and prefill path. The previous implementation captured the next layer's gated attention mixture. The layer-major live prefill rate now credits completed CUDA events and releases the four request-local events through their owning scope.
+
+The first run with both fixes under the live-tuned 4 GB / 12 GB profile started with 252 GPU expert slots. The engine measured 0.48 GB of usable expert storage against a 0.52 GB minimum for layer-major prefill and fell back to chunked prefill. The request exceeded its remaining test window after the cold driver JIT. The lean profile started with 312 slots and completed with 32/63 drafts accepted, 18.52 s prefill, and 20.55 tok/s decode. Its live prefill samples rose from 63.5 to 210.6 tok/s during the request. The final engine average was 216 tok/s.
+
+The audit also found that selecting DFlash2 allocated the native MTP layer and an MTP expert pool even though the two draft engines were mutually exclusive. The corrected planner allocates target verification snapshots independently. The Windows release built successfully and the Windows-target check compiled the regression test. The follow-up GPU run stayed gated at 79 °C against the 72 °C start limit. Studio remained available on its existing release. The next Windows run checks effective MTP slots, expert slots, layer-major dispatch, and one- and two-draft decode with the same fixture. The next source experiment is batching the five target-tap reads to remove per-tap synchronization. DMTP follows DFlash2 validation.
+
+### GPU-resident DFlash2 verification and prefix resume
+
+The Q4 candidate writes the five target tap vectors into the drafter's existing eight-row staging allocation on the CUDA main stream. After target sampling and rollback, it feeds the retained prefix directly into the drafter. This removes the five host readbacks and their synchronizations from each verifier pass. Qwen4 records only committed rows in forward order, so its drafter also skips the per-feed host readback of a rewind log. Inkling continues to keep its rewind log. Target verification still checks BELL before sampling.
+
+For append-only Studio turns the target state and drafter ring resume together in RAM. SSD checkpoints carry only the active drafter K/V window, in addition to the target state. Their cache identity includes the exact Q4 pack hash and the target's local file identity. Their manifests preserve separate partial tails within the same block and share the existing cache budget. A missing or mismatched checkpoint falls back to fresh prefill.
+
+`QWEN4_DF2_PMIN` optionally trims the speculative suffix when a selector confidence falls below the threshold, with the first proposal always verified. The threshold is off by default pending calibration. Timing responses and the proxy trace record the effective threshold, trimmed positions, and committed GPU tap rows. The harness supports fixed workload files, one- and two-draft arms with non-greedy sampling, and a same-request SSD resume check with an isolated benchmark cache. The raw request, response, and per-arm configuration stay associated.
+
+Windows-target Rust checks, 13 cache tests, 47 Studio tests, and the proxy tests passed. The Windows harness dry runs passed all raw gzip/SHA-256 checks.
+
+The Windows release build passed. The first attempt reached 339 GPU expert slots, then exhausted its startup budget before any requests. The repeat used the cached PTX and completed both arms under the 180 s Studio window. Startup status confirmed 1,048,576-token capacity, nvfp4c KV, the 4 GB VRAM and 12 GB RAM limits, 339 GPU expert slots, and native MTP disabled. The 4,008-prompt-token fixture and 96-token outputs used temperature 0.55, top_p 0.95, top_k 20, seed 42, BELL on, and CUDA graphs off.
+
+| Q4 DFlash2 arm | Decode | Drafts accepted | Target verification | Drafter time | Committed GPU tap rows | Prefill |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier width 1 | 20.55 tok/s | 32/63 | 3,799 ms | 651 ms | — | 18.52 s |
+| Candidate width 1, first request | 23.18 tok/s | 32/64 | 3,496 ms | 415 ms | 96 | 36.63 s |
+| Candidate width 2, second request | 23.21 tok/s | 41/82 | 3,547 ms | 342 ms | 95 | 11.17 s |
+
+Both candidate arms reported zero cached prefix tokens. The prefill measurements vary with request order and run conditions. The candidate width 1 gained 12.8% in decode against the earlier Q4 DFlash2 result, and the two widths tied in this single run. The existing matched one-draft MTP result is 28.99 tok/s. Target verification still takes about 3.5 s in both DFlash2 arms. The harness verified and saved the full raw requests, responses, effective configuration, and engine logs. Studio returned to wake-on-request on its existing release.
+
+A separate SSD smoke test restored all 997 tokens in 76 ms. Its two requests had identical wire hashes, seed and sampling settings. The sampled messages diverged after 101 common characters. The SSD path is therefore experimental and requires `QWEN4_DF2_DISK_CACHE=1` in addition to the normal SSD cache configuration. The smoke harness now flags sampled-message divergence and retains both raw traces. Append-only live resume still needs a dedicated Studio test. The next Windows check compares target and drafter states and the first differing target logits on a fresh control and SSD restore. The next speed test profiles GPU and CPU expert work inside the verifier using the same 4 GB / 12 GB configuration.
+
+### Q4 DMTP preflight and DFlash2 verifier timing
+
+The instrumented 4 GB VRAM / 12 GB RAM DFlash2 run recorded 54.21 ms on the GPU timeline for a two-row verify pass and 66.35 ms for a three-row pass. The CPU expert wait plus GPU combine/next norm accounted for 36.21 and 44.49 ms respectively. With `QWEN4_CPU_DOT=rows` they measured 35.87 and 44.31 ms. This experiment did not establish a repeatable verifier improvement. The expert locks also differed between processes. The first rebalanced to 9.30 GB; the `rows` arm unlocked 4.42 GB and added no replacements, ending at 4.99 GB. Both runs used the same 4,008-token request, temperature 0.55, top-p 0.95, top-k 20, seed 42, BELL on, and no CUDA graphs. The profiled timings include instrumentation overhead. Full wire traces and configurations were captured.
+
+The official [Piggy12 Qwen4 DMTP checkpoint](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) at revision `dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe` was downloaded on the Windows PC and matched the publisher's SHA-256. The Q4 converter produced a 202,487,808-byte pack at `D:\strata8gb-ab-dec12\dmtp-piggy12\Piggy12-Qwen4-35B-A3B-DMTP-Q4.pack`, SHA-256 `BE5354E1B680B5408A2BE3AD5C336B44154FF5055609E483A3F3BAEB4CBE644F`. The independent pack check validated all 121 entries, sampled quantized rows, and exact f32 vectors. The existing Windows DFlash2 loader rejected the separate DMTP architecture ID. No DMTP request or throughput measurement ran.
+
+The next Windows experiment is to compare native MTP T1 and the predictive hidden row against the [reference DMTP runtime](https://github.com/Sylvan820/sglang-dmtp) before connecting the draft continuation. The checkpoint requires its own post-HC taps, T1 residual conditioner, hyper-connections, attention output gate, M-RoPE, and one full-attention cache. For text at 1,048,576 tokens, that layer alone would consume 2 GiB as BF16 device K/V. Its state needs host-backed storage inside the existing context budget. The reference launcher uses different target packaging, CUDA graphs, and four-way tensor parallelism. Studio returned to wake-on-request on its existing release.
+
+### MTP comparison with the Antigravity session
+
+The Antigravity engine logs show 35.7 tok/s for 192 output tokens (82/110 drafts accepted), 33.6 tok/s for 328 (146/182), and 31.0 tok/s for 1,398 (606/792). These were Studio requests with 21K–42K total input tokens and prefix reuse. The 39.9 tok/s verification run generated 16 tokens after a 25-token input and accepted 8/8 drafts. The 30.47 tok/s verification run used a 3,063-token prompt, 32 output tokens, and temperature 0.7. They establish the older engine's observed performance on those inputs.
+
+The December 12 fixture explicitly disables thinking and uses a fixed 4,008-token input, no reused prefix, and a 96-token output budget. The retained production binary ran the identical request body at 21.51 tok/s and the first candidate ran it at 26.80 tok/s, both at 4 GB VRAM / 14 GB RAM, 10 threads, and BELL off. Actual startup expert locking was 6.6 GB versus 12.1 GB, so this pair does not isolate a binary change. A later candidate with BELL on reached 28.96 tok/s at 14 GB RAM (10 threads, second request) and 28.99 tok/s at 12 GB (12 threads, first request). Available measurements do not identify the RAM cap as the cause of the gap to the historical Studio turns. Next GPU comparison uses the archived baseline and candidate at the same profile, with the same sampled workload and cache state, and logs actual locked memory and verification timing.
+
+On the 12 GB fixture, Q4 DFlash2 took 4.67 s versus MTP's 3.31 s for 96 tokens. Its verification cost was 3.80 s (63 passes) versus 2.70 s (56 passes), and draft computation took 0.65 s versus 0.34 s. Acceptance was 32/63 versus 40/56. Higher verification time accounts for about 1.10 s of the 1.36 s decode gap. The guard read 82–85 °C during this follow-up, above the 72 °C GPU start threshold.
+
+## Windows GPU benchmark, December 12
+
+Matched 4,008-token prompt and 96 output tokens. Temperature 0.55, top_p 0.95, top_k 20, seed 42. One-million-token capacity, nvfp4c KV, 4 GB VRAM, 14 GB RAM, 10 threads, CUDA graphs disabled.
+
+- Live baseline copy, one MTP draft, BELL off. 21.51 tok/s with 37/58 drafts accepted. First candidate at the same cap gave 26.80 tok/s with 38/58 accepted. This is a single matched pair.
+- Fixed candidate with cap 4, request widths 4 then 1. BELL off gave 14.33 and 24.08 tok/s. BELL on gave 18.24 and 28.96 tok/s. At width 4 BELL reduced mean verification from 125.9 to 97.2 ms per pass. Width 4 remained slower than width 1.
+- Fixed Q4 DFlash2 at width 1 completed at 13.58 tok/s, accepting 0/95 drafts. Runtime parity is open. DMTP remains pending.
+- The initial width-4 GPU crash came from using different rollback modes at allocation and dispatch. Both now use the mode stored by the resident engine. DFlash2 startup also exposed an incorrect equality check between drafter and target attention head dimensions. Both fixed paths were verified by Windows runs.
+- Completed benchmark results now record launch options, executable and drafter hashes, configured and reported settings, and Qwen4 environment overrides. Raw requests, responses, and engine logs are retained. Studio returned to wake-on-request with the baseline release after each window.
+
+
+## Local Qwen4 verification and recording, 11 December 2026
+
+The sampled benchmark uses temperature 0.55, top_p 0.95 and top_k 20. The bounded PC comparison checks the reported drafter and BELL setting on each response and saves the exact request and response bodies, hashes, seed, timings and draft width. The local engine now distinguishes proposed, tested and accepted drafts and reports whether the BELL worker was initialized. BELL remains opt-in.
+
+The Windows-target engine and tests pass cargo check. The trace proxy passed 104 tests, the benchmark harness passed 4,887 synthetic checks, and four host tests passed for the DFlash2 target-feature ring, including partial acceptance and a prompt longer than the ring. Local Q4 DFlash2 is wired to the server and command-line generation paths. Its current request path reads the prompt from scratch because existing prefix snapshots lack the features the drafter consumes.
+
+Production has not been updated. The Studio guard reported CPU 79.9 °C against the 72 °C start threshold and SSH timed out. Pending in order: on the 3070 Ti, compare native MTP at widths 1 and 4 with BELL off/on, verify Q4 DFlash2 forward values and benchmark it under the same settings, then begin DMTP. No GPU speedup or acceptance result is claimed for the new build.
+
+
 State lives in three places, this file is the durable truth:
 - Layer B (this file) = what is done / blocked / ready
 - Layer A (GitHub)    = execution: labels `status/*`, Milestones `Phase-*`

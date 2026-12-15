@@ -384,15 +384,18 @@ pub fn dot_a(t: GgmlType, row: &[u8], y: &[BlockQ8K], ya: &[[i8; QK]]) -> f32 {
     dot(t, row, y)
 }
 
-pub(crate) fn abs_blocks(y: &[BlockQ8K], out: &mut Vec<[i8; QK]>) {
-    out.clear();
-    for b in y {
-        let mut a = [0i8; QK];
+/// |q| of each block in `y`, written into the matching entry of `out`.
+fn abs_blocks_into(y: &[BlockQ8K], out: &mut [[i8; QK]]) {
+    for (b, a) in y.iter().zip(out.iter_mut()) {
         for j in 0..QK {
             a[j] = b.qs[j].unsigned_abs() as i8; // |q| <= 127
         }
-        out.push(a);
     }
+}
+
+pub(crate) fn abs_blocks(y: &[BlockQ8K], out: &mut Vec<[i8; QK]>) {
+    out.resize(y.len(), [0i8; QK]);
+    abs_blocks_into(y, out);
 }
 
 /// Dot of one weight row with Q8_K activations (AVX2 when present).
@@ -586,11 +589,12 @@ pub struct Scratch {
     pub(crate) gu: Vec<f32>,
     pub(crate) hq: Vec<BlockQ8K>,
     pub(crate) ha: Vec<[i8; QK]>,
+    pub(crate) seen: Vec<bool>, // per activation row: already quantized by `moe_engine` in this call
 }
 
 impl Scratch {
     pub fn new() -> Self {
-        Self { xq: Vec::new(), xa: Vec::new(), gu: Vec::new(), hq: Vec::new(), ha: Vec::new() }
+        Self { xq: Vec::new(), xa: Vec::new(), gu: Vec::new(), hq: Vec::new(), ha: Vec::new(), seen: Vec::new() }
     }
 }
 
@@ -607,7 +611,7 @@ pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, e
     moe_engine(pool, sc, x, ne, ff, ex)
 }
 
-/// The engine's kernel: the body of `moe` as it was before `QWEN4_CPU_DOT`, unchanged. Returns the units, as `moe` does.
+/// The engine's kernel, used by `moe` while `QWEN4_CPU_DOT` selects no other kernel. Returns the units, as `moe` does.
 pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) -> usize {
     if ex.is_empty() {
         return 0;
@@ -615,10 +619,20 @@ pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: u
     let nx = x.len() / ne;
     let (bx, bh) = (ne / QK, ff / QK);
     sc.xq.resize(nx * bx, BlockQ8K::default());
-    for r in 0..nx {
-        quantize_q8k(&x[r * ne..(r + 1) * ne], &mut sc.xq[r * bx..(r + 1) * bx]);
+    sc.xa.resize(nx * bx, [0i8; QK]);
+    sc.seen.resize(nx, false);
+    sc.seen.fill(false);
+    // Only the activation rows a listed expert reads are quantized and abs-blocked, once each at
+    // first use. Scratch keeps its old layout (`row * bx`), so a referenced row's blocks stay where
+    // phase 1 looks for them; rows nobody referenced are never read there.
+    for e in ex {
+        if !sc.seen[e.x] {
+            sc.seen[e.x] = true;
+            let r = e.x;
+            quantize_q8k(&x[r * ne..(r + 1) * ne], &mut sc.xq[r * bx..(r + 1) * bx]);
+            abs_blocks_into(&sc.xq[r * bx..(r + 1) * bx], &mut sc.xa[r * bx..(r + 1) * bx]);
+        }
     }
-    abs_blocks(&sc.xq, &mut sc.xa);
     let m = ex.len();
     sc.gu.resize(m * 2 * ff, 0.0);
     // the same expert for several tokens (MTP verify): one work item per weight row computes every token's dot, so
@@ -751,6 +765,92 @@ mod tests {
         assert_eq!(moe(&pool, &mut sc, &x, ne, ff, &list(&pairs)), 3, "8 pairs, 3 experts");
         let rev: Vec<(usize, usize)> = pairs.iter().rev().copied().collect();
         assert_eq!(moe(&pool, &mut sc, &x, ne, ff, &list(&rev)), 3, "the same pairs in the other order");
+    }
+
+    #[test]
+    fn moe_engine_sparse_rows_match_compact_bit_for_bit() {
+        // Only rows 1 and 3 of 5 are referenced, with experts repeated across them (sharing), and
+        // the unreferenced rows poisoned in one run. Outputs must be bit-identical to the compact
+        // two-row input, and a reused scratch must not leak its previous blocks into them.
+        let pool = SpinPool::new(2);
+        for (ne, ff) in [(256usize, 256usize), (512, 256), (256, 512)] {
+            let (tg, tu, td) = (GgmlType::IQ4_XS, GgmlType::Q5_K, GgmlType::Q4_K);
+            let mut s = 0x5eed_0000u64 + (ne * 131 + ff) as u64;
+            let mut experts: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+            for _ in 0..2 {
+                let gate: Vec<u8> = (0..ff).flat_map(|_| make_row(tg, ne, &mut s)).collect();
+                let up: Vec<u8> = (0..ff).flat_map(|_| make_row(tu, ne, &mut s)).collect();
+                let down: Vec<u8> = (0..ne).flat_map(|_| make_row(td, ff, &mut s)).collect();
+                experts.push((gate, up, down));
+            }
+            let nx = 5;
+            let x: Vec<f32> = (0..nx * ne).map(|_| (rng(&mut s) as f32 / u32::MAX as f32 - 0.5) * 2.0).collect();
+            let mut poisoned = x.clone();
+            for r in [0usize, 2, 4] {
+                for v in &mut poisoned[r * ne..(r + 1) * ne] {
+                    *v = f32::NAN;
+                }
+            }
+            let compact: Vec<f32> = [1usize, 3].iter().flat_map(|&r| x[r * ne..(r + 1) * ne].iter().copied()).collect();
+            // (row of x, expert) of the pairs; row 3 first and repeated, so dedup order is exercised
+            let pairs = [(3usize, 0usize), (1, 1), (3, 1), (1, 0), (3, 0)];
+            let remapped = [(1usize, 0usize), (0, 1), (1, 1), (0, 0), (1, 0)];
+            let units = if std::env::var_os("QWEN4_NO_CPUSHARE").is_some() { pairs.len() } else { 2 };
+            let run = |input: &[f32], pairs: &[(usize, usize)], sc: &mut Scratch| -> Vec<u32> {
+                let mut out = vec![0.0f32; pairs.len() * ne];
+                let ex: Vec<CpuExpert> = pairs
+                    .iter()
+                    .enumerate()
+                    .map(|(p, &(row, e))| {
+                        let (gate, up, down) = &experts[e];
+                        CpuExpert { gate, up, down, tg, tu, td, x: row, out: unsafe { out.as_mut_ptr().add(p * ne) } }
+                    })
+                    .collect();
+                assert_eq!(moe_engine(&pool, sc, input, ne, ff, &ex), units, "two experts, shared reads");
+                out.iter().map(|v| v.to_bits()).collect()
+            };
+            let bx = ne / QK;
+            let mut sc = Scratch::new();
+            let sparse = run(&x, &pairs, &mut sc);
+            assert_eq!(sc.xq.len(), nx * bx, "scratch keeps row * bx indexing");
+            assert_eq!(sc.xa.len(), nx * bx);
+            assert_eq!(run(&poisoned, &pairs, &mut sc), sparse, "unreferenced rows and stale scratch must not matter");
+            assert_eq!(sc.seen.len(), nx);
+            // A second call on the same scratch with new values in the referenced rows: `seen` must
+            // be reset each call, or the previous call's blocks would be reused for them.
+            let mut x2 = x.clone();
+            for r in [1usize, 3] {
+                for v in &mut x2[r * ne..(r + 1) * ne] {
+                    *v = *v * -1.5 + 0.25;
+                }
+            }
+            let compact2: Vec<f32> = [1usize, 3].iter().flat_map(|&r| x2[r * ne..(r + 1) * ne].iter().copied()).collect();
+            let mut sc_fresh2 = Scratch::new();
+            assert_eq!(run(&x2, &pairs, &mut sc), run(&compact2, &remapped, &mut sc_fresh2), "reused scratch re-quantizes changed rows");
+            let mut sc_compact = Scratch::new();
+            assert_eq!(run(&compact, &remapped, &mut sc_compact), sparse, "compact referenced rows give the same bits");
+            // Unreferenced scratch blocks are left alone; a referenced block is exactly quantize + abs of its row.
+            let sentinel = BlockQ8K { d: 999.0, qs: [7; QK], bsums: [3; 16] };
+            sc.xq = vec![sentinel; nx * bx];
+            sc.xa = vec![[9i8; QK]; nx * bx];
+            assert_eq!(run(&x, &pairs, &mut sc), sparse);
+            for b in 0..bx {
+                let q = &sc.xq[b]; // row 0 is never referenced
+                assert_eq!((q.d.to_bits(), q.qs, q.bsums), (sentinel.d.to_bits(), sentinel.qs, sentinel.bsums), "unreferenced row 0 was quantized");
+                assert_eq!(sc.xa[b], [9i8; QK], "unreferenced row 0 got abs blocks");
+            }
+            let mut want = vec![BlockQ8K::default(); bx];
+            quantize_q8k(&x[ne..2 * ne], &mut want); // row 1
+            for b in 0..bx {
+                let (got, wantb) = (&sc.xq[bx + b], &want[b]);
+                assert_eq!((got.d.to_bits(), got.qs, got.bsums), (wantb.d.to_bits(), wantb.qs, wantb.bsums), "referenced row 1 block {b}");
+                let mut want_abs = [0i8; QK];
+                for j in 0..QK {
+                    want_abs[j] = wantb.qs[j].unsigned_abs() as i8;
+                }
+                assert_eq!(sc.xa[bx + b], want_abs, "referenced row 1 abs block {b}");
+            }
+        }
     }
 
     fn make_row(t: GgmlType, n: usize, s: &mut u64) -> Vec<u8> {

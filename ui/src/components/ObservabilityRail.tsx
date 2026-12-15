@@ -55,10 +55,7 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
         : bl?.state === "prefill" || (engine?.busy && engine.phase === "prefill")
           ? "prefill"
           : "idle";
-  const effLivePrefill =
-    effPhase === "prefill"
-      ? ((engine?.busy && (engine.prefill_tok_s ?? 0) > 0 ? engine.prefill_tok_s : null) ?? bl?.prefill_tok_s ?? null)
-      : null;
+  const effLivePrefill = effPhase === "prefill" ? (bl?.prefill_tok_s ?? null) : null;
   const effLiveTps =
     phase === "decode"
       ? liveTps
@@ -168,7 +165,7 @@ export function ObservabilityRail({ onManage, samplingRequest = 0 }: { onManage?
               detail={engine.moe_gpu_slots != null ? `${n(engine.moe_gpu_slots)} / ${n(engine.moe_total_experts)}` : null} />
             <div className="grid grid-cols-2 gap-2">
               <Stat label={info.mtpReported ? "MTP" : "Drafting"} value={(info.mtpReported ? info.mtp : engine.dflash2_enabled) ? "On" : "Off"} />
-              <Stat label="Drafts accepted" value={engine.dflash2_drafts ? `${n(engine.dflash2_accepted)} / ${n(engine.dflash2_drafts)}` : null} />
+              <Stat label="Drafts accepted" value={engine.dflash2_drafts ? `${n(engine.dflash2_accepted)} / ${n(engine.proposed_draft_tokens_total ?? engine.dflash2_drafts)}` : null} />
               {info.supportsSessionCache && <>
                 <Stat label="Prefix hits" value={n(engine.prefix_hits)} />
                 <Stat label="Tokens saved" value={compact(engine.prefix_tokens_saved)} />

@@ -524,6 +524,25 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "When drafting several tokens in a chain, each guess has a confidence score between 0 and 1. If a guess scores below this number, the chain stops there instead of wasting time on unlikely tokens.",
   },
   {
+    key: "QWEN4_DF2_PMIN",
+    label: "DFlash2 confidence threshold",
+    kind: "number",
+    group: MTP,
+    placeholder: "0",
+    unsetBehavior: "Unset or outside 0–1: verify every proposed position.",
+    explanation:
+      "Verify the first proposal, then skip the remaining suffix at the first candidate below this threshold. Confidence is relative to the drafter's shortlist and leaves target sampling settings unchanged.",
+  },
+  {
+    key: "QWEN4_DF2_DISK_CACHE",
+    label: "Experimental DFlash2 SSD resume",
+    kind: "toggle",
+    group: MTP,
+    unsetBehavior: "Off by default.",
+    explanation:
+      "Save and restore the DFlash2 ring in the configured SSD prompt cache. A restored run has differed from fresh prefill with the same sampling seed.",
+  },
+  {
     key: "QWEN4_MTP_MARGIN",
     label: "Skip unsure drafts (margin)",
     kind: "number",

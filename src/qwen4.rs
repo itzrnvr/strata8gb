@@ -14,8 +14,9 @@
 use crate::gguf::GgufFile;
 use crate::quant::{self, GgmlType};
 use crate::tok::Tokenizer;
+use crate::qwen4_dflash2_pack::Qwen4Dflash2Pack;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 const HC: usize = 4;
@@ -118,6 +119,93 @@ static DOWN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static DOWN_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn prof_add(i: usize, t: Instant) {
     PROF[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The counters one serve request changes. The command line prints their totals when it ends; the serve path
+/// takes one snapshot before a request and one after it and prints the difference (`QWEN4_PROF`).
+#[derive(Clone, Copy)]
+pub(crate) struct ProfSnap {
+    prof: [u64; 11],
+    hits: u64,
+    misses: u64,
+    cpu_experts: u64,
+    cpu_distinct: u64,
+    promoted: u64,
+    hist: [u64; HYB_PAIRS + 1],
+    histn: [u64; HYB_PAIRS + 1],
+}
+
+impl ProfSnap {
+    pub(crate) fn take(model: &Model<'_>) -> ProfSnap {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut s = ProfSnap {
+            prof: [0; 11],
+            hits: 0,
+            misses: 0,
+            cpu_experts: 0,
+            cpu_distinct: 0,
+            promoted: 0,
+            hist: [0; HYB_PAIRS + 1],
+            histn: [0; HYB_PAIRS + 1],
+        };
+        for i in 0..11 {
+            s.prof[i] = PROF[i].load(Relaxed);
+        }
+        for m in 0..=HYB_PAIRS {
+            s.hist[m] = CPU_HIST[m].load(Relaxed);
+            s.histn[m] = CPU_HISTN[m].load(Relaxed);
+        }
+        if let Some(c) = model.gpu.as_ref().and_then(|g| g.experts.as_ref()) {
+            if let Ok(c) = c.lock() {
+                s.hits = c.hits;
+                s.misses = c.misses;
+            }
+        }
+        if let Some(cm) = model.gpu.as_ref().and_then(|g| g.cpu.as_ref()) {
+            s.cpu_experts = cm.cpu_experts.load(Relaxed);
+            s.cpu_distinct = cm.cpu_distinct.load(Relaxed);
+            s.promoted = cm.promoted.load(Relaxed);
+        }
+        s
+    }
+}
+
+/// What one serve request added to the counters. Prints nothing unless `QWEN4_PROF` is set.
+pub(crate) fn prof_report(model: &Model<'_>, label: &str, a: &ProfSnap, b: &ProfSnap) {
+    if envv("QWEN4_PROF").is_none() {
+        return;
+    }
+    let _ = model;
+    let d: Vec<u64> = (0..11).map(|i| b.prof[i].saturating_sub(a.prof[i])).collect();
+    let tot: u64 = d[0..7].iter().sum::<u64>().max(1);
+    for i in 0..11 {
+        eprintln!("[prof] {} {:11} {:8.1} ms ({:4.1}%)", label, PROF_NAMES[i], d[i] as f64 / 1e3, 100.0 * d[i] as f64 / tot as f64);
+    }
+    let (h, m) = (b.hits.saturating_sub(a.hits), b.misses.saturating_sub(a.misses));
+    if h + m > 0 {
+        eprintln!("[prof] {} expert cache: {} hits, {} misses ({:.1}% hit)", label, h, m, 100.0 * h as f64 / (h + m) as f64);
+    }
+    eprintln!(
+        "[prof] {} hybrid MoE: {} expert evaluations on the CPU, {} distinct experts, {} promoted to VRAM",
+        label,
+        b.cpu_experts.saturating_sub(a.cpu_experts),
+        b.cpu_distinct.saturating_sub(a.cpu_distinct),
+        b.promoted.saturating_sub(a.promoted)
+    );
+    for m in 1..=HYB_PAIRS {
+        let n = b.histn[m].saturating_sub(a.histn[m]);
+        if n > 0 {
+            let t = b.hist[m].saturating_sub(a.hist[m]);
+            eprintln!(
+                "[prof] {}   {} pairs a call: {} calls, {:.1} us a call, {:.1} us a pair",
+                label,
+                m,
+                n,
+                t as f64 / 1e3 / n as f64,
+                t as f64 / 1e3 / n as f64 / m as f64
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------- GPU time of a decode step (QWEN4_GPUTIME=1)
@@ -941,7 +1029,7 @@ fn rank_experts_for_budget(spans: &[ExpertMemSpan], hot: &[u32], n_expert: usize
 }
 
 pub struct Gpu {
-    cu: CuContextState,
+    cu: Arc<CuContextState>,
     k: CudaKernels,
     xf: GpuAlloc,
     xq: GpuAlloc,
@@ -1675,7 +1763,7 @@ impl Gpu {
     pub fn new() -> Result<Self, String> {
         let mut pre_fr = 0usize;
         let mut pre_tot = 0usize;
-        let cu = CuContextState::new(0)?;
+        let cu = Arc::new(CuContextState::new(0)?);
         unsafe { (cu.api.cu_mem_get_info)(&mut pre_fr, &mut pre_tot) };
         let pre_alloc_vram_used = pre_tot.saturating_sub(pre_fr);
         let k = CudaKernels::compile(&cu)?;
@@ -2027,6 +2115,7 @@ struct LiveSession {
     mtp_pos: usize,
     hm_last: Vec<u8>,
     prompt_snap: Option<PromptEndSnap>,
+    df2_ring_ready: bool,
     flushed_to_disk: bool,
 }
 
@@ -2047,6 +2136,8 @@ pub struct Model<'a> {
     last_hot: Mutex<Option<Vec<u32>>>,
     trace: Mutex<Option<Vec<(String, Vec<f32>)>>>,
     vram_plan: Option<VramBudgetPlan>,
+    pub dflash2: Option<Mutex<crate::engine::Dflash2Drafter>>,
+    df2_cache_id: Option<[u8; 32]>,
     live_session: Mutex<Option<LiveSession>>,
 }
 
@@ -2225,7 +2316,7 @@ impl<'a> Model<'a> {
                 })
             }
         };
-        Ok(Self { mtp, hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), last_hot: Mutex::new(None), trace: Mutex::new(None), vram_plan: None, live_session: Mutex::new(None) })
+        Ok(Self { mtp, hp, layers, tok_embd: m("token_embd.weight")?, output: m("output.weight")?, head, ple, gpu: None, res_gpu: None, dense_attn: false, kv_fmt: (0, 0), force_cpu: std::sync::atomic::AtomicBool::new(false), last_hot: Mutex::new(None), trace: Mutex::new(None), vram_plan: None, dflash2: None, df2_cache_id: None, live_session: Mutex::new(None) })
     }
 }
 
@@ -2242,8 +2333,13 @@ const SNAP_ROWS_MAX: usize = 7;
 /// Drafts a speculative step: `--mtp-drafts N` (1 to 7), `QWEN4_MTP_DRAFTS` overriding it so one binary can be swept.
 /// One process-wide setting: it sizes the snapshot buffers at load and both generation loops read it (issue #120).
 static MTP_DRAFTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// True once `--mtp-drafts` or `QWEN4_MTP_DRAFTS` set the draft count. A `--draft-model` load raises the
+/// verification snapshot cap to `SNAP_ROWS_MAX` only when this is false, so an explicit count (for example
+/// `--mtp-drafts 4`) is preserved.
+static MTP_DRAFTS_EXPLICIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn mtp_drafts_set(n: usize) {
+    MTP_DRAFTS_EXPLICIT.store(true, std::sync::atomic::Ordering::Relaxed);
     MTP_DRAFTS.store(n.clamp(1, SNAP_ROWS_MAX), std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -2346,6 +2442,15 @@ fn mtp_pmin() -> f32 {
     envv("QWEN4_MTP_PMIN").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(1.0)).unwrap_or(0.0)
 }
 
+pub(crate) fn df2_pmin() -> f32 {
+    envv("QWEN4_DF2_PMIN").and_then(|v| v.parse::<f32>().ok())
+        .filter(|p| (0.0..=1.0).contains(p)).unwrap_or(0.0)
+}
+
+pub(crate) fn df2_disk_cache_enabled() -> bool {
+    envv("QWEN4_DF2_DISK_CACHE").as_deref() == Some("1")
+}
+
 /// `h_row0` of `mtp_forward` that takes the seed row of a chained draft from the block's own output buffer (one device
 /// row next to `r.hm`) instead of a trunk residual row (issue #120).
 const MTP_SEED_ROW: usize = usize::MAX;
@@ -2362,6 +2467,9 @@ pub struct State {
     /// step can go back to the state after any of them (issue #120), or with QWEN4_COMMIT the state before the window.
     /// 1 is the one-draft path.
     pub snap_rows: usize,
+    /// DFlash2 accepted tap capture. Empty and inert until QWEN4_DF2_TAPS arms it (see Df2TapCapture).
+    pub df2_taps: Df2TapCapture,
+    pub(crate) df2_ring_ready: bool,
 }
 
 impl State {
@@ -2384,7 +2492,296 @@ impl State {
             pos: 0,
             mtp_pos: 0,
             snap_rows: 1,
+            df2_taps: Df2TapCapture::new(),
+            df2_ring_ready: false,
         }
+    }
+}
+
+
+// ---- DFlash2 accepted tap capture (bounded ring in State, armed by QWEN4_DF2_TAPS) ----
+//
+// Contract with the drafter runtime (feed_context_dev in main.rs, DFlash2Runtime::record_context in
+// qwen4_dflash2.rs). As in PolyStrata's verifier and prefill path, each tap averages the
+// four residual streams after the target block's FFN write and before the next block's input
+// processing. The five vectors are concatenated in [position][tap][hidden] order.
+//
+// The ring holds DF2_TAP_MAX_ROWS positions (the drafter window of 2048 plus its 16 slack slots).
+// Only committed rows are handed out. Prefill rows commit when their pass completes, and then only
+// the tail of the final window is retained, because older positions fall out of the drafter ring
+// anyway. A verify window captures into the ring past the committed end without committing, and
+// the caller commits just the kept rows (the certain token plus the accepted drafts) once
+// acceptance is known, so a rejected draft position is overwritten by the token that replaces it
+// and is never handed to the drafter. Anything the capture cannot account for (a restored prefix,
+// a position gap, an incomplete tap set, unsupported dimensions) poisons it and every later
+// access fails instead of handing out wrong taps.
+
+/// Target layers whose post-layer hidden states are the DFlash2 taps (official config order).
+pub(crate) const DF2_TAP_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
+const fn df2_plus_one(layers: [usize; 5]) -> [usize; 5] {
+    let mut out = [0usize; 5];
+    let mut i = 0;
+    while i < 5 { out[i] = layers[i] + 1; i += 1; }
+    out
+}
+/// Capture the previous block's output at the start of each of these layers.
+pub(crate) const DF2_TAP_CAPTURE_LAYERS: [usize; 5] = df2_plus_one(DF2_TAP_LAYERS);
+/// Hidden width of the official DFlash2 checkpoint, and of this capture.
+pub(crate) const DF2_TAP_HIDDEN: usize = 2048;
+/// Ring capacity in positions. Matches the drafter ring (window 2048 plus 16 slack slots).
+pub(crate) const DF2_TAP_MAX_ROWS: usize = 2064;
+const DF2_FULL_MASK: u8 = 0b1_1111;
+
+thread_local! { static DF2_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+struct Df2CaptureScope(bool);
+impl Df2CaptureScope {
+    fn enter(on: bool) -> Self { Self(DF2_CAPTURE.with(|active| active.replace(on))) }
+}
+impl Drop for Df2CaptureScope {
+    fn drop(&mut self) { DF2_CAPTURE.with(|active| active.set(self.0)); }
+}
+pub(crate) fn df2_taps_enabled() -> bool { DF2_CAPTURE.with(|active| active.get()) }
+pub(crate) fn df2_tap_index(il: usize) -> Option<usize> {
+    DF2_TAP_CAPTURE_LAYERS.iter().position(|&c| c == il)
+}
+fn df2_tap_dims_ok(n_embd: usize, n_layer: usize) -> bool {
+    n_embd == DF2_TAP_HIDDEN && DF2_TAP_CAPTURE_LAYERS.iter().all(|&c| c < n_layer)
+}
+
+/// Bounded accepted tap capture for one State. Rows live in a ring keyed by absolute position:
+/// slot pos % DF2_TAP_MAX_ROWS with the position and tap mask beside it, so a row can be told
+/// apart from the stale row of an older window of positions that shares its slot.
+pub struct Df2TapCapture {
+    rows: Vec<f32>,       // [slot][tap][hidden], allocated lazily on the first armed pass
+    slot_pos: Vec<usize>, // position a slot currently holds, usize::MAX when never written
+    slot_mask: Vec<u8>,   // taps captured for that position (bit per tap)
+    scratch: Vec<f32>,    // staging for one GPU row block of Resident::mixed
+    hidden: usize,        // 0 until init
+    committed_end: usize, // positions below this are committed context
+    handed_end: usize,    // positions below this already went out through take_committed
+    pending_start: Option<usize>, // start of a verify window whose kept rows are not committed yet
+    poisoned: bool,
+}
+
+impl Df2TapCapture {
+    pub fn new() -> Self {
+        Self { rows: Vec::new(), slot_pos: Vec::new(), slot_mask: Vec::new(), scratch: Vec::new(),
+               hidden: 0, committed_end: 0, handed_end: 0, pending_start: None, poisoned: false }
+    }
+    pub(crate) fn committed_end(&self) -> usize { self.committed_end }
+    pub(crate) fn handed_end(&self) -> usize { self.handed_end }
+    pub(crate) fn is_poisoned(&self) -> bool { self.poisoned }
+    pub(crate) fn poison(&mut self) { self.poisoned = true; }
+
+    fn init(&mut self, hidden: usize) -> Result<(), String> {
+        if self.poisoned {
+            return Err("DF2 tap capture is poisoned by an earlier gap, restored prefix or incomplete row and refuses to hand out taps".into());
+        }
+        if self.hidden == 0 {
+            self.hidden = hidden;
+            self.rows = vec![0.0; DF2_TAP_MAX_ROWS * 5 * hidden];
+            self.slot_pos = vec![usize::MAX; DF2_TAP_MAX_ROWS];
+            self.slot_mask = vec![0; DF2_TAP_MAX_ROWS];
+        } else if self.hidden != hidden {
+            self.poisoned = true;
+            return Err(format!("DF2 tap capture hidden width changed from {} to {}", self.hidden, hidden));
+        }
+        Ok(())
+    }
+
+    /// Arm a pass whose rows start at absolute position pos0. The pass must start where the
+    /// committed context ends. A start further on means positions were restored or skipped and
+    /// their taps are unknowable, so the capture poisons itself and the pass fails.
+    pub(crate) fn begin_pass(&mut self, hidden: usize, n_layer: usize, pos0: usize, snap: bool) -> Result<(), String> {
+        if self.poisoned {
+            return Err("DF2 tap capture is poisoned by an earlier gap, restored prefix or incomplete row and refuses to hand out taps".into());
+        }
+        if !df2_tap_dims_ok(hidden, n_layer) {
+            self.poisoned = true;
+            return Err(format!("DF2 tap capture needs hidden {} and a layer past capture layer {}, got hidden {} and {} layers", DF2_TAP_HIDDEN, DF2_TAP_CAPTURE_LAYERS[4], hidden, n_layer));
+        }
+        self.init(hidden)?;
+        if pos0 != self.committed_end {
+            self.poisoned = true;
+            return Err(format!("DF2 tap capture pass starts at position {} but committed context ends at {}; a restored prefix or a gap makes those taps unknowable, failing closed", pos0, self.committed_end));
+        }
+        self.pending_start = snap.then_some(pos0);
+        Ok(())
+    }
+
+    /// Store n_rows mixed rows for one tap. The caller passes rows in position order starting at
+    /// first_pos. Rows before the committed end are never rewritten.
+    pub(crate) fn store_mixed(&mut self, tap_idx: usize, first_pos: usize, src: &[f32], n_rows: usize) -> Result<(), String> {
+        if self.poisoned || self.hidden == 0 || tap_idx >= 5 || src.len() < n_rows * self.hidden || first_pos < self.committed_end {
+            let msg = format!("DF2 tap capture refuses a polluted store (poisoned {}, tap {}, position {}, hidden {}, committed end {})", self.poisoned, tap_idx, first_pos, self.hidden, self.committed_end);
+            self.poisoned = true;
+            return Err(msg);
+        }
+        let cols = 5 * self.hidden;
+        for i in 0..n_rows {
+            let pos = first_pos + i;
+            let slot = pos % DF2_TAP_MAX_ROWS;
+            if self.slot_pos[slot] != pos {
+                self.slot_pos[slot] = pos;
+                self.slot_mask[slot] = 0;
+            }
+            let dst = slot * cols + tap_idx * self.hidden;
+            self.rows[dst..dst + self.hidden].copy_from_slice(&src[i * self.hidden..(i + 1) * self.hidden]);
+            self.slot_mask[slot] |= 1u8 << tap_idx;
+        }
+        Ok(())
+    }
+
+    fn row_complete(&self, pos: usize) -> bool {
+        let slot = pos % DF2_TAP_MAX_ROWS;
+        self.slot_pos[slot] == pos && self.slot_mask[slot] == DF2_FULL_MASK
+    }
+
+    /// Commit keep rows starting at from. Completeness is checked from validated_from on, which
+    /// lets the layer-major prefill commit a whole pass while it only captured the retained tail.
+    /// Committing rows that are already committed is a no-op, so a caller and a rollback path may
+    /// both commit the same kept rows.
+    pub(crate) fn commit(&mut self, from: usize, keep: usize, validated_from: usize) -> Result<(), String> {
+        if self.poisoned {
+            return Err("DF2 tap capture is poisoned by an earlier gap, restored prefix or incomplete row and refuses to hand out taps".into());
+        }
+        if keep == 0 { return Ok(()); }
+        let Some(end) = from.checked_add(keep) else {
+            self.poisoned = true;
+            return Err("DF2 tap capture commit overflows the position range".into());
+        };
+        if end == self.committed_end && from < end {
+            self.pending_start = None;
+            return Ok(());
+        }
+        if from != self.committed_end {
+            self.poisoned = true;
+            return Err(format!("DF2 tap capture commits from position {} but committed context ends at {}", from, self.committed_end));
+        }
+        let vfrom = validated_from.max(from).max(end.saturating_sub(DF2_TAP_MAX_ROWS));
+        if (vfrom..end).any(|p| !self.row_complete(p)) {
+            self.poisoned = true;
+            return Err(format!("DF2 tap capture has an incomplete tap row in {}..{}, refusing to commit it", vfrom, end));
+        }
+        self.committed_end = end;
+        if self.pending_start == Some(from) { self.pending_start = None; }
+        Ok(())
+    }
+
+    /// Commit the kept rows of a verify window. accepted counts accepted drafts, so the kept rows
+    /// are the certain token plus that many drafts. Rows past them stay uncommitted in the ring
+    /// until the token that replaces a rejected draft runs and overwrites its slot.
+    pub(crate) fn commit_verify(&mut self, accepted: usize) -> Result<(), String> {
+        let from = self.pending_start.unwrap_or(self.committed_end);
+        self.commit(from, accepted + 1, from)
+    }
+
+    /// Hand out the committed rows not handed out before, as (start position, rows). The bytes are
+    /// row major [position][tap][hidden], which is the layout feed_context_dev consumes. The
+    /// start is the first position of the retained window when a long prefill ran past it.
+    pub(crate) fn take_committed(&mut self) -> Result<Option<(usize, Vec<f32>)>, String> {
+        if self.poisoned {
+            return Err("DF2 tap capture is poisoned by an earlier gap, restored prefix or incomplete row and refuses to hand out taps".into());
+        }
+        if self.hidden == 0 { return Ok(None); }
+        let start = self.handed_end.max(self.committed_end.saturating_sub(DF2_TAP_MAX_ROWS));
+        let end = self.committed_end.min(start + 8);
+        if start >= end { return Ok(None); }
+        let cols = 5 * self.hidden;
+        let mut out = vec![0.0f32; (end - start) * cols];
+        for (i, pos) in (start..end).enumerate() {
+            if !self.row_complete(pos) {
+                self.poisoned = true;
+                return Err(format!("DF2 tap capture cannot hand out position {} because its tap row is incomplete or overwritten", pos));
+            }
+            let slot = pos % DF2_TAP_MAX_ROWS;
+            out[i * cols..(i + 1) * cols].copy_from_slice(&self.rows[slot * cols..(slot + 1) * cols]);
+        }
+        self.handed_end = end;
+        Ok(Some((start, out)))
+    }
+}
+
+#[cfg(test)]
+mod df2_tap_tests {
+    use super::*;
+
+    fn cap() -> Df2TapCapture {
+        let mut c = Df2TapCapture::new();
+        c.init(2).unwrap();
+        c
+    }
+    fn fill(c: &mut Df2TapCapture, pos: usize, base: f32) {
+        for tap in 0..5 {
+            let src = vec![base + (pos * 10 + tap) as f32; 2];
+            c.store_mixed(tap, pos, &src, 1).unwrap();
+        }
+    }
+
+    #[test]
+    fn committed_rows_come_out_in_tap_order() {
+        assert!(DF2_TAP_CAPTURE_LAYERS.iter().zip(DF2_TAP_LAYERS).all(|(c, p)| *c == p + 1));
+        assert!(df2_tap_dims_ok(2048, 40) && !df2_tap_dims_ok(2048, 36) && !df2_tap_dims_ok(1024, 40));
+        let mut c = cap();
+        for pos in 0..3 { fill(&mut c, pos, 0.0); }
+        c.commit(0, 3, 0).unwrap();
+        let (start, out) = c.take_committed().unwrap().unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(out.len(), 30);
+        assert_eq!(&out[2 * 10 + 4 * 2..2 * 10 + 5 * 2], &[24.0, 24.0], "row 2, last tap");
+        assert_eq!(&out[0..2], &[0.0, 0.0], "row 0, first tap");
+        assert!(c.take_committed().unwrap().is_none(), "rows go out once");
+    }
+
+    #[test]
+    fn a_verify_window_carries_only_its_kept_rows() {
+        let mut c = cap();
+        c.pending_start = Some(0);
+        for pos in 0..4 { fill(&mut c, pos, 0.0); } // x plus three drafts
+        c.commit_verify(1).unwrap(); // one draft accepted: rows 0 and 1 stay
+        assert_eq!(c.committed_end(), 2);
+        let (start, out) = c.take_committed().unwrap().unwrap();
+        assert_eq!((start, out.len()), (0, 20));
+        // the token that replaced the rejected draft at position 2 runs later and overwrites it
+        fill(&mut c, 2, 900.0);
+        c.commit(2, 1, 2).unwrap();
+        let (start, out) = c.take_committed().unwrap().unwrap();
+        assert_eq!(start, 2);
+        assert_eq!(&out[0..2], &[920.0, 920.0]);
+        assert_eq!(c.handed_end(), 3);
+    }
+
+    #[test]
+    fn an_incomplete_row_and_a_gap_fail_closed() {
+        let mut c = cap();
+        for tap in 0..4 {
+            c.store_mixed(tap, 0, &[1.0, 1.0], 1).unwrap();
+        }
+        assert!(c.commit(0, 1, 0).is_err());
+        assert!(c.is_poisoned());
+        assert!(c.take_committed().is_err());
+        let mut c = cap();
+        assert!(c.commit(5, 1, 5).is_err(), "a restored prefix starts past the committed end");
+        assert!(c.is_poisoned());
+    }
+
+    #[test]
+    fn a_long_prefill_hands_out_only_the_retained_tail() {
+        let mut c = cap();
+        let total = DF2_TAP_MAX_ROWS + 3;
+        for pos in 0..total { fill(&mut c, pos, 0.0); }
+        c.commit(0, total, 0).unwrap();
+        let (start, out) = c.take_committed().unwrap().unwrap();
+        assert_eq!(start, 3);
+        assert_eq!(out.len(), 8 * 10);
+        let mut next = start + 8;
+        while let Some((pos, chunk)) = c.take_committed().unwrap() {
+            assert_eq!(pos, next);
+            assert!(chunk.len() <= 80);
+            next += chunk.len() / 10;
+        }
+        assert_eq!(next, total);
+        assert_eq!(&out[0..2], &[30.0, 30.0], "the first retained row is position 3");
     }
 }
 
@@ -2774,7 +3171,7 @@ fn kv_head_bytes(fmt: i32, head_dim: usize) -> usize {
 fn est_resident_vram_bytes(
     hp: &Hp, n_attn: usize, n_gdn: usize, kv_fmt: (i32, i32), max_ctx: usize,
     kv_host: bool, pk_in_host: bool, tb: usize, isc_bytes: usize, kvc_blocks: usize,
-    use_mtp: bool, snap_n: usize, ple_heads: usize, n_out: usize, keep_b: usize,
+    verify: bool, use_mtp: bool, snap_n: usize, ple_heads: usize, n_out: usize, keep_b: usize,
 ) -> usize {
     let ne = hp.n_embd;
     let ff = hp.n_ff_exp;
@@ -2783,7 +3180,7 @@ fn est_resident_vram_bytes(
     let ch = d * (2 * hp.ssm_groups + hp.ssm_vheads);
     let gdn_fuse = envv("QWEN4_GDN_FUSE").as_deref() != Some("0");
     let gdn_layers = n_gdn * ((if gdn_fuse { 2 } else { 1 }) * 3 * ch * 4 + hp.ssm_vheads * d * d * 4)
-        + if use_mtp { n_gdn * snap_n * (3 * ch * 4 + hp.ssm_vheads * d * d * 4) } else { 0 };
+        + if verify { n_gdn * snap_n * (3 * ch * 4 + hp.ssm_vheads * d * d * 4) } else { 0 };
     let rkb = 4096 * hp.idx_dim * 4;
     let pkb = (max_ctx / hp.kpool.max(1) + 1) * hp.idx_dim * 2;
     let kv_vram_layer = if kv_host { 0 } else { max_ctx * hp.n_head_kv * (kv_head_bytes(kv_fmt.0, hp.head_dim) + kv_head_bytes(kv_fmt.1, hp.head_dim)) };
@@ -2798,7 +3195,7 @@ fn est_resident_vram_bytes(
     let pairs = t * hp.n_used;
     let ple_bytes = if ple_heads > 0 {
         let hist = (hp.ple_conv.saturating_sub(1)) * hp.ple_ngram;
-        t * (ple_heads * hp.ple_dim * 4 + hcd * 4 + ne * 4 + HC * 4 + 4) + (1 + usize::from(use_mtp) * snap_n) * hist * hcd * 4
+        t * (ple_heads * hp.ple_dim * 4 + hcd * 4 + ne * 4 + HC * 4 + 4) + (1 + usize::from(verify) * snap_n) * hist * hcd * 4
     } else { 0 };
     let act_bytes = t * (5 * hp.n_used * 4 + hp.n_used * q8b(ne) + 3 * hcd * 4 + 3 * ne * 4
         + (hp.idx_heads + 1) * hp.idx_dim * 4 + hp.idx_heads * hp.idx_dim * 4
@@ -2816,27 +3213,29 @@ fn est_resident_vram_bytes(
 
 fn plan_vram_budget(
     vram_limit_bytes: usize, base_used_bytes: usize, hp: &Hp, n_attn: usize, n_gdn: usize,
-    kv_fmt: (i32, i32), max_ctx: usize, kv_host: bool, use_mtp: bool, mtp_drafts: usize,
+    kv_fmt: (i32, i32), max_ctx: usize, kv_host: bool, verify: bool, mtp_drafts: usize,
     slot_bytes: usize, mtp_slot_bytes: usize, ple_heads: usize, n_out: usize, keep_b: usize,
     user_expert_cache_gb: f64, user_chunk: Option<usize>, user_kvc: Option<usize>,
     pk_host_override: Option<bool>, commit_override: bool,
 ) -> Result<VramBudgetPlan, String> {
+    // An external drafter shares the snapshots, but has no native MTP expert layer.
+    let use_mtp = verify && mtp_slot_bytes != 0;
     if vram_limit_bytes == 0 {
         let pk_in_host = kv_host && pk_host_override.unwrap_or(false);
         let tb = user_chunk.unwrap_or(512).max(8);
         let kvc_blocks = if kv_host { user_kvc.unwrap_or(4096) } else { 0 };
         let mtp_slots = if use_mtp { 96 } else { 0 };
         let trunk_slots = ((user_expert_cache_gb * 1e9) as usize / slot_bytes.max(1)).max(hp.n_used * 2);
-        let snap_n = if use_mtp && !commit_override { mtp_drafts } else { 1 };
-        let est_res = est_resident_vram_bytes(hp, n_attn, n_gdn, kv_fmt, max_ctx, kv_host, pk_in_host, tb, 64 << 20, kvc_blocks, use_mtp, snap_n, ple_heads, n_out, keep_b);
+        let snap_n = if verify && !commit_override { mtp_drafts } else { 1 };
+        let est_res = est_resident_vram_bytes(hp, n_attn, n_gdn, kv_fmt, max_ctx, kv_host, pk_in_host, tb, 64 << 20, kvc_blocks, verify, use_mtp, snap_n, ple_heads, n_out, keep_b);
         return Ok(VramBudgetPlan {
             pk_in_host, tb, isc_bytes: 64 << 20, kvc_blocks, mtp_slots, auto_commit: false,
             trunk_slots, est_resident_vram: est_res,
             est_total_vram: base_used_bytes + est_res + trunk_slots * slot_bytes + mtp_slots * mtp_slot_bytes,
         });
     }
-    let auto_commit = use_mtp && mtp_drafts >= 2 && !commit_override;
-    let snap_n = if use_mtp && !(commit_override || auto_commit) { mtp_drafts } else { 1 };
+    let auto_commit = verify && mtp_drafts >= 2 && !commit_override;
+    let snap_n = if verify && !(commit_override || auto_commit) { mtp_drafts } else { 1 };
     let min_isc = (16 * (max_ctx / hp.kpool.max(1) + 1) * 4).min(64 << 20).max(16 << 20);
     let pk_vram_total = n_attn * (max_ctx / hp.kpool.max(1) + 1) * hp.idx_dim * 2;
     let headroom = vram_limit_bytes.saturating_sub(base_used_bytes);
@@ -2856,14 +3255,14 @@ fn plan_vram_budget(
     let kvc_blocks = if kv_host { user_kvc.unwrap_or(def_kvc) } else { 0 };
     let mtp_slots = if use_mtp { def_mtp } else { 0 };
     let mtp_bytes = mtp_slots * mtp_slot_bytes;
-    let est_res = est_resident_vram_bytes(hp, n_attn, n_gdn, kv_fmt, max_ctx, kv_host, pk_in_host, tb, def_isc, kvc_blocks, use_mtp, snap_n, ple_heads, n_out, keep_b);
+    let est_res = est_resident_vram_bytes(hp, n_attn, n_gdn, kv_fmt, max_ctx, kv_host, pk_in_host, tb, def_isc, kvc_blocks, verify, use_mtp, snap_n, ple_heads, n_out, keep_b);
     let min_trunk_slots = hp.n_used * 2;
     let fixed_need = base_used_bytes + est_res + mtp_bytes + min_trunk_slots * slot_bytes;
     if vram_limit_bytes < fixed_need {
         return Err(format!(
             "--vram-limit-gb {:.2} is too small for this model + context {} (minimum ~{:.2} GB{}; try --no-mtp or a higher limit)",
             vram_limit_bytes as f64 / 1e9, max_ctx, fixed_need as f64 / 1e9,
-            if use_mtp { " with MTP" } else { "" }
+            if verify { " with speculative verification" } else { "" }
         ));
     }
     let trunk_slots = (vram_limit_bytes - (base_used_bytes + est_res + mtp_bytes)) / slot_bytes.max(1);
@@ -2897,8 +3296,123 @@ fn ram_expert_lock_budget(ram_limit: usize, fixed_pinned: usize, pf_stage: usize
 
 // ---------------------------------------------------------------- forward
 
+/// Hard caps for the Qwen4 DFlash2 GPU drafter, independent of the engine-wide `--vram-limit-gb` /
+/// `--ram-limit-gb` budgets (decimal GB, the engine's convention).
+pub const DF2_VRAM_CAP_BYTES: usize = 4_000_000_000;
+pub const DF2_RAM_CAP_BYTES: usize = 14_000_000_000;
+
+/// Resource accounting for one `--draft-model` load, taken from the pack before anything is allocated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Df2GpuBudget {
+    /// Tiled Q4_0 matrices plus f32 vectors on the device (codebooks excluded).
+    pub weights_vram_bytes: usize,
+    /// Peak loader stage: the largest single stored tensor, staged on the device while it is tiled.
+    pub peak_scratch_bytes: usize,
+    /// `weights_vram_bytes + peak_scratch_bytes`, checked against [`DF2_VRAM_CAP_BYTES`].
+    pub total_vram_bytes: usize,
+    /// Pinned host codebooks the selector kernel reads.
+    pub pinned_bytes: usize,
+    /// Pack image plus pinned codebooks plus a host stage copy of the largest tensor, checked against
+    /// [`DF2_RAM_CAP_BYTES`].
+    pub ram_peak_bytes: usize,
+}
+
+/// Budget one official pack. Rejects, naming the numbers, when the weights plus the peak loader stage
+/// exceed the VRAM cap or the pack plus pinned codebooks plus the stage exceed the RAM cap.
+pub fn df2_gpu_budget(pack: &Qwen4Dflash2Pack) -> Result<Df2GpuBudget, String> {
+    pack.validate_against_caps(DF2_VRAM_CAP_BYTES, DF2_RAM_CAP_BYTES)?;
+    let weights_vram_bytes = pack.vram_bytes();
+    let peak_scratch_bytes = pack.tensor_names().iter().filter_map(|n| pack.tensor(n)).map(|t| t.bytes).max().unwrap_or(0);
+    let total_vram_bytes = weights_vram_bytes.checked_add(peak_scratch_bytes).ok_or("DF2 VRAM budget overflow")?;
+    if total_vram_bytes > DF2_VRAM_CAP_BYTES {
+        return Err(format!("Qwen4 DF2 drafter needs {total_vram_bytes} VRAM bytes ({weights_vram_bytes} weights + {peak_scratch_bytes} peak loader stage), over the {DF2_VRAM_CAP_BYTES}-byte cap"));
+    }
+    let ram_peak_bytes = pack.ram_bytes().checked_add(peak_scratch_bytes).ok_or("DF2 RAM budget overflow")?;
+    if ram_peak_bytes > DF2_RAM_CAP_BYTES {
+        return Err(format!("Qwen4 DF2 drafter peaks at {ram_peak_bytes} RAM bytes (pack image + pinned codebooks + loader stage), over the {DF2_RAM_CAP_BYTES}-byte cap"));
+    }
+    Ok(Df2GpuBudget { weights_vram_bytes, peak_scratch_bytes, total_vram_bytes, pinned_bytes: pack.pinned_bytes(), ram_peak_bytes })
+}
+
+struct Df2Loaded {
+    drafter: crate::engine::Dflash2Drafter,
+    pack_hash: [u8; 32],
+}
+
+/// Validate the pack against this target GGUF, then load it onto the device in `cu`'s context.
+/// The pack must be the official RadixArk/Qwen4-35B-A3B-Dflash2 set (full tensor check) and its
+/// geometry must match the loaded model (hidden size, vocabulary, and tap layers).
+fn load_df2_gpu_pack(cu: &Arc<CuContextState>, k: &CudaKernels, hp: &Hp, vocab: usize, path: &Path) -> Result<Df2Loaded, String> {
+    let pack = Qwen4Dflash2Pack::load_official(path)?;
+    let cfg = pack.config();
+    // The drafter consumes target residuals and shares token IDs. Its separate attention
+    // layers use the head width already validated by the official pack loader.
+    if cfg.target != crate::qwen4_dflash2_pack::TARGET || cfg.hidden != hp.n_embd || cfg.vocab != vocab {
+        return Err(format!("Qwen4 DF2 pack (target {}, hidden {}, vocab {}) does not match this GGUF (hidden {}, vocab {})", cfg.target, cfg.hidden, cfg.vocab, hp.n_embd, vocab));
+    }
+    if let Some(&tap) = cfg.taps.iter().max() {
+        if tap >= hp.n_layer {
+            return Err(format!("Qwen4 DF2 pack tap layer {tap} is past this GGUF's {} layers", hp.n_layer));
+        }
+    }
+    let budget = df2_gpu_budget(&pack)?;
+    let pack_vocab = cfg.vocab;
+    let pack_hash = crate::kvstore::sha256(pack.image());
+    drop(pack);
+    let drafter = crate::engine::Dflash2Drafter::load_qwen4(cu, k, path, pack_vocab, vocab)?;
+    if drafter.vram_bytes > DF2_VRAM_CAP_BYTES {
+        return Err(format!("Qwen4 DF2 drafter holds {} VRAM bytes once loaded, over the {DF2_VRAM_CAP_BYTES}-byte cap", drafter.vram_bytes));
+    }
+    eprintln!("[qwen4] DF2 drafter {}: weights {:.2} GB VRAM + {:.2} GB peak loader stage = {:.2} GB (cap {:.2} GB), pinned {:.2} GB, RAM peak {:.2} GB (cap {:.2} GB), loaded {:.2} GB VRAM",
+        path.display(), budget.weights_vram_bytes as f64 / 1e9, budget.peak_scratch_bytes as f64 / 1e9, budget.total_vram_bytes as f64 / 1e9,
+        DF2_VRAM_CAP_BYTES as f64 / 1e9, budget.pinned_bytes as f64 / 1e9, budget.ram_peak_bytes as f64 / 1e9, DF2_RAM_CAP_BYTES as f64 / 1e9,
+        drafter.vram_bytes as f64 / 1e9);
+    Ok(Df2Loaded { drafter, pack_hash })
+}
+
+impl<'a> Model<'a> {
+    pub fn bell_enabled(&self) -> bool {
+        self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).is_some_and(|cm| cm.bell.is_some())
+    }
+
+    /// True when a `--draft-model` DFlash2 drafter is loaded on the GPU.
+    pub fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// VRAM held by the loaded drafter (weights, ring and workspace), 0 when none is loaded.
+    pub fn dflash2_vram_bytes(&self) -> usize {
+        self.dflash2.as_ref().map(|d| d.lock().unwrap().vram_bytes).unwrap_or(0)
+    }
+
+    /// Pinned host bytes held by the loaded drafter (selector codebooks and staging), 0 when none is loaded.
+    pub fn dflash2_pinned_bytes(&self) -> usize {
+        self.dflash2.as_ref().map(|d| { let d = d.lock().unwrap(); d.pred_cb.bytes + d.succ_cb.bytes + d.h_xq_pin.bytes + d.h_xd_pin.bytes }).unwrap_or(0)
+    }
+
+    /// Load the official Qwen4 DFlash2 pack at `path` onto the GPU and hold it in `self.dflash2`.
+    /// Returns the drafter's device VRAM bytes. The GPU must already be enabled (`enable_gpu` loads
+    /// a `--draft-model` itself, before the expert store is planned, so the CLI path needs no call here).
+    pub fn load_df2_gpu(&mut self, path: &Path) -> Result<usize, String> {
+        if self.dflash2.is_some() {
+            return Err("a Qwen4 DF2 drafter is already loaded".into());
+        }
+        let loaded = {
+            let g = self.gpu.as_ref().ok_or("--draft-model needs the GPU; enable_gpu has not run")?;
+            let cu = Arc::clone(&g.cu);
+            load_df2_gpu_pack(&cu, &g.k, &self.hp, self.output.n_out, path)?
+        };
+        let vram = loaded.drafter.vram_bytes;
+        self.dflash2 = Some(Mutex::new(loaded.drafter));
+        Ok(vram)
+    }
+}
+
+
 #[derive(Clone, Debug, Default)]
 pub struct BudgetOpts {
+    /// Official Qwen4 DFlash2 pack loaded onto the GPU before the expert store is planned.
+    pub draft_model: Option<PathBuf>,
     pub vram_limit_gb: f64,
     pub ram_limit_gb: f64,
     pub ram_keep_free_gb: f64,
@@ -2912,9 +3426,10 @@ impl<'a> Model<'a> {
     /// and record RAM budget spans. Expert locking runs in `lock_experts_budgeted` after `enable_resident`
     /// so initial host KV + host pk bytes are subtracted from the RAM ceiling.
     pub fn enable_gpu(&mut self, expert_cache_gb: f64, hc_f16: bool, path: &Path, map_base: usize, fused: bool, host_gb: f64, mtp_on: bool, budget: &BudgetOpts) -> Result<(), String> {
-        if !mtp_on {
-            self.mtp = None; // no VRAM for layer 40 unless speculative decoding is on
+        if !mtp_on || budget.draft_model.is_some() {
+            self.mtp = None;
         }
+        let verify = self.mtp.is_some() || budget.draft_model.is_some();
         let mut g = Gpu::new()?;
         let cpu_on = envv("QWEN4_NO_CPU").is_none();
         if envv("QWEN4_MISS_IO").map(|v| v == "read").unwrap_or(false) {
@@ -2976,6 +3491,25 @@ impl<'a> Model<'a> {
             g.upload(&mut p.value)?;
         }
         eprintln!("[qwen4] GPU: {:.2} GB of dense weights in VRAM", g.bytes as f64 / 1e9);
+        // The DF2 drafter is allocated here, before the VRAM plan sizes the expert store, and its bytes
+        // join base_used_bytes below so the store gives up the room it takes.
+        let mut df2_vram = 0usize;
+        if let Some(ref dp) = budget.draft_model {
+            let loaded = load_df2_gpu_pack(&g.cu, &g.k, &self.hp, self.output.n_out, dp)?;
+            df2_vram = loaded.drafter.vram_bytes;
+            // Drafter K/V depends on both the pack and the local target GGUF.
+            let meta = path.metadata().map_err(|e| format!("DF2 target identity: {e}"))?;
+            let modified = meta.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |t| t.as_nanos());
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            let mut cache_id = loaded.pack_hash.to_vec();
+            cache_id.extend_from_slice(&meta.len().to_le_bytes());
+            cache_id.extend_from_slice(&modified.to_le_bytes());
+            cache_id.extend_from_slice(canonical.to_string_lossy().as_bytes());
+            self.df2_cache_id = Some(crate::kvstore::sha256(&cache_id));
+            self.dflash2 = Some(Mutex::new(loaded.drafter));
+        }
         let ram_limit_bytes = if budget.ram_limit_gb > 0.0 { (budget.ram_limit_gb * 1e9) as usize } else { 0 };
         let ram_keep_free_bytes = if budget.ram_keep_free_gb > 0.0 { (budget.ram_keep_free_gb * 1e9) as usize } else { 0 };
         g.ram_limit_bytes = ram_limit_bytes;
@@ -2995,13 +3529,13 @@ impl<'a> Model<'a> {
         let user_kvc = envv("QWEN4_KVC").and_then(|v| v.parse::<usize>().ok());
         let pk_host_override = envv("QWEN4_PK_HOST").map(|v| v == "1");
         let commit_override = roll_mode().commit();
-        let keep_b_est = if mtp_on && (commit_override || mtp_drafts_n() >= 2) { self.keep_bytes().0 } else { 0 };
+        let keep_b_est = if verify && (commit_override || mtp_drafts_n() >= 2) { self.keep_bytes().0 } else { 0 };
         // ~450 MB covers CUDA context + PTX module + Gpu::{xf,xq,y} + cuBLAS driver scratch.
-        let base_used_bytes = g.bytes + 450_000_000;
+        let base_used_bytes = g.bytes + 450_000_000 + df2_vram;
         let plan = if fused && (expert_cache_gb > 0.0 || vram_limit_bytes > 0) {
             Some(plan_vram_budget(
                 vram_limit_bytes, base_used_bytes, &self.hp, n_attn, n_gdn,
-                self.kv_fmt, budget.max_ctx.max(16384), budget.kv_host, mtp_on, mtp_drafts_n(),
+                self.kv_fmt, budget.max_ctx.max(16384), budget.kv_host, verify, mtp_drafts_n(),
                 slot, mtp_slot, ple_heads, self.output.n_out, keep_b_est,
                 expert_cache_gb, budget.user_chunk, user_kvc, pk_host_override, commit_override,
             )?)
@@ -3920,6 +4454,9 @@ impl<'a> Model<'a> {
 
     /// Feed up to 8 tokens at once; returns the last token's logits when `want_logits`.
     pub fn step_batch(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
+        if df2_taps_enabled() {
+            return Err("DF2 tap capture needs the GPU fast path (step_fast2 or prefill_lm2); the CPU entry points cannot supply taps and fail closed".into());
+        }
         let hp = &self.hp;
         let ne = hp.n_embd;
         let hcd = HC * ne;
@@ -4342,23 +4879,52 @@ fn mtp_pos_line(by_pos: &[(usize, usize)]) -> String {
     s
 }
 
+/// Whether a saved MTP seed row (the trunk hidden row of the last saved token) is whole enough to seed a
+/// consumer's MTP seam. Producers with no valid pair store an empty row instead (see `serve_generate`).
+/// A short or empty row has to stay untrusted, because `write_hm_row0` leaves the stale GPU row in place
+/// for short input and the seam would fill its cell from another run's hidden state.
+fn mtp_seed_row_valid(len: usize, row_bytes: usize) -> bool {
+    row_bytes > 0 && len == row_bytes
+}
+
+/// The hm row a chained run ends on, for the live session `serve_generate` stores at `st.pos`. A step that
+/// ran verified a whole window and rolled back to its kept rows, so `State` ends on the window's last kept
+/// token whatever the client saw. Emitting can stop inside the window (stop token, client gone, the
+/// generation cap) while `State` still holds the whole kept window. The row is therefore the last emit
+/// row, never the last emitted-to-client row. A `stop` step (no room for a window) pushed nothing, so the
+/// previous row still names `State`'s last token.
+fn chain_last_hm_row(prev: usize, step_stop: bool, emit_len: usize) -> usize {
+    if step_stop || emit_len == 0 { prev } else { emit_len - 1 }
+}
+
+/// Whether the caller's whole-state disk restore may be used for this request. It has to be a real prefix
+/// (a whole-prompt restore needs its saved logits), and an MTP consumer may only take it when the file
+/// carried a valid MTP seed pair (`mtp_pos > 0`, set by `prompt_cache_load` only with a whole seed row).
+/// A file from an MTP-off producer carries no trusted seed row for the seam.
+fn disk_restore_usable(nrest: usize, ids_len: usize, has_logits: bool, want_mtp: bool, mtp_pos: usize) -> bool {
+    nrest > 0 && nrest <= ids_len && (nrest < ids_len || has_logits) && (!want_mtp || mtp_pos > 0)
+}
+
 /// Counters of the chained-draft step (issue #120): every draft position a window tested, the totals the server
 /// returns, and the wall time of the three parts of a step. With `QWEN4_COMMIT`: the commits that replayed rows.
-struct MtpStats {
-    drafted: usize,
-    accepted: usize,
-    by_pos: Vec<(usize, usize)>, // (tested, accepted) per draft position
-    t_verify: f64,
-    t_draft: f64,
-    t_rollback: f64,
-    steps: usize,
-    commits: usize,    // steps whose commit ran the kept rows again (a draft was rejected)
-    commit_rows: usize, // the rows they ran
+pub(crate) struct MtpStats {
+    pub(crate) drafted: usize,
+    pub(crate) accepted: usize,
+    pub(crate) by_pos: Vec<(usize, usize)>, // (tested, accepted) per draft position
+    pub(crate) t_verify: f64,
+    pub(crate) t_draft: f64,
+    pub(crate) t_rollback: f64,
+    pub(crate) steps: usize,
+    pub(crate) verified_positions: usize,
+    pub(crate) df2_trimmed_drafts: usize,
+    pub(crate) df2_gpu_tap_rows: usize,
+    commits: usize,    // steps that restored or replayed the kept rows
+    commit_rows: usize, // rows they kept
 }
 
 impl MtpStats {
     fn new(drafts: usize) -> MtpStats {
-        MtpStats { drafted: 0, accepted: 0, by_pos: vec![(0, 0); drafts.max(1)], t_verify: 0.0, t_draft: 0.0, t_rollback: 0.0, steps: 0, commits: 0, commit_rows: 0 }
+        MtpStats { drafted: 0, accepted: 0, by_pos: vec![(0, 0); drafts.max(1)], t_verify: 0.0, t_draft: 0.0, t_rollback: 0.0, steps: 0, verified_positions: 0, df2_trimmed_drafts: 0, df2_gpu_tap_rows: 0, commits: 0, commit_rows: 0 }
     }
 }
 
@@ -4433,6 +4999,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let mut ram_keep_free_gb: Option<f64> = None;
     let mut idle_ram_release_s: Option<u64> = None;
     let mut prompt_cache: Option<String> = None;
+    let mut draft_model: Option<PathBuf> = None;
     let mut pc_prefix = 0usize; // save the state after this many prompt tokens (0: the whole prompt)
     let mut warm = false;
     // --serve: OpenAI-compatible HTTP server (src/qwen4_serve.rs) with the full --ctx allocated up front
@@ -4483,6 +5050,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             "--ram-keep-free-gb" => ram_keep_free_gb = Some(val()?.parse().map_err(|_| "bad --ram-keep-free-gb")?),
             "--idle-ram-release-s" => idle_ram_release_s = Some(val()?.parse().map_err(|_| "bad --idle-ram-release-s")?),
             "--prompt-cache" => prompt_cache = Some(val()?.to_string()),
+            "--draft-model" => draft_model = Some(PathBuf::from(val()?)),
             "--prompt-cache-prefix" => pc_prefix = val()?.parse().map_err(|_| "bad --prompt-cache-prefix")?,
             "--batch" => batch = val()?.parse::<usize>().map_err(|_| "bad --batch")?.clamp(1, 8),
             "--expert-cache-gb" => { cache_gb = val()?.parse().map_err(|_| "bad --expert-cache-gb")?; cache_set = true; }
@@ -4506,6 +5074,16 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         let n: usize = v.trim().parse().map_err(|_| format!("QWEN4_MTP_DRAFTS {}: use 1 to {}", v, SNAP_ROWS_MAX))?;
         if n < 1 || n > SNAP_ROWS_MAX { return Err(format!("QWEN4_MTP_DRAFTS {}: use 1 to {}", v, SNAP_ROWS_MAX)); }
         mtp_drafts_set(n);
+    }
+    // A block drafter verifies up to 7 drafts a step: raise the snapshot cap to 7 unless the user set a
+    // count explicitly (--mtp-drafts or QWEN4_MTP_DRAFTS above), which is preserved as given.
+    if draft_model.is_some() && !MTP_DRAFTS_EXPLICIT.load(std::sync::atomic::Ordering::Relaxed) {
+        mtp_drafts_set(SNAP_ROWS_MAX);
+        eprintln!("[qwen4] --draft-model: verification snapshot cap set to {} drafts (no explicit --mtp-drafts)", SNAP_ROWS_MAX);
+    }
+    if draft_model.is_some() {
+        if !use_gpu || !fast { return Err("--draft-model requires the GPU-resident target".into()); }
+        use_mtp = true; // enable speculative decoding for the server/CLI
     }
     let path = model_path.ok_or("usage: strata8gb --qwen4 <model.gguf> [--prompt TEXT] [-n N] [--temp T]")?;
     let ram_keep_free_gb = ram_keep_free_gb.unwrap_or(if ram_limit_gb > 0.0 { 4.0 } else { 0.0 });
@@ -4574,6 +5152,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     }
     if use_gpu {
         let budget = BudgetOpts {
+            draft_model,
             vram_limit_gb,
             ram_limit_gb,
             ram_keep_free_gb,
@@ -4603,11 +5182,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     eprintln!("[qwen4] loaded {} layers in {:.1}s, {} threads", model.hp.n_layer, t0.elapsed().as_secs_f32(), n_threads());
     if serve {
         if !fast || model.res_gpu.is_none() { return Err("--serve needs the GPU-resident path".into()); }
-        let use_mtp = use_mtp && model.mtp.is_some();
+        let use_mtp = (use_mtp && model.mtp.is_some()) || model.has_dflash2();
         let hp = &model.hp;
         let hb = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let fname = |f: i32| match f { 0 => "f16", 1 => "fp8", 2 => "q8_0", 4 => "nvfp4c", _ => "q4_0" };
-        let n_attn = (0..hp.n_layer).filter(|&il| !hp.recr[il]).count() + usize::from(use_mtp);
+        let n_attn = model.layers.iter().chain(model.mtp.as_ref().map(|m| &m.layer))
+            .filter(|l| matches!(l.mixer, Mixer::Attn { .. })).count();
         let kv_bytes = (n_attn * max_ctx * hp.n_head_kv * (hb(kv_fmt.0) + hb(kv_fmt.1))) as u64;
         let slots = model.gpu.as_ref().and_then(|g| g.experts.as_ref()).map(|c| c.lock().unwrap().n_slots).unwrap_or(0);
         // Memory accounting for the Studio status panel. Every value is an allocation size taken
@@ -4675,6 +5255,17 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     eprintln!("[qwen4] prompt {} tokens: {:?}", ids.len(), &ids[..ids.len().min(48)]);
     // QWEN4_IGNORE_EOS: decode the full -n tokens (sustained decode measurements)
     let stop: Vec<i32> = if envv("QWEN4_IGNORE_EOS").is_some() { Vec::new() } else { [tok.eos_id, tok.eot_id, model.ple.as_ref().map(|_| 248044).unwrap_or(-1)].to_vec() };
+    if model.has_dflash2() {
+        let sampling = Sampling::plain(temp, 20, 0.95);
+        let mut bytes = Vec::new();
+        let (_, emitted, prefill, decode, stats) = model.serve_generate(
+            &ids, n_gen, &sampling, 1, true, model.mtp_drafts(), model.vram_plan.as_ref().map_or(chunk, |p| p.tb),
+            None, &mut |_, _| {}, &stop, &mut |id| { bytes.extend(tok.token_bytes(id)); true },
+        )?;
+        println!("{}", String::from_utf8_lossy(&bytes));
+        eprintln!("[qwen4] DFlash2: {emitted} tokens, prefill {prefill:.3}s, decode {decode:.3}s, {} verify steps, {} drafts accepted", stats.steps, stats.accepted);
+        return Ok(());
+    }
     let mut st = State::new(&model);
     gt_decode(false); // the prefill that follows is not decode
     let tp = Instant::now();
@@ -4686,7 +5277,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     // prompt cache: restore a saved prefix of this prompt, prefill only the rest
     let mut pc_skip = 0usize;
     if let (Some(pcp), true) = (prompt_cache.as_ref(), fast && !use_mtp) {
-        if let Some((n, lg)) = model.prompt_cache_load(&mut st, pcp, &ids)? {
+        if let Some((n, lg)) = model.prompt_cache_load(&mut st, pcp, &ids, false)? {
             pc_skip = n;
             if lg.is_some() { logits = lg; }
         }
@@ -11146,6 +11737,15 @@ extern "C" __global__ void __launch_bounds__(256) q4_tab_bell(const int32_t* __r
     }
 }
 extern "C" __global__ void q4_tab_set(unsigned long long* tab, int idx, unsigned long long v) { tab[idx] = v; }
+// Average the completed block's residual streams before the next attention norm or PLE.
+extern "C" __global__ void q4_df2_tap_mean(const float *residual, float *tap, int hidden, int rows, int tap_stride) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= hidden * rows) return;
+    int row = i / hidden, col = i % hidden;
+    const float *r = residual + row * 4 * hidden + col;
+    tap[row * tap_stride + col] = 0.25f * (r[0] + r[hidden] + r[2 * hidden] + r[3 * hidden]);
+}
+
 extern "C" __global__ void q4_copy_f32(float* __restrict__ dst, const float* __restrict__ src, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
 }
@@ -11268,7 +11868,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize,
 }
 
 impl Fns {
@@ -11410,7 +12010,7 @@ pub struct Resident {
     /// ([layer][row][keep_nq], up to WINDOW_ROWS_MAX rows): all the replay of the kept rows needs
     keep: GpuAlloc, keep_nq: usize,
     /// a verify window's projection rows go to `keep` (the commit, with the check or without)
-    keep_on: bool,
+    roll: Roll,
     /// QWEN4_COMMIT_CHECK: the rows' snapshots sit this many slots above slot 0, which holds the state before the window
     /// (copied there by the host ahead of the pass); 0 otherwise
     snap_off: usize,
@@ -11521,7 +12121,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
         };
         // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
         // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
@@ -11560,9 +12160,10 @@ impl<'a> Model<'a> {
         let mut host_kv: Vec<(usize, usize)> = Vec::new();
         let mut kv_first = 0usize;                // cells the page-locked K/V stores hold at first (0: K/V in VRAM)
         let use_mtp = self.mtp.is_some();
+        let verify = use_mtp || self.has_dflash2();
         // QWEN4_COMMIT: the window keeps the state before its first row, a rejected draft is undone by replaying the kept
         // rows, and the rows the replay reads are the pass's own projection rows
-        let roll = if use_mtp {
+        let roll = if verify {
             if auto_commit && envv("QWEN4_COMMIT").is_none() && envv("QWEN4_COMMIT_CHECK").is_none() { Roll::Commit } else { roll_mode() }
         } else {
             Roll::Snap
@@ -11571,17 +12172,17 @@ impl<'a> Model<'a> {
         // snapshot slots: one a row of a verify window (issue #120). 1 without MTP and on the one-draft path, which is
         // the allocation this engine always had; a longer draft takes one row a draft, or with the commit the one row of
         // the state before the window, and the rows of the replay (`keep`) instead of the rest; the check keeps both.
-        let snap_n = if use_mtp { snap_rows_alloc(mtp_drafts_n(), roll) } else { 1 };
-        if use_mtp && (snap_n >= 2 || commit) {
+        let snap_n = if verify { snap_rows_alloc(mtp_drafts_n(), roll) } else { 1 };
+        if verify && (snap_n >= 2 || commit) {
             let (row, ple) = self.snap_row_bytes();
-            eprintln!("[qwen4] MTP: {} drafts a step; verify snapshots {} rows of {:.2} MB (recurrent) + {:.3} MB (PLE)",
-                mtp_drafts_n(), snap_n, snap_n as f64 * row as f64 / 1e6, snap_n as f64 * ple as f64 / 1e6);
+            eprintln!("[qwen4] {}: {} drafts a step; verify snapshots {} rows of {:.2} MB (recurrent) + {:.3} MB (PLE)",
+                if use_mtp { "MTP" } else { "DFlash2" }, mtp_drafts_n(), snap_n, snap_n as f64 * row as f64 / 1e6, snap_n as f64 * ple as f64 / 1e6);
         }
         let (keep_b, keep_nq, n_gdn) = if commit { self.keep_bytes() } else { (16, 0, 0) };
-        // the switch is read once here, in the arm's log: without MTP there is no verify window, and it does nothing
-        match (use_mtp, roll) {
-            (false, Roll::Commit) => eprintln!("[qwen4] QWEN4_COMMIT=1: read; idle, the model runs without the MTP layer and has no verify window"),
-            (false, Roll::CommitChecked) => eprintln!("[qwen4] QWEN4_COMMIT_CHECK=1: read; idle, the model runs without the MTP layer and has no verify window"),
+        // The snapshot check compares replay against the verify window's retained rows.
+        match (verify, roll) {
+            (false, Roll::Commit) => eprintln!("[qwen4] QWEN4_COMMIT=1: read; idle, speculative verification is off"),
+            (false, Roll::CommitChecked) => eprintln!("[qwen4] QWEN4_COMMIT_CHECK=1: read; idle, speculative verification is off"),
             (true, Roll::CommitChecked) => eprintln!("[qwen4] QWEN4_COMMIT_CHECK: the window also keeps a snapshot a row (slots 1..={}), and every commit compares the state it replayed with the snapshot of the row it kept, bit for bit", mtp_drafts_n()),
             _ => {}
         }
@@ -11665,7 +12266,7 @@ impl<'a> Model<'a> {
             };
             let _ = il;
             let gdn = matches!(l.mixer, Mixer::Gdn { .. });
-            let (snap_st, snap_s) = if use_mtp && gdn { (z(snap_n * 3 * ch * 4)?, z(snap_n * hp.ssm_vheads * d * d * 4)?) } else { (z(16)?, z(16)?) };
+            let (snap_st, snap_s) = if verify && gdn { (z(snap_n * 3 * ch * 4)?, z(snap_n * hp.ssm_vheads * d * d * 4)?) } else { (z(16)?, z(16)?) };
             layers.push(GLayer { snap_st, snap_s, hc_attn_norm: up(&l.hc_attn.norm)?, hc_ffn_norm: up(&l.hc_ffn.norm)?, gsh: up(&l.gate_inp_sh)?, mix });
         }
         let t = tb.max(8);
@@ -11697,7 +12298,7 @@ impl<'a> Model<'a> {
             max_sel: hp.idx_topk + hp.kpool,
             iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
             snap_n: std::sync::atomic::AtomicI32::new(0),
-            keep: z(keep_b)?, keep_nq, keep_on: commit, snap_off: usize::from(roll == Roll::CommitChecked),
+            keep: z(keep_b)?, keep_nq, roll, snap_off: usize::from(roll == Roll::CommitChecked),
             isc: z((isc_budget / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?, pfsel: z(2 * (PF_TOP * 4 + 8) * 4 + 64)?,
@@ -11744,7 +12345,14 @@ impl<'a> Model<'a> {
         let res_pinned = pairs * 8 + 8 * 16 * 4 + 3 * hp.n_expert * 8 + 4 * self.output.n_out * 4
             + t * hcd * 4 + (4 << 20) + (5 * t * hp.n_used * 4 + 64) + GRP_BYTES * MAX_GRP
             + if r.hpre != 0 { PRE_BYTES } else { 0 };
-        g.fixed_ram_bytes.store(gpu_pinned + cpu_pinned + res_pinned + (256 << 20), std::sync::atomic::Ordering::Relaxed);
+        g.fixed_ram_bytes.store(gpu_pinned + cpu_pinned + res_pinned + (256 << 20) + self.dflash2.as_ref().map_or(0, |mutex| {
+            let d = mutex.lock().unwrap();
+            let (_, host) = d.peak_bytes_qwen4();
+            // Five captured rows per position, one transfer scratch row per position, a bounded
+            // quantized log, and the eight-row staging batch returned by take_committed.
+            host + DF2_TAP_MAX_ROWS * (6 * DF2_TAP_HIDDEN * 4 + DF2_TAP_HIDDEN * 2 + 16)
+                + 8 * 5 * DF2_TAP_HIDDEN * 4
+        }), std::sync::atomic::Ordering::Relaxed);
         LIVE_HOST_KV_BYTES.store(host_kv_bytes as u64, std::sync::atomic::Ordering::Relaxed);
         LIVE_HOST_PK_BYTES.store(host_pk_bytes as u64, std::sync::atomic::Ordering::Relaxed);
         LIVE_HOST_KV_CELLS.store(kv_first as u64, std::sync::atomic::Ordering::Relaxed);
@@ -12121,12 +12729,12 @@ impl<'a> Model<'a> {
     }
 
     fn head_logits(&self, r: &Resident, nl: usize) -> Result<Option<Vec<f32>>, String> {
-        self.head_logits_n(r, nl, self.output.n_out)
+        self.head_logits_n(r, nl, self.output.n_out, false)
     }
 
     /// Logits over the first `nv` vocabulary rows only (MTP drafts: the verify pass scores the full vocabulary, so a
     /// draft restricted to frequent ids changes the acceptance rate, never the output)
-    fn head_logits_n(&self, r: &Resident, nl: usize, nv: usize) -> Result<Option<Vec<f32>>, String> {
+    fn head_logits_n(&self, r: &Resident, nl: usize, nv: usize, argmax_only: bool) -> Result<Option<Vec<f32>>, String> {
         let g = self.gpu.as_ref().unwrap();
         let o = &self.output;
         let nv = if o.dev_ty == Q8R { o.n_out } else { nv.clamp(1, o.n_out) };
@@ -12137,7 +12745,7 @@ impl<'a> Model<'a> {
         let hl = r.h_logits.get();
         // the compact row is enough unless the whole vocabulary was asked for and this request needs it (`FULL_ROW`, set
         // by serve_generate for a penalty or a top_k above TOPK); MTP draft rows (nv < n_out) keep it, they are argmaxed
-        if envv("QWEN4_FULL_LOGITS").is_none() && !(full_row() && n == o.n_out) {
+        if envv("QWEN4_FULL_LOGITS").is_none() && (argmax_only || !full_row() || n != o.n_out) {
             // top-K on the GPU; the host gets [tag, (idx, logit) x K] per row (see `cands`)
             const G: usize = 120;
             let pv = r.out_logits.ptr + ((4 * n * 4 + 255) / 256 * 256) as u64;
@@ -12255,9 +12863,9 @@ impl<'a> Model<'a> {
             g.cu.dtod_async(r.mtp_seed.ptr, r.xn.ptr, hcd * 4, g.cu.st_main)?;
         }
         self.r_hc_mix(r, &mt.head, 1);
-        // drafts score the first 32768 ids (QWEN4_DRAFT_VOCAB, 0 = all): draft 3.2 -> 2.2 ms, same output
-        let nv: usize = match envv("QWEN4_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(32768usize) { 0 => self.output.n_out, v => v };
-        let out = self.head_logits_n(r, 1, nv);
+        // Match the native head over the full vocabulary by default. An explicit shortlist trades proposal coverage for cost.
+        let nv: usize = match envv("QWEN4_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(0usize) { 0 => self.output.n_out, v => v };
+        let out = self.head_logits_n(r, 1, nv, mtp_pmin() == 0.0);
         if let Some(t0) = gt { gt_draft_end(&g.cu, t, t0); }
         out
     }
@@ -12359,6 +12967,126 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    /// Verify a nonempty block of deterministic proposals with the target sampler and retain the accepted prefix.
+    fn verify_draft_window(&self, st: &mut State, x: i32, drafts: &[i32], sp: &Sampling,
+                           cnt: &mut Option<Counts>, rng: &mut Rng, stats: &mut MtpStats,
+                           df2_tap_stage: Option<u64>) -> Result<(usize, i32), String> {
+        if drafts.is_empty() || drafts.len() > SNAP_ROWS_MAX {
+            return Err(format!("invalid verification width {}", drafts.len()));
+        }
+        let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
+        let hcd = HC * self.hp.n_embd;
+        let k = drafts.len();
+        // the window through the main model once, every row's logits, the recurrent state kept a row
+        let tv = Instant::now();
+        let mut window = Vec::with_capacity(k + 1);
+        window.push(x);
+        window.extend_from_slice(drafts);
+        st.snap_rows = k;
+        self.step_fast_with_taps(st, &window, false, false, true, df2_tap_stage)?;
+        // the head projection reads r.mixed, whose buffer holds four rows: walk the window four rows at a time
+        let mut lg: Vec<f32> = Vec::new();
+        let mut w = 0usize;
+        let mut row0 = 0usize;
+        while row0 <= k {
+            let nl = (k + 1 - row0).min(4);
+            self.r_norm(r, r.res.ptr + (row0 * hcd * 4) as u64, r.head_norm.ptr, nl);
+            self.r_hc_mix(r, &self.head, nl);
+            let part = self.head_logits(r, nl)?.ok_or("the verify pass gave no logits")?;
+            if w == 0 {
+                w = part.len() / nl;
+            }
+            lg.extend_from_slice(&part);
+            row0 += nl;
+        }
+        if df2_tap_stage.is_some() {
+            let g = self.gpu.as_ref().unwrap();
+            Self::bell_step_check(g.cpu.as_ref().and_then(|cm| cm.bell_failure()))?;
+        }
+        self.gt_step_read(k + 1, tv);
+        stats.t_verify += tv.elapsed().as_secs_f64();
+        stats.steps += 1;
+        stats.verified_positions += k + 1;
+        // acceptance position by position, the penalties' context ending at each row's own token
+        let (a, y) = window_accept(&lg, w, drafts, sp, &st.tokens, cnt, rng);
+        stats.accepted += a;
+        stats.drafted += if a < k { a + 1 } else { k };
+        for i in 0..=a.min(k - 1) {
+            stats.by_pos[i].0 += 1;
+            if i < a {
+                stats.by_pos[i].1 += 1;
+            }
+        }
+        let next_x = match y {
+            Some(y) => y,
+            None => sample(&lg[k * w..(k + 1) * w], sp, &st.tokens, cnt, rng),
+        };
+        // a rejected draft is undone: the snapshot of the row the window keeps, or with QWEN4_COMMIT the kept rows run
+        // again from the state before the window. Every draft after the rejection was sampled for nothing.
+        if a < k {
+            let tr = Instant::now();
+            self.rollback_rows(st, k - a)?;
+            stats.t_rollback += tr.elapsed().as_secs_f64();
+            stats.commits += 1;
+            stats.commit_rows += a + 1;
+        }
+        Ok((a, next_x))
+    }
+
+    fn dflash2_generate(&self, st: &mut State, logits: &[f32], n_gen: usize, drafts: usize,
+                        sp: &Sampling, stop: &[i32], cnt: &mut Option<Counts>, rng: &mut Rng,
+                        on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, MtpStats), String> {
+        let gpu = self.gpu.as_ref().ok_or("DFlash2 requires GPU weights")?;
+        let resident = self.res_gpu.as_ref().ok_or("DFlash2 requires resident target weights")?;
+        let mut drafter = self.dflash2.as_ref().ok_or("DFlash2 pack is absent")?.lock().map_err(|_| "DFlash2 lock poisoned")?;
+        let tap_stage = drafter.d_tap_stage.as_ref().ok_or("Qwen4 DFlash2 tap staging buffer missing")?.ptr;
+        let min_confidence = df2_pmin();
+        let mut anchor_embedding = vec![0.0; self.hp.n_embd];
+        let mut mask_embedding = anchor_embedding.clone();
+        self.tok_embd.row(drafter.mask_token as usize, &mut mask_embedding);
+        let mut anchor = sample(logits, sp, &st.tokens, cnt, rng);
+        let mut emitted = 0;
+        let mut stats = MtpStats::new(drafts);
+        while emitted < n_gen && !stop.contains(&anchor) {
+            let width = drafts.min(n_gen - emitted - 1).min(resident.max_ctx.saturating_sub(st.pos + 1));
+            if width == 0 {
+                on_tok(anchor);
+                emitted += 1;
+                break;
+            }
+            let started = Instant::now();
+            self.tok_embd.row(anchor as usize, &mut anchor_embedding);
+            let proposals = drafter.draft_block_qwen4(&gpu.cu, &gpu.k, &anchor_embedding, &mask_embedding,
+                st.pos, anchor, width, min_confidence, |hidden, rows| {
+                    self.rq8(hidden, resident.mq8.ptr, self.hp.n_embd, rows);
+                    self.rmv(&self.output, hidden, resident.mq8.ptr, resident.out_logits.ptr, rows);
+                    resident.out_logits.ptr
+                })?;
+            stats.t_draft += started.elapsed().as_secs_f64();
+            let block = proposals.as_slice();
+            stats.df2_trimmed_drafts += width - block.len();
+            if block.iter().any(|&id| id < 0 || id as usize >= self.output.n_out) {
+                return Err("DFlash2 returned a token outside the target vocabulary".into());
+            }
+            let pos = st.pos;
+            let (accepted, correction) = self.verify_draft_window(st, anchor, block, sp, cnt, rng, &mut stats, Some(tap_stage))?;
+            let kept = st.pos.checked_sub(pos).filter(|&n| n == accepted + 1)
+                .ok_or("DFlash2 verification kept an unexpected number of rows")?;
+            // The rejected suffix is never projected into the drafter's ring.
+            let feed_started = Instant::now();
+            drafter.feed_context_dev(&gpu.cu, &gpu.k, tap_stage, kept, pos)?;
+            stats.t_draft += feed_started.elapsed().as_secs_f64();
+            stats.df2_gpu_tap_rows += kept;
+            for &token in std::iter::once(&anchor).chain(&block[..accepted]) {
+                if stop.contains(&token) { return Ok((emitted, stats)); }
+                emitted += 1;
+                if !on_tok(token) { return Ok((emitted, stats)); }
+            }
+            anchor = correction;
+        }
+        Ok((emitted, stats))
+    }
+
     /// One speculative step with chained drafts (issue #120, the shape of the reference's `spec_step`): `x` is the
     /// certain token at `st.pos`, `d1` the draft of the step before, and the block drafts d2..k one after another from
     /// its own head-normed output row. The window [x, d1..dk] goes through the main model once, k + 1 rows; row i's
@@ -12368,8 +13096,6 @@ impl<'a> Model<'a> {
     fn mtp_step(&self, st: &mut State, x: i32, d1: i32, dmax: usize, budget: usize, p_min: f32, sp: &Sampling,
                 cnt: &mut Option<Counts>, rng: &mut Rng, stats: &mut MtpStats) -> Result<MtpStep, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
-        let hp = &self.hp;
-        let hcd = HC * hp.n_embd;
         let p0 = st.pos; // the main position of x: the window is x at p0, d1..dk at p0 + 1..=p0 + k
         // k: the setting, the tokens still allowed (x is one of them) and the cells the context has room for
         let k0 = dmax.min(budget.saturating_sub(1)).min(r.max_ctx.saturating_sub(p0 + 1)).min(SNAP_ROWS_MAX);
@@ -12390,55 +13116,7 @@ impl<'a> Model<'a> {
             drafts.push(cands(&dl, 1).0[0] as i32);
         }
         stats.t_draft += td.elapsed().as_secs_f64();
-        let k = drafts.len();
-        // the window through the main model once, every row's logits, the recurrent state kept a row
-        let tv = Instant::now();
-        let mut window = Vec::with_capacity(k + 1);
-        window.push(x);
-        window.extend_from_slice(&drafts);
-        st.snap_rows = k;
-        self.step_fast2(st, &window, false, false, true)?;
-        // the head projection reads r.mixed, whose buffer holds four rows: walk the window four rows at a time
-        let mut lg: Vec<f32> = Vec::new();
-        let mut w = 0usize;
-        let mut row0 = 0usize;
-        while row0 <= k {
-            let nl = (k + 1 - row0).min(4);
-            self.r_norm(r, r.res.ptr + (row0 * hcd * 4) as u64, r.head_norm.ptr, nl);
-            self.r_hc_mix(r, &self.head, nl);
-            let part = self.head_logits(r, nl)?.ok_or("the verify pass gave no logits")?;
-            if w == 0 {
-                w = part.len() / nl;
-            }
-            lg.extend_from_slice(&part);
-            row0 += nl;
-        }
-        self.gt_step_read(k + 1, tv);
-        stats.t_verify += tv.elapsed().as_secs_f64();
-        stats.steps += 1;
-        // acceptance position by position, the penalties' context ending at each row's own token
-        let (a, y) = window_accept(&lg, w, &drafts, sp, &st.tokens, cnt, rng);
-        stats.accepted += a;
-        stats.drafted += if a < k { a + 1 } else { k };
-        for i in 0..=a.min(k - 1) {
-            stats.by_pos[i].0 += 1;
-            if i < a {
-                stats.by_pos[i].1 += 1;
-            }
-        }
-        let next_x = match y {
-            Some(y) => y,
-            None => sample(&lg[k * w..(k + 1) * w], sp, &st.tokens, cnt, rng),
-        };
-        // a rejected draft is undone: the snapshot of the row the window keeps, or with QWEN4_COMMIT the kept rows run
-        // again from the state before the window. Every draft after the rejection was sampled for nothing.
-        let tr = Instant::now();
-        if a < k {
-            self.rollback_rows(st, k - a)?;
-            stats.commits += 1;
-            stats.commit_rows += a + 1;
-        }
-        stats.t_rollback += tr.elapsed().as_secs_f64();
+        let (a, next_x) = self.verify_draft_window(st, x, &drafts, sp, cnt, rng, stats, None)?;
         // the next step's first draft: the block over the accepted drafts and the next certain token, seeded by the
         // window's own trunk residuals, which also gives the chain's next seed row
         let td = Instant::now();
@@ -12466,7 +13144,9 @@ impl<'a> Model<'a> {
         let mut stats = MtpStats::new(dmax);
         let mut x = sample(logits, sp, &st.tokens, cnt, rng);
         // the first draft as the one-draft path makes it: the block over x, seeded by the trunk residual below it
+        let td = Instant::now();
         let dl = self.mtp_forward_seed(st, &[x], last_len - 1, n_prompt - 1, true, true)?.ok_or("the first MTP draft gave no logits")?;
+        stats.t_draft += td.elapsed().as_secs_f64();
         let mut d = cands(&dl, 1).0[0] as i32;
         let mut n = 0usize;
         let mut last_hm_row = last_len.saturating_sub(1);
@@ -12481,7 +13161,6 @@ impl<'a> Model<'a> {
                 break;
             }
             let step = self.mtp_step(st, x, d, dmax, n_gen - n, p_min, sp, cnt, rng, &mut stats)?;
-            let mut emitted_in_step = 0usize;
             let mut done = false;
             for &t in &step.emit {
                 if stop.contains(&t) {
@@ -12489,15 +13168,14 @@ impl<'a> Model<'a> {
                     break;
                 }
                 n += 1;
-                emitted_in_step += 1;
                 if !on_tok(t) || n >= n_gen {
                     done = true;
                     break;
                 }
             }
-            if emitted_in_step > 0 {
-                last_hm_row = emitted_in_step - 1;
-            }
+            // `State` holds the whole kept window even when emitting stopped inside it, so the stored
+            // seed row names the window's last kept token (see `chain_last_hm_row`).
+            last_hm_row = chain_last_hm_row(last_hm_row, step.stop, step.emit.len());
             if done || step.stop {
                 break;
             }
@@ -12508,7 +13186,7 @@ impl<'a> Model<'a> {
             stats.accepted, stats.drafted, 100.0 * stats.accepted as f64 / stats.drafted.max(1) as f64,
             1e3 * stats.t_verify / stats.steps.max(1) as f64, 1e3 * stats.t_draft / stats.steps.max(1) as f64,
             dmax, mtp_pos_line(&stats.by_pos), 1e3 * stats.t_rollback / stats.steps.max(1) as f64,
-            if p_min > 0.0 { format!("; early stop p_min {:.2}", p_min) } else { String::new() }, mtp_commit_line(commit_on(), &stats));
+            if p_min > 0.0 { format!("; early stop p_min {:.2}", p_min) } else { String::new() }, mtp_commit_line(self.res_gpu.as_ref().is_some_and(|r| r.roll.commit()), &stats));
         Ok((n, stats, last_hm_row))
     }
 
@@ -12517,10 +13195,10 @@ impl<'a> Model<'a> {
     /// `drafts` is what a step of this request may chain: the process's `--mtp-drafts`, or the request's lower
     /// `"spec": {"drafts": N}` (issue #120; from 2 on it is the chained loop, 1 the one-draft path).
     /// `on_tok` gets each token and returns false to stop (client gone). Returns (prompt tokens,
-    /// generated, prefill s, decode s, drafts accepted, drafts).
-    pub fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, drafts: usize, chunk: usize,
+    /// generated, prefill s, decode s, speculation counters).
+    pub(crate) fn serve_generate(&self, ids: &[i32], n_gen: usize, sp: &Sampling, seed: u64, use_mtp: bool, drafts: usize, chunk: usize,
                           kv_restore: Option<(State, usize, Option<Vec<f32>>)>, on_prompt_end: &mut dyn FnMut(&State, Option<&Vec<f32>>),
-                          stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, usize, usize), String> {
+                          stop: &[i32], on_tok: &mut dyn FnMut(i32) -> bool) -> Result<(usize, usize, f32, f32, MtpStats), String> {
         if ids.is_empty() { return Err("empty prompt".into()); }
         PREFILL_TOTAL.store(ids.len(), std::sync::atomic::Ordering::Relaxed);
         PREFILL_POS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -12532,55 +13210,78 @@ impl<'a> Model<'a> {
         // than it holds: this request gets the whole row (the guard clears the flag on every return path)
         let _full = FullRow::set(sp.penalises() || sp.top_k > TOPK);
         gt_decode(false); // this request's prefill is not decode, and a step the last request left open is closed
-        let use_mtp = use_mtp && self.mtp.is_some();
+        let use_df2 = self.has_dflash2() && use_mtp && drafts > 0;
+        let _capture = Df2CaptureScope::enter(use_df2);
+        let use_mtp = use_mtp && drafts > 0 && !use_df2 && self.mtp.is_some();
         let tp = Instant::now();
         let mut logits = None;
         let mut last_len = 0usize;
         // Disk-cache resume precedence: the caller's whole-state manifest restore first (it carries
-        // saved logits, so it can resume a whole prompt), then during-prefill chunk checkpoints
-        // (env off by default; chunk loads run against the prompt minus its last token so a full
-        // restore still leaves a tail to prefill for the logits).
-        let kv_dir = kv_disk_dir();
+        // saved logits, so it can resume a whole prompt), then the live RAM session, then
+        // during-prefill chunk checkpoints (env off by default; chunk loads run against the prompt
+        // minus its last token so a full restore still leaves a tail to prefill for the logits).
+        // The live try is skipped whenever the caller already loaded a disk state into the GPU
+        // buffers: a tier-0 hit pairs live tokens with trunk contents, and the disk load has just
+        // replaced those contents. A disk restore an MTP consumer cannot take (no valid seed pair,
+        // see `disk_restore_usable`) falls through to a fresh prefill.
+        let kv_dir = if use_df2 { None } else { kv_disk_dir() };
         let mut restored = 0usize;
         let mut restored_logits: Option<Vec<f32>> = None;
-        let disk_restored = kv_restore.as_ref().map(|(_, n, _)| *n).unwrap_or(0);
-        let live_hit = self.try_live_prefix_resume(ids, disk_restored)?;
-        let mut st = if let Some((rst, nrest, tier)) = live_hit {
+        let disk_usable = kv_restore.as_ref().is_some_and(|(rst, nrest, rlog)| {
+            (!use_df2 || rst.df2_ring_ready)
+                && disk_restore_usable(*nrest, ids.len(), rlog.is_some(), use_mtp, rst.mtp_pos)
+        });
+        let live_hit = if kv_restore.is_some() { None } else { self.try_live_prefix_resume(ids, use_mtp, use_df2)? };
+        let mut disk_st: Option<State> = None;
+        if disk_usable {
+            if let Some((rst, nrest, rlog)) = kv_restore {
+                restored = nrest;
+                restored_logits = rlog;
+                disk_st = Some(rst);
+            }
+        }
+        let mut st = if let Some(rst) = disk_st {
+            rst
+        } else if let Some((rst, nrest, tier)) = live_hit {
             restored = nrest;
             LIVE_PREFIX_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             LIVE_PREFIX_TOKENS_SAVED.fetch_add(nrest as u64, std::sync::atomic::Ordering::Relaxed);
             eprintln!("[qwen4] {} prefix hit: reused {} of {} prompt tokens (prefill {} new)", tier, nrest, ids.len(), ids.len() - nrest);
             rst
         } else {
-            match kv_restore {
-                Some((rst, nrest, rlog)) if nrest > 0 && nrest <= ids.len() && (nrest < ids.len() || rlog.is_some()) => {
-                    restored = nrest;
-                    restored_logits = rlog;
-                    rst
-                }
-                _ => {
-                    self.reset_state()?;
-                    let mut fresh = State::new(self);
-                    if let Some(dir) = &kv_dir {
-                        // load against the prompt minus its last token: chunks carry no logits, so a
-                        // whole-prompt restore must leave a tail to prefill (discarding a full restore
-                        // re-prefills everything — minutes of identical chunk rewrites on a 400K prompt)
-                        let upto = if ids.len() > 1 { ids.len() - 1 } else { ids.len() };
-                        restored = self.prompt_cache_load_chunks(&mut fresh, dir, &ids[..upto]);
-                        if restored == ids.len() && restored > 0 {
-                            fresh = State::new(self);
-                            restored = 0;
-                        }
-                    }
-                    fresh
+            self.reset_state()?;
+            if use_df2 {
+                self.dflash2.as_ref().unwrap().lock().map_err(|_| "DFlash2 lock poisoned")?.reset();
+            }
+            let mut fresh = State::new(self);
+            if let Some(dir) = &kv_dir {
+                // load against the prompt minus its last token: chunks carry no logits, so a
+                // whole-prompt restore must leave a tail to prefill (discarding a full restore
+                // re-prefills everything — minutes of identical chunk rewrites on a 400K prompt)
+                let upto = if ids.len() > 1 { ids.len() - 1 } else { ids.len() };
+                restored = self.prompt_cache_load_chunks(&mut fresh, dir, &ids[..upto]);
+                if restored == ids.len() && restored > 0 {
+                    fresh = State::new(self);
+                    restored = 0;
                 }
             }
+            fresh
         };
+        if !use_mtp {
+            // This request seeds no MTP cells, so a restored prefix's cells claimed in `mtp_pos` stop
+            // at the restore point while the suffix stays unseeded. Clearing the claim keeps the
+            // end-of-request stores (live session, prompt-end disk save) from crediting this run
+            // with a seed pair it never produced.
+            st.mtp_pos = 0;
+        }
         let rest: &[i32] = &ids[restored..];
         PREFILL_RESTORED.store(restored, std::sync::atomic::Ordering::Relaxed);
         PREFILL_POS.store(restored, std::sync::atomic::Ordering::Relaxed);
-        if use_mtp && restored > 0 && !rest.is_empty() {
+        if use_mtp && restored > 0 && !rest.is_empty() && st.mtp_pos > 0 {
             // Fill the single seam MTP cell (h_{restored - 1}, ids[restored]) before prefilling the suffix.
+            // `mtp_pos > 0` is the restored prefix's valid-seed marker, set by the live resume and the
+            // disk load only with a whole seed row in GPU row 0. Chunk restores carry no seed row, and
+            // filling from the stale GPU row would seed the cell with another run's hidden state.
             self.mtp_forward(&mut st, &[rest[0]], 0, restored - 1, false)?;
         }
         // layer-major from 256 tokens (QWEN4_SERVE_LM): the chunked path copies missed experts synchronously
@@ -12636,16 +13337,39 @@ impl<'a> Model<'a> {
         }
         if rest.is_empty() { last_len = 1; }
         let mut logits = logits.or(restored_logits.take()).ok_or("prefill gave no logits")?;
+        if use_df2 {
+            let g = self.gpu.as_ref().unwrap();
+            let mut drafter = self.dflash2.as_ref().unwrap().lock().map_err(|_| "DFlash2 lock poisoned")?;
+            let mut end = st.df2_taps.handed_end();
+            while let Some((pos, taps)) = self.df2_take_committed(&mut st)? {
+                let rows = taps.len() / (5 * self.hp.n_embd);
+                drafter.feed_context_host_qwen4(&g.cu, &g.k, &taps, rows, pos)?;
+                end = pos + rows;
+            }
+            if end != st.pos { return Err("DFlash2 target and prefill tap positions disagree".into()); }
+            st.df2_ring_ready = true;
+            st.df2_taps = Df2TapCapture::new();
+        }
         let prefill_s = tp.elapsed().as_secs_f32();
         if last_len > 1 && self.mtp.is_some() {
             self.copy_hm_row_to0(last_len - 1)?;
             last_len = 1;
         }
-        let prompt_snap = if st.pos >= 256 && self.gpu.as_ref().map(|g| g.ram_limit_bytes == 0 || g.ram_limit_bytes >= 8_000_000_000).unwrap_or(false) {
+        let mut prompt_snap = if !use_df2 && st.pos >= 256 && self.gpu.as_ref().map(|g| g.ram_limit_bytes == 0 || g.ram_limit_bytes >= 8_000_000_000).unwrap_or(false) {
             self.capture_prompt_snap(&st).ok()
         } else {
             None
         };
+        // The snap's seed pair is only as valid as the seeding that reached prompt end. An MTP-off
+        // request filled none of the prefix MTP cells, and a chunk restore (`mtp_pos == 0`) carries
+        // no seed row, so row 0 in either case has to stay untrusted by a later MTP consumer.
+        // Tier-1 trunk reuse keeps the fixed buffers either way.
+        if !use_mtp || st.mtp_pos == 0 {
+            if let Some(s) = &mut prompt_snap {
+                s.hm_last.clear();
+                s.mtp_pos = 0;
+            }
+        }
         if restored < ids.len() {
             on_prompt_end(&st, Some(&logits));
         }
@@ -12655,44 +13379,81 @@ impl<'a> Model<'a> {
         let argmax = |v: &[f32]| cands(v, 1).0[0] as i32;
         // the request's penalty counts; built on the first penalised token, so nothing is allocated at the defaults
         let mut cnt: Option<Counts> = None;
-        let (mut n, mut accepted, mut drafted) = (0usize, 0usize, 0usize);
+        let mut n = 0;
+        let mut stats = MtpStats::new(drafts);
         let mut last_hm_row = 0usize;
-        if use_mtp && drafts >= 2 {
+        if use_df2 {
+            (n, stats) = self.dflash2_generate(&mut st, &logits, n_gen, drafts, sp, stop, &mut cnt, &mut rng, on_tok)?;
+            // Drain the last committed tap feed before publishing this session for resume.
+            let drain = Instant::now();
+            self.gpu.as_ref().unwrap().cu.sync()?;
+            stats.t_draft += drain.elapsed().as_secs_f64();
+        } else if use_mtp && drafts >= 2 {
             // issue #120: chained drafts, the same method the command line calls; one step is `mtp_step`
             let (nn, stt, lhm) = self.mtp_chain_generate(&mut st, &logits, last_len, ids.len(), n_gen, stop, mtp_pmin(), drafts, sp, &mut cnt, &mut rng, on_tok)?;
             n = nn;
-            accepted = stt.accepted;
-            drafted = stt.drafted;
+            stats = stt;
             last_hm_row = lhm;
         } else if use_mtp {
             let mut x = sample(&logits, sp, &st.tokens, &mut cnt, &mut rng);
+            let td = Instant::now();
             let dl = self.mtp_forward(&mut st, &[x], last_len - 1, ids.len() - 1, true)?.unwrap();
+            stats.t_draft += td.elapsed().as_secs_f64();
             let mut d = argmax(&dl);
+            if let Some(path) = envv("QWEN4_DMTP_T1_FIXTURE") {
+                // First sampled anchor of the one-draft path. head_logits_n leaves
+                // the H-wide head input in mixed; the HC-wide seed is different.
+                let resident = self.res_gpu.as_ref().ok_or("missing GPU state")?;
+                let gpu = self.gpu.as_ref().ok_or("missing GPU")?;
+                let width = self.hp.n_embd;
+                let mut bytes = vec![0; width * 4];
+                gpu.cu.dtoh(&mut bytes, resident.mixed.ptr)?;
+                let mut row = vec![0f32; width];
+                for id in [x, d, 248280, 248281, 248282, 248283, 248284, 248285] {
+                    self.tok_embd.row(id as usize, &mut row);
+                    for value in &row { bytes.extend_from_slice(&value.to_le_bytes()); }
+                }
+                let mut file = std::fs::File::create_new(path).map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut file, &bytes).map_err(|e| e.to_string())?;
+                eprintln!("[qwen4] DMTP fixture: position {} anchor {} native top1 {}", ids.len(), x, d);
+            }
             while n < n_gen && !stop.contains(&x) {
                 n += 1;
                 if !on_tok(x) || n >= n_gen { break; }
+                let tv = Instant::now();
                 let lg = self.step_fast2(&mut st, &[x, d], true, true, true)?.unwrap();
+                stats.t_verify += tv.elapsed().as_secs_f64();
+                stats.steps += 1;
+                stats.verified_positions += 2;
                 let nv = lg.len() / 2;
                 let (l0, l1) = lg.split_at(nv);
                 // the prefix that produced l0 ends at x: the draft d is in st.tokens but not in that prefix
                 let (ok, y) = spec_accept(l0, d, sp, &st.tokens[..st.tokens.len() - 1], &mut cnt, &mut rng);
-                drafted += 1;
+                stats.drafted += 1;
+                stats.by_pos[0].0 += 1;
                 if ok {
                     last_hm_row = 1;
-                    accepted += 1;
+                    stats.accepted += 1;
+                    stats.by_pos[0].1 += 1;
                     if stop.contains(&d) { break; }
                     n += 1;
                     if !on_tok(d) || n >= n_gen { break; }
                     let x2 = sample(l1, sp, &st.tokens, &mut cnt, &mut rng);
                     let p2 = st.pos - 2;
+                    let td = Instant::now();
                     let dl = self.mtp_forward(&mut st, &[d, x2], 0, p2, true)?.unwrap();
+                    stats.t_draft += td.elapsed().as_secs_f64();
                     x = x2;
                     d = argmax(&dl);
                 } else {
                     last_hm_row = 0;
+                    let tr = Instant::now();
                     self.rollback1(&mut st)?;
+                    stats.t_rollback += tr.elapsed().as_secs_f64();
                     let p1 = st.pos - 1;
+                    let td = Instant::now();
                     let dl = self.mtp_forward(&mut st, &[y], 0, p1, true)?.unwrap();
+                    stats.t_draft += td.elapsed().as_secs_f64();
                     x = y;
                     d = argmax(&dl);
                 }
@@ -12708,29 +13469,38 @@ impl<'a> Model<'a> {
             }
         }
         if st.pos > 0 {
-            if last_hm_row > 0 && self.mtp.is_some() {
-                let _ = self.copy_hm_row_to0(last_hm_row);
-            }
-            let hm_last = self.read_hm_row(0).unwrap_or_default();
+            // Only an MTP request leaves a trusted seed pair for the next request. Its `mtp_pos`
+            // counts the filled MTP cells and, after the copy, row 0 is the hidden row of `st`'s last
+            // token. An MTP-off request stores the empty tag instead, so `try_live_prefix_resume`
+            // refuses the pair for an MTP consumer while trunk reuse stays open to an MTP-off one.
+            let (hm_last, mtp_pos) = if use_mtp {
+                if last_hm_row > 0 {
+                    let _ = self.copy_hm_row_to0(last_hm_row);
+                }
+                (self.read_hm_row(0).unwrap_or_default(), st.mtp_pos)
+            } else {
+                (Vec::new(), 0)
+            };
             *self.live_session.lock().unwrap() = Some(LiveSession {
                 tokens: st.tokens.clone(),
                 pos: st.pos,
-                mtp_pos: st.mtp_pos,
+                mtp_pos,
                 hm_last,
                 prompt_snap,
+                df2_ring_ready: use_df2,
                 flushed_to_disk: false,
             });
         }
         gt_report();
         let dt = td.elapsed().as_secs_f32();
         if let Some(tr) = crate::qwen4_trace::get() { tr.flush(); } // the end of the request
-        Ok((ids.len(), n, prefill_s, dt, accepted, drafted))
+        Ok((ids.len(), n, prefill_s, dt, stats))
     }
 
     /// Undo the last token of a 2-token verify pass: recurrent state from the snapshots, one position back. With
     /// QWEN4_COMMIT that is the commit of the window's first row (`commit_rows`).
     pub fn rollback1(&self, st: &mut State) -> Result<(), String> {
-        if commit_on() {
+        if self.res_gpu.as_ref().is_some_and(|r| r.roll.commit()) {
             return self.commit_rows(st, 1, 2);
         }
         self.rollback_to(st, 0, 1)
@@ -12748,7 +13518,7 @@ impl<'a> Model<'a> {
         if r > k {
             return Err(format!("rollback {} rows of a {}-row verify window", r, k));
         }
-        if commit_on() {
+        if self.res_gpu.as_ref().is_some_and(|r| r.roll.commit()) {
             return self.commit_rows(st, k + 1 - r, k + 1);
         }
         self.rollback_to(st, k - r, r)
@@ -12784,7 +13554,7 @@ impl<'a> Model<'a> {
             self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
                 cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6), cp(&mut c7)]);
         }
-        if let Some(slot) = check_slot(roll_mode(), keep) {
+        if let Some(slot) = check_slot(r.roll, keep) {
             self.commit_check(slot)?;
         }
         Ok(())
@@ -13055,7 +13825,7 @@ impl<'a> Model<'a> {
         // a commit window (with the check or without) writes its projection rows to this layer's rows of `keep` instead
         // of the buffer every layer shares: the pass reads them there, and they are all the replay of the kept rows
         // needs (r.co is computed again)
-        let qk = if snap && r.keep_on { self.keep_ptr(r, il) } else { r.qkvz.ptr };
+        let qk = if snap && r.roll.commit() { self.keep_ptr(r, il) } else { r.qkvz.ptr };
         self.rmv(cat, r.mixed.ptr, r.mq8.ptr, qk, t);
         let active = st.current();
         if t == 1 && !snap {
@@ -14739,19 +15509,48 @@ impl<'a> Model<'a> {
         })
     }
 
-    fn try_live_prefix_resume(&self, ids: &[i32], min_restored: usize) -> Result<Option<(State, usize, &'static str)>, String> {
+    pub(crate) fn prompt_cache_seed(&self, df2: bool) -> [u8; 32] {
+        if df2 { self.df2_cache_id.unwrap_or_default() } else { [0; 32] }
+    }
+
+    pub(crate) fn prompt_cache_df2_prefix(&self) -> String {
+        format!("df2-{}-", crate::kvstore::hex32(&self.prompt_cache_seed(true)))
+    }
+
+    pub(crate) fn has_df2_live_prefix(&self, ids: &[i32]) -> bool {
+        self.live_session.lock().unwrap().as_ref().is_some_and(|live| {
+            live.df2_ring_ready && live.pos > 0 && live.pos < ids.len()
+                && ids.get(..live.pos) == live.tokens.get(..live.pos)
+        })
+    }
+
+    fn try_live_prefix_resume(&self, ids: &[i32], want_mtp: bool, want_df2: bool) -> Result<Option<(State, usize, &'static str)>, String> {
         let mut guard = self.live_session.lock().unwrap();
         let Some(live) = guard.as_ref() else { return Ok(None); };
-        let tier0_ok = live.pos > 0
+        let tier0_ok = (!want_df2 || live.df2_ring_ready)
+            && live.pos > 0
             && live.pos < ids.len()
-            && live.pos >= min_restored
             && live.tokens.len() >= live.pos
             && ids[..live.pos] == live.tokens[..live.pos];
-        let tier1_ok = !tier0_ok
+        let tier1_ok = !want_df2 && !tier0_ok
             && live.prompt_snap.as_ref().map(|s| {
-                s.pos > 0 && s.pos < ids.len() && s.pos >= min_restored && s.tokens.len() >= s.pos && ids[..s.pos] == s.tokens[..s.pos]
+                s.pos > 0 && s.pos < ids.len() && s.tokens.len() >= s.pos && ids[..s.pos] == s.tokens[..s.pos]
             }).unwrap_or(false);
         if !tier0_ok && !tier1_ok {
+            return Ok(None);
+        }
+        // The seed pair (a whole hm row beside the filled MTP cells) exists only when the producing
+        // request ran MTP seeding, and producers store an empty hm row otherwise. Handing that tag to
+        // an MTP consumer would seam-fill from a stale GPU row and draft over unfilled prefix cells,
+        // so the consumer refuses the hit and the caller prefills fresh. The session stays stored
+        // for a later MTP-off consumer.
+        let row_bytes = HC * self.hp.n_embd * 4;
+        let seed_valid = if tier0_ok {
+            mtp_seed_row_valid(live.hm_last.len(), row_bytes)
+        } else {
+            live.prompt_snap.as_ref().map(|s| mtp_seed_row_valid(s.hm_last.len(), row_bytes)).unwrap_or(false)
+        };
+        if want_mtp && !seed_valid {
             return Ok(None);
         }
         let live = guard.take().unwrap();
@@ -14760,8 +15559,14 @@ impl<'a> Model<'a> {
             let mut st = State::new(self);
             st.tokens = live.tokens[..live.pos].to_vec();
             st.pos = live.pos;
-            st.mtp_pos = live.mtp_pos;
-            self.write_hm_row0(&live.hm_last)?;
+            if want_df2 {
+                st.df2_taps.committed_end = live.pos;
+                st.df2_taps.handed_end = live.pos;
+            }
+            st.mtp_pos = if seed_valid { live.mtp_pos.max(1) } else { 0 };
+            if seed_valid {
+                self.write_hm_row0(&live.hm_last)?;
+            }
             return Ok(Some((st, live.pos, "live-ram")));
         }
         let snap = live.prompt_snap.unwrap();
@@ -14769,34 +15574,39 @@ impl<'a> Model<'a> {
         let mut st = State::new(self);
         st.tokens = snap.tokens[..snap.pos].to_vec();
         st.pos = snap.pos;
-        st.mtp_pos = snap.mtp_pos;
-        self.write_hm_row0(&snap.hm_last)?;
+        st.mtp_pos = if seed_valid { snap.mtp_pos.max(1) } else { 0 };
+        if seed_valid {
+            self.write_hm_row0(&snap.hm_last)?;
+        }
         Ok(Some((st, snap.pos, "ram-snap")))
     }
 
     /// Flush the current live session to SSD if it hasn't been persisted yet (called at end of turn
     /// and before Level 2 idle sleep). Returns `true` if a new SSD entry was written.
     pub fn flush_live_session_to_disk(&self, store: &crate::kvstore::Store, min_tokens: usize, now_unix: u64) -> Result<bool, String> {
-        let (tokens, pos, mtp_pos, hm_last) = {
+        let (tokens, pos, mtp_pos, hm_last, df2_ring_ready) = {
             let guard = self.live_session.lock().unwrap();
             let Some(live) = guard.as_ref() else { return Ok(false); };
             if live.flushed_to_disk || live.pos < min_tokens || live.tokens.len() < live.pos {
                 return Ok(false);
             }
-            (live.tokens[..live.pos].to_vec(), live.pos, live.mtp_pos, live.hm_last.clone())
+            if live.df2_ring_ready && !df2_disk_cache_enabled() { return Ok(false); }
+            (live.tokens[..live.pos].to_vec(), live.pos, live.mtp_pos, live.hm_last.clone(), live.df2_ring_ready)
         };
         let ids_u32: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
-        let blocks = crate::kvstore::chain_hashes(&ids_u32);
+        let seed = self.prompt_cache_seed(df2_ring_ready);
+        let blocks = crate::kvstore::chain_hashes_with_seed(&ids_u32, seed);
         let full = pos / crate::kvstore::BLOCK_TOKENS;
         let last = if pos % crate::kvstore::BLOCK_TOKENS == 0 && full > 0 {
             blocks[full - 1]
         } else {
-            let prev = if full == 0 { [0u8; 32] } else { blocks[full - 1] };
+            let prev = if full == 0 { seed } else { blocks[full - 1] };
             crate::kvstore::partial_hash(&prev, &ids_u32[full * crate::kvstore::BLOCK_TOKENS..])
         };
         let name = crate::kvstore::manifest_name(&last);
         let stem = name.strip_suffix(".kvmanifest").unwrap_or(&name);
-        let data_name = format!("{}.kvdata", stem);
+        let prefix = if df2_ring_ready { self.prompt_cache_df2_prefix() } else { String::new() };
+        let data_name = format!("{prefix}{stem}.kvdata");
         std::fs::create_dir_all(&store.dir).map_err(|e| format!("disk cache mkdir: {}", e))?;
         let final_path = store.dir.join(&data_name);
         if final_path.exists() {
@@ -14813,6 +15623,7 @@ impl<'a> Model<'a> {
         st.tokens = tokens;
         st.pos = pos;
         st.mtp_pos = mtp_pos;
+        st.df2_ring_ready = df2_ring_ready;
         if !hm_last.is_empty() {
             let _ = self.write_hm_row0(&hm_last);
         }
@@ -14844,16 +15655,23 @@ impl<'a> Model<'a> {
         let g = self.gpu.as_ref().ok_or("no GPU")?;
         g.cu.sync()?;
         let t0 = Instant::now();
-        let bufs = self.state_buffers(st.pos);
+        let mut bufs = self.state_buffers(st.pos);
+        let df2_hash = if st.df2_ring_ready {
+            let hash = self.df2_cache_id.ok_or("Qwen4 DF2 pack identity is unavailable")?;
+            let drafter = self.dflash2.as_ref().unwrap().lock().map_err(|_| "DFlash2 lock poisoned")?;
+            bufs.extend(drafter.qwen4_ring_buffers(st.pos, true)?);
+            Some(hash)
+        } else { None };
         let tmp = format!("{}.tmp", path);
         let f = std::fs::File::create(&tmp).map_err(|e| format!("prompt cache write: {}", e))?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
         let we = |e: std::io::Error| format!("prompt cache write: {}", e);
         let mut hdr: Vec<u8> = Vec::new();
-        hdr.extend_from_slice(b"Q4PC1\0\0\0");
+        hdr.extend_from_slice(if df2_hash.is_some() { b"Q4PCD1\0\0" } else { b"Q4PC2\0\0\0" });
         for x in [st.pos as u64, st.tokens.len() as u64, bufs.len() as u64, self.hp.n_layer as u64, self.hp.n_embd as u64, self.kv_fmt.0 as u64, self.kv_fmt.1 as u64] {
             hdr.extend_from_slice(&x.to_le_bytes());
         }
+        if let Some(hash) = df2_hash { hdr.extend_from_slice(&hash); }
         for t in &st.tokens { hdr.extend_from_slice(&t.to_le_bytes()); }
         w.write_all(&hdr).map_err(we)?;
         // device buffers stream through a pinned bounce buffer (no whole-file allocation)
@@ -14879,8 +15697,11 @@ impl<'a> Model<'a> {
         let hot = self.last_hot.lock().unwrap().clone().unwrap_or_default();
         tail.extend_from_slice(&(hot.len() as u64).to_le_bytes());
         for x in &hot { tail.extend_from_slice(&x.to_le_bytes()); }
-        // MTP seed residual row 0 so whole-state SSD restore works seamlessly with --mtp ON
-        let hm_last = self.read_hm_row(0).unwrap_or_default();
+        // MTP seed residual row 0 so whole-state SSD restore works seamlessly with --mtp ON. The row
+        // is written only for a state whose producer ran MTP seeding (`mtp_pos > 0`). An empty tail is
+        // the no-valid-pair tag the load reads back, and GPU row 0 otherwise holds whatever an earlier
+        // run left there.
+        let hm_last = if st.mtp_pos > 0 { self.read_hm_row(0).unwrap_or_default() } else { Vec::new() };
         tail.extend_from_slice(&(hm_last.len() as u64).to_le_bytes());
         tail.extend_from_slice(&hm_last);
         w.write_all(&tail).map_err(we)?;
@@ -14892,14 +15713,21 @@ impl<'a> Model<'a> {
     }
 
     /// Restore a saved prefix if its tokens start `ids`; returns (tokens restored, logits if the whole prompt matched).
-    pub fn prompt_cache_load(&self, st: &mut State, path: &str, ids: &[i32]) -> Result<Option<(usize, Option<Vec<f32>>)>, String> {
+    pub fn prompt_cache_load(&self, st: &mut State, path: &str, ids: &[i32], want_df2: bool) -> Result<Option<(usize, Option<Vec<f32>>)>, String> {
         use std::io::Read;
         let t0 = Instant::now();
         let Ok(f) = std::fs::File::open(path) else { return Ok(None) };
         let mut rd = std::io::BufReader::with_capacity(8 << 20, f);
         let re = |e: std::io::Error| format!("prompt cache {}: {}", path, e);
         let mut h = [0u8; 64];
-        if rd.read_exact(&mut h).is_err() || &h[..8] != b"Q4PC1\0\0\0" { return Ok(None); }
+        if rd.read_exact(&mut h).is_err() { return Ok(None); }
+        let df2 = &h[..8] == b"Q4PCD1\0\0";
+        if df2 != want_df2 || (!df2 && &h[..8] != b"Q4PC2\0\0\0") { return Ok(None); }
+        if df2 {
+            let mut hash = [0u8; 32];
+            rd.read_exact(&mut hash).map_err(re)?;
+            if Some(hash) != self.df2_cache_id { return Ok(None); }
+        }
         let u = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize;
         let (pos, nt, nb) = (u(&h, 8), u(&h, 16), u(&h, 24));
         if u(&h, 32) != self.hp.n_layer || u(&h, 40) != self.hp.n_embd || u(&h, 48) as i32 != self.kv_fmt.0 || u(&h, 56) as i32 != self.kv_fmt.1 { return Ok(None); }
@@ -14911,7 +15739,11 @@ impl<'a> Model<'a> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         if pos > r.max_ctx { return Ok(None); }
         self.kv_grow(pos + 64)?;
-        let bufs = self.state_buffers(pos);
+        let mut bufs = self.state_buffers(pos);
+        if df2 {
+            let drafter = self.dflash2.as_ref().unwrap().lock().map_err(|_| "DFlash2 lock poisoned")?;
+            bufs.extend(drafter.qwen4_ring_buffers(pos, false)?);
+        }
         if bufs.len() != nb { return Ok(None); }
         let g = self.gpu.as_ref().ok_or("no GPU")?;
         g.cu.sync()?;
@@ -14955,16 +15787,27 @@ impl<'a> Model<'a> {
                 v
             } else { Vec::new() }
         } else { Vec::new() };
+        // The seed pair is trusted only with a whole row. The writer stores an empty tail when the
+        // producing run left no valid pair, and writing a short row would leave the stale GPU row in
+        // place for the consumer's seam. `mtp_pos` doubles as the validity marker the serve restore
+        // path reads (see `disk_restore_usable`), so a valid pair from a 1-token save claims 1.
+        let mut hm_valid = false;
         if o + 8 <= b.len() {
             let nhm = u(&b, o); o += 8;
-            if nhm > 0 && o + nhm <= b.len() && self.mtp.is_some() {
+            if mtp_seed_row_valid(nhm, HC * self.hp.n_embd * 4) && o + nhm <= b.len() && self.mtp.is_some() {
                 self.write_hm_row0(&b[o..o + nhm])?;
+                hm_valid = true;
             }
         }
         st.tokens = toks;
         st.pos = pos;
-        if self.mtp.is_some() {
-            st.mtp_pos = pos.saturating_sub(1);
+        st.mtp_pos = if hm_valid { pos.saturating_sub(1).max(1) } else { 0 };
+        if df2 {
+            let mut drafter = self.dflash2.as_ref().unwrap().lock().map_err(|_| "DFlash2 lock poisoned")?;
+            drafter.restore_qwen4_ring_positions(pos);
+            st.df2_taps.committed_end = pos;
+            st.df2_taps.handed_end = pos;
+            st.df2_ring_ready = true;
         }
         if hot.len() == self.hp.n_layer * self.hp.n_expert && envv("QWEN4_NO_WARM").is_none() {
             // the same warm start a prefill would have done: clear the cache, stream the hot experts back
@@ -15312,6 +16155,10 @@ impl<'a> Model<'a> {
         const PRE_MAX: usize = 32768;
         let t_pf = Instant::now();
         let start_pos = st.pos;
+        let df2_end = start_pos + toks.len();
+        let df2_tail = df2_end.saturating_sub(DF2_TAP_MAX_ROWS);
+        let df2_on = df2_taps_enabled();
+        if df2_on { self.df2_begin_pass(st, start_pos, false)?; }
         let pft = envv("QWEN4_PFT").is_some();
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
@@ -15408,9 +16255,21 @@ impl<'a> Model<'a> {
             let l = &self.layers[il];
             [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data]
         };
-        let ev = |_: ()| -> crate::cu::CuEvent { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (api.cu_event_create)(&mut e, 0) }; e };
-        let ev_dma = [ev(()), ev(())];
-        let ev_used = [ev(()), ev(())];
+        let prefill_events = crate::engine::TimingEvents::new(&g.cu, 4)?;
+        let ev_dma = &prefill_events.evs[..2];
+        let ev_used = &prefill_events.evs[2..];
+        let mut reported_pos = start_pos;
+        let mut submitted_pos = [start_pos; 2];
+        let mut report_progress = |done: usize, complete: bool| {
+            if done <= reported_pos && !complete { return; }
+            reported_pos = done;
+            let elapsed = t_pf.elapsed().as_secs_f64();
+            let ordering = std::sync::atomic::Ordering::Relaxed;
+            if elapsed >= 0.05 {
+                PREFILL_TOK_S_X10.store((((done - start_pos) as f64 / elapsed) * 10.0) as u64, ordering);
+            }
+            PREFILL_POS.store(done, ordering);
+        };
         if gpu_sort {
             let mut t2 = vec![0u64; hp.n_layer * 3 * nx];
             for il in 0..hp.n_layer {
@@ -15638,6 +16497,15 @@ impl<'a> Model<'a> {
                         let len = (n - c0).min(sub);
                         let rs = res_all + (c0 * hcd * 4) as u64;
                         g.cu.dtod_async(r.res.ptr, rs, len * hcd * 4, g.cu.st_main)?;
+                        if df2_on {
+                            if let Some(tap_idx) = df2_tap_index(il) {
+                                let abs0 = pos_base + c0;
+                                if abs0 + len > df2_tail {
+                                    let first = df2_tail.saturating_sub(abs0);
+                                    self.df2_capture_residual(&mut st.df2_taps, r, tap_idx, abs0 + first, first, len - first)?;
+                                }
+                            }
+                        }
                         let tp_ple = if ppt && Some(il) == hp.ple_layer { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if Some(il) == hp.ple_layer {
                             let tpg = Instant::now();
@@ -15991,18 +16859,18 @@ impl<'a> Model<'a> {
                         c0 += len;
                     }
                     }
-                    unsafe { api.ck((api.cu_event_record)(ev_used[b], g.cu.st_main), "used rec")? };
-                    if let Some(t) = tp_moe { g.cu.sync()?; ppt_add(PPT_MOE, t, Some(hp.recr[il])); }
-                    let frac_pos = st.pos + (n * (il + 1)) / hp.n_layer.max(1);
-                    PREFILL_POS.store(frac_pos, std::sync::atomic::Ordering::Relaxed);
-                    let done_new = frac_pos.saturating_sub(start_pos);
-                    let dt_s = t_pf.elapsed().as_secs_f64();
-                    if dt_s >= 0.05 && done_new > 0 {
-                        PREFILL_TOK_S_X10.store(((done_new as f64 / dt_s) * 10.0) as u64, std::sync::atomic::Ordering::Relaxed);
+                    // A queued kernel can still be waiting for expert DMA. Credit only layers
+                    // whose CUDA event has completed, without adding a stream synchronization.
+                    for (event, &pos) in ev_used.iter().zip(&submitted_pos) {
+                        if unsafe { (api.cu_event_query)(*event) } == 0 {
+                            report_progress(pos, false);
+                        }
                     }
+                    unsafe { api.ck((api.cu_event_record)(ev_used[b], g.cu.st_main), "used rec")? };
+                    submitted_pos[b] = pos_base + (n * (il + 1)) / hp.n_layer;
+                    if let Some(t) = tp_moe { g.cu.sync()?; ppt_add(PPT_MOE, t, Some(hp.recr[il])); }
                 }
                 st.pos += n;
-                PREFILL_POS.store(st.pos, std::sync::atomic::Ordering::Relaxed);
                 // chunk checkpoint at the next snapshot boundary (a super-chunk may span several: the
                 // chunk then covers up to it, and the next starts where this one ended); a failure is
                 // logged once and never fails the prefill
@@ -16056,6 +16924,7 @@ impl<'a> Model<'a> {
             Ok(())
         })?;
         g.cu.sync()?;
+        if df2_on { st.df2_taps.commit(start_pos, toks.len(), df2_tail)?; }
         if pft { eprintln!("[pft] {:7.1} ms: GPU done", t_pf.elapsed().as_secs_f64() * 1e3); }
         if let Some(t) = t_loop { ppt_loop(t); }
         // the expert cache memory was used as scratch: forget its contents
@@ -16088,6 +16957,7 @@ impl<'a> Model<'a> {
         }
         let warm = match tp_warm { Some(t) => { g.cu.sync()?; Some(t.elapsed().as_secs_f64() * 1e3) }, None => None };
         if pft { eprintln!("[pft] {:7.1} ms: return", t_pf.elapsed().as_secs_f64() * 1e3); }
+        report_progress(st.pos, true);
         ppt_end(t_pf, warm);
         Ok(logits)
     }
@@ -16432,6 +17302,50 @@ impl<'a> Model<'a> {
     }
 
     /// GPU-resident batch step (up to 8 tokens); same contract as step_batch.
+    fn df2_begin_pass(&self, st: &mut State, pos0: usize, snap: bool) -> Result<(), String> {
+        st.df2_taps.begin_pass(self.hp.n_embd, self.hp.n_layer, pos0, snap)
+    }
+
+    /// Capture the preceding block's completed residual, averaged over its four streams.
+    fn df2_capture_residual(&self, cap: &mut Df2TapCapture, r: &Resident, tap_idx: usize, first_pos: usize, src_row0: usize, n_rows: usize) -> Result<(), String> {
+        if n_rows == 0 { return Ok(()); }
+        let ne = self.hp.n_embd;
+        let cu = &self.gpu.as_ref().unwrap().cu;
+        let tap = r.mixed.ptr;
+        self.df2_queue_tap(r, src_row0, n_rows, tap, ne);
+        let mut taken = std::mem::take(&mut cap.scratch);
+        taken.resize(n_rows * ne, 0.0);
+        let dst = unsafe { std::slice::from_raw_parts_mut(taken.as_mut_ptr() as *mut u8, taken.len() * 4) };
+        let res = cu.dtoh_async(dst, tap, cu.st_main).and_then(|_| cu.sync());
+        if let Err(e) = res {
+            cap.scratch = taken;
+            cap.poison();
+            return Err(e);
+        }
+        let stored = cap.store_mixed(tap_idx, first_pos, &taken, n_rows);
+        cap.scratch = taken;
+        stored
+    }
+
+    fn df2_queue_tap(&self, r: &Resident, src_row0: usize, n_rows: usize, mut tap: u64, tap_stride: usize) {
+        let ne = self.hp.n_embd;
+        let mut residual = r.res.ptr + (src_row0 * HC * ne * 4) as u64;
+        let (mut hidden, mut rows, mut stride) = (ne as i32, n_rows as i32, tap_stride as i32);
+        self.rl(r.f.df2_tap_mean, (((n_rows * ne + 255) / 256) as u32, 1, 1), 256,
+            &mut [cp(&mut residual), cp(&mut tap), cp(&mut hidden), cp(&mut rows), cp(&mut stride)]);
+    }
+
+    /// Hand out committed tap rows that have not gone out yet, as (start position, rows) with rows
+    /// row major [position][tap][hidden]. Upload rows to a device buffer and pass it with this
+    /// start position to feed_context_dev. The draft anchor after feeding is the committed end
+    /// (see df2_committed_end). Fails closed when the capture is off or poisoned.
+    pub fn df2_take_committed(&self, st: &mut State) -> Result<Option<(usize, Vec<f32>)>, String> {
+        if !df2_taps_enabled() {
+            return Err("DF2 tap capture is inactive for this request".into());
+        }
+        st.df2_taps.take_committed()
+    }
+
     pub fn step_fast(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
         // issue #121: the chunked path (a prompt under 256 tokens, or QWEN4_NO_LM) times the wall of the call and the
         // four counters step_fast2 and r_moe already fill. The parts inside step_fast2 are not timed: that function is
@@ -16478,6 +17392,11 @@ impl<'a> Model<'a> {
         failure.map_or(Ok(()), |m| Err(format!("the bell thread did not answer a ring: {m}")))
     }
     pub fn step_fast2(&self, st: &mut State, toks: &[i32], want_logits: bool, all_logits: bool, snap: bool) -> Result<Option<Vec<f32>>, String> {
+        self.step_fast_with_taps(st, toks, want_logits, all_logits, snap, None)
+    }
+
+    fn step_fast_with_taps(&self, st: &mut State, toks: &[i32], want_logits: bool,
+                           all_logits: bool, snap: bool, df2_tap_stage: Option<u64>) -> Result<Option<Vec<f32>>, String> {
         let r = self.res_gpu.as_ref().ok_or("--fast not enabled")?;
         let g = self.gpu.as_ref().unwrap();
         let hp = &self.hp;
@@ -16485,14 +17404,17 @@ impl<'a> Model<'a> {
         let hcd = HC * ne;
         let t = toks.len();
         assert!(t >= 1 && t <= r.tb);
+        let df2_pos0 = st.pos;
+        let df2_host_capture = df2_tap_stage.is_none() && df2_taps_enabled();
+        if df2_host_capture { self.df2_begin_pass(st, df2_pos0, snap)?; }
         // GPU time by phases (QWEN4_GPUTIME=1): a window whose head follows now, or in mtp_step
         let gt = gt_begin(&g.cu, hp, t, want_logits || snap);
         let mut _gt_step = gt.map(|_| GtStep); // closed by its Drop on every return but the one that says otherwise
         // the recurrent kernels read this while the layers run (a field of Resident: no signature changes, issue #120)
-        let mode = snap_mode(snap, roll_mode(), st.snap_rows);
+        let mode = snap_mode(snap, r.roll, st.snap_rows);
         assert!(mode != SNAP_PRE_PASS || t <= WINDOW_ROWS_MAX, "a commit window is at most {WINDOW_ROWS_MAX} rows, not {t}");
         r.snap_n.store(mode, std::sync::atomic::Ordering::Relaxed);
-        if snap && commit_check_on() {
+        if snap && r.roll == Roll::CommitChecked {
             // the check's reference, ahead of the layers on the same stream: the state before the window, in slot 0
             self.snap_pre_pass()?;
         }
@@ -16524,6 +17446,16 @@ impl<'a> Model<'a> {
         for il in 0..hp.n_layer {
             let l = &self.layers[il];
             let gl = &r.layers[il];
+            if df2_host_capture || df2_tap_stage.is_some() {
+                if let Some(tap_idx) = df2_tap_index(il) {
+                    if let Some(stage) = df2_tap_stage {
+                        let tap = stage + (tap_idx * ne * 4) as u64;
+                        self.df2_queue_tap(r, 0, t, tap, 5 * ne);
+                    } else {
+                        self.df2_capture_residual(&mut st.df2_taps, r, tap_idx, df2_pos0, 0, t)?;
+                    }
+                }
+            }
             if Some(il) == hp.ple_layer {
                 let t0 = Instant::now();
                 let e = if let Some(reply) = ple_reply.take() {
@@ -16559,12 +17491,17 @@ impl<'a> Model<'a> {
         Ok(())
         })?;
         st.pos += t;
+        if df2_host_capture && !snap { st.df2_taps.commit(df2_pos0, t, df2_pos0)?; }
         if self.mtp.is_some() {
             g.cu.dtod_async(r.hm.ptr, r.res.ptr, t * hcd * 4, g.cu.st_main)?; // trunk residuals feed the MTP head
         }
         if !want_logits {
-            g.cu.sync()?;
-            Self::bell_step_check(g.cpu.as_ref().and_then(|cm| cm.bell_failure()))?;
+            if df2_tap_stage.is_none() {
+                g.cu.sync()?;
+                Self::bell_step_check(g.cpu.as_ref().and_then(|cm| cm.bell_failure()))?;
+            }
+            // DFlash2 queues the verify head immediately on this stream. Its readback
+            // waits for the pass and checks BELL before sampling any logits.
             std::mem::forget(_gt_step.take()); // the step stays open: mtp_step runs the head and reads it
             return Ok(None);
         }
@@ -16828,6 +17765,42 @@ fn spec_accept_old(logits: &[f32], d: i32, temp: f32, rng: &mut Rng) -> (bool, i
 mod mtp_draft_tests {
     use super::*;
 
+    #[test]
+    fn mtp_seed_row_tag_is_whole_row_only() {
+        assert!(mtp_seed_row_valid(16, 16));
+        assert!(!mtp_seed_row_valid(0, 16), "the empty tag is the no-valid-pair marker");
+        assert!(!mtp_seed_row_valid(8, 16));
+        assert!(!mtp_seed_row_valid(16, 0));
+    }
+
+    #[test]
+    fn chain_last_hm_row_names_state_last_token() {
+        // a step that ran leaves State on the window's last kept token, even when emitting stopped
+        // inside the window (stop token, client gone, generation cap)
+        assert_eq!(chain_last_hm_row(0, false, 1), 0);
+        assert_eq!(chain_last_hm_row(0, false, 4), 3);
+        assert_eq!(chain_last_hm_row(2, false, 2), 1);
+        // a stop step (no window fitted) pushed nothing, so the previous row still names the token
+        assert_eq!(chain_last_hm_row(2, true, 1), 2);
+        assert_eq!(chain_last_hm_row(2, false, 0), 2);
+    }
+
+    #[test]
+    fn disk_restore_usable_gates_mtp_consumer() {
+        // a partial restore with a valid seed pair serves either consumer
+        assert!(disk_restore_usable(100, 200, false, true, 99));
+        assert!(disk_restore_usable(100, 200, false, false, 99));
+        // no seed pair (MTP-off producer): trunk-only for an MTP-off consumer, refused for MTP
+        assert!(!disk_restore_usable(100, 200, false, true, 0));
+        assert!(disk_restore_usable(100, 200, false, false, 0));
+        // a whole-prompt restore needs its saved logits
+        assert!(disk_restore_usable(200, 200, true, true, 199));
+        assert!(!disk_restore_usable(200, 200, false, false, 199));
+        // empty and over-long restores never apply
+        assert!(!disk_restore_usable(0, 200, true, false, 0));
+        assert!(!disk_restore_usable(201, 200, true, false, 199));
+    }
+
     /// A full logits row of `w` entries, every one far below, with the given (token, logit) peaks.
     fn row(w: usize, peaks: &[(usize, f32)]) -> Vec<f32> {
         let mut v = vec![-50.0f32; w];
@@ -16840,6 +17813,45 @@ mod mtp_draft_tests {
     /// A `Sampling` with the given temperature and one presence penalty (0 = none).
     fn sp_presence(temp: f32, presence: f32) -> Sampling {
         Sampling { temp, presence_penalty: presence, ..Sampling::default() }
+    }
+
+    #[test]
+    fn sampled_window_tracks_target_sequence_distribution() {
+        let settings = Sampling { temp: 0.55, top_k: 20, top_p: 0.95, presence_penalty: 0.15, ..Sampling::default() };
+        let logits = |prefix: &[i32]| {
+            let mut row = [0.1f32, 0.3, 0.2];
+            row[(*prefix.last().unwrap() as usize + 1) % 3] += 0.35;
+            row
+        };
+        let mut draws = [[0u32; 27]; 2];
+        let mut direct_rng = Rng(0x581ffae34);
+        let mut window_rng = Rng(0x934aedf84);
+        const TRIALS: usize = 40_000;
+        for _ in 0..TRIALS {
+            for (mode, histogram) in draws.iter_mut().enumerate() {
+                let mut ctx = vec![2];
+                let mut counts = None;
+                while ctx.len() < 4 {
+                    if mode == 0 {
+                        ctx.push(sample(&logits(&ctx), &settings, &ctx, &mut counts, &mut direct_rng));
+                    } else {
+                        let drafts = &[0, 1, 2][..4 - ctx.len()];
+                        let mut rows = Vec::new();
+                        let mut speculative = ctx.clone();
+                        for &token in drafts {
+                            rows.extend_from_slice(&logits(&speculative));
+                            speculative.push(token);
+                        }
+                        let (accepted, correction) = window_accept(&rows, 3, drafts, &settings, &speculative, &mut counts, &mut window_rng);
+                        ctx.extend_from_slice(&drafts[..accepted]);
+                        ctx.extend(correction);
+                    }
+                }
+                histogram[(ctx[1] * 9 + ctx[2] * 3 + ctx[3]) as usize] += 1;
+            }
+        }
+        let differences: u32 = draws[0].iter().zip(draws[1]).map(|(&a, b)| a.abs_diff(b)).sum();
+        assert!(f64::from(differences) / ((2 * TRIALS) as f64) < 0.025);
     }
 
     #[test]
@@ -17643,6 +18655,22 @@ mod budget_tests {
         assert!(p.pk_in_host, "4.0 GB budget must move pk to host");
         assert!(p.est_total_vram <= 4_000_000_000, "est_total_vram {} > 4GB", p.est_total_vram);
         assert!(p.trunk_slots >= 200, "expected >= 200 expert slots, got {}", p.trunk_slots);
+    }
+
+    #[test]
+    fn external_draft_budget_keeps_verification_without_native_mtp_slots() {
+        let hp = qwen4_hp();
+        let plan = |verify, mtp_slot_bytes| plan_vram_budget(
+            4_000_000_000, 2_950_000_000, &hp, 10, 30, (4, 4), 1_048_576,
+            true, verify, 1, 1_900_000, mtp_slot_bytes, 16, 248_320, 0,
+            0.0, None, None, None, false,
+        ).unwrap();
+        let external = plan(true, 0);
+        let no_speculation = plan(false, 0);
+        let native = plan(true, 2_300_000);
+        assert_eq!(external.mtp_slots, 0);
+        assert!(external.est_resident_vram > no_speculation.est_resident_vram);
+        assert!(external.trunk_slots > native.trunk_slots);
     }
 
     #[test]

@@ -14,14 +14,18 @@ CLI flags by this manager, so main.rs LOC stays minimal. Stdlib only.
 import ctypes
 import hashlib
 import json
+import math
 import os
 import re
 import socket
+import sqlite3
 import struct
 import subprocess
 import threading
 import time
 import urllib.request
+import uuid
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,6 +40,7 @@ PORT = int(os.environ.get("STRATA_PORT", "8080"))
 ENGINE = f"http://{ENGINE_HOST}:{ENGINE_PORT}"
 FAN_STATUS = r"D:\FanControl\status.json"
 LOG_PATH = os.path.join(HERE, "engine.log")
+TRACE_PATH = os.environ.get("STRATA_TRACE_DB", os.path.join(HERE, "request-traces.sqlite3"))
 # STRATA_EXTERNAL_ENGINE=1: the engine is started elsewhere (e.g. the Qwen4 server with its own thermal watchdog);
 # the proxy only forwards to it and never starts, restarts or stops an engine process, and never guards one.
 EXTERNAL = os.environ.get("STRATA_EXTERNAL_ENGINE") == "1"
@@ -272,7 +277,7 @@ def _int_or_none(v):
         return None
     if isinstance(v, int):
         return v
-    if isinstance(v, float) and v == int(v):
+    if isinstance(v, float) and v.is_integer():
         return int(v)
     return None
 
@@ -280,7 +285,7 @@ def _int_or_none(v):
 def _float_or_none(v):
     if isinstance(v, bool) or v is None:
         return None
-    if isinstance(v, (int, float)):
+    if isinstance(v, (int, float)) and math.isfinite(v):
         return float(v)
     return None
 
@@ -294,9 +299,11 @@ def _extract_usage_and_timings(data):
     else:
         text = data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else str(data)
         text = text.strip()
-        if not text or text.startswith(":"):
+        if text.startswith(": strata-metrics "):
+            text = text.removeprefix(": strata-metrics ")
+        elif not text or text.startswith(":"):
             return {}
-        if text.startswith("data:"):
+        elif text.startswith("data:"):
             text = text[5:].strip()
         if not text or text == "[DONE]":
             return {}
@@ -308,6 +315,9 @@ def _extract_usage_and_timings(data):
         return {}
 
     out = {}
+    if isinstance(obj.get("error"), dict):
+        message = obj["error"].get("message")
+        out["stream_error"] = message if isinstance(message, str) else "engine stream error"
     usage = obj.get("usage")
     msg_usage = (obj.get("message") or {}).get("usage") if isinstance(obj.get("message"), dict) else None
     for u in (msg_usage, usage):
@@ -331,21 +341,53 @@ def _extract_usage_and_timings(data):
             out["decode_tok_s"] = round(dc_tps, 1)
         pf_s = _float_or_none(u.get("prefill_seconds"))
         dc_s = _float_or_none(u.get("decode_seconds"))
-        if "prefill_tok_s" not in out and pf_s and pf_s > 0 and "prompt_tokens" in out:
-            out["prefill_tok_s"] = round(out["prompt_tokens"] / pf_s, 1)
+        if pf_s is not None:
+            out["prefill_seconds"] = pf_s
+        if dc_s is not None:
+            out["decode_seconds"] = dc_s
         if "decode_tok_s" not in out and dc_s and dc_s > 0 and "completion_tokens" in out:
             out["decode_tok_s"] = round(out["completion_tokens"] / dc_s, 1)
 
     timings = obj.get("timings")
     if isinstance(timings, dict):
+        for key in ("engine_request_id", "prompt_tokens", "completion_tokens", "reasoning_tokens",
+                    "uncached_tokens", "drafts_per_step_cap", "drafted_tokens", "accepted_draft_tokens",
+                    "verify_steps", "verified_positions", "proposed_draft_tokens", "tested_draft_tokens",
+                    "dflash2_trimmed_drafts", "dflash2_gpu_tap_rows", "dflash2_disk_cache_enabled"):
+            value = _int_or_none(timings.get(key))
+            if value is not None and value >= 0:
+                out[key] = value
+        df2_threshold = _float_or_none(timings.get("dflash2_confidence_threshold"))
+        if df2_threshold is not None:
+            out["dflash2_confidence_threshold"] = df2_threshold
+        by_position = timings.get("draft_acceptance_by_position")
+        if isinstance(by_position, list):
+            out["draft_acceptance_by_position"] = by_position
+        if isinstance(timings.get("bell_enabled"), bool):
+            out["bell_enabled"] = timings["bell_enabled"]
+        method = timings.get("speculation_method")
+        if method in ("mtp", "dflash2", "none"):
+            out["speculation_method"] = method
+        for key in ("prefill_tok_s", "decode_tok_s"):
+            if key in timings:
+                rate = _float_or_none(timings[key])
+                if rate is not None and rate > 0:
+                    out[key] = round(rate, 1)
         ctok = _int_or_none(timings.get("cached_tokens"))
         if ctok is not None and ctok >= 0:
             out["cached_tokens"] = ctok
         pf_ms = _float_or_none(timings.get("prefill_ms"))
         dc_ms = _float_or_none(timings.get("decode_ms"))
-        if "prefill_tok_s" not in out and pf_ms and pf_ms > 0 and "prompt_tokens" in out:
-            uncached = max(0, out["prompt_tokens"] - (ctok or 0))
-            if uncached > 0:
+        for key in ("prefill_ms", "prefill_work_ms", "disk_restore_ms", "decode_ms",
+                    "verify_ms", "draft_ms", "rollback_ms", "dflash2_drafted", "dflash2_accepted"):
+            value = _float_or_none(timings.get(key))
+            if value is not None:
+                out[key] = value
+        if ctok is not None and ctok >= 0 and "prompt_tokens" in out:
+            uncached = max(0, out["prompt_tokens"] - ctok)
+            if uncached == 0:
+                out.pop("prefill_tok_s", None)
+            elif "prefill_tok_s" not in timings and "prefill_tok_s" not in out and pf_ms and pf_ms > 0:
                 out["prefill_tok_s"] = round(uncached / (pf_ms / 1000.0), 1)
         if "decode_tok_s" not in out and dc_ms and dc_ms > 0 and "completion_tokens" in out:
             out["decode_tok_s"] = round(out["completion_tokens"] / (dc_ms / 1000.0), 1)
@@ -355,6 +397,143 @@ def _extract_usage_and_timings(data):
 def _usage_completion_tokens(data):
     """`usage.completion_tokens` / `output_tokens` from a buffered JSON body, or None."""
     return _extract_usage_and_timings(data).get("completion_tokens")
+
+
+class RequestTrace:
+    """One SQLite database per proxy. Local timestamps are Unix seconds."""
+
+    def __init__(self, path):
+        self.path = path
+        self.run_id = uuid.uuid4().hex
+        self.lock = threading.Lock()
+        self.db = None
+        self.retry_at = 0.0
+        self.error = None
+
+    def _connect(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        db = sqlite3.connect(self.path, timeout=0.25, check_same_thread=False)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS requests (
+                    run_id TEXT NOT NULL, request_id INTEGER NOT NULL, session_id TEXT,
+                    started_at REAL NOT NULL, ended_at REAL, path TEXT NOT NULL,
+                    state TEXT NOT NULL, http_status INTEGER,
+                    request_headers TEXT NOT NULL, response_headers TEXT, result TEXT,
+                    PRIMARY KEY (run_id, request_id)
+                );
+                CREATE INDEX IF NOT EXISTS requests_by_session ON requests(session_id, started_at);
+                CREATE INDEX IF NOT EXISTS requests_by_time ON requests(started_at);
+                CREATE TABLE IF NOT EXISTS request_events (
+                    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, request_id INTEGER NOT NULL,
+                    at REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, system_zlib BLOB,
+                    FOREIGN KEY (run_id, request_id) REFERENCES requests(run_id, request_id)
+                );
+                CREATE INDEX IF NOT EXISTS events_by_request ON request_events(run_id, request_id, id);
+                CREATE TABLE IF NOT EXISTS trace_blobs (
+                    digest BLOB PRIMARY KEY, bytes_zlib BLOB NOT NULL
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS trace_blocks (
+                    run_id TEXT NOT NULL, request_id INTEGER NOT NULL, direction TEXT NOT NULL,
+                    seq INTEGER NOT NULL, at REAL NOT NULL, digest BLOB NOT NULL,
+                    PRIMARY KEY (run_id, request_id, direction, seq),
+                    FOREIGN KEY (run_id, request_id) REFERENCES requests(run_id, request_id),
+                    FOREIGN KEY (digest) REFERENCES trace_blobs(digest)
+                ) WITHOUT ROWID;
+            """)
+            with db:
+                db.execute("""
+                    UPDATE requests SET state='interrupted'
+                    WHERE ended_at IS NULL AND run_id != ?
+                """, (self.run_id,))
+        except Exception:
+            db.close()
+            raise
+        return db
+
+    def open(self):
+        self._write()
+
+    def _write(self, *statements):
+        with self.lock:
+            if time.monotonic() < self.retry_at:
+                return
+            try:
+                if self.db is None:
+                    self.db = self._connect()
+                with self.db:
+                    for sql, params in statements:
+                        self.db.execute(sql, params)
+                self.error = None
+            except (OSError, sqlite3.Error) as exc:
+                if self.error != str(exc):
+                    print(f"[strata-studio] request trace write failed: {exc}", flush=True)
+                self.error = str(exc)
+                # Existing requests may still have a parent row after a failed write.
+                # Apply backoff only when the database itself could not be opened.
+                if self.db is None:
+                    self.retry_at = time.monotonic() + 5
+
+    def block_rows(self, rid, direction, seq, at, data):
+        digest = hashlib.sha256(data).digest()
+        return (
+            ("INSERT OR IGNORE INTO trace_blobs VALUES (?, ?)", (digest, zlib.compress(data))),
+            ("""INSERT INTO trace_blocks
+                SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS
+                (SELECT 1 FROM requests WHERE run_id=? AND request_id=?)
+                """, (self.run_id, rid, direction, seq, at, digest, self.run_id, rid)),
+        )
+
+    def start(self, rec, body, headers, session_id):
+        at = rec["started_at"]
+        rid = rec["id"]
+        statements = [("""
+            INSERT INTO requests VALUES (?, ?, ?, ?, NULL, ?, ?, NULL, ?, NULL, NULL)
+        """, (self.run_id, rid, session_id, at, rec["path"], rec["state"], json.dumps(headers))),
+            self.event_row(rec, "start", at)]
+        body = body or b""
+        size = 32 * 1024
+        for seq, offset in enumerate(range(0, len(body), size)):
+            statements.extend(self.block_rows(rid, "request", seq, at, body[offset:offset + size]))
+        self._write(*statements)
+
+    def event_row(self, rec, kind, at, state=None):
+        compressed = zlib.compress(json.dumps(state, separators=(",", ":")).encode()) if state is not None else None
+        return ("""
+            INSERT INTO request_events(run_id, request_id, at, kind, data, system_zlib)
+            SELECT ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM requests WHERE run_id=? AND request_id=?)
+        """, (self.run_id, rec["id"], at, kind, json.dumps(rec, separators=(",", ":")),
+              compressed, self.run_id, rec["id"]))
+
+    def event(self, rec, kind, at, state=None):
+        self._write(self.event_row(rec, kind, at, state))
+
+    def response(self, rid, status, headers):
+        self._write(("""
+            UPDATE requests SET http_status=?, response_headers=? WHERE run_id=? AND request_id=?
+        """, (status, json.dumps(headers), self.run_id, rid)))
+
+    def chunk(self, rid, seq, data):
+        if data:
+            self._write(*self.block_rows(rid, "response", seq, _now(), data))
+
+    def finish(self, rec, state):
+        self._write(("""
+            UPDATE requests SET ended_at=?, state=?, http_status=?, result=?
+            WHERE run_id=? AND request_id=?
+        """, (rec["ended_at"], rec["state"], rec["http_status"], json.dumps(rec),
+              self.run_id, rec["id"])), self.event_row(rec, "finish", rec["ended_at"], state))
+
+
+def _trace_headers(headers):
+    # Preserve wire metadata while excluding authentication and cookie material.
+    safe = {"accept", "content-type", "content-encoding", "content-length", "date",
+            "user-agent", "anthropic-version", "anthropic-beta", "x-request-id", "x-strata-session-id",
+            "x-strata-metrics"}
+    return [(k, v) for k, v in headers.items() if k.lower() in safe]
 
 
 class LiveRequests:
@@ -376,14 +555,16 @@ class LiveRequests:
     thread-safe; `now` is an explicit epoch float (default `_now()`) so tests use a fake clock.
     """
 
-    def __init__(self, cap=12):
+    def __init__(self, cap=12, trace=None):
         self._lock = threading.Lock()
         self._cap = cap
+        self.trace = trace
         self._next = 1
         self._inflight = {}
         self._recent = []
 
-    def start(self, path, prompt_tokens_est=0, prompt_chars=0, stream=False, now=None):
+    def start(self, path, prompt_tokens_est=0, prompt_chars=0, stream=False, now=None,
+              body=None, headers=(), session_id=None):
         with self._lock:
             rid = self._next
             self._next += 1
@@ -396,7 +577,20 @@ class LiveRequests:
                 "first_token_at": None, "gen_tokens_est": 0, "completion_tokens_est": None,
                 "http_status": None, "error": None, "ended_at": None, "_ticks": [],
             }
+            if self.trace is not None:
+                rec = self._inflight[rid]
+                self.trace.start(self._view(rec, rec["started_at"]), body, headers, session_id)
             return rid
+
+    def sample(self, state, at):
+        if self.trace is None:
+            return
+        with self._lock:
+            active = min(self._inflight.values(), key=lambda row: row["id"], default=None)
+            if active is not None:
+                rec = self._view(active, at)
+                _apply_engine_metrics(rec, state.get("engine") or {})
+                self.trace.event(rec, "sample", at, state)
 
     def set_prompt_tokens(self, rid, prompt_tokens):
         if prompt_tokens is None:
@@ -418,7 +612,8 @@ class LiveRequests:
             t = float(now if now is not None else _now())
             gen_est = max(0, int(gen_est or 0))
             if gen_est > 0:
-                if rec["first_token_at"] is None:
+                first = rec["first_token_at"] is None
+                if first:
                     rec["first_token_at"] = t
                 rec["state"] = "decode"
                 rec["gen_tokens_est"] += gen_est
@@ -427,10 +622,12 @@ class LiveRequests:
                 cutoff = t - 4.0
                 while ticks and ticks[0][0] < cutoff:
                     ticks.pop(0)
+                if first and self.trace is not None:
+                    self.trace.event(self._view(rec, t), "first_token", t)
             return True
 
     def finish(self, rid, http_status=None, error=None, prompt_tokens=None, completion_tokens=None,
-               cached_tokens=None, prefill_tok_s=None, decode_tok_s=None, now=None):
+               cached_tokens=None, prefill_tok_s=None, decode_tok_s=None, now=None, metrics=None):
         with self._lock:
             rec = self._inflight.pop(rid, None)
             if rec is None:
@@ -455,17 +652,11 @@ class LiveRequests:
             had_first = rec["first_token_at"] is not None
             if rec["first_token_at"] is None:
                 rec["first_token_at"] = ended   # buffered response: first read is at completion
-            pt = rec["prompt_tokens"] if rec["prompt_tokens"] is not None else rec["prompt_tokens_est"]
-            uncached_pt = max(0, pt - (rec["cached_tokens"] or 0))
-            ft_s = rec["first_token_at"] - rec["started_at"]
             dc_s = ended - rec["first_token_at"]
             gen = rec["completion_tokens"] if rec["completion_tokens"] is not None else rec["gen_tokens_est"]
             if prefill_tok_s is not None:
                 val = float(prefill_tok_s)
                 rec["prefill_tok_s"] = round(val, 1) if 0 < val <= 1_000_000 else None
-            elif ok and rec["stream"] and had_first and ft_s > 0 and uncached_pt > 0 and not rec["cached_tokens"]:
-                val = uncached_pt / ft_s
-                rec["prefill_tok_s"] = round(val, 1) if val <= 1_000_000 else None
             if decode_tok_s is not None:
                 rec["decode_tok_s"] = round(float(decode_tok_s), 1)
             elif ok and rec["stream"] and had_first and dc_s > 0 and gen > 0:
@@ -476,7 +667,23 @@ class LiveRequests:
                 oldest = min(self._inflight.values(), key=lambda r: r["id"])
                 if oldest["state"] == "queued":
                     oldest["state"] = "prefill"
-            return self._view(rec, ended)
+                    if self.trace is not None:
+                        self.trace.event(self._view(oldest, ended), "promoted", ended)
+            view = self._view(rec, ended)
+            if self.trace is not None:
+                state = dict(_snap)
+                engine = state.get("engine") or {}
+                metrics = dict(metrics or {})
+                if "speculation_method" not in metrics and "dflash2_drafted" in metrics:
+                    if engine.get("mtp") is True:
+                        metrics["speculation_method"] = "mtp"
+                    elif engine.get("dflash2_enabled") is True:
+                        metrics["speculation_method"] = "dflash2"
+                    metrics.setdefault("drafted_tokens", metrics["dflash2_drafted"])
+                    if "dflash2_accepted" in metrics:
+                        metrics.setdefault("accepted_draft_tokens", metrics["dflash2_accepted"])
+                self.trace.finish({**view, "engine_metrics": metrics}, state)
+            return view
 
     def get(self, rid, now=None):
         with self._lock:
@@ -1743,6 +1950,16 @@ def _sampler():
         with _lock:
             _snap.update(engine=eng, models=models, gpu=gpu, gpu_card_source=gpu_src, cpu=cpu, fan=fan, disk=disk, memory=memory,
                          engine_up=up, ts=time.time())
+            state = {**_snap, "guard": guard_view(_guard), "idle_sleeping": _idle_sleeping,
+                     "waking": _waking, "engine_pid": _proc.pid if _proc else None,
+                     "counters": dict(_counters)}
+        pid = state["engine_pid"]
+        if _live.trace is not None and pid is not None and eng and eng.get("busy"):
+            working_set, private_bytes = _proc_memory(pid) or (None, None)
+            state["engine"] = {**eng, "process_ws_bytes": working_set,
+                               "process_private_bytes": private_bytes,
+                               "process_vram_bytes": nvml_process_vram(pid)}
+        _live.sample(state, state["ts"])
         time.sleep(1.5)
 
 
@@ -1815,25 +2032,25 @@ def _engine_prefill(engine):
     return max(pos, 0), max(total, 0)
 
 
-def _prefill_done_tokens(started_at):
-    """Prompt tokens checkpointed to the disk-KV dir since `started_at` (max chunk end), or 0.
-
-    The engine writes a chunk file at each superchunk boundary during prefill, named by token
-    range, so the newest end is true prefill progress the engine feed cannot report.
-    """
-    try:
-        q = qwen4_config(_cfg)
-        d = (q.get("kv_disk_dir") or (q.get("env") or {}).get("QWEN4_KV_DISK_DIR") or "").strip()
-        if not d:
-            return 0
-        best = 0
-        for name in os.listdir(d):
-            m = re.match(r"chunk-(\d+)-(\d+)\.kvchunk$", name)
-            if m and os.path.getmtime(os.path.join(d, name)) >= started_at - 1.0:
-                best = max(best, int(m.group(2)))
-        return best
-    except Exception:
-        return 0
+def _apply_engine_metrics(active, engine):
+    if not engine.get("busy") or engine.get("phase") not in ("prefill", "decode"):
+        return
+    phase = engine["phase"]
+    pos, total = _engine_prefill(engine)
+    if total:
+        active["prompt_tokens"] = active["prompt_tokens_est"] = total
+        active["prefill_done_tokens"] = min(pos, total)
+    cached = _int_or_none(engine.get("prefill_cached_tokens"))
+    if cached is not None and total:
+        active["cached_tokens"] = min(max(cached, 0), total)
+    rate = _float_or_none(engine.get("prefill_tok_s"))
+    if rate is not None and 0 < rate <= 1_000_000:
+        active["prefill_tok_s"] = round(rate, 1)
+    if phase == "decode":
+        active["state"] = "decode"
+        active["gen_tokens_est"] = max(active["gen_tokens_est"], int(engine.get("decode_pos") or 0))
+        if (engine.get("decode_tok_s") or 0) > 0:
+            active["decode_tok_s"] = round(float(engine["decode_tok_s"]), 1)
 
 
 def _stats():
@@ -1869,30 +2086,10 @@ def _stats():
             s["ts"] = time.time()
         except Exception:
             pass
-    if _act and eng.get("busy"):
-        if (eng.get("prefill_tok_s") or 0) > 0:
-            _act["prefill_tok_s"] = round(float(eng["prefill_tok_s"]), 1)
-        if eng.get("phase") == "decode" or (eng.get("decode_pos") or 0) > 0:
-            _act["state"] = "decode"
-            _act["gen_tokens_est"] = max(_act["gen_tokens_est"], int(eng.get("decode_pos") or 0))
-            if (eng.get("decode_tok_s") or 0) > 0:
-                _act["decode_tok_s"] = round(float(eng["decode_tok_s"]), 1)
-        elif _act["state"] == "prefill":
-            _done = _prefill_done_tokens(_act["started_at"])
-            _pos, _tot = _engine_prefill(eng)
-            if _pos > _done:
-                _done = _pos
-            if _tot > 0:
-                _act["prompt_tokens_est"] = _tot
-                _act["prompt_tokens"] = _tot
-                _live.set_prompt_tokens(_act["id"], _tot)
-            _act["prefill_done_tokens"] = _done
-            if not _act.get("prefill_tok_s"):
-                _act["prefill_tok_s"] = round(_done / _act["elapsed_s"], 1) if _done > 0 and _act["elapsed_s"] > 0 else None
-    elif _act and _act["state"] == "prefill":
-        _done = _prefill_done_tokens(_act["started_at"])
-        _act["prefill_done_tokens"] = _done
-        _act["prefill_tok_s"] = round(_done / _act["elapsed_s"], 1) if _done > 0 and _act["elapsed_s"] > 0 else None
+    if _act and s.get("ts", 0) >= _act["started_at"]:
+        _apply_engine_metrics(_act, eng)
+    if _live.trace is not None:
+        s["request_trace"] = {"run_id": _live.trace.run_id, "error": _live.trace.error}
     s["engine_proc"] = {"running": running, "pid": pid, "uptime_s": uptime, "managed": managed}
     # External mode: the process, its model and its uptime belong to whoever started the engine.
     # The stored config stays readable on disk, but it is not a description of the live engine.
@@ -1928,7 +2125,7 @@ def _stats():
         s["engine"] = eng
     s["derived"] = {
         "moe_gpu_pct": round(100.0 * eng.get("moe_gpu_slots", 0) / max(1, eng.get("moe_total_experts", 1)), 1),
-        "df2_accept_pct": round(100.0 * eng.get("dflash2_accepted", 0) / max(1, eng.get("dflash2_drafts", 0)), 1),
+        "df2_accept_pct": round(100.0 * eng.get("dflash2_accepted", 0) / max(1, eng.get("proposed_draft_tokens_total", eng.get("dflash2_drafts", 0))), 1),
         "context_pct": round(100.0 * eng.get("pos", 0) / max(1, eng.get("max_context", 1)), 2),
     }
     return s
@@ -1987,7 +2184,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type,Authorization")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Strata-Session-Id")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -2058,29 +2255,34 @@ class Handler(BaseHTTPRequestHandler):
         global _last_activity_ts
         target = engine_path(self.path)
         tpath = target.split("?")[0]
-        if method == "POST" and tpath in ("/v1/chat/completions", "/v1/messages", "/v1/completions", "/v1/messages/count_tokens"):
-            ok, err = _ensure_awake_for_request()
-            if not ok:
-                return self._send(503, {"error": "engine waking/unavailable", "detail": err})
-        with _lock:
-            _last_activity_ts = time.time()
         rid = None
         est_ptok = 0
-        is_inference = method == "POST" and tpath in INFERENCE_PATHS
-        if body and is_inference:
+        trace = _live.trace
+        if method == "POST" and tpath in INFERENCE_PATHS:
+            j = {}
             try:
-                j = json.loads(body)
-                est_ptok, pchars = _prompt_estimate(j)
-                with _lock:
-                    _counters["requests"] += 1
-                    _counters["prompt_tokens"] += est_ptok
-                try:
-                    rid = _live.start(tpath, est_ptok, pchars,
-                                      bool(j.get("stream")) if isinstance(j, dict) else False, now=_now())
-                except Exception:
-                    rid = None
-            except Exception:
+                j = json.loads(body or b"{}")
+            except (ValueError, UnicodeError):
                 pass
+            est_ptok, pchars = _prompt_estimate(j)
+            with _lock:
+                _counters["requests"] += 1
+                _counters["prompt_tokens"] += est_ptok
+            rid = _live.start(tpath, est_ptok, pchars,
+                              bool(j.get("stream")) if isinstance(j, dict) else False,
+                              body=body, headers=_trace_headers(self.headers),
+                              session_id=self.headers.get("X-Strata-Session-Id"))
+        if method == "POST" and (rid is not None or tpath == "/v1/messages/count_tokens"):
+            ok, err = _ensure_awake_for_request()
+            if not ok:
+                reply = {"error": "engine waking/unavailable", "detail": err}
+                if rid is not None:
+                    if trace is not None:
+                        trace.chunk(rid, 0, json.dumps(reply).encode())
+                    _live.finish(rid, http_status=503, error=err)
+                return self._send(503, reply)
+        with _lock:
+            _last_activity_ts = time.time()
         req = urllib.request.Request(ENGINE + target, data=body, method=method)
         # Anthropic clients identify themselves and carry their key in these headers (the engine answers
         # /v1/models in Anthropic's shape when it sees anthropic-version, and accepts x-api-key like a bearer token)
@@ -2090,28 +2292,53 @@ class Handler(BaseHTTPRequestHandler):
         try:
             resp = urllib.request.urlopen(req, timeout=1200)
         except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", "replace")
+            try:
+                err_body = e.read()
+            except Exception as read_error:
+                if rid is not None:
+                    _live.finish(rid, http_status=e.code, error=str(read_error))
+                raise
+            finally:
+                e.close()
             if rid is not None:
-                _live.finish(rid, http_status=e.code, now=_now())
+                if trace is not None:
+                    trace.response(rid, e.code, _trace_headers(e.headers))
+                    trace.chunk(rid, 0, err_body)
+                _live.finish(rid, http_status=e.code)
             return self._send(e.code, err_body)
         except Exception as e:
+            reply = {"error": "engine unreachable", "detail": str(e)}
             if rid is not None:
-                _live.finish(rid, http_status=502, error=str(e), now=_now())
-            return self._send(502, {"error": "engine unreachable", "detail": str(e)})
+                if trace is not None:
+                    trace.chunk(rid, 0, json.dumps(reply).encode())
+                _live.finish(rid, http_status=502, error=str(e))
+            return self._send(502, reply)
+        if rid is not None and trace is not None:
+            trace.response(rid, resp.status, _trace_headers(resp.headers))
         ct = resp.headers.get("Content-Type", "application/json")
         if "text/event-stream" in ct:
-            self.send_response(resp.status)
-            self.send_header("Content-Type", ct)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.send_header("Connection", "close")
-            self.end_headers()
             stream_err = None
             stream_gen_est = 0
             stream_meta = {}
+            raw = bytearray()
+            seq = 0
+            last_write = time.monotonic()
             try:
+                self.send_response(resp.status)
+                self.send_header("Content-Type", ct)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
                 for line in resp:
                     if line:
+                        if rid is not None and trace is not None:
+                            raw.extend(line)
+                            if len(raw) >= 65536 or time.monotonic() - last_write >= 1:
+                                trace.chunk(rid, seq, raw)
+                                seq += 1
+                                raw.clear()
+                                last_write = time.monotonic()
                         if rid is not None:
                             delta_est = _sse_text_estimate(line)
                             stream_gen_est += delta_est
@@ -2125,23 +2352,25 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                 self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                stream_err = "client disconnected"
             except Exception as e:
                 stream_err = str(e)
             finally:
                 if rid is not None:
+                    if trace is not None:
+                        trace.chunk(rid, seq, raw)
                     exact_pt = stream_meta.get("prompt_tokens")
                     exact_ct = stream_meta.get("completion_tokens")
                     _live.finish(
                         rid,
                         http_status=resp.status,
-                        error=stream_err,
+                        error=stream_err or stream_meta.get("stream_error"),
                         prompt_tokens=exact_pt,
                         completion_tokens=exact_ct,
                         cached_tokens=stream_meta.get("cached_tokens"),
                         prefill_tok_s=stream_meta.get("prefill_tok_s"),
                         decode_tok_s=stream_meta.get("decode_tok_s"),
-                        now=_now(),
+                        metrics=stream_meta,
                     )
                     with _lock:
                         _counters["completion_tokens"] += exact_ct if exact_ct is not None else stream_gen_est
@@ -2153,12 +2382,19 @@ class Handler(BaseHTTPRequestHandler):
                 data = resp.read()
             except Exception as e:
                 if rid is not None:
-                    _live.finish(rid, http_status=resp.status, error=str(e), now=_now())
-                raise
+                    partial = getattr(e, "partial", b"")
+                    if trace is not None and isinstance(partial, bytes):
+                        trace.chunk(rid, 0, partial)
+                    _live.finish(rid, http_status=resp.status, error=str(e))
+                resp.close()
+                return self._send(502, {"error": "incomplete engine response", "detail": str(e)})
             status = resp.status
             resp.close()
             if rid is not None:
+                if trace is not None:
+                    trace.chunk(rid, 0, data)
                 meta = _extract_usage_and_timings(data)
+                meta.update(_extract_usage_and_timings(resp.headers.get("X-Strata-Metrics")))
                 exact_pt = meta.get("prompt_tokens")
                 exact_ct = meta.get("completion_tokens")
                 _live.finish(
@@ -2169,7 +2405,7 @@ class Handler(BaseHTTPRequestHandler):
                     cached_tokens=meta.get("cached_tokens"),
                     prefill_tok_s=meta.get("prefill_tok_s"),
                     decode_tok_s=meta.get("decode_tok_s"),
-                    now=_now(),
+                    metrics=meta,
                 )
                 with _lock:
                     if exact_ct is not None:
@@ -2193,6 +2429,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     load_cfg()
+    _live.trace = RequestTrace(TRACE_PATH)
+    _live.trace.open()
     startup = "external" if EXTERNAL else "idle"
     threading.Thread(target=_sampler, daemon=True).start()
     threading.Thread(target=_watchdog, daemon=True).start()

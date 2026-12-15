@@ -22,6 +22,7 @@ export interface EngineKv {
   dflash2_enabled: boolean;
   dflash2_vram_bytes: number;
   dflash2_drafts: number;
+  proposed_draft_tokens_total?: number;
   dflash2_accepted: number;
   dflash2_rounds: number;
   /* Fields the Qwen4 server adds on top of the Inkling status (absent = unsupported). */

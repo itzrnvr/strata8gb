@@ -33,6 +33,8 @@ mod kvstore;
 mod qwen4_api;
 mod qwen4_serve;
 mod qwen4_trace;
+mod qwen4_dflash2;
+mod qwen4_dflash2_pack;
 mod ptx_cache;
 
 mod win {
@@ -11843,6 +11845,73 @@ df2_attn_bf16_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k
         }
     }
 }
+// Qwen4 official DFlash2 block attention: identical to df2_attn_bf16_kernel except the block rows are
+// causal - query row r sees block keys 0..=r only (is_causal=true in the official config). The ring
+// part is already the official sliding-window rule in both kernels: a context key at position kp is
+// visible to query position s_ctx + r iff kp > s_ctx + r - window, i.e. qpos - kp < window, and the
+// ring entries passed in are positions < s_ctx (the anchor). The Inkling kernel above keeps its
+// bidirectional block mask untouched; this copy is the only difference.
+extern "C" __global__ void df2_attn_bf16_causal_kernel(const float* __restrict__ q, const uint16_t* __restrict__ kring, const uint16_t* __restrict__ vring,
+                     const float* __restrict__ kblk, const float* __restrict__ vblk,
+                     float* __restrict__ out, int32_t s_ctx, int32_t lo_ctx,
+                     int q_heads, int kv_heads, int window, int ring_slots, int rows, int blk_rows) {
+    int h = (int)blockIdx.x, r = (int)blockIdx.y;
+    if (h >= q_heads || r >= rows) return;
+    int g = h / (q_heads / kv_heads);
+    int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int nctx = max(0, s_ctx - lo_ctx);
+    int nkeys = nctx + blk_rows;
+    float sc_q = rsqrtf(128.0f);
+    float ql[4];
+    const float* qp = q + ((size_t)r * q_heads + h) * 128;
+    for (int c = 0; c < 4; ++c) ql[c] = qp[lane * 4 + c] * sc_q;
+    float m_w = -INFINITY, l_w = 0.0f, o_w[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int j = warp; j < nkeys; j += 4) {
+        float kv[4], vv[4];
+        if (j < nctx) {
+            int kp = lo_ctx + j;
+            if (kp <= s_ctx + r - window) continue;
+            int slot = kp % ring_slots;
+            size_t at = ((size_t)g * ring_slots + slot) * 128 + lane * 4;
+            for (int c = 0; c < 4; ++c) {
+                kv[c] = bf16_to_f32(kring[at + c]);
+                vv[c] = bf16_to_f32(vring[at + c]);
+            }
+        } else {
+            int bi = j - nctx;
+            if (bi > r) continue;
+            size_t at = ((size_t)bi * kv_heads + g) * 128 + lane * 4;
+            for (int c = 0; c < 4; ++c) {
+                kv[c] = kblk[at + c];
+                vv[c] = vblk[at + c];
+            }
+        }
+        float dot = ql[0] * kv[0] + ql[1] * kv[1] + ql[2] * kv[2] + ql[3] * kv[3];
+        float s = warp_sum(dot);
+        float m_new = fmaxf(m_w, s), corr = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new), p_w = expf(s - m_new);
+        l_w = l_w * corr + p_w;
+        for (int c = 0; c < 4; ++c) o_w[c] = o_w[c] * corr + p_w * vv[c];
+        m_w = m_new;
+    }
+    __shared__ float wm[4], wl[4], wo[4][128];
+    if (lane == 0) { wm[warp] = m_w; wl[warp] = l_w; }
+    for (int c = 0; c < 4; ++c) wo[warp][lane * 4 + c] = o_w[c];
+    __syncthreads();
+    if (warp == 0) {
+        float m_all = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+        float c0 = (wm[0] == -INFINITY) ? 0.f : expf(wm[0] - m_all);
+        float c1 = (wm[1] == -INFINITY) ? 0.f : expf(wm[1] - m_all);
+        float c2 = (wm[2] == -INFINITY) ? 0.f : expf(wm[2] - m_all);
+        float c3 = (wm[3] == -INFINITY) ? 0.f : expf(wm[3] - m_all);
+        float l_all = wl[0] * c0 + wl[1] * c1 + wl[2] * c2 + wl[3] * c3;
+        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        float* op = out + ((size_t)r * q_heads + h) * 128;
+        for (int c = 0; c < 4; ++c) {
+            int d = lane * 4 + c;
+            op[d] = (wo[0][d] * c0 + wo[1][d] * c1 + wo[2][d] * c2 + wo[3][d] * c3) * inv_l;
+        }
+    }
+}
 
 extern "C" __global__ void df2_topk_part_kernel(const float* __restrict__ logits, float* __restrict__ cval,
                                                 int32_t* __restrict__ cidx, int n_keep, int stride, int topk, int n_blocks) {
@@ -13583,6 +13652,7 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
         pub df2_tap_rows: CuFunction,
         pub df2_norm_rope_qk: CuFunction,
         pub df2_attn_bf16: CuFunction,
+        pub df2_attn_bf16_causal: CuFunction,
         pub df2_topk_part: CuFunction,
         pub df2_topk_merge: CuFunction,
         pub df2_select_q4: CuFunction,
@@ -13855,6 +13925,7 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
                 df2_tap_rows: get_fn("df2_tap_rows_kernel")?,
                 df2_norm_rope_qk: get_fn("df2_norm_rope_qk_kernel")?,
                 df2_attn_bf16: get_fn("df2_attn_bf16_kernel")?,
+                df2_attn_bf16_causal: get_fn("df2_attn_bf16_causal_kernel")?,
                 df2_topk_part: get_fn("df2_topk_part_kernel")?,
                 df2_topk_merge: get_fn("df2_topk_merge_kernel")?,
                 df2_select_q4: get_fn("df2_select_q4_kernel")?,
@@ -14632,11 +14703,11 @@ mod engine {
     }
     impl TimingEvents {
         pub fn new(cu: &CuContextState, count: usize) -> Result<Self, String> {
-            let mut evs = Vec::with_capacity(count);
+            let mut events = Self { api: Arc::clone(&cu.api), evs: Vec::with_capacity(count) };
             for _ in 0..count {
-                evs.push(cu.create_timing_event()?);
+                events.evs.push(cu.create_timing_event()?);
             }
-            Ok(Self { api: Arc::clone(&cu.api), evs })
+            Ok(events)
         }
     }
     impl Drop for TimingEvents {
@@ -17347,6 +17418,21 @@ mod engine {
         pub down_proj: Df2TiledMat,
     }
 
+    // Official Qwen4-35B-A3B DFlash2 geometry (RadixArk/Qwen4-35B-A3B-Dflash2 config): the only
+    // configuration `load_qwen4` accepts. Tap order is the target hidden states after layers
+    // 19, 23, 27, 31, 35 (0-based), concatenated, which is what `fc` consumes.
+    pub const QWEN4_DF2_HIDDEN: usize = 2048;
+    pub const QWEN4_DF2_INTER: usize = 6144;
+    pub const QWEN4_DF2_HEADS: usize = 16;
+    pub const QWEN4_DF2_KV_HEADS: usize = 2;
+    pub const QWEN4_DF2_LAYER_COUNT: usize = 5;
+    pub const QWEN4_DF2_VOCAB: usize = 248320;
+    pub const QWEN4_DF2_MASK_TOKEN: i32 = 248077;
+    pub const QWEN4_DF2_THETA: f32 = 10_000_000.0;
+    pub const QWEN4_DF2_TARGET_LAYERS: [usize; 5] = [19, 23, 27, 31, 35];
+    // Head callback return cap: at least the selector's top 16 (logit, token) pairs are required;
+    // up to 32 (the qwen4 target head's compact top-32) are accepted and the exact top 16 kept.
+
     pub struct Dflash2Drafter {
         pub n_embd: usize,
         pub n_layer: usize,
@@ -17417,6 +17503,17 @@ mod engine {
         pub d_out_tok: GpuAlloc,
         pub d_out_prob: GpuAlloc,
 
+        // Qwen4 support (see load_qwen4 / draft_block_qwen4). `is_qwen4` selects the causal block
+        // mask and the host embedding/head contract; the Inkling path never sets it.
+        pub is_qwen4: bool,
+        // Device bytes at the loader's high-water mark (weights so far + the staging buffer that is
+        // freed right after the layer loads), for peak accounting; steady state is `vram_bytes`.
+        pub load_peak_bytes: usize,
+        // Host-tap staging for feed_context_host_qwen4: 8 rows x tap_cols f32. Qwen4 loaders only.
+        pub d_tap_stage: Option<GpuAlloc>,
+        // Host staging for the Qwen4 anchor and mask embeddings.
+        pub h_block_emb: Vec<f32>,
+
         pub vram_bytes: usize,
         // issue #59 iteration 2: a diagnostic reserve.  STRATA8GB_DF2_RSV=<MiB> holds that much DRAM back inside the
         // drafter, so one round can hand the MoE master's free-VRAM level (187 => ~902 slots) while still reading the
@@ -17481,27 +17578,74 @@ mod engine {
             n_unpadded: usize,
             n_vocab: usize,
         ) -> Result<Self, String> {
+            Self::load_pack(&*cu, kernels, path, n_unpadded, n_vocab, false)
+        }
+
+        /// Load the official Qwen4-35B-A3B DFlash2 pack (DF2P v1, Q4_0 matrices, f32 norms) onto
+        /// the GPU, reusing the Inkling loader's tiled-Q4 GEMM path and workspace sizing. Only the
+        /// official geometry is accepted (hidden 2048, 5 layers, 16/2 heads, head_dim 128, inter
+        /// 6144, window 2048, block 8, conv 16/2, rank 256, top_k 16, mask 248077, theta 1e7,
+        /// vocab 248320, taps [19, 23, 27, 31, 35]); anything else is an error naming the config.
+        /// `n_unpadded` must equal the official vocab (248320) and `n_vocab` must cover it, the
+        /// same convention `load` uses for the target's vocab widths.
+        pub fn load_qwen4(
+            cu: &CuContextState,
+            kernels: &CudaKernels,
+            path: &Path,
+            n_unpadded: usize,
+            n_vocab: usize,
+        ) -> Result<Self, String> {
+            Self::load_pack(cu, kernels, path, n_unpadded, n_vocab, true)
+        }
+
+        fn load_pack(
+            cu: &CuContextState,
+            kernels: &CudaKernels,
+            path: &Path,
+            n_unpadded: usize,
+            n_vocab: usize,
+            qwen4: bool,
+        ) -> Result<Self, String> {
             let pack = gguf::Df2Pack::open(path)?;
-            let n_embd = pack.cfg_usize("hidden", 2304);
+            let (dflt_hidden, dflt_heads, dflt_kv, dflt_inter, dflt_mask, dflt_theta) = if qwen4 {
+                (2048usize, 16usize, 2usize, 6144usize, 248077usize, 10_000_000.0f32)
+            } else {
+                (2304usize, 32usize, 8usize, 6912usize, 200056usize, 10000.0f32)
+            };
+            let n_embd = pack.cfg_usize("hidden", dflt_hidden);
             let n_layer = pack.cfg_usize("layers", 5);
-            let n_head = pack.cfg_usize("heads", 32);
-            let n_kv = pack.cfg_usize("kv_heads", 8);
+            let n_head = pack.cfg_usize("heads", dflt_heads);
+            let n_kv = pack.cfg_usize("kv_heads", dflt_kv);
             let head_dim = pack.cfg_usize("head_dim", 128);
-            let n_ff = pack.cfg_usize("inter", 6912);
+            let n_ff = pack.cfg_usize("inter", dflt_inter);
             let window = pack.cfg_usize("window", 2048);
             let block = pack.cfg_usize("block", 8);
             let conv_group = pack.cfg_usize("conv_group", 16);
             let rank = pack.cfg_usize("rank", 256);
             let top_k = pack.cfg_usize("top_k", 16);
-            let mask_token = pack.cfg_usize("mask_token", 200056) as i32;
-            let theta = pack.cfg_f32("rope_theta", pack.cfg_f32("theta", 10000.0));
+            let mask_token = pack.cfg_usize("mask_token", dflt_mask) as i32;
+            let theta = pack.cfg_f32("rope_theta", pack.cfg_f32("theta", dflt_theta));
             let eps = pack.cfg_f32("eps", 1e-6);
-            eprintln!("[strata8gb] DF2 cfg: window={} block={} theta={} eps={} mask={}", window, block, theta, eps, mask_token);
-            if n_embd != 2304 || n_head != 32 || n_kv != 8 || head_dim != 128 || block != 8 || rank != 256 || top_k != 16 {
-                return Err(format!(
-                    "DF2 unsupported config H={} L={} NH={} NKV={} HD={} block={} rank={}",
-                    n_embd, n_layer, n_head, n_kv, head_dim, block, rank
-                ));
+            if qwen4 {
+                eprintln!("[strata8gb] DF2 Qwen4 cfg: window={} block={} theta={} eps={} mask={}", window, block, theta, eps, mask_token);
+                let pack_vocab = pack.cfg_usize("vocab", QWEN4_DF2_VOCAB);
+                let pack_target_ok = pack.cfg.get("target").is_none_or(|t| t == "qwen4-35b-a3b-dflash2");
+                let pack_taps_ok = pack.cfg.get("taps").is_none_or(|t| t == "19,23,27,31,35");
+                let conv_kernel = pack.cfg_usize("conv_kernel", 2);
+                if n_embd != QWEN4_DF2_HIDDEN || n_layer != QWEN4_DF2_LAYER_COUNT || n_head != QWEN4_DF2_HEADS || n_kv != QWEN4_DF2_KV_HEADS || head_dim != 128 || n_ff != QWEN4_DF2_INTER || window != 2048 || block != 8 || conv_group != 16 || conv_kernel != 2 || rank != 256 || top_k != 16 || mask_token != QWEN4_DF2_MASK_TOKEN || theta != QWEN4_DF2_THETA || eps != 1e-6 || pack_vocab != QWEN4_DF2_VOCAB || n_unpadded != QWEN4_DF2_VOCAB || n_vocab < QWEN4_DF2_VOCAB || !pack_target_ok || !pack_taps_ok {
+                    return Err(format!(
+                        "DF2 Qwen4 unsupported config H={} L={} NH={} NKV={} HD={} FF={} window={} block={} conv={}/{} rank={} topk={} mask={} theta={} eps={} pack_vocab={} n_unpadded={} n_vocab={} target_ok={} taps_ok={} (only the official RadixArk/Qwen4-35B-A3B-Dflash2 geometry is supported)",
+                        n_embd, n_layer, n_head, n_kv, head_dim, n_ff, window, block, conv_group, conv_kernel, rank, top_k, mask_token, theta, eps, pack_vocab, n_unpadded, n_vocab, pack_target_ok, pack_taps_ok
+                    ));
+                }
+            } else {
+                eprintln!("[strata8gb] DF2 cfg: window={} block={} theta={} eps={} mask={}", window, block, theta, eps, mask_token);
+                if n_embd != 2304 || n_head != 32 || n_kv != 8 || head_dim != 128 || block != 8 || rank != 256 || top_k != 16 {
+                    return Err(format!(
+                        "DF2 unsupported config H={} L={} NH={} NKV={} HD={} block={} rank={}",
+                        n_embd, n_layer, n_head, n_kv, head_dim, block, rank
+                    ));
+                }
             }
             let ring_slots = window + 16;
             let ndraft = block - 1;
@@ -17518,6 +17662,9 @@ mod engine {
             let d_stage = GpuAlloc::new(cu, max_stage)?;
 
             let fc = Self::load_tiled_q4(cu, kernels, &pack, "fc.weight", &d_stage, &mut vram)?;
+            if qwen4 && (fc.n_out != QWEN4_DF2_HIDDEN || fc.n_in != QWEN4_DF2_TARGET_LAYERS.len() * QWEN4_DF2_HIDDEN) {
+                return Err(format!("DF2 Qwen4 fc.weight shape {}x{} (expected {}x{})", fc.n_out, fc.n_in, QWEN4_DF2_HIDDEN, QWEN4_DF2_TARGET_LAYERS.len() * QWEN4_DF2_HIDDEN));
+            }
             let hidden_norm = Self::load_f32(cu, &pack, "hidden_norm.weight", &mut vram)?;
             let final_norm = Self::load_f32(cu, &pack, "norm.weight", &mut vram)?;
             let hidden_proj = Self::load_tiled_q4(cu, kernels, &pack, "candidate_selector.hidden_projection.weight", &d_stage, &mut vram)?;
@@ -17543,6 +17690,7 @@ mod engine {
                     down_proj: Self::load_tiled_q4(cu, kernels, &pack, &p("mlp.down_proj.weight"), &d_stage, &mut vram)?,
                 });
             }
+            let load_peak_bytes = vram + d_stage.bytes;
             drop(d_stage);
 
             let (_, pred_bytes) = pack.tensor_slice("candidate_selector.predecessor_codebook")?;
@@ -17616,6 +17764,12 @@ mod engine {
                 eprintln!("[strata8gb] DF2 pack reserve: {} MiB held back inside the drafter (STRATA8GB_DF2_RSV), the slot bisect", rsv_mib);
             }
 
+            let d_tap_stage = if qwen4 {
+                Some(alloc_sz(8 * tap_cols * 4, &mut vram)?)
+            } else {
+                None
+            };
+
             Ok(Self {
                 n_embd,
                 n_layer,
@@ -17683,6 +17837,10 @@ mod engine {
                 d_out_tok,
                 d_out_prob,
                 pack_rsv,
+                is_qwen4: qwen4,
+                load_peak_bytes,
+                d_tap_stage,
+                h_block_emb: vec![0.0; block * n_embd],
                 vram_bytes: vram,
                 total_drafts: 0,
                 total_accepted: 0,
@@ -17740,6 +17898,49 @@ mod engine {
                 self.slot_pos[p % self.ring_slots] = p as i64;
             }
             Ok(())
+        }
+
+        fn qwen4_ring_window(&self, pos: usize) -> std::ops::Range<usize> {
+            pos.saturating_sub(self.window - 1)..pos
+        }
+
+        fn qwen4_ring_ready(&self, pos: usize) -> bool {
+            self.qwen4_ring_window(pos).all(|p| self.slot_pos[p % self.ring_slots] == p as i64)
+        }
+
+        /// Device spans of the current checkpoint in layer, K/V, head, and slot order.
+        /// Each head contributes at most two spans because the active range may wrap.
+        pub(crate) fn qwen4_ring_buffers(&self, pos: usize, saving: bool) -> Result<Vec<(u64, usize)>, String> {
+            if !self.is_qwen4 || (saving && !self.qwen4_ring_ready(pos)) {
+                return Err(format!("Qwen4 DF2 ring does not cover the checkpoint at {pos}"));
+            }
+            let window = self.qwen4_ring_window(pos);
+            let start = window.start % self.ring_slots;
+            let first = window.len().min(self.ring_slots - start);
+            let second = window.len() - first;
+            let row_bytes = self.head_dim * 2;
+            let mut buffers = Vec::new();
+            for (k, v) in self.kring.iter().zip(&self.vring) {
+                for ring in [k, v] {
+                    for head in 0..self.n_kv {
+                        let base = ring.ptr + (head * self.ring_slots * row_bytes) as u64;
+                        if first > 0 {
+                            buffers.push((base + (start * row_bytes) as u64, first * row_bytes));
+                        }
+                        if second > 0 {
+                            buffers.push((base, second * row_bytes));
+                        }
+                    }
+                }
+            }
+            Ok(buffers)
+        }
+
+        pub(crate) fn restore_qwen4_ring_positions(&mut self, pos: usize) {
+            self.reset();
+            for p in self.qwen4_ring_window(pos) {
+                self.slot_pos[p % self.ring_slots] = p as i64;
+            }
         }
 
         pub fn reset(&mut self) {
@@ -17905,6 +18106,12 @@ mod engine {
                 )?;
 
                 self.record_kv(cu, kernels, cur_pos, chunk)?;
+                // Qwen4 only inserts committed rows in forward order. Its live ring is
+                // sufficient, so it does not need the rewind log used by Inkling.
+                if self.is_qwen4 {
+                    off += chunk;
+                    continue;
+                }
                 cu.dtoh_async(&mut self.h_xq_pin.as_mut_slice()[..nb * 8 * 32], self.d_xqc.ptr, cu.st_main)?;
                 cu.dtoh_async(&mut self.h_xd_pin.as_mut_slice()[..nb * 8 * 4], self.d_xdc.ptr, cu.st_main)?;
                 cu.sync()?;
@@ -18152,6 +18359,289 @@ mod engine {
             self.total_rounds += 1;
             self.total_draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
             Ok((out_tok, out_prob, out_cands))
+        }
+
+        /// Qwen4 host-tap feed for the context ring: uploads `[rows][10240]` host taps (the raw,
+        /// unnormalised hidden states after target layers 19, 23, 27, 31, 35, concatenated in
+        /// that order - see `QWEN4_DF2_TARGET_LAYERS`) through the loader's staging buffer, then
+        /// runs the shared `feed_context_dev` path (fc GEMM, hidden norm, ring K/V).
+        /// Callers whose taps are already on the device skip this and call `feed_context_dev`
+        /// directly with a `[rows][10240]` f32 device buffer. Only feed committed rows in order.
+        pub fn feed_context_host_qwen4(
+            &mut self,
+            cu: &CuContextState,
+            kernels: &CudaKernels,
+            taps_host: &[f32],
+            rows: usize,
+            pos0: usize,
+        ) -> Result<(), String> {
+            if !self.is_qwen4 {
+                return Err("feed_context_host_qwen4 on an Inkling drafter; use feed_context_dev".to_string());
+            }
+            let tap_cols = self.fc.n_in;
+            if taps_host.len() < rows * tap_cols {
+                return Err(format!("Qwen4 DF2 taps: {} floats for {} rows x {}", taps_host.len(), rows, tap_cols));
+            }
+            let stage_ptr = match &self.d_tap_stage {
+                Some(g) => g.ptr,
+                None => return Err("Qwen4 DF2 tap staging buffer missing (loader)".to_string()),
+            };
+            let mut off = 0usize;
+            while off < rows {
+                let chunk = (rows - off).min(8);
+                let src = &taps_host[off * tap_cols..(off + chunk) * tap_cols];
+                let upload = cu.htod_async(stage_ptr, unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4) }, cu.st_main);
+                if let Err(error) = upload.and_then(|_| self.feed_context_dev(cu, kernels, stage_ptr, chunk, pos0 + off)) {
+                    let _ = cu.sync();
+                    return Err(error);
+                }
+                off += chunk;
+            }
+            // The caller owns these host rows and may free them immediately on return.
+            cu.sync()
+        }
+
+        /// One Qwen4 block-draft pass, the GPU counterpart of the CPU reference
+        /// (`src/qwen4_dflash2.rs::DFlash2Runtime::draft`): causal block attention over the ring
+        /// context plus the block's own rows, then final norm, the target head, and the candidate
+        /// selector. Returns the proposal tokens in order.
+        ///
+        /// The callback queues the target head on the main stream from final-normed device rows
+        /// and returns the device pointer to its reusable logits buffer. Reduce the batch before
+        /// reusing that buffer. Recorded context ends immediately before anchor_pos.
+        pub fn draft_block_qwen4<F>(
+            &mut self,
+            cu: &CuContextState,
+            kernels: &CudaKernels,
+            anchor_emb: &[f32],
+            mask_emb: &[f32],
+            anchor_pos: usize,
+            anchor_tok: i32,
+            width: usize,
+            min_confidence: f32,
+            mut project_head: F,
+        ) -> Result<Vec<i32>, String>
+        where
+            F: FnMut(u64, usize) -> u64,
+        {
+            if !self.is_qwen4 {
+                return Err("draft_block_qwen4 on an Inkling drafter; use draft_block".to_string());
+            }
+            let h = self.n_embd;
+            if anchor_emb.len() != h || mask_emb.len() != h {
+                return Err(format!("Qwen4 DF2 embeddings: anchor {} / mask {} floats, expected {}", anchor_emb.len(), mask_emb.len(), h));
+            }
+            if anchor_tok < 0 || anchor_tok as usize >= QWEN4_DF2_VOCAB {
+                return Err(format!("Qwen4 DF2 anchor token {} outside 0..{}", anchor_tok, QWEN4_DF2_VOCAB));
+            }
+            let t0 = Instant::now();
+            let lo_ctx = self.qwen4_ring_window(anchor_pos).start;
+            if !self.qwen4_ring_ready(anchor_pos) {
+                return Err(format!("Qwen4 DF2 context has missing rows in {lo_ctx}..{anchor_pos}"));
+            }
+            if !(1..=self.ndraft).contains(&width) {
+                return Err(format!("invalid Qwen4 DF2 draft width {width}"));
+            }
+            // Attention and grouped convolution are causal, so later mask rows cannot
+            // change the proposals in this prefix.
+            let ndraft = width;
+            let b = ndraft + 1;
+
+            self.h_block_emb[0..h].copy_from_slice(anchor_emb);
+            for r in 1..b {
+                self.h_block_emb[r * h..(r + 1) * h].copy_from_slice(mask_emb);
+            }
+            cu.htod_async(
+                self.d_h.ptr,
+                unsafe { std::slice::from_raw_parts(self.h_block_emb.as_ptr() as *const u8, b * h * 4) },
+                cu.st_main,
+            )?;
+
+            // Initial layers.0.input_layernorm -> d_xn + (d_xqp, d_xdp), as in draft_block.
+            {
+                let (mut ph, mut pg, mut pxn, mut ni_r, mut ep_r, mut pxq, mut pxd) =
+                    (self.d_h.ptr, self.layers[0].in_ln.ptr, self.d_xn.ptr, h as i32, self.eps, self.d_xqp.ptr, self.d_xdp.ptr);
+                kernels.launch(cu, kernels.df2_rms_quant, (b as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut ph), cptr(&mut pg), cptr(&mut pxn), cptr(&mut ni_r), cptr(&mut ep_r), cptr(&mut pxq), cptr(&mut pxd)])?;
+            }
+
+            let h_nb = h / 32;
+            let qk_nb = (self.n_head * self.head_dim) / 32;
+            let q_cols = self.n_head * self.head_dim;
+            let groups = h / self.conv_group;
+            let half_dyn_bytes = (2 * groups * 4) as u64;
+            let half_base_bytes = (2 * h * 4) as u64;
+
+            for l in 0..self.n_layer {
+                let lw = &self.layers[l];
+                // 1) attention_conv pre
+                Self::gemm(cu, kernels, &lw.attn_conv_kp, self.d_xqp.ptr, self.d_xdp.ptr, self.d_dyn.ptr, b)?;
+                {
+                    let (mut px, mut pdyn, mut ds_i, mut pbase, mut br_i, mut hh_i, mut gr_i, mut pxq, mut pxd) =
+                        (self.d_xn.ptr, self.d_dyn.ptr, self.dyn_stride as i32, lw.attn_conv_base.ptr, b as i32, h as i32, self.conv_group as i32, self.d_xqp.ptr, self.d_xdp.ptr);
+                    kernels.launch(cu, kernels.df2_conv_quant, (b as u32, ((h_nb + 7) / 8) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut px), cptr(&mut pdyn), cptr(&mut ds_i), cptr(&mut pbase), cptr(&mut br_i), cptr(&mut hh_i), cptr(&mut gr_i), cptr(&mut pxq), cptr(&mut pxd)])?;
+                }
+                // 2) Q, K, V
+                Self::gemm(cu, kernels, &lw.q_proj, self.d_xqp.ptr, self.d_xdp.ptr, self.d_q.ptr, b)?;
+                Self::gemm(cu, kernels, &lw.k_proj, self.d_xqp.ptr, self.d_xdp.ptr, self.d_k.ptr, b)?;
+                Self::gemm(cu, kernels, &lw.v_proj, self.d_xqp.ptr, self.d_xdp.ptr, self.d_v.ptr, b)?;
+                // 3) norm + RoPE (block mode, write_ring=0)
+                {
+                    let (mut pq, mut pk, mut pv, mut pgq, mut pgk, mut p0_i, mut th_f) =
+                        (self.d_q.ptr, self.d_k.ptr, self.d_v.ptr, lw.q_norm.ptr, lw.k_norm.ptr, anchor_pos as i32, self.theta);
+                    let (mut pqo, mut pko, mut pkr, mut pvr, mut nq_i, mut nkv_i, mut rs_i, mut nr_i, mut ep_f, mut wr_i) =
+                        (self.d_qn.ptr, self.d_kblk.ptr, 0u64, 0u64, self.n_head as i32, self.n_kv as i32, self.ring_slots as i32, b as i32, self.eps, 0i32);
+                    kernels.launch(
+                        cu,
+                        kernels.df2_norm_rope_qk,
+                        (b as u32, (self.n_head + self.n_kv) as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        cu.st_main,
+                        &mut [
+                            cptr(&mut pq), cptr(&mut pk), cptr(&mut pv), cptr(&mut pgq), cptr(&mut pgk), cptr(&mut p0_i), cptr(&mut th_f),
+                            cptr(&mut pqo), cptr(&mut pko), cptr(&mut pkr), cptr(&mut pvr),
+                            cptr(&mut nq_i), cptr(&mut nkv_i), cptr(&mut rs_i), cptr(&mut nr_i), cptr(&mut ep_f), cptr(&mut wr_i),
+                        ],
+                    )?;
+                }
+                // 4) Causal block (keys 0..=row) + ring context attention: the official Qwen4 mask
+                {
+                    let (mut pq, mut pkr, mut pvr, mut pkb, mut pvb, mut pout) =
+                        (self.d_qn.ptr, self.kring[l].ptr, self.vring[l].ptr, self.d_kblk.ptr, self.d_v.ptr, self.d_ao.ptr);
+                    let (mut s_i, mut lo_i, mut nq_i, mut nkv_i, mut win_i, mut rs_i, mut br_i, mut blk_i) =
+                        (anchor_pos as i32, lo_ctx as i32, self.n_head as i32, self.n_kv as i32, self.window as i32, self.ring_slots as i32, b as i32, b as i32);
+                    kernels.launch(
+                        cu,
+                        kernels.df2_attn_bf16_causal,
+                        (self.n_head as u32, b as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        cu.st_main,
+                        &mut [
+                            cptr(&mut pq), cptr(&mut pkr), cptr(&mut pvr), cptr(&mut pkb), cptr(&mut pvb), cptr(&mut pout),
+                            cptr(&mut s_i), cptr(&mut lo_i), cptr(&mut nq_i), cptr(&mut nkv_i), cptr(&mut win_i), cptr(&mut rs_i), cptr(&mut br_i), cptr(&mut blk_i),
+                        ],
+                    )?;
+                }
+                // 5) o_proj + attn_conv_post_rms
+                {
+                    let (mut px, mut pxq, mut pxd, mut nk) = (self.d_ao.ptr, self.d_xqp.ptr, self.d_xdp.ptr, q_cols as i32);
+                    kernels.launch(cu, kernels.df2_quant_rows, (b as u32, qk_nb as u32, 1), (32, 1, 1), 0, cu.st_main, &mut [cptr(&mut px), cptr(&mut pxq), cptr(&mut pxd), cptr(&mut nk)])?;
+                }
+                Self::gemm(cu, kernels, &lw.o_proj, self.d_xqp.ptr, self.d_xdp.ptr, self.d_o.ptr, b)?;
+                {
+                    let (mut px, mut pdyn, mut ds_i, mut pbase, mut ph, mut pg, mut pxn) =
+                        (self.d_o.ptr, self.d_dyn.ptr + half_dyn_bytes, self.dyn_stride as i32, lw.attn_conv_base.ptr + half_base_bytes, self.d_h.ptr, lw.post_ln.ptr, self.d_xn.ptr);
+                    let (mut br_i, mut hh_i, mut gr_i, mut ep_f, mut pxq, mut pxd) =
+                        (b as i32, h as i32, self.conv_group as i32, self.eps, self.d_xqp.ptr, self.d_xdp.ptr);
+                    kernels.launch(cu, kernels.df2_conv_rms_quant, (b as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut px), cptr(&mut pdyn), cptr(&mut ds_i), cptr(&mut pbase), cptr(&mut ph), cptr(&mut pg), cptr(&mut pxn), cptr(&mut br_i), cptr(&mut hh_i), cptr(&mut gr_i), cptr(&mut ep_f), cptr(&mut pxq), cptr(&mut pxd)])?;
+                }
+                // 6) mlp_conv pre + gate/up + swiglu + down + mlp_conv post_rms
+                Self::gemm(cu, kernels, &lw.mlp_conv_kp, self.d_xqp.ptr, self.d_xdp.ptr, self.d_dyn.ptr, b)?;
+                {
+                    let (mut px, mut pdyn, mut ds_i, mut pbase, mut br_i, mut hh_i, mut gr_i, mut pxq, mut pxd) =
+                        (self.d_xn.ptr, self.d_dyn.ptr, self.dyn_stride as i32, lw.mlp_conv_base.ptr, b as i32, h as i32, self.conv_group as i32, self.d_xqp.ptr, self.d_xdp.ptr);
+                    kernels.launch(cu, kernels.df2_conv_quant, (b as u32, ((h_nb + 7) / 8) as u32, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut px), cptr(&mut pdyn), cptr(&mut ds_i), cptr(&mut pbase), cptr(&mut br_i), cptr(&mut hh_i), cptr(&mut gr_i), cptr(&mut pxq), cptr(&mut pxd)])?;
+                }
+                Self::gemm(cu, kernels, &lw.gate_proj, self.d_xqp.ptr, self.d_xdp.ptr, self.d_gate.ptr, b)?;
+                Self::gemm(cu, kernels, &lw.up_proj, self.d_xqp.ptr, self.d_xdp.ptr, self.d_up.ptr, b)?;
+                {
+                    let (mut pgt, mut pup, mut nf_i, mut pxq, mut pxd) =
+                        (self.d_gate.ptr, self.d_up.ptr, self.n_ff as i32, self.d_xqp.ptr, self.d_xdp.ptr);
+                    kernels.launch(cu, kernels.df2_swiglu_quant, (b as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut pgt), cptr(&mut pup), cptr(&mut nf_i), cptr(&mut pxq), cptr(&mut pxd)])?;
+                }
+                Self::gemm(cu, kernels, &lw.down_proj, self.d_xqp.ptr, self.d_xdp.ptr, self.d_mlp.ptr, b)?;
+                let (next_ln, next_xn) = if l + 1 < self.n_layer {
+                    (self.layers[l + 1].in_ln.ptr, self.d_xn.ptr)
+                } else {
+                    (self.final_norm.ptr, self.d_fn.ptr)
+                };
+                {
+                    let (mut px, mut pdyn, mut ds_i, mut pbase, mut ph, mut pg, mut pxn) =
+                        (self.d_mlp.ptr, self.d_dyn.ptr + half_dyn_bytes, self.dyn_stride as i32, lw.mlp_conv_base.ptr + half_base_bytes, self.d_h.ptr, next_ln, next_xn);
+                    let (mut br_i, mut hh_i, mut gr_i, mut ep_f, mut pxq, mut pxd) =
+                        (b as i32, h as i32, self.conv_group as i32, self.eps, self.d_xqp.ptr, self.d_xdp.ptr);
+                    kernels.launch(cu, kernels.df2_conv_rms_quant, (b as u32, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [cptr(&mut px), cptr(&mut pdyn), cptr(&mut ds_i), cptr(&mut pbase), cptr(&mut ph), cptr(&mut pg), cptr(&mut pxn), cptr(&mut br_i), cptr(&mut hh_i), cptr(&mut gr_i), cptr(&mut ep_f), cptr(&mut pxq), cptr(&mut pxd)])?;
+                }
+
+            }
+
+            // Rows 1..7: final-normed hidden (d_fn) -> host head callback + candidate selector.
+            let fn_rows_ptr = self.d_fn.ptr + (h * 4) as u64;
+            {
+                let (mut px, mut pxq, mut pxd, mut nk) = (fn_rows_ptr, self.d_xqp.ptr, self.d_xdp.ptr, h as i32);
+                kernels.launch(cu, kernels.df2_quant_rows, (ndraft as u32, h_nb as u32, 1), (32, 1, 1), 0, cu.st_main, &mut [cptr(&mut px), cptr(&mut pxq), cptr(&mut pxd), cptr(&mut nk)])?;
+            }
+            Self::gemm(cu, kernels, &self.hidden_proj, self.d_xqp.ptr, self.d_xdp.ptr, self.d_hsel.ptr, ndraft)?;
+            let n_blocks = (self.n_unpadded + 2047) / 2048;
+            for row in (0..ndraft).step_by(4) {
+                let rows = (ndraft - row).min(4);
+                let mut logits = project_head(fn_rows_ptr + (row * h * 4) as u64, rows);
+                let (mut part_values, mut part_ids) = (self.d_cv.ptr, self.d_ci.ptr);
+                let (mut vocab, mut stride, mut k, mut blocks) =
+                    (self.n_unpadded as i32, self.n_vocab as i32, self.top_k as i32, n_blocks as i32);
+                kernels.launch(cu, kernels.df2_topk_part, (blocks as u32, rows as u32, 1), (256, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut logits), cptr(&mut part_values), cptr(&mut part_ids), cptr(&mut vocab), cptr(&mut stride), cptr(&mut k), cptr(&mut blocks)])?;
+                let offset = (row * self.top_k * 4) as u64;
+                let (mut values, mut ids) = (self.d_topv.ptr + offset, self.d_toptok.ptr + offset);
+                kernels.launch(cu, kernels.df2_topk_merge, (rows as u32, 1, 1), (256, 1, 1), 0, cu.st_main,
+                    &mut [cptr(&mut part_values), cptr(&mut part_ids), cptr(&mut values), cptr(&mut ids), cptr(&mut blocks), cptr(&mut k)])?;
+            }
+            {
+                let (mut php, mut pun, mut ptki, mut ppr, mut psu, mut rnk_i, mut tk_i, mut nr_i, mut anc_i, mut pot, mut pop) = (
+                    self.d_hsel.ptr, self.d_topv.ptr, self.d_toptok.ptr, self.pred_cb.dev, self.succ_cb.dev,
+                    self.rank as i32, self.top_k as i32, ndraft as i32, anchor_tok, self.d_out_tok.ptr, self.d_out_prob.ptr,
+                );
+                kernels.launch(cu, kernels.df2_select_q4, (1, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [
+                    cptr(&mut php), cptr(&mut pun), cptr(&mut ptki), cptr(&mut ppr), cptr(&mut psu),
+                    cptr(&mut rnk_i), cptr(&mut tk_i), cptr(&mut nr_i), cptr(&mut anc_i), cptr(&mut pot), cptr(&mut pop),
+                ])?;
+            }
+
+            let mut out_tok = vec![0i32; ndraft];
+            let mut confidence = [0.0f32; 7];
+            let copies = (|| -> Result<(), String> {
+                cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(out_tok.as_mut_ptr() as *mut u8, ndraft * 4) }, self.d_out_tok.ptr, cu.st_main)?;
+                if min_confidence > 0.0 && ndraft > 1 {
+                    cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(confidence.as_mut_ptr() as *mut u8, ndraft * 4) },
+                        self.d_out_prob.ptr, cu.st_main)?;
+                }
+                Ok(())
+            })();
+            let done = cu.sync();
+            copies?;
+            done?;
+            if min_confidence > 0.0 && ndraft > 1 {
+                // Confidence is the selector's softmax within its own top-k.
+                // Always verify the first proposal; trim only the speculative suffix.
+                if let Some(row) = (1..ndraft).find(|&row| confidence[row] < min_confidence) {
+                    out_tok.truncate(row);
+                }
+            }
+
+            self.total_rounds += 1;
+            self.total_draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            Ok(out_tok)
+        }
+
+        /// Peak memory accounting for a drafter load: `(device_bytes, host_bytes)`. Device peak is
+        /// the loader high-water mark (weights plus the staging buffer freed after the layer
+        /// loads) or the steady-state `vram_bytes`, whichever is larger; steady state on its own
+        /// is `vram_bytes` (for Qwen4 it includes the 8-row tap staging buffer, and no device
+        /// logits buffer because it borrows the target head buffer). Host peak counts the
+        /// pinned codebooks and quant buffers, the host scratch vectors at capacity, the tail log
+        /// at capacity, and the ring slot table.
+        pub fn peak_bytes_qwen4(&self) -> (usize, usize) {
+            let device_peak = self.load_peak_bytes.max(self.vram_bytes);
+            let host_peak = self.pred_cb.bytes
+                + self.succ_cb.bytes
+                + self.h_xq_pin.bytes
+                + self.h_xd_pin.bytes
+                + self.h_block_emb.capacity() * 4
+                + self.log_q.capacity()
+                + self.log_d.capacity() * 4
+                + self.slot_pos.len() * 8;
+            (device_peak, host_peak)
         }
     }
 

@@ -189,6 +189,8 @@ export function ChatPanel({ onSettings }: { onSettings: () => void }) {
             const tps = usage.decode_tokens_per_second ?? (duration > 0 ? ((usage.completion_tokens ?? m.count) * 1000) / duration : 0);
             setLiveTps(tps);
             const stopped = abortedRef.current;
+            const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens;
+            const freshTokens = cached != null && usage.prompt_tokens != null ? Math.max(0, usage.prompt_tokens - cached) : null;
             patchMessage(sid, aid, {
               streaming: false,
               stopped,
@@ -201,9 +203,10 @@ export function ChatPanel({ onSettings }: { onSettings: () => void }) {
                       tps,
                       drafted: timings.dflash2_drafted ?? 0,
                       accepted: timings.dflash2_accepted ?? 0,
-                      cached: usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0,
+                      cached: cached ?? 0,
                       promptTokens: usage.prompt_tokens,
-                      prefillTps: usage.prefill_tokens_per_second ?? (timings.prefill_ms && usage.prompt_tokens != null ? usage.prompt_tokens * 1000 / timings.prefill_ms : undefined),
+                      prefillTps: freshTokens === 0 ? undefined : (usage.prefill_tokens_per_second ??
+                        (timings.prefill_ms && freshTokens != null ? freshTokens * 1000 / timings.prefill_ms : undefined)),
                     },
             });
             setPhase("idle");
@@ -217,6 +220,7 @@ export function ChatPanel({ onSettings }: { onSettings: () => void }) {
           },
         },
         ctrl.signal,
+        sid,
       );
     },
     [params, engine.family, patchMessage, setPhase, pushTps, resetTps, setLiveTps],
