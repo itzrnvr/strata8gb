@@ -1,4 +1,43 @@
 # Roadmap (machine-readable; the manager updates after every merge)
+## Long context, measured in 3-minute steps (16 December 2026, 02:05 to 02:45; binary `043C08C2` at `992a988`)
+
+The owner set the goal: "sustained speed at long ctx upto a 1m", and every test run stays at 3 minutes at most. So the
+curve is read in steps: each window's prompt is the window before's prompt, the engine's answer to it, and the next ~32K
+tokens of prose; the engine's disk cache (`D:\kvtest\longctx`) restores what the steps before read. Each window restored
+about 43K tokens less than the step before held (the last four pieces and the turn's final state did not match), so each
+step read about 43K fresh tokens in 8 pieces of 5,385. Environment of the live settings file (K/V and indexer keys on
+host, `QWEN4_NO_KVSTAGE=1`), one window buffer, batch 128, no drafter.
+
+| Context | Fresh tokens | Time | Reading speed | Writing, 64 tokens |
+| ---: | ---: | ---: | ---: | ---: |
+| 96,981 | 43,137 | 70.1 s | 616 tok/s | 27.8 tok/s |
+| 129,350 | 43,148 | 75.4 s | 572 tok/s | 25.7 tok/s |
+| 161,719 | 43,153 | 85.5 s | 505 tok/s | 22.4 tok/s |
+| 194,088 | 43,152 | 86.8 s | 497 tok/s | 22.6 tok/s |
+| 226,457 | 43,157 | 92.4 s | 467 tok/s | 22.9 tok/s |
+| 258,826 | 43,156 | 99.3 s | 434 tok/s | 21.6 tok/s |
+| 291,195 | 43,155 | 111.2 s | 388 tok/s | 15.8 tok/s |
+| 324K (step 8) | | over 150 s: no number | | |
+
+Read from the start in one go: 32,310 tokens 39.1 s (827 tok/s); 68,506 tokens 91.0 s (753 tok/s); a piece of about
+5,300 tokens costs 5.2 s near the start and 7.8 s near 63K.
+
+**Where the time goes at 248K** (`QWEN4_PPT=2`, 10,851 fresh tokens in 2 pieces, 248,040 restored; wall with syncs 28.9 s):
+`attn` **14,934 ms (51.7%)**, `moe` 9,649 ms (33.4%; the wait for the host gather of the experts 5,630 ms, their upload
+2,756 ms), `gdn` 1,601 ms (5.5%), norms and hyper-connection mixes 1,409 ms, `ple` 597 ms. Against the 4,041-token prompt,
+attention costs 11 times more a token: 1.38 ms against 0.12 ms. Reading at 248K can reach 726 tok/s on this path even if
+everything else were free.
+
+- An estimate, not a measurement: a new token selects 2,048 cells of the context; their K and V in nvfp4c are about 0.6 KB
+  a cell a layer, so about 12 MB cross the PCIe bus for each new token if they are fetched one token at a time. At 14 GB/s
+  that is 0.9 ms. The next step is to split `r_attn` (indexer score, K/V fetch, attention) to confirm it.
+- The owner's own sessions (live log): each turn has a floor of about 3.4 s of reading even for 22 new tokens; a saved
+  state is 9.1 KB a token (590.9 MB for 64,612 tokens), so a 1M-token state is about 9 GB.
+- Tools: `strata8gb-q4/lc_next.ps1` builds the next prompt of a step; the fixtures `lc-*.txt` are 4,041-token copies of
+  the prose fixture with their lines shuffled; `q_win_df2.ps1 -CoolSec N` waits for a cool CPU inside the window's slot;
+  every window runs in the foreground inside the shared queue (`moon-slot run inference --seconds 300 -- ssh winpc ...`)
+  and takes the Windows GPU lock.
+
 ## Expert windows in the prefill at 4 GB (the Gemini round), 15 December 2026
 
 **Live since 15 Dec 2026, 23:26 IST: master `7de5b05`** (PR 141 and PR 140), on the owner's "Yes, pages and all, from
