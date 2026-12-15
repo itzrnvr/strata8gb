@@ -11981,9 +11981,101 @@ extern "C" __global__ void q4_ple_apply(float* __restrict__ res, const float* __
 
 /// `qwen4_resident` as one source. `enable_resident` and `--warm-ptx` both take it from here: the cache file is
 /// named by a hash of this text, so one spelling of the join serves both.
+/// Appended after `Q4_CU` (whose text is unchanged): the streamed-prefill tensor-core tile kernel derived
+/// from `q4_attn_tc` below, and its per-tile merge kernel.
 pub fn resident_ptx_source() -> String {
-    format!("{}\n{}\n{}", crate::cuda_src::CUDA_KERNEL_COMMON, crate::cuda_src::CUDA_KERNEL_MMVQ, Q4_CU)
+    format!("{}\n{}\n{}\n{}\n{}", crate::cuda_src::CUDA_KERNEL_COMMON, crate::cuda_src::CUDA_KERNEL_MMVQ, Q4_CU, pf_stream_attn_tc_kernel(), PF_STREAM_MERGE_CU)
 }
+
+// ---- streamed prefill attention on tensor cores (issue #81, step B5): `q4_pf_stream_attn_tc` is
+// `q4_attn_tc` in `Q4_CU` with four exact substitutions, made here at source-build time so the old
+// kernel's text is never touched and a future edit of it cannot silently break the derivation (the
+// pure test `pf_stream_attn_tc_is_derived_from_q4_attn_tc_by_exact_substitutions` counts each target
+// in the extracted old kernel, and the derivation asserts the same). The substitutions, and only
+// these, differ from the old kernel:
+//   1. the name;
+//   2. three extra trailing arguments `tile_blk0, tile_blk1, tile_ncells`;
+//   3. the split range `r0..r1` over `nvmax` becomes the tile's block range `tile_blk0..tile_blk1`
+//      (the launch uses `gridDim.z == 1`, so `nsp == 1, sp == 0` and the partial layout below is
+//      unchanged with one split);
+//   4. the block-cache/host load becomes the staged tile: every block of the window is "slotted"
+//      with slot = block - tile_blk0, the cell in the tile is slot*4 + (cell & 3) clamped to
+//      `tile_ncells - 1` (the rounded-up final block and the padding lanes load the tile's last
+//      row, which the kernel's own masks then reject), and K/V come from `kcache`/`vcache`, which
+//      the host points at the tile buffers. Marking, dequantisation to f16, masks, the online
+//      softmax and the partial records are the old kernel's, word for word.
+// `q4_pf_stream_tile` (the scalar step-B4 kernel) stays in `Q4_CU` untouched but is no longer
+// launched: the streamed path runs this kernel per tile and merges its partials into the running
+// accumulator records with `q4_pf_stream_merge_tc` (`PF_STREAM_MERGE_CU`).
+const PF_STREAM_TC_START: &str = "extern \"C\" __global__ void __launch_bounds__(256, 1) q4_attn_tc(";
+const PF_STREAM_TC_END: &str = "\n#define ATC2_WIN";
+const PF_STREAM_TC_OLD_NAME: &str = "q4_attn_tc(const float* __restrict__ qbuf, const uint8_t* __restrict__ kc,";
+const PF_STREAM_TC_NEW_NAME: &str = "q4_pf_stream_attn_tc(const float* __restrict__ qbuf, const uint8_t* __restrict__ kc,";
+const PF_STREAM_TC_OLD_TAIL: &str = "        const int* __restrict__ btab, const uint8_t* __restrict__ kcache, const uint8_t* __restrict__ vcache, int kf, int vf) {";
+const PF_STREAM_TC_NEW_TAIL: &str = "        const int* __restrict__ btab, const uint8_t* __restrict__ kcache, const uint8_t* __restrict__ vcache, int kf, int vf, int tile_blk0, int tile_blk1, int tile_ncells) {";
+const PF_STREAM_TC_OLD_RANGE: &str = "    int nsp = gridDim.z, sp = blockIdx.z;\n    int r0 = (int)((long long)nvmax * sp / nsp), r1 = (int)((long long)nvmax * (sp + 1) / nsp);";
+const PF_STREAM_TC_NEW_RANGE: &str = "    int nsp = gridDim.z, sp = blockIdx.z;\n    int r0 = tile_blk0, r1 = tile_blk1;\n    (void)nvmax;";
+const PF_STREAM_TC_OLD_LOAD: &str = "                int cs = (btab != nullptr && ui < nu) ? btab[cell >> 2] : -1;   // VRAM block cache (host-resident K/V)\n                size_t rc = cs >= 0 ? (size_t)(cs * 4 + (cell & 3)) * nkv + g : (size_t)cell * nkv + g;\n                const uint8_t* krow = (cs >= 0 ? kcache : kc) + rc * kv_head_bytes(kf, HD);\n                const uint8_t* vrow = (cs >= 0 ? vcache : vc) + rc * kv_head_bytes(vf, HD);";
+const PF_STREAM_TC_NEW_LOAD: &str = "                int cs = (ui < nu) ? ((cell >> 2) - tile_blk0) : -1;\n                int tcl = cs >= 0 ? cs * 4 + (cell & 3) : 0;\n                if (tcl >= tile_ncells) tcl = tile_ncells - 1;\n                size_t rc = (size_t)tcl * nkv + g;\n                const uint8_t* krow = kcache + rc * kv_head_bytes(kf, HD);\n                const uint8_t* vrow = vcache + rc * kv_head_bytes(vf, HD);";
+
+/// The `q4_attn_tc` kernel text inside `Q4_CU` (from its signature to the `#define ATC2_WIN` of
+/// `q4_attn_tc2` that follows it).
+fn pf_stream_attn_tc_old_source() -> &'static str {
+    let start = Q4_CU.find(PF_STREAM_TC_START).expect("q4_attn_tc in Q4_CU");
+    let rest = &Q4_CU[start..];
+    let end = rest.find(PF_STREAM_TC_END).expect("end of q4_attn_tc in Q4_CU");
+    &rest[..end]
+}
+
+/// `q4_pf_stream_attn_tc`: the old kernel with the four substitutions of the note above. Each
+/// target must occur exactly once in the extracted old kernel.
+fn pf_stream_attn_tc_kernel() -> String {
+    let mut out = pf_stream_attn_tc_old_source().to_string();
+    for (old, new) in [
+        (PF_STREAM_TC_OLD_NAME, PF_STREAM_TC_NEW_NAME),
+        (PF_STREAM_TC_OLD_TAIL, PF_STREAM_TC_NEW_TAIL),
+        (PF_STREAM_TC_OLD_RANGE, PF_STREAM_TC_NEW_RANGE),
+        (PF_STREAM_TC_OLD_LOAD, PF_STREAM_TC_NEW_LOAD),
+    ] {
+        assert_eq!(out.matches(old).count(), 1, "q4_attn_tc derivation: target occurs not exactly once: {}", &old[..old.len().min(60)]);
+        out = out.replacen(old, new, 1);
+    }
+    out
+}
+
+/// Per-tile merge of the streamed tensor-core attention: one block per (head, token), `hd` threads,
+/// the same two-way merge arithmetic as `q4_attn_merge` over its splits (running record, tile
+/// partial). A partial with max -inf (no cell of the tile for this token/head) is a no-op; on the
+/// first tile the running record is treated as empty (max -inf, sum 0, accumulators 0) whatever the
+/// accumulator buffer still holds from the previous layer, so an empty first partial stores the
+/// empty record. The running max/sum are read by every thread and written by thread 0 only, after
+/// a barrier, so no thread can read the new values back as its inputs.
+const PF_STREAM_MERGE_CU: &str = r#"
+// ---- streamed prefill attention merge (issue #81, step B5): merge one tile's partials into the
+// per-token running records [tok][head] -> (m, l, acc[hd]); the partials have the same layout
+// (one split, q4_attn_tc's records). Handles: block = (head, token), threads = hd.
+extern "C" __global__ void q4_pf_stream_merge_tc(const float* __restrict__ part, float* __restrict__ acc,
+        int nh, int hd, int first_tile) {
+    int h = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
+    const float* pr = part + ((size_t)c * nh + h) * (hd + 2);
+    float* ar = acc + ((size_t)c * nh + h) * (hd + 2);
+    float pm = pr[0];
+    float rm = first_tile ? -INFINITY : ar[0];
+    float rl = first_tile ? 0.0f : ar[1];
+    float ra = (first_tile || rm == -INFINITY) ? 0.0f : ar[2 + tid];
+    __syncthreads();
+    float M = fmaxf(rm, pm);
+    if (M == -INFINITY) {
+        if (tid == 0) { ar[0] = -INFINITY; ar[1] = 0.0f; }
+        ar[2 + tid] = 0.0f;
+        return;
+    }
+    float wr = (first_tile || rm == -INFINITY) ? 0.0f : expf(rm - M);
+    float wp = pm == -INFINITY ? 0.0f : expf(pm - M);
+    if (tid == 0) { ar[0] = M; ar[1] = rl * wr + pr[1] * wp; }
+    ar[2 + tid] = ra * wr + pr[2 + tid] * wp;
+}
+"#;
 
 struct Fns {
     moe_mma8s23: usize, moe_mma8s12: usize, moe_mma8s13: usize, moe_mma8sd23: usize, moe_mma8sd12: usize, moe_mma8sd13: usize, moe_mma8p23: usize, moe_mma8p12: usize, moe_mma8p13: usize,
@@ -11993,7 +12085,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, attn_stream: usize, attn_stream_finish: usize, pf_stream_gate: usize, pf_stream_gate_scatter: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, attn_stream_tc: usize, attn_stream_merge: usize, attn_stream_finish: usize, pf_stream_gate: usize, pf_stream_gate_scatter: usize,
 }
 
 impl Fns {
@@ -12358,12 +12450,27 @@ fn pf_stream_tok_bytes(n_head: usize, head_dim: usize, max_sel: usize) -> usize 
     n_head * head_dim * 4 + n_head * head_dim * 4 + max_sel * 4 + 4 + n_head * (head_dim + 2) * 4
 }
 
+/// Per-token bytes of one tile pass of streamed-attention partials (issue #81, step B5): the
+/// tensor-core tile kernel writes one partial record a (token, head) -- (max, sum, acc[hd]) --
+/// exactly the accumulator record's layout, so the bytes are the accumulator term of
+/// `pf_stream_tok_bytes`.
+fn pf_stream_part_tok_bytes(n_head: usize, head_dim: usize) -> usize {
+    n_head * (head_dim + 2) * 4
+}
+
 /// Carve bytes of the streamed attention for a piece of `pre_s` tokens: the compact piece-wide buffers
-/// (one carve), then one tile buffer of K and one of V, each `tile_cells` rows of `krow`/`vrow` bytes.
+/// (one carve), then one tile buffer of K and one of V, each `tile_cells` rows of `krow`/`vrow` bytes,
+/// then one tile pass of partials (`pre_s` tokens of `part_tok` bytes, step B5).
 /// Every carve is aligned up to 256 as `prefill_lm2`'s `carve` closure aligns every carve.
-fn pf_stream_piece_bytes(pre_s: usize, tok: usize, tile_cells: usize, krow: usize, vrow: usize) -> usize {
+fn pf_stream_piece_bytes(pre_s: usize, tok: usize, tile_cells: usize, krow: usize, vrow: usize, part_tok: usize) -> usize {
     let align256 = |n: usize| (n + 255) / 256 * 256;
-    align256(pre_s * tok) + align256(tile_cells * krow) + align256(tile_cells * vrow)
+    align256(pre_s * tok) + align256(tile_cells * krow) + align256(tile_cells * vrow) + align256(pre_s * part_tok)
+}
+
+/// Bytes of one tile pass of partials for a piece of `pre_s` tokens (one carve, aligned up to 256),
+/// carved with the tile buffers (live during the streamed attention itself, step B5).
+fn pf_stream_part_bytes(pre_s: usize, part_tok: usize) -> usize {
+    (pre_s * part_tok + 255) / 256 * 256
 }
 
 /// Bytes of the compact piece-wide block alone (one carve, aligned up to 256): Q, gate, selections,
@@ -12391,13 +12498,14 @@ fn pf_stream_fits_inside(pre_s: usize, tok: usize, wide_bytes: usize, inside: us
 }
 
 /// Bytes `QWEN4_PF_STREAM` adds to a piece's carve (`lm_required_cache_bytes_for`): only the two tile
-/// buffers when the compact block fits inside `inside` bytes of the Phase-B scratch behind the wide
-/// arena, or the whole `pf_stream_piece_bytes` (compact block and tiles) when it does not.
-fn pf_stream_extra_bytes(pre_s: usize, tok: usize, tile_cells: usize, krow: usize, vrow: usize, wide_bytes: usize, inside: usize) -> usize {
+/// buffers and the partials pass when the compact block fits inside `inside` bytes of the Phase-B
+/// scratch behind the wide arena, or the whole `pf_stream_piece_bytes` (compact block, tiles and
+/// partials) when it does not.
+fn pf_stream_extra_bytes(pre_s: usize, tok: usize, tile_cells: usize, krow: usize, vrow: usize, part_tok: usize, wide_bytes: usize, inside: usize) -> usize {
     if pf_stream_fits_inside(pre_s, tok, wide_bytes, inside) {
-        pf_stream_tile_bytes(tile_cells, krow, vrow)
+        pf_stream_tile_bytes(tile_cells, krow, vrow) + pf_stream_part_bytes(pre_s, part_tok)
     } else {
-        pf_stream_piece_bytes(pre_s, tok, tile_cells, krow, vrow)
+        pf_stream_piece_bytes(pre_s, tok, tile_cells, krow, vrow, part_tok)
     }
 }
 
@@ -12584,7 +12692,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, attn_stream: get("q4_pf_stream_tile")?, attn_stream_finish: get("q4_pf_stream_finish")?, pf_stream_gate: get("q4_pf_stream_gate")?, pf_stream_gate_scatter: get("q4_pf_stream_gate_scatter")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, attn_stream_tc: get("q4_pf_stream_attn_tc")?, attn_stream_merge: get("q4_pf_stream_merge_tc")?, attn_stream_finish: get("q4_pf_stream_finish")?, pf_stream_gate: get("q4_pf_stream_gate")?, pf_stream_gate_scatter: get("q4_pf_stream_gate_scatter")?,
         };
         // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
         // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
@@ -16633,23 +16741,26 @@ impl<'a> Model<'a> {
         attn2_tok_bytes(self.hp.n_head, self.hp.n_head_kv, self.hp.head_dim, r.max_sel)
     }
 
-    /// The tile size, per-token bytes and K/V row bytes of `QWEN4_PF_STREAM` (issue #81, step B),
-    /// all zero while off: the switch unset or out of range (`pf_stream_cells_of`), while DFlash2
-    /// taps capture, without resident buffers, or on a shape the tile kernel is not written for
-    /// (`nh = 16`, `nkv = 2`, `head_dim = 256`). Read once a prefill (and once in
+    /// The tile size, per-token bytes, K/V row bytes and partials bytes a token of
+    /// `QWEN4_PF_STREAM` (issue #81, steps B and B5), all zero while off: the switch unset or out
+    /// of range (`pf_stream_cells_of`), while DFlash2 taps capture, without resident buffers, or
+    /// on a shape the tile kernel is not written for (`nh = 16`, `nkv = 2`, `head_dim = 256`,
+    /// `kpool = 4`: the tensor-core kernel derived from `q4_attn_tc` hardcodes GS 8, HD 256 and
+    /// pool blocks of 4 cells, as `r_attn`'s own tc gate does). Read once a prefill (and once in
     /// `can_prefill_lm`), like `lm_attn2_tok`; the pure planners take the numbers as arguments.
     /// On implies the two-half mode of `QWEN4_PF_ATTN2`.
-    fn lm_stream(&self) -> (usize, usize, usize, usize) {
-        if df2_taps_enabled() { return (0, 0, 0, 0); }
+    fn lm_stream(&self) -> (usize, usize, usize, usize, usize) {
+        if df2_taps_enabled() { return (0, 0, 0, 0, 0); }
         let cells = pf_stream_cells();
-        if cells == 0 { return (0, 0, 0, 0); }
-        let Some(r) = self.res_gpu.as_ref() else { return (0, 0, 0, 0); };
+        if cells == 0 { return (0, 0, 0, 0, 0); }
+        let Some(r) = self.res_gpu.as_ref() else { return (0, 0, 0, 0, 0); };
         let hp = &self.hp;
-        if hp.n_head != 16 || hp.n_head_kv != 2 || hp.head_dim != 256 { return (0, 0, 0, 0); }
+        if hp.n_head != 16 || hp.n_head_kv != 2 || hp.head_dim != 256 || hp.kpool != 4 { return (0, 0, 0, 0, 0); }
         let tok = pf_stream_tok_bytes(hp.n_head, hp.head_dim, r.max_sel);
         let krow = hp.n_head_kv * kv_head_bytes(self.kv_fmt.0, hp.head_dim);
         let vrow = hp.n_head_kv * kv_head_bytes(self.kv_fmt.1, hp.head_dim);
-        (cells, tok, krow, vrow)
+        let part_tok = pf_stream_part_tok_bytes(hp.n_head, hp.head_dim);
+        (cells, tok, krow, vrow, part_tok)
     }
 
     /// Phase-B-only scratch of `prefill_lm2` for a piece of `pre_s` tokens: the expert-step
@@ -16703,17 +16814,18 @@ impl<'a> Model<'a> {
     /// (`lm_arena_inside_bytes`), where Phase A's dead regions carry it for free.
     /// `attn2_tok` is the per-token bytes of the `QWEN4_PF_ATTN2` piece-wide buffers
     /// (0 when off): they add their whole carve, `attn2_piece_bytes(pre_s, attn2_tok)`.
-    /// `stream_tok`/`stream_tile_cells`/`stream_krow`/`stream_vrow` are the compact carves,
-    /// the tile size and the K/V row bytes of `QWEN4_PF_STREAM` (all 0 when off): they add only the
-    /// two tile buffers (`pf_stream_extra_bytes`) when the compact block fits inside this piece's
-    /// Phase-B scratch behind the wide arena (`pf_stream_fits_inside`), beside the (then zero)
-    /// `attn2` carve, and the whole `pf_stream_piece_bytes(pre_s, ..)` when it does not.
+    /// `stream_tok`/`stream_tile_cells`/`stream_krow`/`stream_vrow`/`stream_part_tok` are the
+    /// compact carves, the tile size, the K/V row bytes and the partials bytes a token of
+    /// `QWEN4_PF_STREAM` (all 0 when off): they add only the two tile buffers and the partials
+    /// (`pf_stream_extra_bytes`) when the compact block fits inside this piece's Phase-B scratch
+    /// behind the wide arena (`pf_stream_fits_inside`), beside the (then zero) `attn2` carve, and
+    /// the whole `pf_stream_piece_bytes(pre_s, ..)` when it does not.
     fn lm_required_cache_bytes_for(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
         pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
         n_bufs: usize, buf_experts: usize, comb_res: bool, wide_bytes: usize, attn2_tok: usize,
-        stream_tok: usize, stream_tile_cells: usize, stream_krow: usize, stream_vrow: usize,
+        stream_tok: usize, stream_tile_cells: usize, stream_krow: usize, stream_vrow: usize, stream_part_tok: usize,
     ) -> usize {
         let align256 = |n: usize| (n + 255) / 256 * 256;
         let hcd = HC * n_embd;
@@ -16741,7 +16853,7 @@ impl<'a> Model<'a> {
             + align256(n_layer * 16)
             + if wide_bytes <= inside { 0 } else { wide_bytes }
             + attn2_piece_bytes(pre_s, attn2_tok)
-            + pf_stream_extra_bytes(pre_s, stream_tok, stream_tile_cells, stream_krow, stream_vrow, wide_bytes, inside)
+            + pf_stream_extra_bytes(pre_s, stream_tok, stream_tile_cells, stream_krow, stream_vrow, stream_part_tok, wide_bytes, inside)
     }
 
     /// Total expert-cache bytes required by `prefill_lm2` for a super-chunk of `pre_s` tokens
@@ -16751,12 +16863,12 @@ impl<'a> Model<'a> {
         n_embd: usize, n_ff_exp: usize, n_used: usize,
         pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
         n_lay_bufs: usize, wide_bytes: usize, attn2_tok: usize,
-        stream_tok: usize, stream_tile_cells: usize, stream_krow: usize, stream_vrow: usize,
+        stream_tok: usize, stream_tile_cells: usize, stream_krow: usize, stream_vrow: usize, stream_part_tok: usize,
     ) -> usize {
         Self::lm_required_cache_bytes_for(
             n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
             pre_s, routed_x_bytes, gate_up_bytes, n_lay_bufs, n_expert, true, wide_bytes, attn2_tok,
-            stream_tok, stream_tile_cells, stream_krow, stream_vrow,
+            stream_tok, stream_tile_cells, stream_krow, stream_vrow, stream_part_tok,
         )
     }
 
@@ -16765,12 +16877,12 @@ impl<'a> Model<'a> {
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
         pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize, wide_bytes: usize, attn2_tok: usize,
-        stream_tok: usize, stream_tile_cells: usize, stream_krow: usize, stream_vrow: usize,
+        stream_tok: usize, stream_tile_cells: usize, stream_krow: usize, stream_vrow: usize, stream_part_tok: usize,
     ) -> usize {
         Self::lm_required_cache_bytes_nbufs(
             n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
             pre_s, routed_x_bytes, gate_up_bytes, 2, wide_bytes, attn2_tok,
-            stream_tok, stream_tile_cells, stream_krow, stream_vrow,
+            stream_tok, stream_tile_cells, stream_krow, stream_vrow, stream_part_tok,
         )
     }
 
@@ -16784,12 +16896,12 @@ impl<'a> Model<'a> {
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
         min_s: usize, n_tok: usize, routed_x_bytes: usize, gate_up_bytes: usize, cbytes: usize, wide_bytes: usize, attn2_tok: usize,
-        stream_tok: usize, stream_tile_cells: usize, stream_krow: usize, stream_vrow: usize,
+        stream_tok: usize, stream_tile_cells: usize, stream_krow: usize, stream_vrow: usize, stream_part_tok: usize,
     ) -> (usize, usize) {
         let comb_res = envv("QWEN4_NO_COMBRES").is_none();
         let need = |nb: usize, q: usize, s: usize| Self::lm_required_cache_bytes_for(
             n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used, s, routed_x_bytes, gate_up_bytes, nb, q, comb_res, wide_bytes, attn2_tok,
-            stream_tok, stream_tile_cells, stream_krow, stream_vrow,
+            stream_tok, stream_tile_cells, stream_krow, stream_vrow, stream_part_tok,
         );
         let two_fit = |q: usize| need(2, q, min_s.max(1)) <= cbytes;
         // whole layers: two buffers when they fit, as before the expert windows
@@ -16855,14 +16967,14 @@ impl<'a> Model<'a> {
         let (_, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(hp.n_embd, hp.n_ff_exp);
         let (_, wide_bytes) = self.lm_wide();
         let attn2_tok = self.lm_attn2_tok();
-        let (stream_cells, stream_tok, stream_krow, stream_vrow) = self.lm_stream();
+        let (stream_cells, stream_tok, stream_krow, stream_vrow, stream_part_tok) = self.lm_stream();
         let pre_s = n_tok.min(256).max(1);
-        let (n_bufs, q) = Self::lm_buffers(hp.n_layer, hp.n_expert, slot, hp.n_embd, hp.n_ff_exp, hp.n_used, pre_s, n_tok, routed_x_bytes, gate_up_bytes, cbytes, wide_bytes, attn2_tok, stream_tok, stream_cells, stream_krow, stream_vrow);
+        let (n_bufs, q) = Self::lm_buffers(hp.n_layer, hp.n_expert, slot, hp.n_embd, hp.n_ff_exp, hp.n_used, pre_s, n_tok, routed_x_bytes, gate_up_bytes, cbytes, wide_bytes, attn2_tok, stream_tok, stream_cells, stream_krow, stream_vrow, stream_part_tok);
         let need = Self::lm_required_cache_bytes_for(
             hp.n_layer, hp.n_expert, slot,
             hp.n_embd, hp.n_ff_exp, hp.n_used,
             pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q, envv("QWEN4_NO_COMBRES").is_none(), wide_bytes, attn2_tok,
-            stream_tok, stream_cells, stream_krow, stream_vrow,
+            stream_tok, stream_cells, stream_krow, stream_vrow, stream_part_tok,
         );
         if cbytes < need { Some((cbytes, need)) } else { None }
     }
@@ -16905,7 +17017,7 @@ impl<'a> Model<'a> {
         // QWEN4_PF_STREAM (issue #81, step B): implies the two halves, and replaces the
         // piece-wide fused rows with the compact carves (below); 0 with DFlash2 taps on,
         // as `lm_attn2_tok` is (`lm_stream` checks the taps too).
-        let (stream_cells, stream_tok, stream_krow, stream_vrow) = if df2_on { (0, 0, 0, 0) } else { self.lm_stream() };
+        let (stream_cells, stream_tok, stream_krow, stream_vrow, stream_part_tok) = if df2_on { (0, 0, 0, 0, 0) } else { self.lm_stream() };
         let stream_on = stream_cells > 0;
         let stream_check = stream_on && pf_stream_check_on();
         let sub = if wide_n > 0 { wide_n } else { r.tb.min(envv("QWEN4_SUBMAX").and_then(|v| v.parse().ok()).unwrap_or(512)) };
@@ -16925,22 +17037,22 @@ impl<'a> Model<'a> {
         let (direct_x, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(ne, ff);
         let min_s = toks.len().min(256).max(1);
         let comb_res = envv("QWEN4_NO_COMBRES").is_none();
-        let (n_bufs, q_exp) = Self::lm_buffers(hp.n_layer, nx, slot, ne, ff, k, min_s, toks.len(), routed_x_bytes, gate_up_bytes, cbytes, wide_bytes, attn2_tok, stream_tok, stream_cells, stream_krow, stream_vrow);
+        let (n_bufs, q_exp) = Self::lm_buffers(hp.n_layer, nx, slot, ne, ff, k, min_s, toks.len(), routed_x_bytes, gate_up_bytes, cbytes, wide_bytes, attn2_tok, stream_tok, stream_cells, stream_krow, stream_vrow, stream_part_tok);
         let n_win = nx / q_exp;                     // expert windows a layer takes
         let lbuf = q_exp * slot;                    // bytes of one GPU expert buffer
-        let need_for = |pre_s: usize| Self::lm_required_cache_bytes_for(hp.n_layer, nx, slot, ne, ff, k, pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q_exp, comb_res, wide_bytes, attn2_tok, stream_tok, stream_cells, stream_krow, stream_vrow);
+        let need_for = |pre_s: usize| Self::lm_required_cache_bytes_for(hp.n_layer, nx, slot, ne, ff, k, pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q_exp, comb_res, wide_bytes, attn2_tok, stream_tok, stream_cells, stream_krow, stream_vrow, stream_part_tok);
         // the arena counts against the cache only outside the expert step's scratch; the staging
         // fit and the per-token seed below use the smallest piece (the largest extra), while the
         // exact `need_for` (per-piece extra) governs the super-chunk size and the piece count below
         let wide_extra = |s: usize| if wide_bytes <= Self::lm_arena_inside_bytes(hp.n_layer, nx, k, ff, ne, s, routed_x_bytes, gate_up_bytes, comb_res, n_win) { 0 } else { wide_bytes };
-        let attn2_extra = |s: usize| attn2_piece_bytes(s, attn2_tok) + pf_stream_extra_bytes(s, stream_tok, stream_cells, stream_krow, stream_vrow, wide_bytes, Self::lm_arena_inside_bytes(hp.n_layer, nx, k, ff, ne, s, routed_x_bytes, gate_up_bytes, comb_res, n_win));
+        let attn2_extra = |s: usize| attn2_piece_bytes(s, attn2_tok) + pf_stream_extra_bytes(s, stream_tok, stream_cells, stream_krow, stream_vrow, stream_part_tok, wide_bytes, Self::lm_arena_inside_bytes(hp.n_layer, nx, k, ff, ne, s, routed_x_bytes, gate_up_bytes, comb_res, n_win));
         let overlap_experts = match envv("QWEN4_PREFILL_DMA_OVERLAP").as_deref() {
             Some("1") => true,
             Some("0") => false,
             _ => n_bufs == 1 || n_win > 1,
         };
         let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4
-            + (k + 1) * (routed_x_bytes + gate_up_bytes + q8b(ff) + ne * 4) + if comb_res { 0 } else { ne * 4 } + 2 * k * 4 + attn2_tok + stream_tok;
+            + (k + 1) * (routed_x_bytes + gate_up_bytes + q8b(ff) + ne * 4) + if comb_res { 0 } else { ne * 4 } + 2 * k * 4 + attn2_tok + stream_tok + stream_part_tok;
         // host K/V: room for one layer's whole K/V (the layer-major prefill needs one layer at a time)
         let hbf = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let (krow, vrow) = (hp.n_head_kv * hbf(self.kv_fmt.0), hp.n_head_kv * hbf(self.kv_fmt.1));
@@ -17005,12 +17117,13 @@ impl<'a> Model<'a> {
         }
         // QWEN4_PF_STREAM (issue #81, step B; compact block inside the expert step's scratch, step B2):
         // the compact piece-wide carves (Q, gate, selections, counts, accumulator records), then the K
-        // and V tile buffers. The attention output of a layer reuses the Q carve: half 1 of the next
-        // layer writes it again only after this layer's second half has read the output (the loop below
+        // and V tile buffers, then one tile pass of partials (step B5). The attention output of a
+        // layer reuses the Q carve: half 1 of the next layer writes it again only after this
+        // layer's second half has read the output (the loop below
         // orders both). The compact block is live only between the halves, while the Phase-B scratch is
         // dead, so when it fits there (`pf_stream_fits_inside`: behind the wide arena when that arena is
         // inside the scratch too, both live during the halves) it sits at that scratch's start (right
-        // after the arena) and is not carved at the end; the planner then adds only the tile buffers.
+        // after the arena) and is not carved at the end; the planner then adds only the tile buffers and partials.
         // Otherwise it is carved at the end, after the K/V staging, as before.
         let phase_b_bytes = Self::lm_phase_b_bytes(hp.n_layer, nx, k, ff, ne, PRE_S, routed_x_bytes, gate_up_bytes, comb_res, n_win);
         let arena_inside_bytes = Self::lm_arena_inside_bytes(hp.n_layer, nx, k, ff, ne, PRE_S, routed_x_bytes, gate_up_bytes, comb_res, n_win);
@@ -17026,6 +17139,7 @@ impl<'a> Model<'a> {
         let stream_acc_all = stream_selcnt_all + (PRE_S * 4) as u64;
         let stream_tilek = if stream_on { carve(stream_cells * stream_krow) } else { 0 };
         let stream_tilev = if stream_on { carve(stream_cells * stream_vrow) } else { 0 };
+        let stream_part = if stream_on { carve(PRE_S * stream_part_tok) } else { 0 };
         if stream_on {
             assert!(stream_base + (stream_tok_all as u64) <= cbase + (cbytes as u64), "QWEN4_PF_STREAM buffers {stream_base}+{stream_tok_all} outside the expert cache {cbase}+{cbytes}");
             // the one block is rounded up to 256 bytes; the parts must end within that rounding of its end
@@ -17037,10 +17151,12 @@ impl<'a> Model<'a> {
                 assert!(stream_base + (stream_tok_all as u64) <= hot_d, "QWEN4_PF_STREAM compact block {stream_base}+{stream_tok_all} reaches the slot tables at {hot_d}");
                 if stage_kv { assert!(stream_base + (stream_tok_all as u64) <= kst, "QWEN4_PF_STREAM compact block {stream_base}+{stream_tok_all} reaches the K/V staging region at {kst}"); }
             } else {
-                assert_eq!(stream_tilev + (stream_cells * stream_vrow) as u64, stream_base + (pf_stream_piece_bytes(PRE_S, stream_tok, stream_cells, stream_krow, stream_vrow) as u64), "QWEN4_PF_STREAM carves do not match the planner's piece bytes");
+                assert_eq!(stream_part + (pf_stream_part_bytes(PRE_S, stream_part_tok) as u64), stream_base + (pf_stream_piece_bytes(PRE_S, stream_tok, stream_cells, stream_krow, stream_vrow, stream_part_tok) as u64), "QWEN4_PF_STREAM carves do not match the planner's piece bytes");
             }
+            assert_eq!(stream_tilev + (stream_cells * stream_vrow) as u64, stream_part, "QWEN4_PF_STREAM tile buffers are not right before the partials pass");
+            assert!(stream_part + (PRE_S * stream_part_tok) as u64 <= cbase + (cbytes as u64), "QWEN4_PF_STREAM partials {stream_part}+{} outside the expert cache {cbase}+{cbytes}", PRE_S * stream_part_tok);
             assert!(stream_tilev + (stream_cells * stream_vrow) as u64 <= cbase + (cbytes as u64), "QWEN4_PF_STREAM tile buffers {stream_tilek}+{} outside the expert cache {cbase}+{cbytes}", stream_cells * (stream_krow + stream_vrow));
-            eprintln!("[qwen4] prefill: QWEN4_PF_STREAM on: tiles of {} cells; compact Q, gate, selections and accumulators {:.1} MB ({} bytes a token, {} tokens a piece, {}), tile buffers {:.1} MB", stream_cells, stream_tok_all as f64 / 1e6, stream_tok, PRE_S, if stream_inside { "inside the scratch of the expert step" } else { "carved after it" }, (stream_cells * (stream_krow + stream_vrow)) as f64 / 1e6);
+            eprintln!("[qwen4] prefill: QWEN4_PF_STREAM on: tiles of {} cells; compact Q, gate, selections and accumulators {:.1} MB ({} bytes a token, {} tokens a piece, {}), tile buffers {:.1} MB, tile partials {:.1} MB", stream_cells, stream_tok_all as f64 / 1e6, stream_tok, PRE_S, if stream_inside { "inside the scratch of the expert step" } else { "carved after it" }, (stream_cells * (stream_krow + stream_vrow)) as f64 / 1e6, (PRE_S * stream_part_tok) as f64 / 1e6);
         }
         let wide_base = if wide_inside { xg_all } else if wide_n > 0 { carve(wide_bytes) } else { 0 };
         if wide_n > 0 {
@@ -17413,11 +17529,15 @@ impl<'a> Model<'a> {
                             c0 += len;
                         }
                         if stream_on {
-                            // QWEN4_PF_STREAM (issue #81, step B): the streamed attention of this
+                            // QWEN4_PF_STREAM (issue #81, steps B and B5): the streamed attention of this
                             // layer over the whole piece, between the two halves. Each tile copies
                             // this layer's K and V rows for its cells from the pinned host arrays
                             // (or the staged VRAM copies, or the VRAM store) into the tile buffers
-                            // on the prefill stream, then one CTA a token adds them.
+                            // on the prefill stream, then the tensor-core kernel derived from
+                            // `q4_attn_tc` runs over the piece's 16-token groups on that tile
+                            // (Q, selections and counts from the compact carves, its own causality
+                            // and selection masks), and its partials are merged into the running
+                            // accumulator records before the next tile.
                             let (kc_store, vc_store) = match &gl.mix { GMix::Attn { kc, vc, .. } => (kc, vc), _ => unreachable!() };
                             let copy_tile = |dst: u64, vram_base: u64, store: &KvStore, off: usize, bytes: usize| -> Result<(), String> {
                                 if bytes == 0 { return Ok(()); }
@@ -17446,11 +17566,20 @@ impl<'a> Model<'a> {
                                 let cntc = hi - lo;
                                 copy_tile(stream_tilek, kst, kc_store, lo * stream_krow, cntc * stream_krow)?;
                                 copy_tile(stream_tilev, vst, vc_store, lo * stream_vrow, cntc * stream_vrow)?;
-                                let (mut t0, mut t1, mut t2, mut t3, mut t4, mut t5) = (stream_base, stream_tilek, stream_tilev, stream_acc_all, stream_selc_all, stream_selcnt_all);
-                                let (mut t6, mut t7, mut t8, mut t9) = (pos_base as i32, lo as i32, hi as i32, (j == 0) as i32);
-                                let (mut t10, mut t11, mut t12, mut t13) = (hp.n_head as i32, hp.n_head_kv as i32, hp.head_dim as i32, 1.0f32 / (hp.head_dim as f32).sqrt());
-                                let (mut t14, mut t15, mut t16) = (r.max_sel as i32, self.kv_fmt.0, self.kv_fmt.1);
-                                self.rl(r.f.attn_stream, (n as u32, 1, 1), 512, &mut [cp(&mut t0), cp(&mut t1), cp(&mut t2), cp(&mut t3), cp(&mut t4), cp(&mut t5), cp(&mut t6), cp(&mut t7), cp(&mut t8), cp(&mut t9), cp(&mut t10), cp(&mut t11), cp(&mut t12), cp(&mut t13), cp(&mut t14), cp(&mut t15), cp(&mut t16)]);
+                                // the tile's block range (pool blocks of `kpool` cells; `lo` is a
+                                // multiple of `stream_cells`, a power of two >= 8192, and the stream
+                                // is gated on `kpool == 4`, so the first tile block starts at `lo`)
+                                let tile_blk0 = (lo / hp.kpool) as i32;
+                                let tile_blk1 = ((hi + hp.kpool - 1) / hp.kpool) as i32;
+                                assert_eq!(tile_blk0 * (hp.kpool as i32), lo as i32, "streamed tile does not start on a pool block");
+                                let (mut t0, mut t1, mut t2, mut t3) = (stream_base, stream_tilek, stream_tilev, stream_part);
+                                let (mut t4, mut t5, mut t6, mut t7) = (pos_base as i32, n as i32, hp.n_head as i32, hp.n_head_kv as i32);
+                                let (mut t8, mut t9, mut t10) = (stream_selc_all, r.max_sel as i32, stream_selcnt_all);
+                                let (mut t11, mut t12, mut t13, mut t14) = (tile_blk1 - tile_blk0, 0u64, stream_tilek, stream_tilev);
+                                let (mut t15, mut t16, mut t17, mut t18, mut t19) = (self.kv_fmt.0, self.kv_fmt.1, tile_blk0, tile_blk1, cntc as i32);
+                                self.rl(r.f.attn_stream_tc, (hp.n_head_kv as u32, ((n + 15) / 16) as u32, 1), 256, &mut [cp(&mut t0), cp(&mut t1), cp(&mut t2), cp(&mut t3), cp(&mut t4), cp(&mut t5), cp(&mut t6), cp(&mut t7), cp(&mut t8), cp(&mut t9), cp(&mut t10), cp(&mut t11), cp(&mut t12), cp(&mut t13), cp(&mut t14), cp(&mut t15), cp(&mut t16), cp(&mut t17), cp(&mut t18), cp(&mut t19)]);
+                                let (mut m0, mut m1, mut m2, mut m3, mut m4) = (stream_part, stream_acc_all, hp.n_head as i32, hp.head_dim as i32, (j == 0) as i32);
+                                self.rl(r.f.attn_stream_merge, (hp.n_head as u32, n as u32, 1), hp.head_dim as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4)]);
                             }
                             if do_check {
                                 // QWEN4_PF_STREAM_CHECK: the existing path (`r_attn` Second) for the
@@ -19750,8 +19879,8 @@ mod lm_cache_tests {
     fn small_expert_cache_triggers_chunked_fallback_and_large_allows_lm() {
         // Qwen4-35B-A3B geometry
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_000, 2048, 512, 8);
-        let need_2buf = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 0, 0, 0, 0, 0, 0);
-        let need_1buf = Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 1, 0, 0, 0, 0, 0, 0);
+        let need_2buf = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 0, 0, 0, 0, 0, 0, 0);
+        let need_1buf = Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 1, 0, 0, 0, 0, 0, 0, 0);
         // 250 slots (0.475 GB) is below 1-buffer minimum and falls back to chunked
         assert!(250 * slot < need_1buf, "250 slots ({}) must be below 1-buf need ({})", 250 * slot, need_1buf);
         // 360 slots (0.684 GB, 4.0 GB VRAM budget!) fits 1-buffer layer-major prefill
@@ -19771,7 +19900,7 @@ mod lm_cache_tests {
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
         let (rx, gu) = (q8b(ne), 0);      // compact gate|up, routed rows gathered
         let a = |n: usize| (n + 255) / 256 * 256;
-        let for_ = |pre_s: usize, nb: usize, q: usize, comb_res: bool| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, rx, gu, nb, q, comb_res, 0, 0, 0, 0, 0, 0);
+        let for_ = |pre_s: usize, nb: usize, q: usize, comb_res: bool| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, rx, gu, nb, q, comb_res, 0, 0, 0, 0, 0, 0, 0);
         let (whole, win) = (for_(2021, 1, n_expert, true), for_(2021, 1, 64, true));
         let ntile = (2021 * k + 63) / 64 + n_expert + 1;
         // 192 experts less in the buffer, three slot tables more a layer, and the tile list of a window
@@ -19779,8 +19908,8 @@ mod lm_cache_tests {
         let cbytes = 307 * slot;
         assert!(whole > cbytes && win <= cbytes, "a 2,021-token super-chunk: whole layer {whole}, 64-expert window {win}, cache {cbytes}");
         // the whole-layer functions keep their numbers
-        assert_eq!(Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 1, 0, 0, 0, 0, 0, 0), for_(256, 1, n_expert, true));
-        assert_eq!(Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 0, 0, 0, 0, 0, 0), for_(256, 2, n_expert, true));
+        assert_eq!(Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 1, 0, 0, 0, 0, 0, 0, 0), for_(256, 1, n_expert, true));
+        assert_eq!(Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 0, 0, 0, 0, 0, 0, 0), for_(256, 2, n_expert, true));
         // two 64-expert buffers are 128 experts: still less than one layer buffer
         assert!(for_(256, 2, 64, true) < for_(256, 1, n_expert, true));
         // without the fused combine the unfused output rows are back
@@ -19793,7 +19922,7 @@ mod lm_cache_tests {
     fn expert_windows_hold_a_4k_prompt_in_one_super_chunk() {
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
         let cbytes = 307 * slot;
-        let need = |pre_s: usize, q: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, q, true, 0, 0, 0, 0, 0, 0);
+        let need = |pre_s: usize, q: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, q, true, 0, 0, 0, 0, 0, 0, 0);
         assert!(need(3840, 64) <= cbytes && need(4096, 64) > cbytes);
         assert!(need(4096, 32) <= cbytes);
         // at the prompt's own length the 64-expert buffer is 0.42 MB short (a Q8_1 row is 36 bytes a block of 32)
@@ -19821,7 +19950,7 @@ mod lm_cache_tests {
     #[test]
     fn wide_arena_bytes_are_part_of_the_scratch() {
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
-        let need = |pre_s: usize, wide: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, q8b(ne), 0, 1, 32, true, wide, 0, 0, 0, 0, 0);
+        let need = |pre_s: usize, wide: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, q8b(ne), 0, 1, 32, true, wide, 0, 0, 0, 0, 0, 0);
         assert_eq!(need(256, 5_000_000), need(256, 0), "5 MB fits inside the phase-B scratch at 256 tokens");
         let huge = 500_000_000usize;
         assert_eq!(need(256, huge) - need(256, 0), huge, "past the scratch the arena adds exactly its bytes");
@@ -20001,7 +20130,7 @@ mod default_switches_tests {
             idx_heads: 4, idx_dim: 128, idx_topk: 2048, kpool: 4,
         };
         let arena = abufs_bytes_v2(&hp, 16, 256);
-        let need = |pre_s: usize, wide: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, 32, true, wide, 0, 0, 0, 0, 0);
+        let need = |pre_s: usize, wide: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, 32, true, wide, 0, 0, 0, 0, 0, 0);
         assert_eq!(need(4041, arena), need(4041, 0), "the arena fits inside the scratch at 4,041 tokens");
         assert_eq!(need(256, arena) - need(256, 0), arena, "at 256 tokens the scratch is smaller than the arena");
     }
@@ -20013,39 +20142,63 @@ mod default_switches_tests {
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
         let tok = attn2_tok_bytes(16, 2, 256, 2048 + 4);
         assert_eq!(tok, 61_460, "Q rows + fused projection rows + selection cells + counts a token");
-        let need = |pre_s: usize, a2: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, 32, true, 0, a2, 0, 0, 0, 0);
+        let need = |pre_s: usize, a2: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, 32, true, 0, a2, 0, 0, 0, 0, 0);
         assert_eq!(need(5385, tok) - need(5385, 0), attn2_piece_bytes(5385, tok));
         assert_eq!(need(5385, tok) - need(5385, 0), 330_962_176, "the carve adds exactly its bytes at 5,385 tokens");
         assert_eq!(need(256, tok) - need(256, 0), 15_733_760, "256 tokens: {} a token, already 256-aligned", tok);
         assert_eq!(attn2_piece_bytes(0, tok), 0, "an empty piece carves nothing");
     }
 
-    /// `QWEN4_PF_STREAM` (issue #81, step B): the compact carves' bytes, at the real shape
+    /// `QWEN4_PF_STREAM` (issue #81, steps B and B5): the compact carves' bytes, at the real shape
     /// (nh 16, nkv 2, hd 256, max_sel 2052, a 320-byte K/V row from nvfp4c) and 3,200 tokens. The
-    /// compact block fits inside the Phase-B scratch there, so the planner adds only the tiles
-    /// (step B2; the not-fitting cases are in `pf_stream_compact_block_inside_the_phase_b_scratch`).
+    /// compact block fits inside the Phase-B scratch there, so the planner adds only the tiles and
+    /// one partials pass (step B2/B5; the not-fitting cases are in
+    /// `pf_stream_compact_block_inside_the_phase_b_scratch`).
     #[test]
     fn pf_stream_carves_add_exactly_their_bytes() {
         let tok = pf_stream_tok_bytes(16, 256, 2048 + 4);
         // Q + gate (nh*hd each) + selections + counts + accumulators (nh*(hd+2)); no Q8_1 rows
         assert_eq!(tok, 16 * 256 * 4 + 16 * 256 * 4 + (2048 + 4) * 4 + 4 + 16 * (256 + 2) * 4, "per token");
         assert_eq!(tok, 57_492, "16,384 Q + 16,384 gate + 8,208 selections + 4 counts + 16,512 accumulators");
-        let piece = pf_stream_piece_bytes(3200, tok, 65536, 320, 320);
-        assert_eq!(piece, 3200 * tok + 2 * 65536 * 320, "every carve is already 256-aligned");
-        assert_eq!(piece, 225_917_440, "183,974,400 compact + 41,943,040 tile buffers at 3,200 tokens");
+        let part_tok = pf_stream_part_tok_bytes(16, 256);
+        assert_eq!(part_tok, 16_512, "one partial record a head: (256 + 2) floats");
+        assert_eq!(pf_stream_part_bytes(4894, part_tok), 80_809_728, "partials at 4,894 tokens: 4,894 * 16,512, already 256-aligned");
+        let piece = pf_stream_piece_bytes(3200, tok, 65536, 320, 320, part_tok);
+        assert_eq!(piece, 3200 * tok + 2 * 65536 * 320 + 3200 * part_tok, "every carve is already 256-aligned");
+        assert_eq!(piece, 278_755_840, "183,974,400 compact + 41,943,040 tile buffers + 52,838,400 partials at 3,200 tokens");
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
         let need = |pre_s: usize, st: usize, tc: usize| Model::lm_required_cache_bytes_for(
             n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, 32, true, 0, 0,
-            st, tc, if tc > 0 { 320 } else { 0 }, if tc > 0 { 320 } else { 0 });
-        assert_eq!(need(3200, tok, 65536) - need(3200, 0, 0), pf_stream_tile_bytes(65536, 320, 320), "the compact block fits inside the scratch at 3,200 tokens: only the tiles are added");
-        assert_eq!(need(3200, tok, 65536) - need(3200, 0, 0), 41_943_040);
-        assert_eq!(pf_stream_piece_bytes(0, tok, 0, 0, 0), 0, "off carves nothing");
+            st, tc, if tc > 0 { 320 } else { 0 }, if tc > 0 { 320 } else { 0 }, if tc > 0 { part_tok } else { 0 });
+        assert_eq!(need(3200, tok, 65536) - need(3200, 0, 0), pf_stream_tile_bytes(65536, 320, 320) + pf_stream_part_bytes(3200, part_tok), "the compact block fits inside the scratch at 3,200 tokens: only the tiles and partials are added");
+        assert_eq!(need(3200, tok, 65536) - need(3200, 0, 0), 94_781_440);
+        assert_eq!(pf_stream_piece_bytes(0, tok, 0, 0, 0, part_tok), 0, "off carves nothing");
+    }
+
+    /// Step B5 derivation (issue #81): each substitution the streamed tensor-core kernel relies on
+    /// occurs exactly once in the extracted `q4_attn_tc` source, and the derived kernel carries
+    /// the tile changes and none of the old slotted/host load. Pure: no GPU, no compilation.
+    #[test]
+    fn pf_stream_attn_tc_is_derived_from_q4_attn_tc_by_exact_substitutions() {
+        let old = pf_stream_attn_tc_old_source();
+        for target in [PF_STREAM_TC_OLD_NAME, PF_STREAM_TC_OLD_TAIL, PF_STREAM_TC_OLD_RANGE, PF_STREAM_TC_OLD_LOAD] {
+            assert_eq!(old.matches(target).count(), 1, "substitution target must occur exactly once in q4_attn_tc: {}", &target[..target.len().min(60)]);
+        }
+        let derived = pf_stream_attn_tc_kernel();
+        assert!(derived.contains(PF_STREAM_TC_NEW_NAME), "derived kernel has the new name");
+        assert!(derived.contains(PF_STREAM_TC_NEW_TAIL), "derived kernel takes the tile block range and cell count");
+        assert!(derived.contains("int r0 = tile_blk0, r1 = tile_blk1;"), "derived kernel scans only the tile's blocks");
+        assert!(derived.contains("int cs = (ui < nu) ? ((cell >> 2) - tile_blk0) : -1;"), "derived kernel slots every block at block - tile_blk0");
+        assert!(!derived.contains("btab[cell >> 2]"), "derived kernel has no block-cache/host load left");
+        assert!(!derived.contains("q4_attn_tc2"), "derived kernel is q4_attn_tc, not q4_attn_tc2");
+        // the source it is appended to keeps the old kernel untouched
+        assert!(resident_ptx_source().contains(PF_STREAM_MERGE_CU.trim()), "resident source appends the merge kernel");
     }
 
     /// `QWEN4_PF_STREAM` with the compact block inside the Phase-B scratch (step B2): at the real
-    /// shape and 5,385 tokens the planner adds only the two tile buffers; past the scratch it adds
-    /// the block and the tiles; with the wide arena on, both must fit together for the block (placed
-    /// right after the arena) to be inside.
+    /// shape and 5,385 tokens the planner adds only the two tile buffers and the partials pass
+    /// (step B5); past the scratch it adds the block, the tiles and the partials; with the wide
+    /// arena on, both must fit together for the block (placed right after the arena) to be inside.
     #[test]
     fn pf_stream_compact_block_inside_the_phase_b_scratch() {
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
@@ -20053,6 +20206,9 @@ mod default_switches_tests {
         assert_eq!(tok, 57_492);
         let tiles = pf_stream_tile_bytes(65536, 320, 320);
         assert_eq!(tiles, 41_943_040, "two 65,536-cell tile buffers of 320-byte rows");
+        let part_tok = pf_stream_part_tok_bytes(16, 256);
+        let parts5385 = pf_stream_part_bytes(5385, part_tok);
+        assert_eq!(parts5385, 88_917_248, "partials at 5,385 tokens: 5,385 * 16,512 rounded up to 256");
         // the compact block at 5,385 tokens, buffer by buffer
         assert_eq!(5385 * 16 * 256 * 4, 88_227_840, "Q (and the same again for gate)");
         assert_eq!(5385 * (2048 + 4) * 4, 44_200_080, "selections");
@@ -20066,22 +20222,22 @@ mod default_switches_tests {
         assert!(compact <= inside(5385));
         let need = |pre_s: usize, wide: usize, st: usize, tc: usize| Model::lm_required_cache_bytes_for(
             n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, 32, true, wide, 0,
-            st, tc, if tc > 0 { 320 } else { 0 }, if tc > 0 { 320 } else { 0 });
-        assert_eq!(need(5385, 0, tok, 65536) - need(5385, 0, 0, 0), tiles, "fits inside: a piece's scratch is larger by exactly the two tile buffers");
-        assert_eq!(need(5385, 0, tok, 65536) - need(5385, 0, 0, 0), 41_943_040);
+            st, tc, if tc > 0 { 320 } else { 0 }, if tc > 0 { 320 } else { 0 }, if tc > 0 { part_tok } else { 0 });
+        assert_eq!(need(5385, 0, tok, 65536) - need(5385, 0, 0, 0), tiles + parts5385, "fits inside: a piece's scratch is larger by exactly the two tile buffers and the partials");
+        assert_eq!(need(5385, 0, tok, 65536) - need(5385, 0, 0, 0), 130_860_288);
         // does not fit: a wide arena past the scratch cannot carry the block behind it inside
         let huge = 500_000_000usize;
-        assert_eq!(need(3200, huge, tok, 65536) - need(3200, huge, 0, 0), pf_stream_piece_bytes(3200, tok, 65536, 320, 320), "past the scratch: the block and the tiles");
+        assert_eq!(need(3200, huge, tok, 65536) - need(3200, huge, 0, 0), pf_stream_piece_bytes(3200, tok, 65536, 320, 320, part_tok), "past the scratch: the block, the tiles and the partials");
         assert_eq!(need(3200, huge, 0, 0) - need(3200, 0, 0, 0), huge, "past the scratch the arena adds its own bytes too");
         // wide arena and block fit together at 3,200 tokens (inside 252,744,192 bytes there)
-        assert_eq!(need(3200, 50_000_000, tok, 65536) - need(3200, 50_000_000, 0, 0), tiles, "arena and block fit together: only the tiles");
+        assert_eq!(need(3200, 50_000_000, tok, 65536) - need(3200, 50_000_000, 0, 0), tiles + pf_stream_part_bytes(3200, part_tok), "arena and block fit together: only the tiles and partials");
         assert_eq!(need(3200, 50_000_000, 0, 0) - need(3200, 0, 0, 0), 0, "the arena alone fits inside");
-        // the arena fits alone but not with the block behind it: block and tiles are added
-        assert_eq!(need(3200, 100_000_000, tok, 65536) - need(3200, 100_000_000, 0, 0), pf_stream_piece_bytes(3200, tok, 65536, 320, 320), "arena and block do not fit together");
+        // the arena fits alone but not with the block behind it: block, tiles and partials are added
+        assert_eq!(need(3200, 100_000_000, tok, 65536) - need(3200, 100_000_000, 0, 0), pf_stream_piece_bytes(3200, tok, 65536, 320, 320, part_tok), "arena and block do not fit together");
         assert_eq!(need(3200, 100_000_000, 0, 0) - need(3200, 0, 0, 0), 0, "the arena alone still fits inside");
         assert!(pf_stream_fits_inside(5385, tok, 0, inside(5385)));
         assert!(!pf_stream_fits_inside(3200, tok, 100_000_000, inside(3200)));
-        assert_eq!(pf_stream_extra_bytes(3200, tok, 65536, 320, 320, 0, inside(3200)), tiles);
+        assert_eq!(pf_stream_extra_bytes(3200, tok, 65536, 320, 320, part_tok, 0, inside(3200)), tiles + pf_stream_part_bytes(3200, part_tok));
     }
 
     /// The piece-wide bytes of the real shape at 5,385 tokens, buffer by buffer (issue #81).
