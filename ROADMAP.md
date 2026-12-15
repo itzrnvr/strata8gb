@@ -152,8 +152,18 @@ the host gather of the experts 1,601 ms and their upload 1,377 ms. Unsynced the 
   80 to 85 C from other work, 3 of 6 windows of sweep K were stopped and one was not run.
 - Step 2.1 of Gemini (a wider dense sub-chunk with scratch borrowed during the prefill) is mapped: a read-only study counts
   about 70 buffer uses in 10 functions and three helpers that fetch the resident buffers themselves (`rmv`, `rl_gdn_conv`,
-  `rl_gdn_rec`); the kernels already run at 512 rows where the plan says so. Step 1 (the functions take their work buffers as
-  raw addresses, no behaviour change) is in work on `wt/issue81-wide-sub`.
+  `rl_gdn_rec`); the kernels already run at 512 rows where the plan says so. Both steps are on the branch since `8a13e5e`
+  (`QWEN4_PF_SUB=N`, off by default): the functions take their work buffers as raw addresses (`ABufs`, `a3e009b`, reviewed
+  as no behaviour change), and with the switch on Phase A runs passes of N tokens in one arena carved from the expert
+  cache (`3b56a74`), with checks that panic instead of overrunning. Built on the PC at `14db53c` (`EBABB916`, 2 min 31 s);
+  the engine's test suite and the measurement of the switch are still to run.
+- **The arena is larger than estimated**: 107 MB for 256 rows, 214 MB for 512, 429 MB for 1,024 (4,041 tokens of scratch
+  are about 460 MB). At 4 GB a 4,041-token piece has about 94 MB to spare with two window buffers and 155 MB with one. So
+  `QWEN4_PF_SUB=256` there costs the second window buffer (one piece, one buffer), and 512 makes two pieces. The gain to
+  expect at 4 GB is small or none against two buffers; the estimate of "about 1 s" given to the owner on 15 Dec was wrong.
+  The clean measurement of the pass width is at 6 GB with the batch at 128, switch off against 512.
+- Sweep M (19:31) sent no request: with the stop at 80 C and the PC at 79 to 81 C from other work, the watchdog stopped
+  three windows before their first request and one was not judged.
 
 ### Open, in order
 1. A logit-level parity check inside the engine (the API returns no logprobs): the same prompt through the
