@@ -8309,116 +8309,90 @@ extern "C" __global__ void q4_attn_merge(const float* __restrict__ part, const f
     if (oq8 != nullptr) q8_1_put_warp(oq8 + (size_t)c * ((nh * hd) >> 5), h * hd + tid, val);
 }
 
-// ---- streamed prefill attention (QWEN4_PF_STREAM, issue #81, step B; throughput mapping, step B2): the
-// context's K/V of one attention layer is copied from host RAM to VRAM once per tile of cells; a CTA of 128
-// threads (4 warps) per token of the piece adds only the cells of its selection list (or, when selcnt is -1,
-// every cell) that lie in the tile and at or before its position -- the same set q4_attn_g/q4_attn_tc attend --
-// with the same arithmetic as q4_attn_g: the dot product over the f32 dequantised K, scaled afterwards
+// ---- streamed prefill attention (QWEN4_PF_STREAM, issue #81, step B; warp-a-head mapping, step B3): the
+// context's K/V of one attention layer is copied from host RAM to VRAM once per tile of cells; a CTA of 512
+// threads (16 warps) per token of the piece, warp w serving query head w and nothing else (warps 0..7 the
+// K/V head 0 rows, warps 8..15 the K/V head 1 rows; nh = 16, nkv = 2, hd = 256, checked by the host), adds
+// only the cells dealt to it -- the cells of its selection list (or, when selcnt is -1, every cell) that lie
+// in the tile and at or before its position -- the same set q4_attn_g/q4_attn_tc attend -- with the same
+// arithmetic as q4_attn_g and step B2 per head: the dot product over the f32 dequantised K, scaled afterwards
 // (`v * scale`, scale = 1/sqrt(hd) from the host), an online softmax per head, and the finish
 // (q4_pf_stream_finish) dividing by the running sum and applying the per-dimension sigmoid gate exactly as
-// q4_attn_merge does for one split. There is no shared memory and no barrier: warp w serves query heads
-// 4w..4w+3 (warps 0, 1 the K/V head 0 rows, warps 2, 3 the K/V head 1 rows; nh = 16, nkv = 2, hd = 256, checked
-// by the host), each lane holds 8 of the 256 dimensions of Q and of the accumulators a head (32 registers
-// apiece for the 4 heads), dequantises its K/V head's row itself (8 values a lane, used by its 4 heads) and
-// reduces its 4 dot products with warp shuffles. Accumulators are the partial records [tok][head] ->
-// (m, l, acc[hd]) in VRAM, carried across tiles; the first tile starts from m = -inf, l = 0, acc = 0 instead of
-// loading them, and a token with no cell in a non-first tile exits before touching them (on the first tile it
-// still writes those initial records, as step B did, so a later tile that does have cells loads them instead of
-// the previous layer's records).
-extern "C" __global__ void __launch_bounds__(128, 1) q4_pf_stream_tile(const float* __restrict__ qbuf,
+// q4_attn_merge does for one split. Each warp walks the token's selection list on its own, counting the
+// filtered cells j = 0..n-1 in list order (the same filtered list in every warp), and cell j belongs to
+// warp j % 16, so a warp gets about n / 16 cells. Each lane holds 8 of the 256 dimensions of Q and of the
+// accumulators of its one head, dequantises its K/V head's row itself (8 values a lane) and reduces its one
+// dot product with warp shuffles. There is no shared memory and no barrier. Accumulators are the partial
+// records [tok][head] -> (m, l, acc[hd]) in VRAM, carried across tiles: at the start a warp loads its head's
+// record, unless this is the first tile, which starts from m = -inf, l = 0, acc = 0 in registers instead;
+// at the end it stores the record back, except that a warp that owned no cell of this tile stores nothing
+// on a non-first tile (its record is untouched), while on the first tile such a warp still stores the
+// initial record, exactly as step B2 did, so a later tile that does have cells for it loads it instead of
+// the previous layer's record.
+extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_stream_tile(const float* __restrict__ qbuf,
         const uint8_t* __restrict__ ktile, const uint8_t* __restrict__ vtile, float* __restrict__ acc,
         const int* __restrict__ selc, const int* __restrict__ selcnt, int pos_base, int tile_lo, int tile_hi,
         int first_tile, int nh, int nkv, int hd, float scale, int max_sel, int kf, int vf) {
     int tok = blockIdx.x;
     int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    int kvh = warp >> 1;
-    int hbase = warp * 4;
+    int kvh = warp >> 3;
     int pos = pos_base + tok;
     int cnt = selcnt[tok];
-    bool have = false;
-    if (cnt >= 0) {
-        const int* selh = selc + (size_t)tok * max_sel;
-        for (int j = 0; j < cnt; ++j) {
-            int cell = selh[j];
-            if (cell >= tile_lo && cell < tile_hi && cell <= pos) { have = true; break; }
-        }
-    } else {
-        have = tile_lo <= pos && tile_lo < tile_hi;
-    }
-    if (!have && !first_tile) return;
-    float q[4][8];
+    float q[8];
+    const float* qa = qbuf + ((size_t)tok * nh + warp) * hd;
 #pragma unroll
-    for (int hh = 0; hh < 4; ++hh) {
-        const float* qa = qbuf + ((size_t)tok * nh + hbase + hh) * hd;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) { int d = lane + 32 * i; q[hh][i] = qa[d]; }
-    }
-    float av[4][8];
-    float mv[4], lv[4];
+    for (int i = 0; i < 8; ++i) { int d = lane + 32 * i; q[i] = qa[d]; }
+    float av[8];
+    float mv, lv;
     if (first_tile) {
+        mv = -INFINITY; lv = 0.0f;
 #pragma unroll
-        for (int hh = 0; hh < 4; ++hh) {
-            mv[hh] = -INFINITY; lv[hh] = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) av[hh][i] = 0.0f;
-        }
+        for (int i = 0; i < 8; ++i) av[i] = 0.0f;
     } else {
+        const float* r = acc + ((size_t)tok * nh + warp) * (hd + 2);
+        mv = r[0]; lv = r[1];
 #pragma unroll
-        for (int hh = 0; hh < 4; ++hh) {
-            const float* r = acc + ((size_t)tok * nh + hbase + hh) * (hd + 2);
-            mv[hh] = r[0]; lv[hh] = r[1];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) { int d = lane + 32 * i; av[hh][i] = r[2 + d]; }
-        }
-    }
-    if (!have) {
-#pragma unroll
-        for (int hh = 0; hh < 4; ++hh) {
-            float* rp = acc + ((size_t)tok * nh + hbase + hh) * (hd + 2);
-            if (lane == 0) { rp[0] = mv[hh]; rp[1] = lv[hh]; }
-#pragma unroll
-            for (int i = 0; i < 8; ++i) { int d = lane + 32 * i; rp[2 + d] = av[hh][i]; }
-        }
-        return;
+        for (int i = 0; i < 8; ++i) { int d = lane + 32 * i; av[i] = r[2 + d]; }
     }
     int kb = kv_head_bytes(kf, hd), vb = kv_head_bytes(vf, hd);
     const int* sel = cnt >= 0 ? selc + (size_t)tok * max_sel : nullptr;
     int total = cnt >= 0 ? cnt : min(tile_hi, pos + 1) - tile_lo;
-    for (int j = 0; j < total; ++j) {
-        int cell = cnt >= 0 ? sel[j] : tile_lo + j;
+    bool have = false;
+    int j = 0;
+    for (int s = 0; s < total; ++s) {
+        int cell = cnt >= 0 ? sel[s] : tile_lo + s;
         if (cell < tile_lo || cell >= tile_hi || cell > pos) continue;
-        int cl = cell - tile_lo;
-        float kd[8];
-        const uint8_t* krowp = ktile + (size_t)(cl * nkv + kvh) * kb;
+        if ((j % 16) == warp) {
+            have = true;
+            int cl = cell - tile_lo;
+            float kd[8];
+            const uint8_t* krowp = ktile + (size_t)(cl * nkv + kvh) * kb;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) kd[i] = kv_get(kf, krowp, lane + 32 * i);
-        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+            for (int i = 0; i < 8; ++i) kd[i] = kv_get(kf, krowp, lane + 32 * i);
+            float p = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { float kv = kd[i]; p0 += q[0][i] * kv; p1 += q[1][i] * kv; p2 += q[2][i] * kv; p3 += q[3][i] * kv; }
-        float sc0 = warp_sum(p0) * scale;
-        float sc1 = warp_sum(p1) * scale;
-        float sc2 = warp_sum(p2) * scale;
-        float sc3 = warp_sum(p3) * scale;
-        float nm0 = fmaxf(mv[0], sc0), nm1 = fmaxf(mv[1], sc1), nm2 = fmaxf(mv[2], sc2), nm3 = fmaxf(mv[3], sc3);
-        float c0 = expf(mv[0] - nm0), c1 = expf(mv[1] - nm1), c2 = expf(mv[2] - nm2), c3 = expf(mv[3] - nm3);
-        float w0 = expf(sc0 - nm0), w1 = expf(sc1 - nm1), w2 = expf(sc2 - nm2), w3 = expf(sc3 - nm3);
-        float vd[8];
-        const uint8_t* vrowp = vtile + (size_t)(cl * nkv + kvh) * vb;
+            for (int i = 0; i < 8; ++i) { float kv = kd[i]; p += q[i] * kv; }
+            float sc = warp_sum(p) * scale;
+            float nm = fmaxf(mv, sc);
+            float c = expf(mv - nm);
+            float w = expf(sc - nm);
+            float vd[8];
+            const uint8_t* vrowp = vtile + (size_t)(cl * nkv + kvh) * vb;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) vd[i] = kv_get(vf, vrowp, lane + 32 * i);
+            for (int i = 0; i < 8; ++i) vd[i] = kv_get(vf, vrowp, lane + 32 * i);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { float vv = vd[i]; av[0][i] = av[0][i] * c0 + w0 * vv; av[1][i] = av[1][i] * c1 + w1 * vv; av[2][i] = av[2][i] * c2 + w2 * vv; av[3][i] = av[3][i] * c3 + w3 * vv; }
-        lv[0] = lv[0] * c0 + w0; lv[1] = lv[1] * c1 + w1; lv[2] = lv[2] * c2 + w2; lv[3] = lv[3] * c3 + w3;
-        mv[0] = nm0; mv[1] = nm1; mv[2] = nm2; mv[3] = nm3;
-    }
-    {
-#pragma unroll
-        for (int hh = 0; hh < 4; ++hh) {
-            float* rp = acc + ((size_t)tok * nh + hbase + hh) * (hd + 2);
-            if (lane == 0) { rp[0] = mv[hh]; rp[1] = lv[hh]; }
-#pragma unroll
-            for (int i = 0; i < 8; ++i) { int d = lane + 32 * i; rp[2 + d] = av[hh][i]; }
+            for (int i = 0; i < 8; ++i) { float vv = vd[i]; av[i] = av[i] * c + w * vv; }
+            lv = lv * c + w;
+            mv = nm;
         }
+        ++j;
+    }
+    if (!have && !first_tile) return;
+    {
+        float* rp = acc + ((size_t)tok * nh + warp) * (hd + 2);
+        if (lane == 0) { rp[0] = mv; rp[1] = lv; }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { int d = lane + 32 * i; rp[2 + d] = av[i]; }
     }
 }
 
@@ -17471,7 +17445,7 @@ impl<'a> Model<'a> {
                                 let (mut t6, mut t7, mut t8, mut t9) = (pos_base as i32, lo as i32, hi as i32, (j == 0) as i32);
                                 let (mut t10, mut t11, mut t12, mut t13) = (hp.n_head as i32, hp.n_head_kv as i32, hp.head_dim as i32, 1.0f32 / (hp.head_dim as f32).sqrt());
                                 let (mut t14, mut t15, mut t16) = (r.max_sel as i32, self.kv_fmt.0, self.kv_fmt.1);
-                                self.rl(r.f.attn_stream, (n as u32, 1, 1), 128, &mut [cp(&mut t0), cp(&mut t1), cp(&mut t2), cp(&mut t3), cp(&mut t4), cp(&mut t5), cp(&mut t6), cp(&mut t7), cp(&mut t8), cp(&mut t9), cp(&mut t10), cp(&mut t11), cp(&mut t12), cp(&mut t13), cp(&mut t14), cp(&mut t15), cp(&mut t16)]);
+                                self.rl(r.f.attn_stream, (n as u32, 1, 1), 512, &mut [cp(&mut t0), cp(&mut t1), cp(&mut t2), cp(&mut t3), cp(&mut t4), cp(&mut t5), cp(&mut t6), cp(&mut t7), cp(&mut t8), cp(&mut t9), cp(&mut t10), cp(&mut t11), cp(&mut t12), cp(&mut t13), cp(&mut t14), cp(&mut t15), cp(&mut t16)]);
                             }
                             if do_check {
                                 // QWEN4_PF_STREAM_CHECK: the existing path (`r_attn` Second) for the
