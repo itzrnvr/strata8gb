@@ -16196,9 +16196,9 @@ impl<'a> Model<'a> {
 
     /// The GPU expert buffers of the layer-major prefill in a cache of `cbytes` bytes, for a prompt of `n_tok` tokens:
     /// `(buffers, experts a buffer)`. Two whole-layer buffers when they fit with a super-chunk of at least `min_s` tokens,
-    /// else one; with expert windows one buffer unless `QWEN4_LM_WINBUF=2` asks for two. Without expert windows
-    /// (`QWEN4_LM_WIN=0`, or a switch that turns them off) a buffer is a layer; with them (the default) a window of `q`
-    /// experts, when the prompt needs it (`lm_plan_for`).
+    /// else one; with expert windows one buffer, or two when the prompt fits one piece with them
+    /// (`lm_two_window_buffers`). Without expert windows (`QWEN4_LM_WIN=0`, or a switch that turns them off) a buffer is a
+    /// layer; with them (the default) a window of `q` experts, when the prompt needs it (`lm_plan_for`).
     #[allow(clippy::too_many_arguments)]
     fn lm_buffers(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
@@ -16209,14 +16209,24 @@ impl<'a> Model<'a> {
         let need = |nb: usize, q: usize, s: usize| Self::lm_required_cache_bytes_for(
             n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used, s, routed_x_bytes, gate_up_bytes, nb, q, comb_res,
         );
-        let fit = |q: usize| {
-            // two windows only when asked for (QWEN4_LM_WINBUF=2) and they fit: a second buffer is a quarter of a layer
-            // that the super-chunk then cannot use
-            let two = q == n_expert || envv("QWEN4_LM_WINBUF").as_deref() == Some("2");
-            if two && need(2, q, min_s.max(1)) <= cbytes { (2, q) } else { (1, q) }
-        };
+        let two_fit = |q: usize| need(2, q, min_s.max(1)) <= cbytes;
+        // whole layers: two buffers when they fit, as before the expert windows
+        let whole = if two_fit(n_expert) { (2, n_expert) } else { (1, n_expert) };
         let q = Self::lm_window_experts(n_expert);
-        Self::lm_plan_for(envv("QWEN4_LM_WIN").is_some(), fit(n_expert), fit(q), n_tok, cbytes, need)
+        if q == n_expert { return whole; }
+        // the window: one buffer, or two when the prompt fits one piece with them. A second buffer is a window of 32 experts
+        // that the piece then cannot use, so a prompt of several pieces keeps one. Measured 15 Dec on the owner's PC at
+        // 4 GB, 4,041 tokens in one piece: 3.39 s with two buffers against 3.99 s with one.
+        let two = Self::lm_two_window_buffers(envv("QWEN4_LM_WINBUF"), two_fit(q), need(2, q, n_tok.max(1)) <= cbytes);
+        let window = if two { (2, q) } else { (1, q) };
+        Self::lm_plan_for(envv("QWEN4_LM_WIN").is_some(), whole, window, n_tok, cbytes, need)
+    }
+
+    /// Whether the expert window of the layer-major prefill has two GPU buffers. `QWEN4_LM_WINBUF=2` asks for two (when
+    /// `two_fit`); any other value asks for one. Unset, two by default when the prompt fits one piece with them
+    /// (`fits_prompt`): the second buffer overlaps the upload of the next window with the expert step of the current one.
+    fn lm_two_window_buffers(v: Option<&str>, two_fit: bool, fits_prompt: bool) -> bool {
+        match v { Some("2") => two_fit, Some(_) => false, None => fits_prompt && two_fit }
     }
 
     /// `lm_buffers` with its plans as arguments: `whole` and `window` are `(buffers, experts a buffer)` and `need` the
@@ -16229,7 +16239,7 @@ impl<'a> Model<'a> {
         asked: bool, whole: (usize, usize), window: (usize, usize), n_tok: usize, cbytes: usize,
         need: impl Fn(usize, usize, usize) -> usize,
     ) -> (usize, usize) {
-        if asked || whole == window { return window; }
+        if asked { return window; }
         if need(whole.0, whole.1, n_tok.max(1)) <= cbytes { whole } else { window }
     }
 
@@ -18961,6 +18971,21 @@ mod default_switches_tests {
         assert_eq!(Model::lm_plan_for(false, whole, window, 0, cbytes, need), whole, "an empty prompt fits with whole layers");
         assert_eq!(Model::lm_plan_for(false, (2, 256), window, 449, 600_000, need), (2, 256), "two whole-layer buffers when the prompt fits with them: as before the windows");
         assert_eq!(Model::lm_plan_for(false, (2, 256), window, 449, 380_000, need), window, "the prompt does not fit with them: the window");
+        assert_eq!(Model::lm_plan_for(false, (2, 256), (2, 32), 449, 600_000, need), (2, 256), "two window buffers change nothing for a prompt that whole layers hold");
+        assert_eq!(Model::lm_plan_for(false, (2, 256), (2, 32), 4041, 600_000, need), (2, 32), "one that they do not hold takes the window with its two buffers");
+    }
+
+    #[test]
+    fn the_window_gets_two_buffers_when_the_prompt_fits_one_piece_with_them() {
+        // (the value of QWEN4_LM_WINBUF, two fit for the smallest piece, the prompt fits one piece with two)
+        assert!(Model::lm_two_window_buffers(None, true, true), "unset: two by default when the prompt fits one piece with them");
+        assert!(!Model::lm_two_window_buffers(None, true, false), "a prompt of several pieces keeps one buffer: the second would cost it a piece");
+        assert!(!Model::lm_two_window_buffers(None, false, true), "two do not fit at all: one");
+        assert!(Model::lm_two_window_buffers(Some("2"), true, false), "QWEN4_LM_WINBUF=2 asks for two, whatever the prompt");
+        assert!(!Model::lm_two_window_buffers(Some("2"), false, false), "asked for, but they do not fit: one");
+        assert!(!Model::lm_two_window_buffers(Some("0"), true, true), "QWEN4_LM_WINBUF=0 asks for one");
+        assert!(!Model::lm_two_window_buffers(Some("1"), true, true));
+        assert!(!Model::lm_two_window_buffers(Some("abc"), true, true), "a value that is not 2 is one buffer, as before");
     }
 }
 

@@ -685,9 +685,9 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     kind: "number",
     group: INTERNAL,
     placeholder: "1",
-    unsetBehavior: "Unset: one buffer with expert windows (two whole-layer buffers without them).",
+    unsetBehavior: "Unset: two buffers when the prompt fits in one piece with them, else one (without expert windows: two whole-layer buffers when they fit). 2 always asks for two, 0 or 1 for one.",
     explanation:
-      "Two buffers let the GPU hold the next window's experts while it works on the current one. On the owner's PC at 4 GB this was no faster than one buffer, and the second buffer leaves less room for the piece itself.",
+      "Two buffers let the GPU hold the next window's experts while it works on the current one. On the owner's PC at 4 GB a 4,041-token prompt read in 3.39 s with two against 3.99 s with one. The second buffer leaves less room for the piece itself, so a longer prompt, which needs several pieces, keeps one.",
   },
   {
     key: "QWEN4_PRE_S",
