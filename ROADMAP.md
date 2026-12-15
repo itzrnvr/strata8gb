@@ -132,6 +132,20 @@ blocks are in VRAM (0.12 ms a token at 4K). Fifth step in work: run the old tens
 contiguous range of cells has the block cache's own layout), with a small merge of each tile's partials into the running
 state, and keep the rest of the streamed path.
 
+**The fifth kernel is the closest to the old path of all, and its own span is about ten times shorter** (`5c4dd5b`,
+binary `46768475`; engine tests 277 passed, 0 failed). The new kernel `q4_pf_stream_attn_tc` is derived from `q4_attn_tc`'s
+source at build time by four substitutions (name; three tile arguments; the window of blocks is the tile's; every cell is
+read from the tile buffers as if slotted), a small kernel `q4_pf_stream_merge_tc` folds each tile's partial into the
+running state, and a partials buffer of 16,512 B a token (80.8 MB at 4,894 tokens) is carved after the tiles.
+Check on the 4,041-token prompt, layer 3: largest absolute difference 6.6e-5 to 1.5e-4, relative 4.7e-5 to 9.9e-5, mean
+difference 1.0e-6 to 1.5e-6 (the scalar kernels: 6e-4 and 9e-6). Compiler facts: `q4_pf_stream_attn_tc` 255 registers,
+24 B local, 42,288 B shared; the merge kernel 21 registers.
+The span from the first tile copy to the end of the finish step, a layer and a piece: 39 to 93 ms (pieces of 4,282, first
+run) and 45 to 130 ms (second run), against 490 to 1,350 ms for the kernels before. **The read as a whole is not
+measured yet:** in both runs another program was using the PC, and the old path itself took 11 to 16 s a piece against
+5.4 to 7.8 s, so both arms timed out at 150 s. The clean pair (the 68,506-token prompt, stream on and off, in one quiet
+session) is the next measurement; the old path's number to beat is 91.0 to 93.1 s.
+
 **Writing at 248K is 11 to 16 tok/s, and 96% of a step is attention.** Two windows of 256 tokens at a context of 258,891
 (10,851 fresh, or the whole prompt restored): 15.6 tok/s and 11.2 tok/s, against 30 to 32 at 4K. Decode profile of the
 second (`QWEN4_PROF=1`, 256 steps): `attn` 19,866 ms (95.7%: 77.6 ms a step, against about 2.5 ms at 4K), `moe` 807 ms,
