@@ -13676,10 +13676,19 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
             unsafe {
                 cu.api.ck((cu.api.cu_module_load_data)(&mut module, ptx.as_ptr() as *const c_void), "cuModuleLoadData")?;
             }
+            // QWEN4_KERNEL_INFO (issue #81, step B4): print each resolved kernel's compiler facts once, at
+            // load (CU_FUNC_ATTRIBUTE: 4 NUM_REGS, 3 LOCAL_SIZE_BYTES, 2 CONST_SIZE_BYTES, 1
+            // SHARED_SIZE_BYTES, 0 MAX_THREADS_PER_BLOCK), mirroring the qwen4_resident load in qwen4.rs.
+            // Off: nothing is printed and nothing else changes.
+            let kinfo = std::env::var("QWEN4_KERNEL_INFO").map(|v| v == "1").unwrap_or(false);
             let get_fn = |name: &str| -> Result<CuFunction, String> {
                 let cname = CString::new(name).unwrap();
                 let mut f = ptr::null_mut();
                 unsafe { cu.api.ck((cu.api.cu_module_get_function)(&mut f, module, cname.as_ptr()), name)? };
+                if kinfo {
+                    let at = |a: i32| -> i32 { let mut v = 0i32; unsafe { (cu.api.cu_func_get_attribute)(&mut v, a, f) }; v };
+                    eprintln!("[qwen4] kernel: {} regs {} local {} const {} shared {} maxthreads {}", name, at(4), at(3), at(2), at(1), at(0));
+                }
                 Ok(f)
             };
             let set_const = |sym: &str, bytes: &[u8]| -> Result<(), String> {

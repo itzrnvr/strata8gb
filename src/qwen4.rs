@@ -8309,26 +8309,26 @@ extern "C" __global__ void q4_attn_merge(const float* __restrict__ part, const f
     if (oq8 != nullptr) q8_1_put_warp(oq8 + (size_t)c * ((nh * hd) >> 5), h * hd + tid, val);
 }
 
-// ---- streamed prefill attention (QWEN4_PF_STREAM, issue #81, step B; warp-a-head mapping, step B3): the
+// ---- streamed prefill attention (QWEN4_PF_STREAM, issue #81, step B; warp-a-head mapping, step B4): the
 // context's K/V of one attention layer is copied from host RAM to VRAM once per tile of cells; a CTA of 512
 // threads (16 warps) per token of the piece, warp w serving query head w and nothing else (warps 0..7 the
-// K/V head 0 rows, warps 8..15 the K/V head 1 rows; nh = 16, nkv = 2, hd = 256, checked by the host), adds
-// only the cells dealt to it -- the cells of its selection list (or, when selcnt is -1, every cell) that lie
-// in the tile and at or before its position -- the same set q4_attn_g/q4_attn_tc attend -- with the same
-// arithmetic as q4_attn_g and step B2 per head: the dot product over the f32 dequantised K, scaled afterwards
-// (`v * scale`, scale = 1/sqrt(hd) from the host), an online softmax per head, and the finish
+// K/V head 0 rows, warps 8..15 the K/V head 1 rows; nh = 16, nkv = 2, hd = 256, checked by the host). Every
+// warp walks the token's whole selection list on its own and processes every cell of it (or, when selcnt is
+// -1, every cell) that lies in the tile and at or before its position -- the same set q4_attn_g/q4_attn_tc
+// attend -- accumulating each into its own head's running record: all of a head's selected cells must reach
+// that head, so no cell is dealt to one warp only. The per-head arithmetic is step B2's (d129a4f) and
+// q4_attn_g's: the dot product over the f32 dequantised K, scaled afterwards (`v * scale`, scale =
+// 1/sqrt(hd) from the host), an online softmax per head in selection-list order, and the finish
 // (q4_pf_stream_finish) dividing by the running sum and applying the per-dimension sigmoid gate exactly as
-// q4_attn_merge does for one split. Each warp walks the token's selection list on its own, counting the
-// filtered cells j = 0..n-1 in list order (the same filtered list in every warp), and cell j belongs to
-// warp j % 16, so a warp gets about n / 16 cells. Each lane holds 8 of the 256 dimensions of Q and of the
-// accumulators of its one head, dequantises its K/V head's row itself (8 values a lane) and reduces its one
-// dot product with warp shuffles. There is no shared memory and no barrier. Accumulators are the partial
-// records [tok][head] -> (m, l, acc[hd]) in VRAM, carried across tiles: at the start a warp loads its head's
-// record, unless this is the first tile, which starts from m = -inf, l = 0, acc = 0 in registers instead;
-// at the end it stores the record back, except that a warp that owned no cell of this tile stores nothing
-// on a non-first tile (its record is untouched), while on the first tile such a warp still stores the
-// initial record, exactly as step B2 did, so a later tile that does have cells for it loads it instead of
-// the previous layer's record.
+// q4_attn_merge does for one split. Each lane holds 8 of the 256 dimensions of Q and of the accumulators of
+// its one head, dequantises its K/V head's row itself (8 values a lane; the warps of a K/V head repeat the
+// dequantisation) and reduces its one dot product with warp shuffles. There is no shared memory and no
+// barrier. Accumulators are the partial records [tok][head] -> (m, l, acc[hd]) in VRAM, carried across
+// tiles: at the start a warp loads its head's record, unless this is the first tile, which starts from
+// m = -inf, l = 0, acc = 0 in registers instead; at the end it stores the record back, except that a warp
+// whose tile held no cell for its token stores nothing on a non-first tile (its record is untouched),
+// while on the first tile such a warp still stores the initial record, exactly as step B2 did, so a later
+// tile that does have cells loads it instead of the previous layer's record.
 extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_stream_tile(const float* __restrict__ qbuf,
         const uint8_t* __restrict__ ktile, const uint8_t* __restrict__ vtile, float* __restrict__ acc,
         const int* __restrict__ selc, const int* __restrict__ selcnt, int pos_base, int tile_lo, int tile_hi,
@@ -8358,34 +8358,30 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_stream_tile(const flo
     const int* sel = cnt >= 0 ? selc + (size_t)tok * max_sel : nullptr;
     int total = cnt >= 0 ? cnt : min(tile_hi, pos + 1) - tile_lo;
     bool have = false;
-    int j = 0;
     for (int s = 0; s < total; ++s) {
         int cell = cnt >= 0 ? sel[s] : tile_lo + s;
         if (cell < tile_lo || cell >= tile_hi || cell > pos) continue;
-        if ((j % 16) == warp) {
-            have = true;
-            int cl = cell - tile_lo;
-            float kd[8];
-            const uint8_t* krowp = ktile + (size_t)(cl * nkv + kvh) * kb;
+        have = true;
+        int cl = cell - tile_lo;
+        float kd[8];
+        const uint8_t* krowp = ktile + (size_t)(cl * nkv + kvh) * kb;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) kd[i] = kv_get(kf, krowp, lane + 32 * i);
-            float p = 0.0f;
+        for (int i = 0; i < 8; ++i) kd[i] = kv_get(kf, krowp, lane + 32 * i);
+        float p = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) { float kv = kd[i]; p += q[i] * kv; }
-            float sc = warp_sum(p) * scale;
-            float nm = fmaxf(mv, sc);
-            float c = expf(mv - nm);
-            float w = expf(sc - nm);
-            float vd[8];
-            const uint8_t* vrowp = vtile + (size_t)(cl * nkv + kvh) * vb;
+        for (int i = 0; i < 8; ++i) { float kv = kd[i]; p += q[i] * kv; }
+        float sc = warp_sum(p) * scale;
+        float nm = fmaxf(mv, sc);
+        float c = expf(mv - nm);
+        float w = expf(sc - nm);
+        float vd[8];
+        const uint8_t* vrowp = vtile + (size_t)(cl * nkv + kvh) * vb;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) vd[i] = kv_get(vf, vrowp, lane + 32 * i);
+        for (int i = 0; i < 8; ++i) vd[i] = kv_get(vf, vrowp, lane + 32 * i);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) { float vv = vd[i]; av[i] = av[i] * c + w * vv; }
-            lv = lv * c + w;
-            mv = nm;
-        }
-        ++j;
+        for (int i = 0; i < 8; ++i) { float vv = vd[i]; av[i] = av[i] * c + w * vv; }
+        lv = lv * c + w;
+        mv = nm;
     }
     if (!have && !first_tile) return;
     {
@@ -12564,10 +12560,19 @@ impl<'a> Model<'a> {
             set("c_kvalues_iq4nl", unsafe { std::slice::from_raw_parts(quant::KVALUES_IQ4NL.as_ptr() as *const u8, 16) })?;
             set("d_iq3s_grid", unsafe { std::slice::from_raw_parts(quant::IQ3S_GRID.as_ptr() as *const u8, quant::IQ3S_GRID.len() * 4) })?;
         }
+        // QWEN4_KERNEL_INFO (issue #81, step B4): as each handle resolves, print what the compiler made of
+        // the kernel. CU_FUNC_ATTRIBUTE numbers: 4 NUM_REGS, 3 LOCAL_SIZE_BYTES (spills), 2
+        // CONST_SIZE_BYTES, 1 SHARED_SIZE_BYTES, 0 MAX_THREADS_PER_BLOCK (the benchgemm print uses the same
+        // table). Off: nothing is printed and nothing else changes.
+        let kinfo = envv("QWEN4_KERNEL_INFO").as_deref() == Some("1");
         let get = |n: &str| -> Result<usize, String> {
             let cn = std::ffi::CString::new(n).unwrap();
             let mut f: crate::cu::CuFunction = std::ptr::null_mut();
             unsafe { cu.api.ck((cu.api.cu_module_get_function)(&mut f, module, cn.as_ptr()), n)? };
+            if kinfo {
+                let at = |a: i32| -> i32 { let mut v = 0i32; unsafe { (cu.api.cu_func_get_attribute)(&mut v, a, f) }; v };
+                eprintln!("[qwen4] kernel: {} regs {} local {} const {} shared {} maxthreads {}", n, at(4), at(3), at(2), at(1), at(0));
+            }
             Ok(f as usize)
         };
         let f = Fns {
