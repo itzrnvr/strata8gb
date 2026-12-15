@@ -103,9 +103,14 @@ fn pair_mask(cpu_pairs: &[usize]) -> u64 {
     cpu_pairs.iter().fold(0u64, |m, &s| m | (1u64 << s))
 }
 
-/// `QWEN4_BELL=1`: the card decides the misses of a layer and rings a bell in pinned memory; a host thread computes them while
-/// the engine thread queues the rest of the layer. Off: the engine thread waits for the routing and computes them itself.
-fn bell_on() -> bool { envv("QWEN4_BELL").as_deref() == Some("1") }
+/// A switch that is on by default (15 Dec 2026): unset is on, exactly `0` is off, anything else is on.
+fn on_unless_zero(v: Option<&str>) -> bool { v != Some("0") }
+
+/// The bell: the card decides the misses of a layer and rings a bell in pinned memory; a host thread computes them while
+/// the engine thread queues the rest of the layer. `QWEN4_BELL` is on by default; `QWEN4_BELL=0`: the engine thread waits for
+/// the routing and computes them itself.
+fn bell_on() -> bool { bell_on_of(envv("QWEN4_BELL")) }
+fn bell_on_of(v: Option<&str>) -> bool { on_unless_zero(v) }
 
 // coarse profile: [hc, gdn, attn, moe, moe_upload, ple, head, gdn_rec, attn_core, miss_memcpy, miss_dma]
 // CPU_HIST is by CPU-computed pairs a call: one bin a count, up to HYB_PAIRS, since the calls of 1 to 8 rows mix in a run
@@ -1431,7 +1436,9 @@ impl CpuMoe {
             }
         }).map_err(|e| e.to_string())?;
         eprintln!("[qwen4] hybrid MoE: VRAM-missed experts on {} CPU threads (AVX2), async promotion ring {} x {:.2} MB", nt, RING, slot_bytes as f64 / 1e6);
-        if bell.is_some() { eprintln!("[qwen4] bell on (QWEN4_BELL=1): the card rings the misses of a layer, a host thread computes them, the engine thread does not wait"); }
+        // one line either way: a window's proof counts them (bell on ... / bell off ...)
+        if bell.is_some() { eprintln!("[qwen4] bell on (on by default; QWEN4_BELL=0 turns it off): the card rings the misses of a layer, a host thread computes them, the engine thread does not wait"); }
+        else { eprintln!("[qwen4] bell off (QWEN4_BELL=0): the engine thread waits for the routing and computes the missed experts itself"); }
         Ok(Self {
             pool,
             scratch,
@@ -7439,6 +7446,17 @@ extern "C" __global__ void q4_hot_count(const int* __restrict__ ids, int p0, int
     int p = p0 + blockIdx.x * blockDim.x + threadIdx.x;
     if (p < pairs) atomicAdd(&hot[ids[p]], 1);
 }
+// the tiles of one expert window (QWEN4_LM_WIN): out holds [m, -, (e, t0) * m ...], the tiles of `tiles` whose
+// expert lies in [e_lo, e_hi), in their order (at most cap of them). One thread: a few thousand 8-byte reads.
+extern "C" __global__ void q4_tiles_window(const int* __restrict__ tiles, int* __restrict__ out, int e_lo, int e_hi, int cap) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    int n = tiles[0], m = 0;
+    for (int i = 0; i < n; ++i) {
+        int e = tiles[2 + 2 * i];
+        if (e >= e_lo && e < e_hi && m < cap) { out[2 + 2 * m] = e; out[3 + 2 * m] = tiles[3 + 2 * i]; ++m; }
+    }
+    out[0] = m; out[1] = 0;
+}
 extern "C" __global__ void q4_fill_i32(int* __restrict__ p, int n, int v) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) p[i] = v;
 }
@@ -11868,7 +11886,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize,
 }
 
 impl Fns {
@@ -12034,6 +12052,176 @@ pub struct Resident {
     d_ple: u64,
 }
 
+/// Raw device addresses of `Resident`'s per-token work buffers (the ones sized for `tb` rows):
+/// Phase A's functions take these addresses instead of reading them out of `&Resident`, so a
+/// wider Phase A can run on scratch carved elsewhere. Everything else (per-layer state, the
+/// function table, `tb`) still comes from `&Resident`. `apart_bytes`/`qf_bytes` ride along
+/// because the attention and GDN kernels size their splits from those buffers' byte counts.
+#[derive(Clone, Copy)]
+pub struct ABufs {
+    res: u64, xn: u64, lo: u64, act: u64, inj: u64, rstd: u64, gate: u64,
+    mixed: u64, mq8: u64, out: u64,
+    qkvz: u64, co: u64, o: u64, oq8: u64,
+    qf: u64, qbuf: u64, iqf: u64, iqv: u64, selc: u64, selcnt: u64, apart: u64,
+    logits: u64,
+    ple_emb: u64, ple_key: u64, ple_value: u64, ple_pg: u64, ple_pmv: u64,
+    gate_bytes: usize, apart_bytes: usize, qf_bytes: usize,
+}
+
+impl ABufs {
+    pub fn from_resident(r: &Resident) -> ABufs {
+        let (ple_emb, ple_key, ple_value, ple_pg, ple_pmv) = match r.ple.as_ref() {
+            Some((emb, key, value, pg, pmv, _, _, _, _, _, _)) => (emb.ptr, key.ptr, value.ptr, pg.ptr, pmv.ptr),
+            None => (0, 0, 0, 0, 0),
+        };
+        ABufs {
+            res: r.res.ptr, xn: r.xn.ptr, lo: r.lo.ptr, act: r.act.ptr, inj: r.inj.ptr, rstd: r.rstd.ptr, gate: r.gate.ptr,
+            mixed: r.mixed.ptr, mq8: r.mq8.ptr, out: r.out.ptr,
+            qkvz: r.qkvz.ptr, co: r.co.ptr, o: r.o.ptr, oq8: r.oq8.ptr,
+            qf: r.qf.ptr, qbuf: r.qbuf.ptr, iqf: r.iqf.ptr, iqv: r.iqv.ptr, selc: r.selc.ptr, selcnt: r.selcnt.ptr, apart: r.apart.ptr,
+            logits: r.logits.ptr,
+            ple_emb, ple_key, ple_value, ple_pg, ple_pmv,
+            gate_bytes: r.gate.bytes, apart_bytes: r.apart.bytes, qf_bytes: r.qf.bytes,
+        }
+    }
+}
+
+/// Per-row work-buffer sizes of `Resident` for `t` rows, copied from `enable_resident`:
+/// PLE buffers 12467, `iqf`/`iqv` 12487, `apart`/`selc`/`selcnt` 12491, `res`..`rstd` 12492,
+/// `gate`/`mixed`/`mq8`/`out` 12493, `qkvz`/`co`/`o`/`oq8` 12494, `qf`/`qbuf` 12495,
+/// `logits` 12509 (`hcd = HC * n_embd`, `ch` at 12331). `ple_heads` is the PLE hash head
+/// count (`p.hash.head_count()`, 12465): `Hp` does not carry it. The `*_bytes` fields of
+/// `ABufs` have no allocation of their own and contribute nothing here.
+struct ABufSizes {
+    res: usize, xn: usize, lo: usize, act: usize, inj: usize, rstd: usize, gate: usize,
+    mixed: usize, mq8: usize, out: usize,
+    qkvz: usize, co: usize, o: usize, oq8: usize,
+    qf: usize, qbuf: usize, iqf: usize, iqv: usize, selc: usize, selcnt: usize, apart: usize,
+    logits: usize,
+    ple_emb: usize, ple_key: usize, ple_value: usize, ple_pg: usize, ple_pmv: usize,
+}
+
+fn abufs_sizes(hp: &Hp, ple_heads: usize, t: usize) -> ABufSizes {
+    let ne = hp.n_embd;
+    let hcd = HC * ne;
+    let ch = hp.ssm_state * (2 * hp.ssm_groups + hp.ssm_vheads);
+    let ple_on = hp.ple_layer.is_some();
+    ABufSizes {
+        res: t * hcd * 4, xn: t * hcd * 4, lo: t * 512 * 4, act: t * 512 * 4, inj: t * HC * 4, rstd: t * HC * 4, gate: t * hcd * 4,
+        mixed: t * ne * 4, mq8: t * q8b(ne), out: t * ne * 4,
+        qkvz: t * 16384 * 4, co: t * ch * 4, o: t * 8192 * 4, oq8: t * q8b(8192),
+        qf: t * (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4, qbuf: t * hp.n_head * hp.head_dim * 4,
+        iqf: t * (hp.idx_heads + 1) * hp.idx_dim * 4, iqv: t * hp.idx_heads * hp.idx_dim * 4,
+        selc: t * (hp.idx_topk + hp.kpool) * 4, selcnt: t * 4,
+        apart: 2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4,
+        logits: t * hp.n_expert * 4 + 256,
+        ple_emb: if ple_on { t * ple_heads * hp.ple_dim * 4 } else { 0 },
+        ple_key: if ple_on { t * hcd * 4 } else { 0 },
+        ple_value: if ple_on { t * ne * 4 } else { 0 },
+        ple_pg: if ple_on { t * HC * 4 } else { 0 },
+        ple_pmv: if ple_on { t * 4 } else { 0 },
+    }
+}
+
+/// Bytes of one wide Phase A arena for `t` rows: every work buffer aligned up to 256.
+fn abufs_bytes(hp: &Hp, ple_heads: usize, t: usize) -> usize {
+    let s = abufs_sizes(hp, ple_heads, t);
+    let a = |n: usize| (n + 255) / 256 * 256;
+    a(s.res) + a(s.xn) + a(s.lo) + a(s.act) + a(s.inj) + a(s.rstd) + a(s.gate)
+        + a(s.mixed) + a(s.mq8) + a(s.out)
+        + a(s.qkvz) + a(s.co) + a(s.o) + a(s.oq8)
+        + a(s.qf) + a(s.qbuf) + a(s.iqf) + a(s.iqv) + a(s.selc) + a(s.selcnt) + a(s.apart)
+        + a(s.logits)
+        + a(s.ple_emb) + a(s.ple_key) + a(s.ple_value) + a(s.ple_pg) + a(s.ple_pmv)
+}
+
+/// `QWEN4_PF_SUB`: 0 (off) unless the value is a number wider than the resident tile batch `tb`.
+fn lm_wide_sub_of(tb: usize, v: Option<&str>) -> usize {
+    match v.and_then(|v| v.parse::<usize>().ok()) {
+        Some(n) if n > tb => n,
+        _ => 0,
+    }
+}
+
+/// The wide bundle: `ABufs::from_resident(r)` with every work address moved into the arena at
+/// `base` (each buffer aligned to 256, in `ABufs` field order) and the size fields set to the
+/// `n`-row sizes. Called once a prefill, only when the switch is on; the asserts compare each
+/// arena slice with the resident allocation scaled to `n` rows, so a wrong size formula
+/// panics here instead of corrupting the expert buffers beside the arena. `apart` and
+/// `logits` keep their `max(..)` / `+ 256` terms in that scaling: the plain
+/// `r.bytes / r.tb * n` would overshoot `logits` by `256 / r.tb` a row (768 bytes at
+/// `r.tb = 128`, `n = 512`) and could never hold.
+fn abufs_wide(r: &Resident, hp: &Hp, ple_heads: usize, n: usize, base: u64) -> ABufs {
+    let s = abufs_sizes(hp, ple_heads, n);
+    let exact = |name: &str, sz: usize, rb: usize| {
+        assert!(sz == rb / r.tb * n, "QWEN4_PF_SUB arena {}: {} != resident {} / {} * {}", name, sz, rb, r.tb, n);
+    };
+    exact("res", s.res, r.res.bytes);
+    exact("xn", s.xn, r.xn.bytes);
+    exact("lo", s.lo, r.lo.bytes);
+    exact("act", s.act, r.act.bytes);
+    exact("inj", s.inj, r.inj.bytes);
+    exact("rstd", s.rstd, r.rstd.bytes);
+    exact("gate", s.gate, r.gate.bytes);
+    exact("mixed", s.mixed, r.mixed.bytes);
+    exact("mq8", s.mq8, r.mq8.bytes);
+    exact("out", s.out, r.out.bytes);
+    exact("qkvz", s.qkvz, r.qkvz.bytes);
+    exact("co", s.co, r.co.bytes);
+    exact("o", s.o, r.o.bytes);
+    exact("oq8", s.oq8, r.oq8.bytes);
+    exact("qf", s.qf, r.qf.bytes);
+    exact("qbuf", s.qbuf, r.qbuf.bytes);
+    exact("iqf", s.iqf, r.iqf.bytes);
+    exact("iqv", s.iqv, r.iqv.bytes);
+    exact("selc", s.selc, r.selc.bytes);
+    exact("selcnt", s.selcnt, r.selcnt.bytes);
+    assert!(s.apart >= r.apart.bytes / r.tb.max(64) * n.max(64), "QWEN4_PF_SUB arena apart: {} < resident {} scaled to {n} rows", s.apart, r.apart.bytes);
+    assert!(s.logits >= (r.logits.bytes - 256) / r.tb * n + 256, "QWEN4_PF_SUB arena logits: {} < resident {} scaled to {n} rows", s.logits, r.logits.bytes);
+    if let Some((emb, key, value, pg, pmv, _, _, _, _, _, _)) = r.ple.as_ref() {
+        exact("ple_emb", s.ple_emb, emb.bytes);
+        exact("ple_key", s.ple_key, key.bytes);
+        exact("ple_value", s.ple_value, value.bytes);
+        exact("ple_pg", s.ple_pg, pg.bytes);
+        exact("ple_pmv", s.ple_pmv, pmv.bytes);
+    }
+    let mut a = ABufs::from_resident(r);
+    let mut o = base;
+    let mut take = |sz: usize| { let p = o; o += ((sz + 255) / 256 * 256) as u64; p };
+    a.res = take(s.res);
+    a.xn = take(s.xn);
+    a.lo = take(s.lo);
+    a.act = take(s.act);
+    a.inj = take(s.inj);
+    a.rstd = take(s.rstd);
+    a.gate = take(s.gate);
+    a.mixed = take(s.mixed);
+    a.mq8 = take(s.mq8);
+    a.out = take(s.out);
+    a.qkvz = take(s.qkvz);
+    a.co = take(s.co);
+    a.o = take(s.o);
+    a.oq8 = take(s.oq8);
+    a.qf = take(s.qf);
+    a.qbuf = take(s.qbuf);
+    a.iqf = take(s.iqf);
+    a.iqv = take(s.iqv);
+    a.selc = take(s.selc);
+    a.selcnt = take(s.selcnt);
+    a.apart = take(s.apart);
+    a.logits = take(s.logits);
+    a.ple_emb = take(s.ple_emb);
+    a.ple_key = take(s.ple_key);
+    a.ple_value = take(s.ple_value);
+    a.ple_pg = take(s.ple_pg);
+    a.ple_pmv = take(s.ple_pmv);
+    a.gate_bytes = s.gate;
+    a.apart_bytes = s.apart;
+    a.qf_bytes = s.qf;
+    assert!(o == base + (abufs_bytes(hp, ple_heads, n) as u64), "QWEN4_PF_SUB arena: bundle takes {} bytes, abufs_bytes says {}", o - base, abufs_bytes(hp, ple_heads, n));
+    a
+}
+
 fn q8b(n: usize) -> usize {
     n / 32 * 36
 }
@@ -12121,7 +12309,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
         };
         // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
         // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
@@ -12526,6 +12714,16 @@ impl<'a> Model<'a> {
 
     /// y[nc][n_out] = W x for nc columns; x is f32 (float weights) or Q8_1 (quantized weights).
     fn rmv(&self, w: &Mat, x_f32: u64, x_q8: u64, y: u64, nc: usize) {
+        let a = match self.res_gpu.as_ref() {
+            Some(r) => ABufs::from_resident(r),
+            // No resident buffers: rmv_a still expects the resident path for Q8R weights and
+            // otherwise falls through to the matvec kernel, exactly as rmv did.
+            None => ABufs { res: 0, xn: 0, lo: 0, act: 0, inj: 0, rstd: 0, gate: 0, mixed: 0, mq8: 0, out: 0, qkvz: 0, co: 0, o: 0, oq8: 0, qf: 0, qbuf: 0, iqf: 0, iqv: 0, selc: 0, selcnt: 0, apart: 0, logits: 0, ple_emb: 0, ple_key: 0, ple_value: 0, ple_pg: 0, ple_pmv: 0, gate_bytes: 0, apart_bytes: 0, qf_bytes: 0 },
+        };
+        self.rmv_a(w, &a, x_f32, x_q8, y, nc);
+    }
+
+    fn rmv_a(&self, w: &Mat, a: &ABufs, x_f32: u64, x_q8: u64, y: u64, nc: usize) {
         let g = self.gpu.as_ref().unwrap();
         assert!(w.dev != 0 && nc >= 1);
         if w.dev_ty == Q8R {
@@ -12547,13 +12745,13 @@ impl<'a> Model<'a> {
                 // f16 tensor cores; split K when the output is narrow (HC down-projection: 8192 -> 260)
                 let nblk = ((w.n_out + 127) / 128) * ((nc + 63) / 64);
                 let mut ks = 1usize;
-                while nblk * ks < 184 && ks < 16 && w.n_in / 32 >= ks * 2 * 4 && (ks * 2) * nc * w.n_out * 4 <= r.gate.bytes { ks *= 2; }
-                let yp0 = if ks > 1 { r.gate.ptr } else { y };
+                while nblk * ks < 184 && ks < 16 && w.n_in / 32 >= ks * 2 * 4 && (ks * 2) * nc * w.n_out * 4 <= a.gate_bytes { ks *= 2; }
+                let yp0 = if ks > 1 { a.gate } else { y };
                 let (mut xp, mut wq, mut wdp, mut yp, mut t, mut n, mut kk) = (x_f32, w.dev, wd, yp0, nc as i32, w.n_out as i32, w.n_in as i32);
                 self.rl(r.f.gemm_q8r_h, (((w.n_out + 127) / 128) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut 0u64), cp(&mut 0u64), cp(&mut 0i32)]);
                 if ks > 1 {
                     let tot = nc * w.n_out;
-                    let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                    let (mut q0, mut q1, mut q2, mut q3) = (a.gate, y, tot as i32, ks as i32);
                     self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                 }
                 return;
@@ -12562,11 +12760,11 @@ impl<'a> Model<'a> {
                 let nblk = ((w.n_out + 63) / 64) * ((nc + 63) / 64);
                 if nblk < 128 && w.n_in >= 2048 {
                     let mut ks = 8usize;
-                    while ks > 1 && (w.n_in % (ks * 16) != 0 || ks * nc * w.n_out * 4 > r.gate.bytes) { ks /= 2; }
-                    let (mut xp, mut wq, mut wdp, mut pp, mut t, mut n, mut kk, mut kz) = (x_f32, w.dev, wd, r.gate.ptr, nc as i32, w.n_out as i32, w.n_in as i32, ks as i32);
+                    while ks > 1 && (w.n_in % (ks * 16) != 0 || ks * nc * w.n_out * 4 > a.gate_bytes) { ks /= 2; }
+                    let (mut xp, mut wq, mut wdp, mut pp, mut t, mut n, mut kk, mut kz) = (x_f32, w.dev, wd, a.gate, nc as i32, w.n_out as i32, w.n_in as i32, ks as i32);
                     self.rl(r.f.gemm_q8r_sk, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 128, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut pp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut kz)]);
                     let tot = nc * w.n_out;
-                    let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                    let (mut q0, mut q1, mut q2, mut q3) = (a.gate, y, tot as i32, ks as i32);
                     self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                 } else {
                     let (mut xp, mut wq, mut wdp, mut yp, mut t, mut n, mut kk) = (x_f32, w.dev, wd, y, nc as i32, w.n_out as i32, w.n_in as i32);
@@ -12606,11 +12804,11 @@ impl<'a> Model<'a> {
                 let nblk = ((w.n_out + 63) / 64) * ((nc + 63) / 64);
                 if matches!(w.dev_ty, GgmlType::F16) && x_f32 != 0 && nblk < 128 && w.n_in >= 2048 {
                     let mut ks = 8usize;
-                    while ks > 1 && (w.n_in % (ks * 16) != 0 || ks * nc * w.n_out * 4 > r.gate.bytes) { ks /= 2; }
-                    let (mut xp, mut wp, mut pp, mut t, mut n, mut kk, mut kz) = (x_f32, w.dev, r.gate.ptr, nc as i32, w.n_out as i32, w.n_in as i32, ks as i32);
+                    while ks > 1 && (w.n_in % (ks * 16) != 0 || ks * nc * w.n_out * 4 > a.gate_bytes) { ks /= 2; }
+                    let (mut xp, mut wp, mut pp, mut t, mut n, mut kk, mut kz) = (x_f32, w.dev, a.gate, nc as i32, w.n_out as i32, w.n_in as i32, ks as i32);
                     self.rl(r.f.gemm_f16_sk, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 128, &mut [cp(&mut xp), cp(&mut wp), cp(&mut pp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut kz)]);
                     let tot = nc * w.n_out;
-                    let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                    let (mut q0, mut q1, mut q2, mut q3) = (a.gate, y, tot as i32, ks as i32);
                     self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                     return;
                 }
@@ -12619,8 +12817,8 @@ impl<'a> Model<'a> {
                     let (mut xp, mut wp, mut yp, mut t, mut n, mut kk, mut wt) = (x_f32, w.dev, y, nc as i32, w.n_out as i32, w.n_in as i32, wty);
                     let nblk = ((w.n_out + 63) / 64) * ((nc + 63) / 64);
                     let mut ks = 1usize;
-                    while nblk * ks < 184 && ks < 8 && w.n_in >= ks * 2 * 256 && (ks * 2) * nc * w.n_out * 4 <= r.gate.bytes && envv("QWEN4_FP_NOSPLIT").is_none() { ks *= 2; }
-                    if ks > 1 { yp = r.gate.ptr; }
+                    while nblk * ks < 184 && ks < 8 && w.n_in >= ks * 2 * 256 && (ks * 2) * nc * w.n_out * 4 <= a.gate_bytes && envv("QWEN4_FP_NOSPLIT").is_none() { ks *= 2; }
+                    if ks > 1 { yp = a.gate; }
                     let use_tc = envv("QWEN4_FPTC").is_some() && w.n_in % 32 == 0;
                     let fp_check = use_tc && envv("QWEN4_FPTC_CHECK").is_some() && FPTC_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6;
                     if fp_check {
@@ -12629,7 +12827,7 @@ impl<'a> Model<'a> {
                         self.rl(r.f.gemm_fp, (((w.n_out + 63) / 64) as u32, ((nc + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wp), cp(&mut yp), cp(&mut t), cp(&mut n), cp(&mut kk), cp(&mut wt)]);
                         if ks > 1 {
                             let tot = nc * w.n_out;
-                            let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                            let (mut q0, mut q1, mut q2, mut q3) = (a.gate, y, tot as i32, ks as i32);
                             self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                         }
                         g.cu.sync().unwrap();
@@ -12656,7 +12854,7 @@ impl<'a> Model<'a> {
                     }
                     if ks > 1 {
                         let tot = nc * w.n_out;
-                        let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, y, tot as i32, ks as i32);
+                        let (mut q0, mut q1, mut q2, mut q3) = (a.gate, y, tot as i32, ks as i32);
                         self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
                     }
                     if let Some((ex, rows, cols)) = FPTC_REF.with(|c| c.borrow_mut().take()) {
@@ -12844,11 +13042,11 @@ impl<'a> Model<'a> {
         self.rl(r.f.mtp_in, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
         self.rmv(&mt.eh, r.mx.ptr, r.mxq.ptr, r.res.ptr, t * HC); // per stream: eh_proj([e ; h_s]) -> the MTP residual
         let l = &mt.layer;
-        self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, t);
-        self.r_hc_mix(r, &l.hc_attn, t);
-        self.r_attn(r, l, gl, pos0, t)?;
-        self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
-        self.r_hc_mix(r, &l.hc_ffn, t);
+        self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
+        self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_attn, t);
+        self.r_attn(r, &ABufs::from_resident(r), l, gl, pos0, t)?;
+        self.r_post_norm(r, &ABufs::from_resident(r), gl.hc_ffn_norm.ptr, t);
+        self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_ffn, t);
         self.r_moe(r, hp.n_layer, l, gl, t, pos0);
         self.r_moe_post_norm(r, 0, t);
         st.mtp_pos = pos0 + t;
@@ -12856,13 +13054,13 @@ impl<'a> Model<'a> {
             g.cu.sync()?;
             return Ok(None);
         }
-        self.r_norm(r, r.res.ptr + ((t - 1) * hcd * 4) as u64, headn.ptr, 1);
+        self.r_norm(r, &ABufs::from_resident(r), r.res.ptr + ((t - 1) * hcd * 4) as u64, headn.ptr, 1);
         if chain {
             // the seed of the next chained draft: this row after its head norm, which the next call's hnorm takes again
             // (the reference's forward_mtp does the same with its seeds)
             g.cu.dtod_async(r.mtp_seed.ptr, r.xn.ptr, hcd * 4, g.cu.st_main)?;
         }
-        self.r_hc_mix(r, &mt.head, 1);
+        self.r_hc_mix(r, &ABufs::from_resident(r), &mt.head, 1);
         // Match the native head over the full vocabulary by default. An explicit shortlist trades proposal coverage for cost.
         let nv: usize = match envv("QWEN4_DRAFT_VOCAB").and_then(|v| v.parse().ok()).unwrap_or(0usize) { 0 => self.output.n_out, v => v };
         let out = self.head_logits_n(r, 1, nv, mtp_pmin() == 0.0);
@@ -12905,9 +13103,9 @@ impl<'a> Model<'a> {
         self.rl(r.f.mtp_in, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
         self.rmv(&mt.eh, r.mx.ptr, r.mxq.ptr, r.res.ptr, t * HC);
         let l = &mt.layer;
-        self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, t);
-        self.r_hc_mix(r, &l.hc_attn, t);
-        self.r_attn(r, l, gl, pos0, t)?;
+        self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
+        self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_attn, t);
+        self.r_attn(r, &ABufs::from_resident(r), l, gl, pos0, t)?;
         st.mtp_pos = pos0 + t;
         Ok(())
     }
@@ -12990,8 +13188,8 @@ impl<'a> Model<'a> {
         let mut row0 = 0usize;
         while row0 <= k {
             let nl = (k + 1 - row0).min(4);
-            self.r_norm(r, r.res.ptr + (row0 * hcd * 4) as u64, r.head_norm.ptr, nl);
-            self.r_hc_mix(r, &self.head, nl);
+            self.r_norm(r, &ABufs::from_resident(r), r.res.ptr + (row0 * hcd * 4) as u64, r.head_norm.ptr, nl);
+            self.r_hc_mix(r, &ABufs::from_resident(r), &self.head, nl);
             let part = self.head_logits(r, nl)?.ok_or("the verify pass gave no logits")?;
             if w == 0 {
                 w = part.len() / nl;
@@ -13543,8 +13741,8 @@ impl<'a> Model<'a> {
             let (conv, dt, a, norm, cs, s) = match &r.layers[il].mix { GMix::Gdn { conv, dt, a, norm, st, s } => (conv, dt, a, norm, st, s), _ => unreachable!() };
             let nq = self.layers[il].cat_mix.n_out;
             let qk = self.keep_ptr(r, il);
-            self.rl_gdn_conv(qk, nq, conv, cs.current().ptr, n, 0, 0);
-            self.rl_gdn_rec(qk, nq, dt, a, norm, s.ptr, n, 0, 0);
+            self.rl_gdn_conv(r, &ABufs::from_resident(r), qk, nq, conv, cs.current().ptr, n, 0, 0);
+            self.rl_gdn_rec(r, &ABufs::from_resident(r), qk, nq, dt, a, norm, s.ptr, n, 0, 0);
         }
         if let Some((_, _, value, pg, pmv, _, _, ncw, convw, hist, _)) = r.ple.as_ref() {
             // the history over the same rows; the kernel's add to the residual lands in scratch (the pass's rows are spent)
@@ -13653,9 +13851,9 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    fn r_norm(&self, r: &Resident, res: u64, norm: u64, t: usize) {
+    fn r_norm(&self, r: &Resident, a: &ABufs, res: u64, norm: u64, t: usize) {
         let ne = self.hp.n_embd;
-        let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps) = (res, norm, r.xn.ptr, ne as i32, HC as i32, self.hp.eps);
+        let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps) = (res, norm, a.xn, ne as i32, HC as i32, self.hp.eps);
         self.rl(r.f.hc_norm, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut pres), cp(&mut pw), cp(&mut pxn), cp(&mut ine), cp(&mut ihc), cp(&mut eps), cp(&mut 0u64)]);
     }
 
@@ -13665,70 +13863,70 @@ impl<'a> Model<'a> {
         t >= 32 && HC == 4 && hc_perm() && w.down.dev_ty == Q8R && w.up.dev_ty == Q8R && w.down.n_in % 32 == 0
             && (HC * self.hp.n_embd) % 128 == 0 && envv("QWEN4_XN_EAGER").is_none() && envv("QWEN4_NO_GEMM").is_none() && envv("QWEN4_NO_Q8RH").is_none()
     }
-    fn r_norm_lazy(&self, r: &Resident, res: u64, norm: u64, t: usize) {
+    fn r_norm_lazy(&self, r: &Resident, a: &ABufs, res: u64, norm: u64, t: usize) {
         let ne = self.hp.n_embd;
-        let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps, mut prs) = (res, norm, 0u64, ne as i32, HC as i32, self.hp.eps, r.rstd.ptr);
+        let (mut pres, mut pw, mut pxn, mut ine, mut ihc, mut eps, mut prs) = (res, norm, 0u64, ne as i32, HC as i32, self.hp.eps, a.rstd);
         self.rl(r.f.hc_norm, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut pres), cp(&mut pw), cp(&mut pxn), cp(&mut ine), cp(&mut ihc), cp(&mut eps), cp(&mut prs)]);
     }
-    fn r_post_norm_lazy(&self, r: &Resident, norm: u64, t: usize) {
+    fn r_post_norm_lazy(&self, r: &Resident, a: &ABufs, norm: u64, t: usize) {
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
-            (r.res.ptr, r.out.ptr, r.inj.ptr, norm, 0u64, self.hp.n_embd as i32, HC as i32, self.hp.eps, r.rstd.ptr);
+            (a.res, a.out, a.inj, norm, 0u64, self.hp.n_embd as i32, HC as i32, self.hp.eps, a.rstd);
         self.rl(r.f.post_norm, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
     }
-    fn r_hc_mix_lazy(&self, r: &Resident, w: &HcW, norm: u64, t: usize) {
+    fn r_hc_mix_lazy(&self, r: &Resident, a: &ABufs, w: &HcW, norm: u64, t: usize) {
         let ne = self.hp.n_embd;
         let dw = &w.down;
-        // down-projection exactly as rmv routes it (split K into r.gate when the output is narrow), xn formed on load
+        // down-projection exactly as rmv_a routes it (split K into a.gate when the output is narrow), xn formed on load
         let nblk = ((dw.n_out + 127) / 128) * ((t + 63) / 64);
         let mut ks = 1usize;
-        while nblk * ks < 184 && ks < 16 && dw.n_in / 32 >= ks * 2 * 4 && (ks * 2) * t * dw.n_out * 4 <= r.gate.bytes { ks *= 2; }
-        let yp0 = if ks > 1 { r.gate.ptr } else { r.lo.ptr };
+        while nblk * ks < 184 && ks < 16 && dw.n_in / 32 >= ks * 2 * 4 && (ks * 2) * t * dw.n_out * 4 <= a.gate_bytes { ks *= 2; }
+        let yp0 = if ks > 1 { a.gate } else { a.lo };
         let (mut xp, mut wq, mut wdp, mut yp, mut tt, mut n, mut kk, mut prs, mut pnw, mut nne) =
-            (r.res.ptr, dw.dev, dw.dev + (dw.n_out * dw.n_in) as u64, yp0, t as i32, dw.n_out as i32, dw.n_in as i32, r.rstd.ptr, norm, ne as i32);
+            (a.res, dw.dev, dw.dev + (dw.n_out * dw.n_in) as u64, yp0, t as i32, dw.n_out as i32, dw.n_in as i32, a.rstd, norm, ne as i32);
         self.rl(r.f.gemm_q8r_h, (((dw.n_out + 127) / 128) as u32, ((t + 63) / 64) as u32, ks as u32), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut yp), cp(&mut tt), cp(&mut n), cp(&mut kk),
             cp(&mut prs), cp(&mut pnw), cp(&mut nne)]);
         if ks > 1 {
             let tot = t * dw.n_out;
-            let (mut q0, mut q1, mut q2, mut q3) = (r.gate.ptr, r.lo.ptr, tot as i32, ks as i32);
+            let (mut q0, mut q1, mut q2, mut q3) = (a.gate, a.lo, tot as i32, ks as i32);
             self.rl(r.f.sum_parts, (((tot + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
         }
-        let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (r.lo.ptr, r.act.ptr, r.inj.ptr, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
+        let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (a.lo, a.act, a.inj, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
         self.rl(r.f.hc_act, (t as u32, 1, 1), 256, &mut [cp(&mut plo), cp(&mut pact), cp(&mut pinj), cp(&mut nd), cp(&mut nlo), cp(&mut ihc2)]);
         let (n, kk) = (w.up.n_out, w.up.n_in);
         let (mut xp, mut wq, mut wdp, mut px, mut pm, mut pq, mut tt, mut nn, mut ki, mut prs, mut pnw) =
-            (r.act.ptr, w.up.dev, w.up.dev + (n * kk) as u64, r.res.ptr, r.mixed.ptr, r.mq8.ptr, t as i32, n as i32, kk as i32, r.rstd.ptr, norm);
+            (a.act, w.up.dev, w.up.dev + (n * kk) as u64, a.res, a.mixed, a.mq8, t as i32, n as i32, kk as i32, a.rstd, norm);
         self.rl(r.f.gemm_q8r_hmix, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut px), cp(&mut pm), cp(&mut pq), cp(&mut tt), cp(&mut nn), cp(&mut ki),
             cp(&mut prs), cp(&mut pnw)]);
     }
 
     /// HC mixer from r.xn (already normalised): F16 down-projection, then the fused up/mix/quantize kernel.
-    fn r_hc_mix(&self, r: &Resident, w: &HcW, t: usize) {
+    fn r_hc_mix(&self, r: &Resident, a: &ABufs, w: &HcW, t: usize) {
         let ne = self.hp.n_embd;
-        self.rmv(&w.down, r.xn.ptr, 0, r.lo.ptr, t);
+        self.rmv_a(&w.down, a, a.xn, 0, a.lo, t);
         if t >= 32 && (matches!(w.up.dev_ty, GgmlType::F16) || w.up.dev_ty == Q8R) && envv("QWEN4_NO_GEMM").is_none() {
             // prefill: silu(lo/hc) -> tensor-core up-projection -> gated mean over streams -> Q8_1
-            let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (r.lo.ptr, r.act.ptr, r.inj.ptr, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
+            let (mut plo, mut pact, mut pinj, mut nd, mut nlo, mut ihc2) = (a.lo, a.act, a.inj, w.down.n_out as i32, w.up.n_in as i32, HC as i32);
             self.rl(r.f.hc_act, (t as u32, 1, 1), 256, &mut [cp(&mut plo), cp(&mut pact), cp(&mut pinj), cp(&mut nd), cp(&mut nlo), cp(&mut ihc2)]);
             if w.up.dev_ty == Q8R && hc_perm() && HC == 4 && (HC * ne) % 128 == 0 && w.up.n_in % 32 == 0 {
                 // up-projection, gated mean over the streams and Q8_1 in one tensor-core kernel
                 let (n, kk) = (w.up.n_out, w.up.n_in);
-                let (mut xp, mut wq, mut wdp, mut px, mut pm, mut pq, mut tt, mut nn, mut ki) = (r.act.ptr, w.up.dev, w.up.dev + (n * kk) as u64, r.xn.ptr, r.mixed.ptr, r.mq8.ptr, t as i32, n as i32, kk as i32);
+                let (mut xp, mut wq, mut wdp, mut px, mut pm, mut pq, mut tt, mut nn, mut ki) = (a.act, w.up.dev, w.up.dev + (n * kk) as u64, a.xn, a.mixed, a.mq8, t as i32, n as i32, kk as i32);
                 self.rl(r.f.gemm_q8r_hmix, (((n + 127) / 128) as u32, ((t + 63) / 64) as u32, 1), 256, &mut [cp(&mut xp), cp(&mut wq), cp(&mut wdp), cp(&mut px), cp(&mut pm), cp(&mut pq), cp(&mut tt), cp(&mut nn), cp(&mut ki), cp(&mut 0u64), cp(&mut 0u64)]);
                 return;
             }
-            self.rmv(&w.up, r.act.ptr, 0, r.gate.ptr, t);
-            let (mut pxn2, mut pg, mut pm, mut ine2, mut ihc3) = (r.xn.ptr, r.gate.ptr, r.mixed.ptr, ne as i32, HC as i32);
+            self.rmv_a(&w.up, a, a.act, 0, a.gate, t);
+            let (mut pxn2, mut pg, mut pm, mut ine2, mut ihc3) = (a.xn, a.gate, a.mixed, ne as i32, HC as i32);
             if ne % 256 == 0 && envv("QWEN4_NO_MIXQ8").is_none() {
-                let mut pq = r.mq8.ptr;
+                let mut pq = a.mq8;
                 self.rl(r.f.hc_mixout_q8, (t as u32, 1, 1), 256, &mut [cp(&mut pxn2), cp(&mut pg), cp(&mut pm), cp(&mut pq), cp(&mut ine2), cp(&mut ihc3)]);
             } else {
                 self.rl(r.f.hc_mixout, (t as u32, 1, 1), 256, &mut [cp(&mut pxn2), cp(&mut pg), cp(&mut pm), cp(&mut ine2), cp(&mut ihc3)]);
-                self.rq8(r.mixed.ptr, r.mq8.ptr, ne, t);
+                self.rq8(a.mixed, a.mq8, ne, t);
             }
             return;
         }
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
-            (r.lo.ptr, w.down.n_out as i32, w.up.n_in as i32, w.up.dev, r.xn.ptr, r.mixed.ptr, r.mq8.ptr, r.inj.ptr);
+            (a.lo, w.down.n_out as i32, w.up.n_in as i32, w.up.dev, a.xn, a.mixed, a.mq8, a.inj);
         let (mut b0, mut b1, mut b2, mut b3) = (ne as i32, HC as i32, t as i32, (w.up.dev_ty == Q8R && hc_perm()) as i32);
         let v1 = (envv("QWEN4_V1").is_some() || envv("QWEN4_V1MIX").is_some() || w.up.n_in != 256) && w.up.dev_ty != Q8R;
         assert!(w.up.dev_ty != Q8R || w.up.n_in == 256);
@@ -13737,9 +13935,9 @@ impl<'a> Model<'a> {
     }
 
     /// res += out * 2 sigmoid(inject); xn = grouped RMSNorm(res) with `norm` (0 = no norm)
-    fn r_post_norm(&self, r: &Resident, norm: u64, t: usize) {
+    fn r_post_norm(&self, r: &Resident, a: &ABufs, norm: u64, t: usize) {
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
-            (r.res.ptr, r.out.ptr, r.inj.ptr, norm, r.xn.ptr, self.hp.n_embd as i32, HC as i32, self.hp.eps);
+            (a.res, a.out, a.inj, norm, a.xn, self.hp.n_embd as i32, HC as i32, self.hp.eps);
         self.rl(r.f.post_norm, ((t * HC) as u32, 1, 1), 1024, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut 0u64)]);
     }
 
@@ -13773,7 +13971,7 @@ impl<'a> Model<'a> {
             let ne = self.hp.n_embd;
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6) = (r.ed.ptr, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.out.ptr, ne as i32);
             self.rl(r.f.moe_combine2, (((ne + 255) / 256) as u32, t as u32, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6)]);
-            return self.r_post_norm(r, norm, t);
+            return self.r_post_norm(r, &ABufs::from_resident(r), norm, t);
         }
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
             (r.res.ptr, r.ed.ptr, r.wts.ptr, self.hp.n_used as i32, r.dsh.ptr, r.sg.ptr, r.inj.ptr, norm, r.xn.ptr);
@@ -13783,36 +13981,34 @@ impl<'a> Model<'a> {
     }
 
     /// `q4_gdn_conv_l2`: the conv state in place through `t` rows of `qk` ([qkvz | beta alpha], `nq` floats a row), silu,
-    /// and the L2 norm of the q and k heads, into `r.co`. `snap_st` with `nsnap >= 0`: a slot a row, the state after it;
+    /// and the L2 norm of the q and k heads, into `ab.co`. `snap_st` with `nsnap >= 0`: a slot a row, the state after it;
     /// `nsnap < 0`: slot 0 alone, the state before the first row (`snap_mode`).
-    fn rl_gdn_conv(&self, qk: u64, nq: usize, conv_w: &GpuAlloc, conv_state: u64, t: usize, snap_st: u64, nsnap: i32) {
+    fn rl_gdn_conv(&self, r: &Resident, ab: &ABufs, qk: u64, nq: usize, conv_w: &GpuAlloc, conv_state: u64, t: usize, snap_st: u64, nsnap: i32) {
         let hp = &self.hp;
-        let r = self.res_gpu.as_ref().unwrap();
         let (nk, nv, d) = (hp.ssm_groups, hp.ssm_vheads, hp.ssm_state);
         let ch = d * (2 * nk + nv);
         let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps, mut psn, mut nsn) =
-            (qk, nq as i32, conv_state, conv_w.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps, snap_st, nsnap);
+            (qk, nq as i32, conv_state, conv_w.ptr, ab.co, ch as i32, t as i32, (2 * nk) as i32, hp.eps, snap_st, nsnap);
         self.rl(r.f.gdn_conv_l2, ((ch / d) as u32, 1, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps), cp(&mut psn), cp(&mut nsn)]);
     }
 
     /// `q4_gdn_rec2`: the gated delta rule from the recurrent state `s` in place over the `t` rows of `qk`, their conv
-    /// output in `r.co`, into `r.o` and `r.oq8`. `snap_s` and `nsnap` as in `rl_gdn_conv`.
-    fn rl_gdn_rec(&self, qk: u64, nq: usize, dt: &GpuAlloc, a: &GpuAlloc, norm: &GpuAlloc, s: u64, t: usize, snap_s: u64, nsnap: i32) {
+    /// output in `ab.co`, into `ab.o` and `ab.oq8`. `snap_s` and `nsnap` as in `rl_gdn_conv`.
+    fn rl_gdn_rec(&self, r: &Resident, ab: &ABufs, qk: u64, nq: usize, dt: &GpuAlloc, a: &GpuAlloc, norm: &GpuAlloc, s: u64, t: usize, snap_s: u64, nsnap: i32) {
         let hp = &self.hp;
-        let r = self.res_gpu.as_ref().unwrap();
         let (nk, nv, d) = (hp.ssm_groups, hp.ssm_vheads, hp.ssm_state);
         let ch = d * (2 * nk + nv);
         let ba_off = (nq - 2 * nv) as u64 * 4;
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
-            (r.co.ptr, qk, nq as i32, qk + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s, r.o.ptr);
-        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, r.oq8.ptr, snap_s, nsnap);
+            (ab.co, qk, nq as i32, qk + ba_off, nq as i32, dt.ptr, a.ptr, norm.ptr, s, ab.o);
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (t as i32, nk as i32, nv as i32, d as i32, ch as i32, hp.eps, ab.oq8, snap_s, nsnap);
         self.rl(r.f.gdn_rec2, (nv as u32, 1, 1), 4 * d as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9),
             cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8)]);
     }
 
     /// One recurrent trunk layer `il` over `t` rows. `snap`: a verify window, the kernels keep what `Resident::snap_n`
     /// says of the state.
-    fn r_gdn(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, snap: bool) {
+    fn r_gdn(&self, r: &Resident, ab: &ABufs, il: usize, l: &Layer, gl: &GLayer, t: usize, snap: bool) {
         let hp = &self.hp;
         let outw = match &l.mixer { Mixer::Gdn { out, .. } => out, _ => unreachable!() };
         let (conv, dt, a, norm, st, s) = match &gl.mix { GMix::Gdn { conv, dt, a, norm, st, s } => (conv, dt, a, norm, st, s), _ => unreachable!() };
@@ -13824,9 +14020,9 @@ impl<'a> Model<'a> {
         let nsnap = if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
         // a commit window (with the check or without) writes its projection rows to this layer's rows of `keep` instead
         // of the buffer every layer shares: the pass reads them there, and they are all the replay of the kept rows
-        // needs (r.co is computed again)
-        let qk = if snap && r.roll.commit() { self.keep_ptr(r, il) } else { r.qkvz.ptr };
-        self.rmv(cat, r.mixed.ptr, r.mq8.ptr, qk, t);
+        // needs (ab.co is computed again)
+        let qk = if snap && r.roll.commit() { self.keep_ptr(r, il) } else { ab.qkvz };
+        self.rmv_a(cat, ab, ab.mixed, ab.mq8, qk, t);
         let active = st.current();
         if t == 1 && !snap {
             if let Some(spare) = st.spare.as_ref() {
@@ -13835,7 +14031,7 @@ impl<'a> Model<'a> {
                 let (mut qkvz, mut width, mut src, mut weights, mut dst) =
                     (qk, nq as i32, active.ptr, conv.ptr, next.ptr);
                 let (mut dt, mut a, mut norm, mut state, mut out, mut quant) =
-                    (dt.ptr, a.ptr, norm.ptr, s.ptr, r.o.ptr, r.oq8.ptr);
+                    (dt.ptr, a.ptr, norm.ptr, s.ptr, ab.o, ab.oq8);
                 let (mut nk, mut nv_i, mut d_i, mut ch, mut eps) = (nk as i32, nv as i32, d as i32, ch as i32, hp.eps);
                 self.rl(r.f.gdn_conv_rec, (nv as u32, 1, 1), 4 * d as u32, &mut [
                     cp(&mut qkvz), cp(&mut width), cp(&mut src), cp(&mut weights), cp(&mut dst),
@@ -13844,22 +14040,22 @@ impl<'a> Model<'a> {
                 ]);
                 // Future reads of the new state are queued on this same stream.
                 st.use_spare.fetch_xor(true, Relaxed);
-                self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
+                self.rmv_a(outw, ab, ab.o, ab.oq8, ab.out, t);
                 return;
             }
         }
         let (mut pq, mut inq, mut pst, mut pw, mut pco, mut ich, mut it, mut nl2, mut eps) =
-            (qk, nq as i32, active.ptr, conv.ptr, r.co.ptr, ch as i32, t as i32, (2 * nk) as i32, hp.eps);
+            (qk, nq as i32, active.ptr, conv.ptr, ab.co, ch as i32, t as i32, (2 * nk) as i32, hp.eps);
         if t > 8 && !snap && envv("QWEN4_CONV_SEQ").is_none() {
             self.rl(r.f.gdn_conv_par, ((ch / d) as u32, t as u32, 1), d as u32, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut pw), cp(&mut pco), cp(&mut ich), cp(&mut it), cp(&mut nl2), cp(&mut eps)]);
             self.rl(r.f.gdn_conv_state, (((ch + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut pq), cp(&mut inq), cp(&mut pst), cp(&mut ich), cp(&mut it)]);
         } else {
-            self.rl_gdn_conv(qk, nq, conv, active.ptr, t, if snap { gl.snap_st.ptr + (r.snap_off * 3 * ch * 4) as u64 } else { 0u64 }, nsnap);
+            self.rl_gdn_conv(r, ab, qk, nq, conv, active.ptr, t, if snap { gl.snap_st.ptr + (r.snap_off * 3 * ch * 4) as u64 } else { 0u64 }, nsnap);
         }
         let ba_off = (nq - 2 * nv) as u64 * 4;
         if t > 2 && !snap && d == 128 && envv("QWEN4_GDN2").is_none() {
             // prefill: warp-per-32-columns recurrence (state in registers, no per-token barriers), then the norm
-            let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_, mut c6_) = (r.co.ptr, qk + ba_off, nq as i32, dt.ptr, a.ptr, s.ptr, r.o.ptr);
+            let (mut c0_, mut c1_, mut c2_, mut c3_, mut c4_, mut c5_, mut c6_) = (ab.co, qk + ba_off, nq as i32, dt.ptr, a.ptr, s.ptr, ab.o);
             let (mut c7_, mut c8_, mut c9_, mut c10_) = (t as i32, nk as i32, nv as i32, ch as i32);
             let g4 = envv("QWEN4_GDN5").is_none();
             const CK: usize = 32;
@@ -13868,26 +14064,26 @@ impl<'a> Model<'a> {
             // opt-in: correct (rel err ~1.6e-5 vs the token loop) but slower in f32 on CUDA cores (1.5x the FMAs); needs tensor cores
             let chunked_tc = envv("QWEN4_GDN_CK_TC").as_deref() == Some("1");
             let chunked_tc1 = envv("QWEN4_GDN_CK_TC1").as_deref() == Some("1");
-            let chunked = (chunked_tc || chunked_tc1 || envv("QWEN4_GDN_CK").is_some()) && 2 * wb <= r.gate.bytes && pb <= r.qf.bytes;
+            let chunked = (chunked_tc || chunked_tc1 || envv("QWEN4_GDN_CK").is_some()) && 2 * wb <= ab.gate_bytes && pb <= ab.qf_bytes;
             let check = chunked && envv("QWEN4_GDN_CHECK").is_some() && GDN_CK_PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4;
             let g = self.gpu.as_ref().unwrap();
             let s_save = if check { g.cu.sync().unwrap(); let mut b = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut b, s.ptr).unwrap(); Some(b) } else { None };
             if chunked {
-                let (wg, ug, pg, lgg) = (r.gate.ptr, r.gate.ptr + wb as u64, r.qf.ptr, r.qf.ptr + (nch * nv * CK * CK * 4) as u64);
+                let (wg, ug, pg, lgg) = (ab.gate, ab.gate + wb as u64, ab.qf, ab.qf + (nch * nv * CK * CK * 4) as u64);
                 let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5, mut e6, mut e7, mut e8, mut e9, mut e10, mut e11, mut e12) =
-                    (r.co.ptr, qk + ba_off, nq as i32, dt.ptr, a.ptr, wg, ug, pg, lgg, t as i32, nk as i32, nv as i32, ch as i32);
+                    (ab.co, qk + ba_off, nq as i32, dt.ptr, a.ptr, wg, ug, pg, lgg, t as i32, nk as i32, nv as i32, ch as i32);
                 let (phase1, phase1_threads) = if chunked_tc1 { (r.f.gdn_ck1_tc, 128) } else { (r.f.gdn_ck1, 256) };
                 self.rl(phase1, (nch as u32, nv as u32, 1), phase1_threads, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4), cp(&mut e5), cp(&mut e6), cp(&mut e7), cp(&mut e8),
                     cp(&mut e9), cp(&mut e10), cp(&mut e11), cp(&mut e12)]);
                 let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut f8, mut f9, mut f10) =
-                    (r.co.ptr, wg, ug, pg, lgg, s.ptr, r.o.ptr, t as i32, nk as i32, nv as i32, ch as i32);
+                    (ab.co, wg, ug, pg, lgg, s.ptr, ab.o, t as i32, nk as i32, nv as i32, ch as i32);
                 let phase2 = if chunked_tc { r.f.gdn_ck2_tc } else { r.f.gdn_ck2 };
                 self.rl(phase2, (nv as u32, (d / 32) as u32, 1), 128, &mut [cp(&mut f0), cp(&mut f1), cp(&mut f2), cp(&mut f3), cp(&mut f4), cp(&mut f5), cp(&mut f6), cp(&mut f7), cp(&mut f8),
                     cp(&mut f9), cp(&mut f10)]);
             }
             let ck_out = if let Some(sv) = s_save.as_ref() {
                 g.cu.sync().unwrap();
-                let mut oc = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut oc, r.o.ptr).unwrap();
+                let mut oc = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut oc, ab.o).unwrap();
                 let mut sc = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut sc, s.ptr).unwrap();
                 g.cu.htod(s.ptr, sv).unwrap();
                 Some((oc, sc))
@@ -13904,13 +14100,13 @@ impl<'a> Model<'a> {
                     self.rl(r.f.gdn_rec4, (nv as u32, (d / 32) as u32, 1), 128, &mut [cp(&mut c0_), cp(&mut c1_), cp(&mut c2_), cp(&mut c3_), cp(&mut c4_), cp(&mut c5_), cp(&mut c6_),
                         cp(&mut c7_), cp(&mut c8_), cp(&mut c9_), cp(&mut c10_)]);
                     g.cu.sync().unwrap();
-                    let mut o4 = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut o4, r.o.ptr).unwrap();
+                    let mut o4 = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut o4, ab.o).unwrap();
                     let mut s4 = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut s4, s.ptr).unwrap();
                     g.cu.htod(s.ptr, &s0).unwrap();
                     self.rl(r.f.gdn_rec6, (nv as u32, (d / 32) as u32, 1), 32, &mut [cp(&mut c0_), cp(&mut c1_), cp(&mut c2_), cp(&mut c3_), cp(&mut c4_), cp(&mut c5_), cp(&mut c6_),
                         cp(&mut c7_), cp(&mut c8_), cp(&mut c9_), cp(&mut c10_)]);
                     g.cu.sync().unwrap();
-                    let mut o6 = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut o6, r.o.ptr).unwrap();
+                    let mut o6 = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut o6, ab.o).unwrap();
                     let mut s6 = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut s6, s.ptr).unwrap();
                     let cmp = |a: &[u8], b: &[u8]| -> (usize, f64) {
                         let (mut nd, mut dmax, mut bmax) = (0usize, 0f64, 0f64);
@@ -13930,7 +14126,7 @@ impl<'a> Model<'a> {
             }
             if let Some((oc, sc)) = ck_out {
                 g.cu.sync().unwrap();
-                let mut orf = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut orf, r.o.ptr).unwrap();
+                let mut orf = vec![0u8; t * nv * d * 4]; g.cu.dtoh(&mut orf, ab.o).unwrap();
                 let mut srf = vec![0u8; nv * d * d * 4]; g.cu.dtoh(&mut srf, s.ptr).unwrap();
                 let rel = |a: &[u8], b: &[u8]| -> f64 {
                     let (mut dmax, mut bmax) = (0f64, 0f64);
@@ -13942,12 +14138,12 @@ impl<'a> Model<'a> {
                 };
                 eprintln!("[check] GDN chunked vs token loop, {} tokens: output rel err {:.2e}, state rel err {:.2e}", t, rel(&oc, &orf), rel(&sc, &srf));
             }
-            let (mut n0_, mut n1_, mut n2_, mut n3_, mut n4_, mut n5_, mut n6_, mut n7_) = (r.o.ptr, qk, nq as i32, ch as i32, norm.ptr, nv as i32, hp.eps, r.oq8.ptr);
+            let (mut n0_, mut n1_, mut n2_, mut n3_, mut n4_, mut n5_, mut n6_, mut n7_) = (ab.o, qk, nq as i32, ch as i32, norm.ptr, nv as i32, hp.eps, ab.oq8);
             self.rl(r.f.gdn_onorm, ((t * nv) as u32, 1, 1), 128, &mut [cp(&mut n0_), cp(&mut n1_), cp(&mut n2_), cp(&mut n3_), cp(&mut n4_), cp(&mut n5_), cp(&mut n6_), cp(&mut n7_)]);
         } else {
-            self.rl_gdn_rec(qk, nq, dt, a, norm, s.ptr, t, if snap { gl.snap_s.ptr + (r.snap_off * hp.ssm_vheads * d * d * 4) as u64 } else { 0u64 }, nsnap);
+            self.rl_gdn_rec(r, ab, qk, nq, dt, a, norm, s.ptr, t, if snap { gl.snap_s.ptr + (r.snap_off * hp.ssm_vheads * d * d * 4) as u64 } else { 0u64 }, nsnap);
         }
-        self.rmv(outw, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
+        self.rmv_a(outw, ab, ab.o, ab.oq8, ab.out, t);
     }
 
     /// Give the page-locked K/V stores room for `cells` cells (see KvStore): every store is replaced by one twice
@@ -14178,7 +14374,7 @@ impl<'a> Model<'a> {
             done as f64 / 1e9, budget as f64 / 1e9, crate::win::available_ram_bytes() as f64 / 1e9);
     }
 
-    fn r_attn(&self, r: &Resident, l: &Layer, gl: &GLayer, pos0: usize, t: usize) -> Result<(), String> {
+    fn r_attn(&self, r: &Resident, a: &ABufs, l: &Layer, gl: &GLayer, pos0: usize, t: usize) -> Result<(), String> {
         let hp = &self.hp;
         if r.kv_host {
             self.kv_grow(pos0 + t + 64)?;       // before this call reads and writes K/V that far
@@ -14194,10 +14390,10 @@ impl<'a> Model<'a> {
         }
         let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
         let qs = l.cat_mix.n_out; // [q|gate per head | k | v] per token
-        self.rmv(&l.cat_mix, r.mixed.ptr, r.mq8.ptr, r.qf.ptr, t);
+        self.rmv_a(&l.cat_mix, a, a.mixed, a.mq8, a.qf, t);
         let koff = (2 * nh * hd * 4) as u64;
         let voff = koff + (nkv * hd * 4) as u64;
-        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (r.qf.ptr, r.qf.ptr + koff, r.qf.ptr + voff, qn.ptr, kn.ptr, r.qbuf.ptr, kc.ptr, vc.ptr);
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (a.qf, a.qf + koff, a.qf + voff, qn.ptr, kn.ptr, a.qbuf, kc.ptr, vc.ptr);
         let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, hp.n_rot as i32, hp.rope_base, hp.eps);
         let (mut s0q, mut s1q, mut s2q, mut kf, mut vf) = (qs as i32, qs as i32, qs as i32, self.kv_fmt.0, self.kv_fmt.1);
         self.rl(r.f.attn_prep, ((t * (nh + nkv)) as u32, 1, 1), hd as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
@@ -14205,8 +14401,8 @@ impl<'a> Model<'a> {
         // QSA indexer: always maintained (pooled keys must exist once the context passes top_k), selection only past it
         let (idh, idd, kp) = (hp.idx_heads, hp.idx_dim, hp.kpool);
         let iqs = l.cat_idx.n_out;
-        self.rmv(&l.cat_idx, r.mixed.ptr, 0, r.iqf.ptr, t);
-        let (mut e0, mut e1, mut e2, mut e3, mut e4) = (r.iqf.ptr, r.iqf.ptr + (idh * idd * 4) as u64, iqn.ptr, rk.ptr, r.iqv.ptr);
+        self.rmv_a(&l.cat_idx, a, a.mixed, 0, a.iqf, t);
+        let (mut e0, mut e1, mut e2, mut e3, mut e4) = (a.iqf, a.iqf + (idh * idd * 4) as u64, iqn.ptr, rk.ptr, a.iqv);
         let (mut e5, mut e6, mut e7, mut e8, mut e9, mut e10, mut e11, mut e12) = (pos0 as i32, idh as i32, idd as i32, hp.n_rot as i32, hp.rope_base, hp.eps, iqs as i32, iqs as i32);
         self.rl(r.f.idx_prep, ((t * (idh + 1)) as u32, 1, 1), idd as u32, &mut [cp(&mut e0), cp(&mut e1), cp(&mut e2), cp(&mut e3), cp(&mut e4),
             cp(&mut e5), cp(&mut e6), cp(&mut e7), cp(&mut e8), cp(&mut e9), cp(&mut e10), cp(&mut e11), cp(&mut e12)]);
@@ -14225,7 +14421,7 @@ impl<'a> Model<'a> {
                 // the look-ahead below reads r.isc on the side stream: wait until it has
                 if t <= 2 { if let Some(&e) = KVC_PF_EV.get().map(|v| &v[0]) { let g = self.gpu.as_ref().unwrap(); unsafe { let _ = (g.cu.api.cu_stream_wait_event)(g.cu.st_main, e as crate::cu::CuEvent, 0); } } }
                 let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) =
-                    (r.iqv.ptr + (c0 * idh * idd * 4) as u64, pk.ptr(), r.isc.ptr, max_pools as i32, (pos0 + c0) as i32, kp as i32, idh as i32, idd as i32);
+                    (a.iqv + (c0 * idh * idd * 4) as u64, pk.ptr(), r.isc.ptr, max_pools as i32, (pos0 + c0) as i32, kp as i32, idh as i32, idd as i32);
                 let nvb = (pos0 + c0 + tn) / kp;
                 if idh == 4 && idd == 128 && envv("QWEN4_NO_IDXTC").is_none() {
                     let (mut z0, mut z1, mut z2, mut z3, mut z4, mut z5, mut z6) = (s0, s1, s2, s3, s4, s5, tn as i32);
@@ -14249,7 +14445,7 @@ impl<'a> Model<'a> {
                 self.rl(r.f.idx_score, (((nvb * 32 + 255) / 256) as u32, tn as u32, 1), 256, &mut [cp(&mut s0), cp(&mut s1), cp(&mut s2), cp(&mut s3), cp(&mut s4), cp(&mut s5), cp(&mut s6), cp(&mut s7)]);
                 }
                 let (mut u0, mut u1, mut u2, mut u3, mut u4, mut u5, mut u6, mut u7) =
-                    (r.isc.ptr, max_pools as i32, r.selc.ptr + (c0 * r.max_sel * 4) as u64, r.max_sel as i32, r.selcnt.ptr + (c0 * 4) as u64, (pos0 + c0) as i32, kp as i32, ntop as i32);
+                    (r.isc.ptr, max_pools as i32, a.selc + (c0 * r.max_sel * 4) as u64, r.max_sel as i32, a.selcnt + (c0 * 4) as u64, (pos0 + c0) as i32, kp as i32, ntop as i32);
                 let nv_max = (pos0 + c0 + tn) / kp;
                 // equal to the one-block kernel at 58K (24 us each); it scales with the chunk count, so it takes over from 128K on
                 if tn <= ISEL_TN && nv_max > 32768 && envv("QWEN4_ISEL1").is_none() {
@@ -14295,7 +14491,7 @@ impl<'a> Model<'a> {
                 // this layer's look-ahead from the previous token must have finished with the cache tables
                 unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, lev, 0), "kvc pf wait").unwrap(); }
                 let ep = kv.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let (mut n0, mut n1, mut n2, mut n3, mut n4) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, pos0 as i32, hp.kpool as i32);
+                let (mut n0, mut n1, mut n2, mut n3, mut n4) = (a.selc, r.max_sel as i32, if use_sel { a.selcnt } else { 0u64 }, pos0 as i32, hp.kpool as i32);
                 let (mut n5, mut n6, mut n7, mut n8, mut n9, mut n10) = (kv.bneed.ptr, kv.btab.ptr, ep, kv.mlist.ptr, kv.ctr.ptr, kv.c as i32);
                 if t <= 2 && envv("QWEN4_KVC_FUSE").as_deref() == Some("1") {
                     let (mut slots, mut owners, mut rows) = (kv.mslot.ptr, kv.sown.ptr, t as i32);
@@ -14343,9 +14539,9 @@ impl<'a> Model<'a> {
             }
             None => (0u64, 0u64, 0u64),
         };
-        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (r.qbuf.ptr, r.qf.ptr, kc.ptr, vc.ptr, r.sc.ptr, r.max_ctx as i32, r.o.ptr);
+        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (a.qbuf, a.qf, kc.ptr, vc.ptr, r.sc.ptr, r.max_ctx as i32, a.o);
         let (mut d0, mut d1, mut d2, mut d3, mut d4) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
-        let (mut x0, mut x1, mut x2, mut x3, mut x4) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, qs as i32, r.oq8.ptr);
+        let (mut x0, mut x1, mut x2, mut x3, mut x4) = (a.selc, r.max_sel as i32, if use_sel { a.selcnt } else { 0u64 }, qs as i32, a.oq8);
         let (mut kf2, mut vf2) = (self.kv_fmt.0, self.kv_fmt.1);
         if nh / nkv == 8 && envv("QWEN4_ATTN_HEAD").is_none() {
             // grouped attention: one K/V read serves the 8 query heads; split the cells over blocks when tokens are few
@@ -14354,10 +14550,10 @@ impl<'a> Model<'a> {
             let per = envv("QWEN4_ATTN_PER").and_then(|v| v.parse().ok()).unwrap_or(32usize);
             let mut ns = ((n_cells + per - 1) / per).min(64).max(1);
             while t * ns > 64 && ns > 1 { ns /= 2; }
-            while t * nkv * ns * nh / nkv * (hd + 2) * 4 > r.apart.bytes && ns > 1 { ns /= 2; }
-            let (mut g0, mut g1, mut g2, mut g3) = (r.qbuf.ptr, kc.ptr, vc.ptr, r.apart.ptr);
+            while t * nkv * ns * nh / nkv * (hd + 2) * 4 > a.apart_bytes && ns > 1 { ns /= 2; }
+            let (mut g0, mut g1, mut g2, mut g3) = (a.qbuf, kc.ptr, vc.ptr, a.apart);
             let (mut g4, mut g5, mut g6, mut g7, mut g8) = (pos0 as i32, nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
-            let (mut g9, mut g10, mut g11, mut g12, mut g13, mut g14) = (r.selc.ptr, r.max_sel as i32, if use_sel { r.selcnt.ptr } else { 0u64 }, kf2, vf2, ns as i32);
+            let (mut g9, mut g10, mut g11, mut g12, mut g13, mut g14) = (a.selc, r.max_sel as i32, if use_sel { a.selcnt } else { 0u64 }, kf2, vf2, ns as i32);
             let gc = 512; // at most this many tokens a launch (the partial buffer holds them)
             let mut c0 = 0;
             while c0 < t {
@@ -14373,11 +14569,11 @@ impl<'a> Model<'a> {
                     let (mut x0, mut x1, mut x2, mut x3, mut x4, mut x5, mut x6, mut x7) = (q0, g1, g2, p0, pp, tn as i32, g5, g6);
                     let (mut x8, mut x9, mut x10) = (s9, g10, s11);
                     let mut tns = envv("QWEN4_ATC_NS").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).max(1);
-                    while tns > 1 && tn * nh * tns * (hd + 2) * 4 > r.apart.bytes { tns /= 2; }
+                    while tns > 1 && tn * nh * tns * (hd + 2) * 4 > a.apart_bytes { tns /= 2; }
                     let atc = if kf2 == 0 && vf2 == 0 && envv("QWEN4_ATC1").is_none() { r.f.attn_tc2 } else { r.f.attn_tc };
                     self.rl(atc, (nkv as u32, ((tn + 15) / 16) as u32, tns as u32), 256, &mut [cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut x5), cp(&mut x6), cp(&mut x7),
                         cp(&mut x8), cp(&mut x9), cp(&mut x10), cp(&mut win), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0), cp(&mut kf2), cp(&mut vf2)]);
-                    let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, r.qf.ptr + (c0 * qs * 4) as u64, qs as i32, r.o.ptr + (c0 * nh * hd * 4) as u64, r.oq8.ptr + (c0 * q8b(nh * hd)) as u64);
+                    let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, a.qf + (c0 * qs * 4) as u64, qs as i32, a.o + (c0 * nh * hd * 4) as u64, a.oq8 + (c0 * q8b(nh * hd)) as u64);
                     let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, tns as i32);
                     self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
                     if tns > 1 && envv("QWEN4_ATC_CHECK").is_some() && pos0 > 8192 {
@@ -14406,18 +14602,18 @@ impl<'a> Model<'a> {
                 }
                 self.rl(r.f.attn_g, (nkv as u32, tn as u32, ns as u32), 256, &mut [cp(&mut q0), cp(&mut g1), cp(&mut g2), cp(&mut p0), cp(&mut pp), cp(&mut g5), cp(&mut g6), cp(&mut g7), cp(&mut g8),
                     cp(&mut s9), cp(&mut g10), cp(&mut s11), cp(&mut g12), cp(&mut g13), cp(&mut g14), cp(&mut kt0), cp(&mut kk0), cp(&mut kv0)]);
-                let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, r.qf.ptr + (c0 * qs * 4) as u64, qs as i32, r.o.ptr + (c0 * nh * hd * 4) as u64, r.oq8.ptr + (c0 * q8b(nh * hd)) as u64);
+                let (mut m0, mut m1, mut m2, mut m3, mut m4) = (p0, a.qf + (c0 * qs * 4) as u64, qs as i32, a.o + (c0 * nh * hd * 4) as u64, a.oq8 + (c0 * q8b(nh * hd)) as u64);
                 let (mut m5, mut m6, mut m7, mut m8) = (nh as i32, nkv as i32, hd as i32, ns as i32);
                 self.rl(r.f.attn_merge, (nh as u32, tn as u32, 1), hd as u32, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7), cp(&mut m8)]);
                 c0 += tn;
             }
             let _ = (&mut c0, &mut c1, &mut c2, &mut c3, &mut c4, &mut c5, &mut c6, &mut d0, &mut d1, &mut d2, &mut d3, &mut d4, &mut x0, &mut x1, &mut x2, &mut x3, &mut x4);
-            self.rmv(ow, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
+            self.rmv_a(ow, a, a.o, a.oq8, a.out, t);
             return Ok(());
         }
         self.rl(r.f.attn, (nh as u32, t as u32, 1), hd as u32, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6),
             cp(&mut d0), cp(&mut d1), cp(&mut d2), cp(&mut d3), cp(&mut d4), cp(&mut x0), cp(&mut x1), cp(&mut x2), cp(&mut x3), cp(&mut x4), cp(&mut kf2), cp(&mut vf2)]);
-        self.rmv(ow, r.o.ptr, r.oq8.ptr, r.out.ptr, t);
+        self.rmv_a(ow, a, a.o, a.oq8, a.out, t);
         Ok(())
     }
 
@@ -16060,9 +16256,9 @@ impl<'a> Model<'a> {
     pub fn prefill_prealloc(&self) {
         let Some(g) = self.gpu.as_ref() else { return };
         let Some(ex) = g.experts.as_ref() else { return };
-        let lay_bytes = self.hp.n_expert * ex.lock().unwrap().slot_bytes;
+        let slot = ex.lock().unwrap().slot_bytes;
         PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PF_PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
-        pf_stage(g, lay_bytes);
+        pf_stage(g, self.hp.n_expert * slot);
     }
 
     pub fn prefill_lm(&self, st: &mut State, toks: &[i32], want_logits: bool) -> Result<Option<Vec<f32>>, String> {
@@ -16074,28 +16270,76 @@ impl<'a> Model<'a> {
         let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
         let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
         let check_silu = envv("QWEN4_SILU_CHECK").is_some();
-        let direct_x = moe_sorted && fuse_silu && !check_silu
-            && envv("QWEN4_MMA6").is_none() && envv("QWEN4_MOE_IQ4XS").is_none()
-            && envv("QWEN4_PREFILL_DIRECT_X").as_deref() == Some("1");
-        let compact = envv("QWEN4_PREFILL_COMPACT").is_some();
+        let can_ask = envv("QWEN4_MMA6").is_none() && envv("QWEN4_MOE_IQ4XS").is_none();
+        Self::lm_buffer_flags_of(ne, ff, moe_sorted, fuse_silu, check_silu, can_ask,
+            envv("QWEN4_PREFILL_DIRECT_X"), envv("QWEN4_PREFILL_COMPACT"))
+    }
+
+    /// `lm_buffer_flags` with its switches as arguments. `QWEN4_PREFILL_DIRECT_X` and `QWEN4_PREFILL_COMPACT` are on by
+    /// default (15 Dec 2026) and off at exactly `0`. The direct rows need `can_ask`: the sorted path, the fused activation
+    /// and neither `QWEN4_MMA6` nor `QWEN4_MOE_IQ4XS`.
+    fn lm_buffer_flags_of(
+        ne: usize, ff: usize, moe_sorted: bool, fuse_silu: bool, check_silu: bool, can_ask: bool,
+        direct_x: Option<&str>, compact: Option<&str>,
+    ) -> (bool, usize, usize) {
+        let direct_x = moe_sorted && fuse_silu && !check_silu && can_ask && on_unless_zero(direct_x);
+        let compact = on_unless_zero(compact);
         let gate_up_bytes = if compact && (!moe_sorted || (fuse_silu && !check_silu)) { 0 } else { 2 * ff * 4 };
         let routed_x_bytes = if direct_x && compact { 0 } else { q8b(ne) };
         (direct_x, routed_x_bytes, gate_up_bytes)
     }
 
-    /// Total expert-cache bytes required by `prefill_lm2` for a super-chunk of `pre_s` tokens
-    /// with `n_lay_bufs` (1 or 2) GPU layer buffers (without optional KV staging).
-    fn lm_required_cache_bytes_nbufs(
+    /// Experts a GPU expert buffer of the layer-major prefill holds when no switch says otherwise: a window of this many
+    /// experts (`QWEN4_LM_WIN` unset), measured on the owner's PC at 4 GB.
+    const LM_WIN_DEFAULT: usize = 32;
+
+    /// Experts a GPU expert buffer of the layer-major prefill holds (`QWEN4_LM_WIN`, 32 by default; `0` is a whole layer):
+    /// a power of two that divides the layer. Below the layer's count a layer's experts go through the card in `n_expert / q`
+    /// windows, one buffer of q experts at a time: the buffer is smaller, so the super-chunk is larger and a prompt needs
+    /// fewer passes over its experts. A window's pass is selected by the GPU tile list, so it is off with
+    /// `QWEN4_HOST_SORT`, `QWEN4_MOE_SUB` (unsorted), `QWEN4_NOTILES`, `QWEN4_MOE_MMA1`, `QWEN4_MMA8` and
+    /// `QWEN4_MMA6`, whose launches cover every expert of the layer.
+    fn lm_window_experts(n_expert: usize) -> usize {
+        let off = ["QWEN4_HOST_SORT", "QWEN4_MOE_SUB", "QWEN4_NOTILES", "QWEN4_MOE_MMA1", "QWEN4_MMA8", "QWEN4_MMA6"].iter().any(|k| envv(k).is_some());
+        Self::lm_window_experts_of(n_expert, envv("QWEN4_LM_WIN"), off)
+    }
+
+    /// `lm_window_experts` with its switch as arguments. Unset, empty or not a number, and not switched off: the default
+    /// window; switched off, or `0`, or a number that is no power of two dividing the layer: a whole layer.
+    fn lm_window_experts_of(n_expert: usize, v: Option<&str>, off: bool) -> usize {
+        let q = v.and_then(|v| v.parse::<usize>().ok()).unwrap_or(if off { 0 } else { Self::LM_WIN_DEFAULT });
+        if off || q < 1 || q > n_expert || !q.is_power_of_two() || n_expert % q != 0 { n_expert } else { q }
+    }
+
+    /// The `QWEN4_PF_SUB` arena of this model: `(rows, bytes)`, both 0 when the switch is off
+    /// (unset, empty, not a number, or not wider than the resident tile batch), with no
+    /// resident buffers, or while DFlash2 taps capture rows through `&Resident`. Read once a
+    /// prefill (and once in `can_prefill_lm`); the pure planners take the bytes as an argument.
+    fn lm_wide(&self) -> (usize, usize) {
+        if df2_taps_enabled() { return (0, 0); }
+        let Some(r) = self.res_gpu.as_ref() else { return (0, 0); };
+        let n = lm_wide_sub_of(r.tb, envv("QWEN4_PF_SUB"));
+        if n == 0 { return (0, 0); }
+        let ple_heads = self.ple.as_ref().map(|p| p.hash.head_count()).unwrap_or(0);
+        (n, abufs_bytes(&self.hp, ple_heads, n))
+    }
+
+    /// Expert-cache bytes `prefill_lm2` carves for a super-chunk of `pre_s` tokens: `n_bufs` GPU expert buffers
+    /// of `buf_experts` experts, the per-token arrays of the super-chunk, the per-pair scratch of its phase-B
+    /// pass (`out_all` only without the fused combine), and the tables (a slot table for every window of every
+    /// layer, and the tile list of one window). `wide_bytes` is the `QWEN4_PF_SUB` arena (0 when off).
+    fn lm_required_cache_bytes_for(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
         pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
-        n_lay_bufs: usize,
+        n_bufs: usize, buf_experts: usize, comb_res: bool, wide_bytes: usize,
     ) -> usize {
         let align256 = |n: usize| (n + 255) / 256 * 256;
         let hcd = HC * n_embd;
         let pmax = pre_s * n_used;
         let ntile_max = (pmax + 63) / 64 + n_expert + 1;
-        n_lay_bufs * n_expert * slot_bytes
+        let n_win = n_expert / buf_experts;
+        n_bufs * buf_experts * slot_bytes
             + align256(pre_s * hcd * 4)
             + align256(pre_s * q8b(n_embd))
             + align256(pre_s * HC * 4)
@@ -16106,28 +16350,107 @@ impl<'a> Model<'a> {
             + align256((pmax + pre_s) * gate_up_bytes)
             + align256((pmax + pre_s) * q8b(n_ff_exp))
             + align256((pmax + pre_s) * n_embd * 4)
-            + align256(pre_s * n_embd * 4)
+            + if comb_res { 0 } else { align256(pre_s * n_embd * 4) }
             + align256(4096 + (2 * pmax + 1024) * 4)
             + align256((512 + 2 + 2 * ntile_max) * 4)
+            + if n_win > 1 { align256((2 + 2 * ntile_max) * 4) } else { 0 }
             + align256(n_layer * n_expert * 4)
-            + align256(n_layer * 3 * n_expert * 8)
+            + align256(n_layer * n_win * 3 * n_expert * 8)
             + align256(n_layer * 16)
+            + wide_bytes
+    }
+
+    /// Total expert-cache bytes required by `prefill_lm2` for a super-chunk of `pre_s` tokens
+    /// with `n_lay_bufs` (1 or 2) GPU layer buffers (without optional KV staging).
+    fn lm_required_cache_bytes_nbufs(
+        n_layer: usize, n_expert: usize, slot_bytes: usize,
+        n_embd: usize, n_ff_exp: usize, n_used: usize,
+        pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
+        n_lay_bufs: usize, wide_bytes: usize,
+    ) -> usize {
+        Self::lm_required_cache_bytes_for(
+            n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
+            pre_s, routed_x_bytes, gate_up_bytes, n_lay_bufs, n_expert, true, wide_bytes,
+        )
     }
 
     /// Total expert-cache bytes required by `prefill_lm2` for 2 layer buffers (kept for tests/compat).
     fn lm_required_cache_bytes(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
-        pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
+        pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize, wide_bytes: usize,
     ) -> usize {
         Self::lm_required_cache_bytes_nbufs(
             n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
-            pre_s, routed_x_bytes, gate_up_bytes, 2,
+            pre_s, routed_x_bytes, gate_up_bytes, 2, wide_bytes,
         )
     }
 
+    /// The GPU expert buffers of the layer-major prefill in a cache of `cbytes` bytes, for a prompt of `n_tok` tokens:
+    /// `(buffers, experts a buffer)`. Two whole-layer buffers when they fit with a super-chunk of at least `min_s` tokens,
+    /// else one; with expert windows one buffer, or two when the prompt fits one piece with them
+    /// (`lm_two_window_buffers`). Without expert windows (`QWEN4_LM_WIN=0`, or a switch that turns them off) a buffer is a
+    /// layer; with them (the default) a window of `q` experts, when the prompt needs it (`lm_plan_for`).
+    #[allow(clippy::too_many_arguments)]
+    fn lm_buffers(
+        n_layer: usize, n_expert: usize, slot_bytes: usize,
+        n_embd: usize, n_ff_exp: usize, n_used: usize,
+        min_s: usize, n_tok: usize, routed_x_bytes: usize, gate_up_bytes: usize, cbytes: usize, wide_bytes: usize,
+    ) -> (usize, usize) {
+        let comb_res = envv("QWEN4_NO_COMBRES").is_none();
+        let need = |nb: usize, q: usize, s: usize| Self::lm_required_cache_bytes_for(
+            n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used, s, routed_x_bytes, gate_up_bytes, nb, q, comb_res, wide_bytes,
+        );
+        let two_fit = |q: usize| need(2, q, min_s.max(1)) <= cbytes;
+        // whole layers: two buffers when they fit, as before the expert windows
+        let whole = if two_fit(n_expert) { (2, n_expert) } else { (1, n_expert) };
+        let q = Self::lm_window_experts(n_expert);
+        if q == n_expert { return whole; }
+        // the window: one buffer, or two when the prompt fits one piece with them. A second buffer is a window of 32 experts
+        // that the piece then cannot use, so a prompt of several pieces keeps one. Measured 15 Dec on the owner's PC at
+        // 4 GB, 4,041 tokens in one piece: 3.39 s with two buffers against 3.99 s with one.
+        let two = Self::lm_two_window_buffers(envv("QWEN4_LM_WINBUF"), two_fit(q), need(2, q, n_tok.max(1)) <= cbytes);
+        let window = if two { (2, q) } else { (1, q) };
+        Self::lm_plan_for(envv("QWEN4_LM_WIN").is_some(), whole, window, n_tok, cbytes, need)
+    }
+
+    /// Whether the expert window of the layer-major prefill has two GPU buffers. `QWEN4_LM_WINBUF=2` asks for two (when
+    /// `two_fit`); any other value asks for one. Unset, two by default when the prompt fits one piece with them
+    /// (`fits_prompt`): the second buffer overlaps the upload of the next window with the expert step of the current one.
+    fn lm_two_window_buffers(v: Option<&str>, two_fit: bool, fits_prompt: bool) -> bool {
+        match v { Some("2") => two_fit, Some(_) => false, None => fits_prompt && two_fit }
+    }
+
+    /// `lm_buffers` with its plans as arguments: `whole` and `window` are `(buffers, experts a buffer)` and `need` the
+    /// bytes a plan needs for `s` tokens. `QWEN4_LM_WIN` set (`asked`): the window's plan, whatever the prompt. With the
+    /// default window the prompt decides: whole layers while its tokens fit one piece with them (one pass a layer is the
+    /// least work; measured on the owner's PC at 4 GB: a 449-token prompt 1.78 s with whole layers against 1.93 s with
+    /// 32-expert windows, a 1,319-token prompt 2.38 s with the windows against 3.62 s in two pieces of whole layers),
+    /// else the window's plan.
+    fn lm_plan_for(
+        asked: bool, whole: (usize, usize), window: (usize, usize), n_tok: usize, cbytes: usize,
+        need: impl Fn(usize, usize, usize) -> usize,
+    ) -> (usize, usize) {
+        if asked { return window; }
+        if need(whole.0, whole.1, n_tok.max(1)) <= cbytes { whole } else { window }
+    }
+
+    /// The super-chunk of the layer-major prefill: the largest multiple of 256 tokens, at least `min_s` and at
+    /// most `pre_max`, whose carve (`need(s)`) fits in `cbytes`. `per_tok` is an upper bound of a token's bytes, so
+    /// the step at or above `avail / per_tok` is tried first and the exact size steps it down; `cap_env`
+    /// (`QWEN4_PRE_S`) can only lower it.
+    fn lm_super_chunk(pre_max: usize, min_s: usize, avail: usize, per_tok: usize, cap_env: Option<usize>, cbytes: usize, need: impl Fn(usize) -> usize) -> usize {
+        let raw_cap = ((avail / per_tok.max(1) + 255) / 256 * 256).min(pre_max);
+        let mut s_cap = if raw_cap >= min_s { raw_cap } else { min_s };
+        if let Some(v) = cap_env { s_cap = v.min(s_cap); }
+        while s_cap > min_s && need(s_cap) > cbytes {
+            s_cap = s_cap.saturating_sub(256).max(min_s);
+        }
+        s_cap
+    }
+
     /// Returns `None` if the GPU expert cache is large enough for `prefill_lm2` on `n_tok` tokens
-    /// (2 layer buffers when large, or 1 layer buffer under a 4 GB VRAM budget),
+    /// (2 GPU expert buffers when large, or 1 under a 4 GB VRAM budget),
     /// or `Some((have_bytes, need_bytes))` if layer-major prefill must fall back to chunked prefill.
     pub fn can_prefill_lm(&self, n_tok: usize) -> Option<(usize, usize)> {
         let Some(g) = self.gpu.as_ref() else { return Some((0, 0)); };
@@ -16140,11 +16463,13 @@ impl<'a> Model<'a> {
         };
         let hp = &self.hp;
         let (_, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(hp.n_embd, hp.n_ff_exp);
+        let (_, wide_bytes) = self.lm_wide();
         let pre_s = n_tok.min(256).max(1);
-        let need = Self::lm_required_cache_bytes_nbufs(
+        let (n_bufs, q) = Self::lm_buffers(hp.n_layer, hp.n_expert, slot, hp.n_embd, hp.n_ff_exp, hp.n_used, pre_s, n_tok, routed_x_bytes, gate_up_bytes, cbytes, wide_bytes);
+        let need = Self::lm_required_cache_bytes_for(
             hp.n_layer, hp.n_expert, slot,
             hp.n_embd, hp.n_ff_exp, hp.n_used,
-            pre_s, routed_x_bytes, gate_up_bytes, 1,
+            pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q, envv("QWEN4_NO_COMBRES").is_none(), wide_bytes,
         );
         if cbytes < need { Some((cbytes, need)) } else { None }
     }
@@ -16176,29 +16501,39 @@ impl<'a> Model<'a> {
             cm.warm_cancel(g, &mut c);
             cm.drain(g, &mut c);
         }
-        let sub = r.tb.min(envv("QWEN4_SUBMAX").and_then(|v| v.parse().ok()).unwrap_or(512));
+        // QWEN4_PF_SUB: Phase A runs wider sub-chunks on an arena carved from the expert cache
+        // (below). With DFlash2 taps on, `df2_capture_residual` reads `r.mixed` through
+        // `&Resident` inside the Phase A loop, so the arena would read the wrong rows: the
+        // switch stays off then (`lm_wide` checks the taps too, for `can_prefill_lm`).
+        let (wide_n, wide_bytes) = if df2_on { (0, 0) } else { self.lm_wide() };
+        let sub = if wide_n > 0 { wide_n } else { r.tb.min(envv("QWEN4_SUBMAX").and_then(|v| v.parse().ok()).unwrap_or(512)) };
         let api = &g.cu.api;
-        // carve the VRAM expert cache: [layer buffer 0][layer buffer 1][res][mq8][inj][ids][wts][sg]
+        // carve the VRAM expert cache: [expert buffer 0][expert buffer 1][res][mq8][inj][ids][wts][sg]
         let (cbase, slot, cbytes) = {
             let c = g.experts.as_ref().unwrap().lock().unwrap();
             (c.base, c.slot_bytes, c.slot_bytes * c.n_slots)
         };
-        let lay_bytes = nx * slot;
-        // super-chunk size: 2 GPU layer buffers when VRAM allows, else 1 GPU layer buffer (4 GB budget mode).
+        // super-chunk size: two GPU expert buffers when VRAM allows, else one (4 GB budget mode). A buffer holds a
+        // layer's experts, or a window of `QWEN4_LM_WIN` experts: a layer then takes `n_win` windows (issue #81). With
+        // the window on by default (15 Dec 2026) a prompt that fits one piece with whole layers takes whole layers.
         let moe_sorted = envv("QWEN4_MOE_SUB").is_none();
         let fuse_silu = ne % 64 == 0 && ff % 64 == 0 && envv("QWEN4_NO_SILUFUSE").is_none();
         let mma8_on = envv("QWEN4_MMA8").is_some();   // v8 expert GEMM (bit-identical schedule change, opt-in)
         let check_silu = envv("QWEN4_SILU_CHECK").is_some();
         let (direct_x, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(ne, ff);
         let min_s = toks.len().min(256).max(1);
-        let n_lay_bufs = if Self::lm_required_cache_bytes_nbufs(hp.n_layer, nx, slot, ne, ff, k, min_s, routed_x_bytes, gate_up_bytes, 2) <= cbytes { 2 } else { 1 };
+        let comb_res = envv("QWEN4_NO_COMBRES").is_none();
+        let (n_bufs, q_exp) = Self::lm_buffers(hp.n_layer, nx, slot, ne, ff, k, min_s, toks.len(), routed_x_bytes, gate_up_bytes, cbytes, wide_bytes);
+        let n_win = nx / q_exp;                     // expert windows a layer takes
+        let lbuf = q_exp * slot;                    // bytes of one GPU expert buffer
+        let need_for = |pre_s: usize| Self::lm_required_cache_bytes_for(hp.n_layer, nx, slot, ne, ff, k, pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q_exp, comb_res, wide_bytes);
         let overlap_experts = match envv("QWEN4_PREFILL_DMA_OVERLAP").as_deref() {
             Some("1") => true,
             Some("0") => false,
-            _ => n_lay_bufs == 1,
+            _ => n_bufs == 1 || n_win > 1,
         };
         let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4
-            + (k + 1) * (routed_x_bytes + gate_up_bytes + q8b(ff) + ne * 4) + ne * 4 + 2 * k * 4;
+            + (k + 1) * (routed_x_bytes + gate_up_bytes + q8b(ff) + ne * 4) + if comb_res { 0 } else { ne * 4 } + 2 * k * 4;
         // host K/V: room for one layer's whole K/V (the layer-major prefill needs one layer at a time)
         let hbf = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let (krow, vrow) = (hp.n_head_kv * hbf(self.kv_fmt.0), hp.n_head_kv * hbf(self.kv_fmt.1));
@@ -16206,23 +16541,25 @@ impl<'a> Model<'a> {
         self.kv_grow(cells_end + 64)?;           // before the host K/V is staged and written
         let stage_kv = r.kv_host && envv("QWEN4_NO_KVSTAGE").is_none() && {
             let need = cells_end * (krow + vrow) + 4096;
-            cbytes.saturating_sub(n_lay_bufs * lay_bytes + 16 * 256 + 8192) >= need + 4096 * per_tok
+            cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192 + wide_bytes) >= need + 4096 * per_tok
         };
         let kv_stage_bytes = if stage_kv { (cells_end * krow + 255) / 256 * 256 + (cells_end * vrow + 255) / 256 * 256 } else { 0 };
-        let avail = cbytes.saturating_sub(n_lay_bufs * lay_bytes + 16 * 256 + 8192 + kv_stage_bytes);
-        let raw_cap = ((avail / per_tok) / 256 * 256).min(PRE_MAX);
-        let s_cap = if raw_cap >= min_s { raw_cap } else { min_s };
-        let mut s_cap = envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()).map(|v| v.min(s_cap)).unwrap_or(s_cap);
-        while s_cap > min_s && Self::lm_required_cache_bytes_nbufs(hp.n_layer, nx, slot, ne, ff, k, s_cap, routed_x_bytes, gate_up_bytes, n_lay_bufs) + kv_stage_bytes > cbytes {
-            s_cap = s_cap.saturating_sub(256).max(min_s);
+        let avail = cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192 + kv_stage_bytes + wide_bytes);
+        let s_cap = Self::lm_super_chunk(PRE_MAX, min_s, avail, per_tok,
+            envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()), cbytes, |s| need_for(s) + kv_stage_bytes);
+        // a piece is as long as the prompt makes it, not a multiple of 256: when one piece fewer fits at that
+        // length (a 4,041-token prompt in one piece where 4,096 do not fit), it is taken
+        let mut nch = (toks.len() + s_cap - 1) / s_cap;
+        while nch > 1 && need_for((toks.len() + nch - 2) / (nch - 1)) + kv_stage_bytes <= cbytes {
+            nch -= 1;
         }
-        let nch = (toks.len() + s_cap - 1) / s_cap;
         let PRE_S = ((toks.len() + nch.max(1) - 1) / nch.max(1)).max(1);
-        if envv("QWEN4_PROGRESS").is_some() {
-            eprintln!("[qwen4] layer-major prefill: {} tokens in {} super-chunk(s) of <= {} (cap {}, {} GPU layer buf)", toks.len(), nch, PRE_S, s_cap, n_lay_bufs);
+        if envv("QWEN4_PROGRESS").is_some() || n_win > 1 {
+            eprintln!("[qwen4] layer-major prefill: {} tokens in {} super-chunk(s) of <= {} (cap {}, {} GPU expert buffer(s) of {} experts, {} window(s) a layer)",
+                toks.len(), nch, PRE_S, s_cap, n_bufs, q_exp, n_win);
         }
         ppt_tiles(nch, PRE_S);
-        let mut off = n_lay_bufs * lay_bytes;
+        let mut off = n_bufs * lbuf;
         let mut carve = |n: usize| { let p = cbase + off as u64; off += (n + 255) / 256 * 256; p };
         let res_all = carve(PRE_S * hcd * 4);
         let mq8_all = carve(PRE_S * q8b(ne));
@@ -16235,21 +16572,36 @@ impl<'a> Model<'a> {
         let gu_all = carve((pmax + PRE_S) * gate_up_bytes);
         let aq_all = carve((pmax + PRE_S) * q8b(ff));
         let ed_all = carve((pmax + PRE_S) * ne * 4);
-        let out_all = carve(PRE_S * ne * 4);
+        let out_all = if comb_res { 0 } else { carve(PRE_S * ne * 4) };   // read only without the fused combine
         let tab = carve(4096 + (2 * pmax + 1024) * 4);
         let ntile_max = (pmax + 63) / 64 + nx + 1;
         let srt = carve((512 + 2 + 2 * ntile_max) * 4);          // [fill 256 | pad][tiles: n, -, (e, t0)...]
+        let tiles_w = if n_win > 1 { carve((2 + 2 * ntile_max) * 4) } else { 0 };   // the tiles of one expert window
         let hot_d = carve(hp.n_layer * nx * 4);
-        let dslots2 = carve(hp.n_layer * 3 * nx * 8);             // slot tables per layer (its buffer, its expert sizes)
+        let dslots2 = carve(hp.n_layer * n_win * 3 * nx * 8);     // slot tables per layer and window (its buffer, its expert sizes)
         let shp = carve(hp.n_layer * 16);                          // per layer: shared gate|up, shared down
         let gpu_sort = envv("QWEN4_HOST_SORT").is_none();
         let (kst, vst) = if stage_kv { (carve(cells_end * krow), carve(cells_end * vrow)) } else { (0u64, 0u64) }; // [u64 shared gate|up, u64 shared down][seg_start 256][seg_cnt 256][sh start, sh cnt][perm][inv]
+        let wide_base = if wide_n > 0 { carve(wide_bytes) } else { 0 };
+        if wide_n > 0 {
+            assert!(wide_base + (wide_bytes as u64) <= cbase + (cbytes as u64), "QWEN4_PF_SUB arena {wide_base}+{wide_bytes} outside the expert cache {cbase}+{cbytes}");
+        }
         if off > cbytes {
             return Err("expert cache too small for layer-major prefill".into());
         }
-        // pinned staging for one layer of experts, two halves
+        let a_wide = if wide_n > 0 {
+            let ple_heads = self.ple.as_ref().map(|p| p.hash.head_count()).unwrap_or(0);
+            abufs_wide(r, hp, ple_heads, wide_n, wide_base)
+        } else {
+            ABufs::from_resident(r)
+        };
+        // pinned staging for the experts of one GPU buffer, two halves
         let tabh = *PF_TABH.get_or_init(|| { let (h, _) = g.cu.alloc_pinned(4096 + (2 * PRE_MAX * 8 + 1024) * 4).unwrap(); h as usize });
-        let (hst, _) = pf_stage(g, lay_bytes);
+        // the staging holds two whole layers: the decode warm start after this prefill stages whole layers in it
+        let (hst, _) = pf_stage(g, nx * slot);
+        if PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed) < 2 * lbuf {
+            return Err(format!("prefill staging holds {} bytes, below the two expert buffers of {} bytes", PF_STAGE_BYTES.load(std::sync::atomic::Ordering::Relaxed), 2 * lbuf));
+        }
         self.enforce_ram_budget_live();
         let parts = |il: usize, e: usize| -> [&[u8]; 3] {
             let l = &self.layers[il];
@@ -16271,13 +16623,18 @@ impl<'a> Model<'a> {
             PREFILL_POS.store(done, ordering);
         };
         if gpu_sort {
-            let mut t2 = vec![0u64; hp.n_layer * 3 * nx];
+            // expert e of window w sits at (e - w * q_exp) * slot in the window's buffer; the other entries of a
+            // window's table are never read (its tiles name its own experts)
+            let mut t2 = vec![0u64; hp.n_layer * n_win * 3 * nx];
             for il in 0..hp.n_layer {
-                let vb = cbase + ((il % n_lay_bufs) * lay_bytes) as u64;
-                for e in 0..nx {
-                    let pr = parts(il, e);
-                    t2[il * 3 * nx + e] = vb + (e * slot) as u64;
-                    t2[il * 3 * nx + 2 * nx + e] = vb + (e * slot + pr[0].len() + pr[1].len()) as u64;
+                for w in 0..n_win {
+                    let o = (il * n_win + w) * 3 * nx;
+                    let vb = cbase + (((il * n_win + w) % n_bufs) * lbuf) as u64;
+                    for e in w * q_exp..(w + 1) * q_exp {
+                        let pr = parts(il, e);
+                        t2[o + e] = vb + ((e - w * q_exp) * slot) as u64;
+                        t2[o + 2 * nx + e] = vb + ((e - w * q_exp) * slot + pr[0].len() + pr[1].len()) as u64;
+                    }
                 }
             }
             g.cu.htod(dslots2, unsafe { std::slice::from_raw_parts(t2.as_ptr() as *const u8, t2.len() * 8) })?;
@@ -16298,17 +16655,17 @@ impl<'a> Model<'a> {
         // next snapshot boundary, so no partial first chunk is ever written)
         let ckpt_dir = kv_disk_dir();
         std::thread::scope(|sc| -> Result<(), String> {
-            // helper: copy every expert of a requested layer into the staging half (layer % 2)
-            let (req_tx, req_rx) = mpsc::channel::<usize>();
-            let (done_tx, done_rx) = mpsc::channel::<usize>();
+            // helper: copy the experts of a requested window of a layer into the staging half it names
+            let (req_tx, req_rx) = mpsc::channel::<(usize, usize, usize)>();   // (layer, window, staging half)
+            let (done_tx, done_rx) = mpsc::channel::<(usize, usize)>();
             let parts_ref = &parts;
             sc.spawn(move || {
-                while let Ok(il) = req_rx.recv() {
-                    let base = hst + (il % 2) * lay_bytes;
+                while let Ok((il, w, half)) = req_rx.recv() {
+                    let base = hst + half * lbuf;
                     const PIECE: usize = 256 << 10;
                     let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
-                    for e in 0..nx {
-                        let mut o = base + e * slot;
+                    for e in w * q_exp..(w + 1) * q_exp {
+                        let mut o = base + (e - w * q_exp) * slot;
                         for part in parts_ref(il, e) {
                             let mut a = 0;
                             while a < part.len() {
@@ -16329,7 +16686,7 @@ impl<'a> Model<'a> {
                             i += nt;
                         }
                     });
-                    if done_tx.send(il).is_err() { break; }
+                    if done_tx.send((il, w)).is_err() { break; }
                 }
             });
             let mut ckpt_last = st.pos;
@@ -16367,15 +16724,26 @@ impl<'a> Model<'a> {
                 let mut ple_pre = ple_pre;
                 let mut ple_rows: Option<std::collections::VecDeque<Vec<f32>>> = None;
                 st.tokens.extend_from_slice(sc_toks);
-                // layer 0's experts first: the helper stages them while the embeddings are built
-                unsafe { api.ck((api.cu_event_sync)(ev_dma[0]), "stage 0 free")? };
-                req_tx.send(0).map_err(|e| e.to_string())?;
-                // both staging halves are free at the start: ask for layer 1 too, so its copy follows layer 0's at once
-                // opt-in: removes most of the layer-1 wait but delays the embedding build (CPU threads compete at the start)
-                let early1 = hp.n_layer > 1 && envv("QWEN4_EARLY1").is_some();
-                if early1 {
-                    unsafe { api.ck((api.cu_event_sync)(ev_dma[1]), "stage 1 free")? };
-                    req_tx.send(1).map_err(|e| e.to_string())?;
+                // the windows of this super-chunk in order: number ws is window ws % n_win of layer ws / n_win; a
+                // window's staging half and GPU buffer are chosen by its number
+                let total_win = hp.n_layer * n_win;
+                let mut requested;                           // windows the helper has been asked for (a prefix)
+                let ask = |ws: usize| -> Result<(), String> {
+                    // the helper overwrites a staging half: the DMA that last read it (two windows back) must have run
+                    unsafe { api.ck((api.cu_event_sync)(ev_dma[ws % 2]), "stage free")? };
+                    req_tx.send((ws / n_win, ws % n_win, ws % 2)).map_err(|e| e.to_string())?;
+                    Ok(())
+                };
+                // window 0 of layer 0 first: the helper stages it while the embeddings are built
+                ask(0)?;
+                requested = 1;
+                // both staging halves are free at the start: ask for the second window too, so its copy follows at once.
+                // QWEN4_EARLY1 (on by default since 15 Dec 2026, `0` turns it off): removes most of the wait for it, but
+                // delays the embedding build (CPU threads compete at the start). With expert windows it is always on.
+                let early1 = hp.n_layer > 1 && (on_unless_zero(envv("QWEN4_EARLY1")) || n_win > 1);
+                if early1 && total_win > 1 {
+                    ask(1)?;
+                    requested = 2;
                 }
                 // embeddings -> res_all: one row a token built in parallel into the pinned buffer (compact, HC times fewer
                 // bytes), uploaded, then broadcast to the HC streams by a kernel
@@ -16450,33 +16818,37 @@ impl<'a> Model<'a> {
                         tb_ += tl.elapsed().as_secs_f64();
                         tl = Instant::now();
                     }
-                    let b = il % n_lay_bufs;
-                    let hb_idx = il % 2;
-                    let vb = cbase + (b * lay_bytes) as u64;
-                    let submit_experts = || -> Result<(), String> {
-                        // moe_miss_cpu: the host gather of this layer's experts into the pinned staging was not done yet
+                    // window `w` of this layer is window number il * n_win + w of the super-chunk
+                    let b = (il * n_win) % n_bufs;             // the GPU buffer of its first window
+                    let hb_idx = (il * n_win) % 2;             // the staging half of its first window
+                    let vb = cbase + (b * lbuf) as u64;
+                    let mut submit_window = |w: usize| -> Result<(), String> {
+                        let ws = il * n_win + w;
+                        let (b, hb_idx) = (ws % n_bufs, ws % 2);
+                        let vb = cbase + (b * lbuf) as u64;
+                        // moe_miss_cpu: the host gather of this window's experts into the pinned staging was not done yet
                         let tp = if ppt { Some(Instant::now()) } else { None };
                         let got = done_rx.recv().map_err(|e| e.to_string())?;
                         if let Some(t) = tp { ppt_add(PPT_MOE_MISS, t, Some(hp.recr[il])); }
-                        assert_eq!(got, il);
+                        assert_eq!(got, (il, w));
                         unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_swap, ev_used[b], 0), "buffer free")? };
-                        let hb = hst + hb_idx * lay_bytes;
-                        // moe_upload: this layer's experts to VRAM
+                        let hb = hst + hb_idx * lbuf;
+                        // moe_upload: this window's experts to VRAM
                         let tp = if ppt { Some(Instant::now()) } else { None };
-                        g.cu.htod_async(vb, unsafe { std::slice::from_raw_parts(hb as *const u8, lay_bytes) }, g.cu.st_swap)?;
+                        g.cu.htod_async(vb, unsafe { std::slice::from_raw_parts(hb as *const u8, lbuf) }, g.cu.st_swap)?;
                         unsafe { api.ck((api.cu_event_record)(ev_dma[hb_idx], g.cu.st_swap), "dma rec")? };
                         if let Some(t) = tp { ppt_add(PPT_MOE_UP, t, Some(hp.recr[il])); }
-                        // the staging half is free again once this DMA ran: ask for the next layer now (other half)
-                        if il + 1 < hp.n_layer && !(early1 && il == 0) {
-                            // the other staging half was read by the previous layer's DMA: wait for it before refilling
-                            unsafe { api.ck((api.cu_event_sync)(ev_dma[(il + 1) % 2]), "stage free")? };
-                            req_tx.send(il + 1).map_err(|e| e.to_string())?;
+                        // the staging half is free again once this DMA ran: ask for the window after the next one
+                        // now (other half), unless that was done at the start (QWEN4_EARLY1, or expert windows)
+                        if ws + 1 == requested && ws + 1 < total_win {
+                            ask(ws + 1)?;
+                            requested += 1;
                         }
                         Ok(())
                     };
                     // Phase A uses dense weights and KV. The copy engine can
                     // load routed experts while those kernels run.
-                    if overlap_experts { submit_experts()?; }
+                    if overlap_experts { submit_window(0)?; }
                     // host K/V: stage this layer's existing cells in VRAM for the phase-A attention
                     let staged = stage_kv && !hp.recr[il];
                     if staged {
@@ -16495,8 +16867,10 @@ impl<'a> Model<'a> {
                     let mut c0 = 0;
                     while c0 < n {
                         let len = (n - c0).min(sub);
+                        // the wide arena bundle when QWEN4_PF_SUB is on, the resident buffers as before when it is off
+                        let a = if wide_n > 0 { a_wide } else { ABufs::from_resident(r) };
                         let rs = res_all + (c0 * hcd * 4) as u64;
-                        g.cu.dtod_async(r.res.ptr, rs, len * hcd * 4, g.cu.st_main)?;
+                        g.cu.dtod_async(a.res, rs, len * hcd * 4, g.cu.st_main)?;
                         if df2_on {
                             if let Some(tap_idx) = df2_tap_index(il) {
                                 let abs0 = pos_base + c0;
@@ -16520,40 +16894,40 @@ impl<'a> Model<'a> {
                                 },
                             };
                             if prog { eprintln!("[qwen4] PLE gather layer {} tokens {}..{}: {:.1} ms", il, pos_base + c0, pos_base + c0 + len, tpg.elapsed().as_secs_f64() * 1e3); }
-                            self.r_ple(r, e, len, false)?;
+                            self.r_ple(r, &a, e, len, false)?;
                         }
                         if let Some(t) = tp_ple { g.cu.sync()?; ppt_add(PPT_PLE, t, Some(hp.recr[il])); }
                         let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if self.xn_lazy(&l.hc_attn, len) {
-                            self.r_norm_lazy(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
-                            self.r_hc_mix_lazy(r, &l.hc_attn, gl.hc_attn_norm.ptr, len);
+                            self.r_norm_lazy(r, &a, a.res, gl.hc_attn_norm.ptr, len);
+                            self.r_hc_mix_lazy(r, &a, &l.hc_attn, gl.hc_attn_norm.ptr, len);
                         } else {
-                            self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, len);
-                            self.r_hc_mix(r, &l.hc_attn, len);
+                            self.r_norm(r, &a, a.res, gl.hc_attn_norm.ptr, len);
+                            self.r_hc_mix(r, &a, &l.hc_attn, len);
                         }
                         if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_ATTN, t, Some(hp.recr[il])); }
                         let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
-                        if hp.recr[il] { self.r_gdn(r, il, l, gl, len, false); } else { self.r_attn(r, l, gl, pos_base + c0, len)?; }
+                        if hp.recr[il] { self.r_gdn(r, &a, il, l, gl, len, false); } else { self.r_attn(r, &a, l, gl, pos_base + c0, len)?; }
                         if let Some(t) = tp {
                             g.cu.sync()?;
                             if hp.recr[il] { ppt_add(PPT_GDN, t, Some(true)) } else { ppt_add(PPT_ATTN, t, Some(false)) }
                         }
                         let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                         if self.xn_lazy(&l.hc_ffn, len) {
-                            self.r_post_norm_lazy(r, gl.hc_ffn_norm.ptr, len);
-                            self.r_hc_mix_lazy(r, &l.hc_ffn, gl.hc_ffn_norm.ptr, len);
+                            self.r_post_norm_lazy(r, &a, gl.hc_ffn_norm.ptr, len);
+                            self.r_hc_mix_lazy(r, &a, &l.hc_ffn, gl.hc_ffn_norm.ptr, len);
                         } else {
-                            self.r_post_norm(r, gl.hc_ffn_norm.ptr, len);
-                            self.r_hc_mix(r, &l.hc_ffn, len);
+                            self.r_post_norm(r, &a, gl.hc_ffn_norm.ptr, len);
+                            self.r_hc_mix(r, &a, &l.hc_ffn, len);
                         }
                         if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_FFN, t, Some(hp.recr[il])); }
-                        self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, len);
+                        self.rmv_a(&l.gate_inp, &a, a.mixed, a.mq8, a.logits, len);
                         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
-                            (r.logits.ptr, nx as i32, k as i32, ids_all + (c0 * k * 4) as u64, wts_all + (c0 * k * 4) as u64, gl.gsh.ptr, r.mixed.ptr, ne as i32, sg_all + (c0 * 4) as u64);
+                            (a.logits, nx as i32, k as i32, ids_all + (c0 * k * 4) as u64, wts_all + (c0 * k * 4) as u64, gl.gsh.ptr, a.mixed, ne as i32, sg_all + (c0 * 4) as u64);
                         self.rl(r.f.route2, (len as u32, 1, 1), nx as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
-                        g.cu.dtod_async(mq8_all + (c0 * q8b(ne)) as u64, r.mq8.ptr, len * q8b(ne), g.cu.st_main)?;
-                        g.cu.dtod_async(inj_all + (c0 * HC * 4) as u64, r.inj.ptr, len * HC * 4, g.cu.st_main)?;
-                        g.cu.dtod_async(rs, r.res.ptr, len * hcd * 4, g.cu.st_main)?;
+                        g.cu.dtod_async(mq8_all + (c0 * q8b(ne)) as u64, a.mq8, len * q8b(ne), g.cu.st_main)?;
+                        g.cu.dtod_async(inj_all + (c0 * HC * 4) as u64, a.inj, len * HC * 4, g.cu.st_main)?;
+                        g.cu.dtod_async(rs, a.res, len * hcd * 4, g.cu.st_main)?;
                         c0 += len;
                     }
                     if staged {
@@ -16572,8 +16946,8 @@ impl<'a> Model<'a> {
                         ta += tl.elapsed().as_secs_f64();
                         tl = Instant::now();
                     }
-                    if !overlap_experts { submit_experts()?; }
-                    // slot tables: gate|up and down of every expert in buffer b
+                    if !overlap_experts { submit_window(0)?; }
+                    // slot tables of the host-sorted path: gate|up and down of every expert of the layer in buffer b
                     let hs = r.h_slots as *mut u64;
                     for e in 0..nx {
                         let pr = parts(il, e);
@@ -16583,8 +16957,10 @@ impl<'a> Model<'a> {
                         }
                     }
                     if !gpu_sort { g.cu.htod_async(r.d_slots.ptr, unsafe { std::slice::from_raw_parts(hs as *const u8, 3 * nx * 8) }, g.cu.st_main)?; }
-                    let dsl = if gpu_sort { dslots2 + (il * 3 * nx * 8) as u64 } else { r.d_slots.ptr };
-                    // moe_upload: the wait of the main stream for this layer's experts to land in VRAM (the H2D above)
+                    // the slot table of window `w` of this layer (the GPU-sorted path has one per layer and window)
+                    let dsl_of = |w: usize| if gpu_sort { dslots2 + ((il * n_win + w) * 3 * nx * 8) as u64 } else { r.d_slots.ptr };
+                    let dsl = dsl_of(0);
+                    // moe_upload: the wait of the main stream for window 0's experts to land in VRAM (the H2D above)
                     let tu = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                     let tw0 = Instant::now();
                     unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, ev_dma[hb_idx], 0), "dma join")? };
@@ -16718,9 +17094,7 @@ impl<'a> Model<'a> {
                         };
                         let w0 = l.gate_exps.expert(0, ff);
                         let wd = l.down_exps.expert(0, ne);
-                        if fuse_silu {
-                            // gate|up with silu*up -> Q8_1 in the epilogue (no f32 gate|up round trip)
-                            let mma_s = |ty: GgmlType, slots: u64, st_: u64, cn: u64, ny: usize, nz: usize, tl: u64| {
+                        let mma_s = |ty: GgmlType, slots: u64, st_: u64, cn: u64, ny: usize, nz: usize, tl: u64| {
                                 let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) = (ty as i32, slots, st_, cn, xg_all, aq_all, ff as i32, ne as i32, tl);
                                 if let Some(f8) = r.f.mma8_silu(ty as i32, direct_x).filter(|_| mma8_on) {
                                     let (mut a9, mut a10, mut a0z, mut a6z) = (if direct_x { d_perm } else { 0u64 }, if direct_x { pairs as i32 } else { 0i32 }, 0u64, 0i32);
@@ -16747,10 +17121,63 @@ impl<'a> Model<'a> {
                                     self.rl(kernel, ((ff / 64) as u32, ny as u32, nz as u32), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
                                 }
                             };
-                            if tiles_p != 0 { mma_s(w0.dev_ty, dsl, d_start, d_cnt, (pairs + 63) / 64 + nx, 1, tiles_p); }
-                            else { mma_s(w0.dev_ty, dsl, d_start, d_cnt, (maxc + 63) / 64, nx, 0); }
-                            mma_s(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, (n + 63) / 64, 1, 0);
-                            if check_silu && il < 3 {
+                        // the unfused gate|up of rows r_from..r_to is followed by silu*up -> Q8_1; grid y is limited to
+                        // 65535 rows, so the rows go in launches of 32768
+                        let silu_rows = |r_from: usize, r_to: usize| {
+                            for r0_ in (r_from..r_to).step_by(32768) {
+                                let nr_ = (r_to - r0_).min(32768);
+                                let (mut g0, mut g1, mut g2) = (gu_all + (r0_ * 2 * ff * 4) as u64, ff as i32, aq_all + (r0_ * q8b(ff)) as u64);
+                                self.rl(r.f.silu_q8, ((ff / 256) as u32, nr_ as u32, 1), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2)]);
+                            }
+                        };
+                        // routed experts: one pass an expert window (a single window when a buffer holds the layer). A
+                        // window's pass runs on the tile list of its experts, so its kernels are those of the whole layer
+                        // and its outputs land at the same sorted rows. The shared expert's rows follow the routed ones
+                        // in the last window; the shared down and the combine come after every window.
+                        for w in 0..n_win {
+                            let ws = il * n_win + w;
+                            if w > 0 { submit_window(w)?; }
+                            let whole = n_win == 1;
+                            let (dsl_w, tl_w, ny_w) = if whole {
+                                (dsl, if tiles_p != 0 { tiles_p } else { 0 }, (maxc + 63) / 64)
+                            } else {
+                                // moe_upload: the wait of the main stream for this window's experts to land in VRAM
+                                let tu = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
+                                let tw0 = Instant::now();
+                                unsafe { api.ck((api.cu_stream_wait_event)(g.cu.st_main, ev_dma[ws % 2], 0), "dma join")? };
+                                if prog { g.cu.sync()?; tw_ += tw0.elapsed().as_secs_f64(); }
+                                if let Some(t) = tu { g.cu.sync()?; ppt_add(PPT_MOE_UP, t, Some(hp.recr[il])); }
+                                // the tiles of this window's experts, in their order
+                                let (mut f0, mut f1, mut f2, mut f3, mut f4) = (tiles_p, tiles_w, (w * q_exp) as i32, ((w + 1) * q_exp) as i32, ntile_max as i32);
+                                self.rl(r.f.tiles_window, (1, 1, 1), 32, &mut [cp(&mut f0), cp(&mut f1), cp(&mut f2), cp(&mut f3), cp(&mut f4)]);
+                                (dsl_of(w), tiles_w, (pairs + 63) / 64 + q_exp)
+                            };
+                            let tg0 = Instant::now();
+                            if fuse_silu {
+                                if whole {
+                                    if tiles_p != 0 { mma_s(w0.dev_ty, dsl, d_start, d_cnt, (pairs + 63) / 64 + nx, 1, tiles_p); }
+                                    else { mma_s(w0.dev_ty, dsl, d_start, d_cnt, (maxc + 63) / 64, nx, 0); }
+                                } else {
+                                    mma_s(w0.dev_ty, dsl_w, d_start, d_cnt, ny_w, 1, tl_w);
+                                }
+                            } else {
+                                if whole {
+                                    if tiles_p != 0 { mma(w0.dev_ty, dsl, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, (pairs + 63) / 64 + nx, 1, tiles_p); }
+                                    else { mma(w0.dev_ty, dsl, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, (maxc + 63) / 64, nx, 0); }
+                                } else {
+                                    mma(w0.dev_ty, dsl_w, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, ny_w, 1, tl_w);
+                                }
+                                silu_rows(0, pairs);
+                            }
+                            if w + 1 == n_win {
+                                // the shared expert's rows follow the routed ones
+                                if fuse_silu {
+                                    mma_s(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, (n + 63) / 64, 1, 0);
+                                } else {
+                                    mma(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, xg_all, gu_all, 2 * ff, ne, (n + 63) / 64, 1, 0);
+                                    silu_rows(pairs, pairs + n);
+                                }
+                                if whole && check_silu && il < 3 {
                                 let nb = (pairs + n) * q8b(ff);
                                 let mut f1 = vec![0u8; nb];
                                 g.cu.dtoh(&mut f1, aq_all)?;
@@ -16772,22 +17199,21 @@ impl<'a> Model<'a> {
                                 }
                                 eprintln!("[check] fused silu layer {}: {} blocks, d differs {}, s differs {}, qs differ {} (max {})", il, nb / 36, dd, ds, dq, maxq);
                             }
-                        } else {
-                        if tiles_p != 0 { mma(w0.dev_ty, dsl, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, (pairs + 63) / 64 + nx, 1, tiles_p); }
-                        else { mma(w0.dev_ty, dsl, d_start, d_cnt, xg_all, gu_all, 2 * ff, ne, (maxc + 63) / 64, nx, 0); }
-                        mma(l.cat_sh.dev_ty, d_sl_sh, d_sh_seg, d_sh_seg + 4, xg_all, gu_all, 2 * ff, ne, (n + 63) / 64, 1, 0);
-                        // grid y is limited to 65535 rows: routed rows and shared rows in two launches
-                        let tot_r = pairs + n;
-                        for r0_ in (0..tot_r).step_by(32768) {
-                            let nr_ = (tot_r - r0_).min(32768);
-                            let (mut g0, mut g1, mut g2) = (gu_all + (r0_ * 2 * ff * 4) as u64, ff as i32, aq_all + (r0_ * q8b(ff)) as u64);
-                            self.rl(r.f.silu_q8, ((ff / 256) as u32, nr_ as u32, 1), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2)]);
+                            }
+                            if whole {
+                                if tiles_p != 0 { mma(wd.dev_ty, dsl + (2 * nx * 8) as u64, d_start, d_cnt, aq_all, ed_all, ne, ff, (pairs + 63) / 64 + nx, 1, tiles_p); }
+                                else { mma(wd.dev_ty, dsl + (2 * nx * 8) as u64, d_start, d_cnt, aq_all, ed_all, ne, ff, (maxc + 63) / 64, nx, 0); }
+                            } else {
+                                mma(wd.dev_ty, dsl_w + (2 * nx * 8) as u64, d_start, d_cnt, aq_all, ed_all, ne, ff, ny_w, 1, tl_w);
+                            }
+                            if !whole {
+                                // the buffer of this window is free once its GEMMs have run: the upload of the window that
+                                // fills it next waits for this
+                                unsafe { api.ck((api.cu_event_record)(ev_used[ws % n_bufs], g.cu.st_main), "used rec")? };
+                            }
+                            if prog { g.cu.sync()?; tg_ += tg0.elapsed().as_secs_f64(); }
                         }
-                        }
-                        if tiles_p != 0 { mma(wd.dev_ty, dsl + (2 * nx * 8) as u64, d_start, d_cnt, aq_all, ed_all, ne, ff, (pairs + 63) / 64 + nx, 1, tiles_p); }
-                        else { mma(wd.dev_ty, dsl + (2 * nx * 8) as u64, d_start, d_cnt, aq_all, ed_all, ne, ff, (maxc + 63) / 64, nx, 0); }
                         mma(l.down_sh.dev_ty, d_sl_sh + 8, d_sh_seg, d_sh_seg + 4, aq_all, ed_all, ne, ff, (n + 63) / 64, 1, 0);
-                        if prog { g.cu.sync()?; tg_ += tg0.elapsed().as_secs_f64(); }
                         if envv("QWEN4_NO_COMBRES").is_none() {
                             let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7, mut m8, mut m9) =
                                 (ed_all, d_inv, wts_all, k as i32, ed_all + (pairs * ne * 4) as u64, sg_all, res_all, inj_all, ne as i32, HC as i32);
@@ -16854,7 +17280,7 @@ impl<'a> Model<'a> {
                         self.rmv(&l.down_sh, 0, r.eq8.ptr + (pairs * q8b(ff)) as u64, r.dsh.ptr, len);
                         let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7) = (r.ed.ptr, dinv, r.wts.ptr, k as i32, r.dsh.ptr, r.sg.ptr, r.out.ptr, ne as i32);
                         self.rl(r.f.combine_perm, (((ne + 255) / 256) as u32, len as u32, 1), 256, &mut [cp(&mut m0), cp(&mut m1), cp(&mut m2), cp(&mut m3), cp(&mut m4), cp(&mut m5), cp(&mut m6), cp(&mut m7)]);
-                        self.r_post_norm(r, 0, len);
+                        self.r_post_norm(r, &ABufs::from_resident(r), 0, len);
                         g.cu.dtod_async(rs, r.res.ptr, len * hcd * 4, g.cu.st_main)?;
                         c0 += len;
                     }
@@ -16890,8 +17316,8 @@ impl<'a> Model<'a> {
                 let tp_head = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
                 if want_logits && c_start + n == toks.len() {
                     let last = res_all + ((n - 1) * hcd * 4) as u64;
-                    self.r_norm(r, last, r.head_norm.ptr, 1);
-                    self.r_hc_mix(r, &self.head, 1);
+                    self.r_norm(r, &ABufs::from_resident(r), last, r.head_norm.ptr, 1);
+                    self.r_hc_mix(r, &ABufs::from_resident(r), &self.head, 1);
                     logits = self.head_logits(r, 1)?;
                 }
                 if let Some(t) = tp_head { g.cu.sync()?; ppt_add(PPT_LOGITS, t, None); }
@@ -17251,10 +17677,10 @@ impl<'a> Model<'a> {
         Ok(e)
     }
 
-    fn r_ple(&self, r: &Resident, e: Vec<f32>, t: usize, snap: bool) -> Result<(), String> {
+    fn r_ple(&self, r: &Resident, a: &ABufs, e: Vec<f32>, t: usize, snap: bool) -> Result<(), String> {
         let hp = &self.hp;
         let p = self.ple.as_ref().unwrap();
-        let (emb, key, value, pg, pmv, nkw, nqw, ncw, convw, hist, hsnap) = r.ple.as_ref().unwrap();
+        let (_, _, _, _, _, nkw, nqw, ncw, convw, hist, hsnap) = r.ple.as_ref().unwrap();
         let g = self.gpu.as_ref().unwrap();
         let ne = hp.n_embd;
         let _ = p;
@@ -17273,27 +17699,27 @@ impl<'a> Model<'a> {
             unsafe { api.ck((api.cu_event_sync)(evs[k] as crate::cu::CuEvent), "ple stage")? };
             let dst = hb + k * PLE_HALF;
             unsafe { std::ptr::copy_nonoverlapping(e.as_ptr(), dst as *mut f32, e.len()) };
-            g.cu.htod_async(emb.ptr, unsafe { std::slice::from_raw_parts(dst as *const u8, e.len() * 4) }, g.cu.st_main)?;
+            g.cu.htod_async(a.ple_emb, unsafe { std::slice::from_raw_parts(dst as *const u8, e.len() * 4) }, g.cu.st_main)?;
             unsafe { api.ck((api.cu_event_record)(evs[k] as crate::cu::CuEvent, g.cu.st_main), "ple rec")? };
         } else if t > 2 || e.len() * 4 > 4 << 20 {
-            g.cu.htod_async(emb.ptr, unsafe { std::slice::from_raw_parts(e.as_ptr() as *const u8, e.len() * 4) }, g.cu.st_main)?;
+            g.cu.htod_async(a.ple_emb, unsafe { std::slice::from_raw_parts(e.as_ptr() as *const u8, e.len() * 4) }, g.cu.st_main)?;
             g.cu.sync()?; // `e` is pageable and dropped below
         } else {
         // stage in mapped pinned memory and copy by kernel: no sync, no copy-engine queueing (the previous step's
         // kernels are long done reading the staging when the next step overwrites it)
         unsafe { std::ptr::copy_nonoverlapping(e.as_ptr(), r.h_ple.get(), e.len()) };
         {
-            let (mut a0, mut a1, mut a2) = (emb.ptr, r.d_ple, e.len() as i32);
+            let (mut a0, mut a1, mut a2) = (a.ple_emb, r.d_ple, e.len() as i32);
             self.rl(r.f.copy_f32, (((e.len() + 255) / 256).min(64) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
         }
         }
-        self.rmv(&p.key, emb.ptr, 0, key.ptr, t);
-        self.rmv(&p.value, emb.ptr, 0, value.ptr, t);
+        self.rmv_a(&p.key, a, a.ple_emb, 0, a.ple_key, t);
+        self.rmv_a(&p.value, a, a.ple_emb, 0, a.ple_value, t);
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9) =
-            (key.ptr, r.res.ptr, value.ptr, nkw.ptr, nqw.ptr, pg.ptr, pmv.ptr, ne as i32, HC as i32, hp.eps);
+            (a.ple_key, a.res, a.ple_value, nkw.ptr, nqw.ptr, a.ple_pg, a.ple_pmv, ne as i32, HC as i32, hp.eps);
         self.rl(r.f.ple_gate, ((t * HC) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9)]);
         let hcd = HC * ne;
-        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (r.res.ptr, value.ptr, pg.ptr, pmv.ptr, ncw.ptr, convw.ptr, hist.ptr);
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (a.res, a.ple_value, a.ple_pg, a.ple_pmv, ncw.ptr, convw.ptr, hist.ptr);
         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) = (ne as i32, HC as i32, hp.ple_conv as i32, hp.ple_ngram as i32, t as i32, hp.eps,
             if snap { hsnap.ptr + (r.snap_off * hist.bytes.min(hsnap.bytes)) as u64 } else { 0u64 }, if snap { r.snap_n.load(std::sync::atomic::Ordering::Relaxed) } else { 0 });
         self.rl(r.f.ple_apply, (((hcd + 255) / 256) as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6),
@@ -17463,22 +17889,22 @@ impl<'a> Model<'a> {
                 } else {
                     ple_job.take().unwrap().join().map_err(|_| "PLE thread panicked".to_string())??
                 };
-                self.r_ple(r, e, t, snap)?;
+                self.r_ple(r, &ABufs::from_resident(r), e, t, snap)?;
                 prof_add(5, t0);
                 normed = false;
             }
             self.gt_layer(il, GT_L0);
             if !normed {
-                self.r_norm(r, r.res.ptr, gl.hc_attn_norm.ptr, t);
+                self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
             }
-            self.r_hc_mix(r, &l.hc_attn, t);
+            self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_attn, t);
             if hp.recr[il] {
-                self.r_gdn(r, il, l, gl, t, snap);
+                self.r_gdn(r, &ABufs::from_resident(r), il, l, gl, t, snap);
             } else {
-                self.r_attn(r, l, gl, st.pos, t)?;
+                self.r_attn(r, &ABufs::from_resident(r), l, gl, st.pos, t)?;
             }
-            self.r_post_norm(r, gl.hc_ffn_norm.ptr, t);
-            self.r_hc_mix(r, &l.hc_ffn, t);
+            self.r_post_norm(r, &ABufs::from_resident(r), gl.hc_ffn_norm.ptr, t);
+            self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_ffn, t);
             self.gt_layer(il, GT_L1);
             let t0 = Instant::now();
             self.r_moe(r, il, l, gl, t, st.pos);
@@ -17506,8 +17932,8 @@ impl<'a> Model<'a> {
             return Ok(None);
         }
         let (first, nl) = if all_logits { (0, t) } else { (t - 1, 1) };
-        self.r_norm(r, r.res.ptr + (first * hcd * 4) as u64, r.head_norm.ptr, nl);
-        self.r_hc_mix(r, &self.head, nl);
+        self.r_norm(r, &ABufs::from_resident(r), r.res.ptr + (first * hcd * 4) as u64, r.head_norm.ptr, nl);
+        self.r_hc_mix(r, &ABufs::from_resident(r), &self.head, nl);
         let out = self.head_logits(r, nl);
         // a failed head never reached its sync: nothing is read (the guard closes the step)
         if out.is_ok() {
@@ -18612,8 +19038,8 @@ mod lm_cache_tests {
     fn small_expert_cache_triggers_chunked_fallback_and_large_allows_lm() {
         // Qwen4-35B-A3B geometry
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_000, 2048, 512, 8);
-        let need_2buf = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4);
-        let need_1buf = Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 1);
+        let need_2buf = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 0);
+        let need_1buf = Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 1, 0);
         // 250 slots (0.475 GB) is below 1-buffer minimum and falls back to chunked
         assert!(250 * slot < need_1buf, "250 slots ({}) must be below 1-buf need ({})", 250 * slot, need_1buf);
         // 360 slots (0.684 GB, 4.0 GB VRAM budget!) fits 1-buffer layer-major prefill
@@ -18624,6 +19050,197 @@ mod lm_cache_tests {
         assert!(1761 * slot >= need_2buf, "1761 slots ({}) must satisfy 2-buf need ({})", 1761 * slot, need_2buf);
         // Fixed tables (hot_d + dslots2 + shp) are included beyond the two layer buffers
         assert!(need_2buf > 2 * 256 * slot + 280_000, "fixed tables must be accounted for in need ({})", need_2buf);
+    }
+
+    /// Expert windows of the layer-major prefill (`QWEN4_LM_WIN`, issue #81): a buffer of 64 experts against a
+    /// layer buffer, at the sizes of the owner's PC (307 slots of 1,900,544 bytes, 14 Dec 2026).
+    #[test]
+    fn expert_windows_free_the_rest_of_a_layer_buffer() {
+        let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
+        let (rx, gu) = (q8b(ne), 0);      // compact gate|up, routed rows gathered
+        let a = |n: usize| (n + 255) / 256 * 256;
+        let for_ = |pre_s: usize, nb: usize, q: usize, comb_res: bool| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, rx, gu, nb, q, comb_res, 0);
+        let (whole, win) = (for_(2021, 1, n_expert, true), for_(2021, 1, 64, true));
+        let ntile = (2021 * k + 63) / 64 + n_expert + 1;
+        // 192 experts less in the buffer, three slot tables more a layer, and the tile list of a window
+        assert_eq!(whole - win, 192 * slot - (a(n_layer * 4 * 3 * n_expert * 8) - a(n_layer * 3 * n_expert * 8)) - a((2 + 2 * ntile) * 4));
+        let cbytes = 307 * slot;
+        assert!(whole > cbytes && win <= cbytes, "a 2,021-token super-chunk: whole layer {whole}, 64-expert window {win}, cache {cbytes}");
+        // the whole-layer functions keep their numbers
+        assert_eq!(Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 1, 0), for_(256, 1, n_expert, true));
+        assert_eq!(Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 0), for_(256, 2, n_expert, true));
+        // two 64-expert buffers are 128 experts: still less than one layer buffer
+        assert!(for_(256, 2, 64, true) < for_(256, 1, n_expert, true));
+        // without the fused combine the unfused output rows are back
+        assert!(for_(256, 1, 64, false) > for_(256, 1, 64, true));
+    }
+
+    /// A 4,041-token prompt in one super-chunk on the owner's cache, with direct routed rows: 64-expert windows
+    /// are a step short of it, 32-expert windows hold it, a layer buffer holds a quarter of it.
+    #[test]
+    fn expert_windows_hold_a_4k_prompt_in_one_super_chunk() {
+        let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
+        let cbytes = 307 * slot;
+        let need = |pre_s: usize, q: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, q, true, 0);
+        assert!(need(3840, 64) <= cbytes && need(4096, 64) > cbytes);
+        assert!(need(4096, 32) <= cbytes);
+        // at the prompt's own length the 64-expert buffer is 0.42 MB short (a Q8_1 row is 36 bytes a block of 32)
+        // and the 32-expert buffer holds it with 59 MB to spare
+        assert!(need(4041, 64) > cbytes && need(4041, 32) <= cbytes, "{} {}", need(4041, 64), need(4041, 32));
+        assert!(need(768, n_expert) <= cbytes && need(1024, n_expert) > cbytes);
+    }
+
+    /// The super-chunk search: the step at or above the estimate when the exact carve fits it, the steps below
+    /// when it does not, `QWEN4_PRE_S` as a ceiling, and never below the minimum.
+    #[test]
+    fn super_chunk_starts_at_the_estimate_and_steps_down() {
+        let need = |s: usize| s * 1000;
+        let sc = |avail: usize, cbytes: usize, cap: Option<usize>| Model::lm_super_chunk(32_768, 256, avail, 1_100, cap, cbytes, need);
+        assert_eq!(sc(2_500_000, 2_500_000, None), 2304);
+        assert_eq!(sc(2_500_000, 2_200_000, None), 2048);
+        assert_eq!(sc(2_500_000, 2_500_000, Some(1024)), 1024);
+        assert_eq!(sc(100_000, 100_000, None), 256);
+        assert_eq!(Model::lm_super_chunk(32_768, 256, 900_000_000, 1, None, usize::MAX, |_| 0), 32_768);
+    }
+
+    /// The `QWEN4_PF_SUB` arena enters the scratch whole: a super-chunk that fitted the cache
+    /// without it steps down with it.
+    #[test]
+    fn wide_arena_bytes_are_part_of_the_scratch() {
+        let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
+        let arena = 5_000_000usize;
+        let need = |pre_s: usize, wide: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, q8b(ne), 0, 1, 32, true, wide);
+        assert_eq!(need(256, arena) - need(256, 0), arena, "the arena adds exactly its bytes");
+        let cbytes = need(4096, 0);
+        let sc = |wide: usize| Model::lm_super_chunk(32_768, 256, 10_000_000_000, 1, None, cbytes, |s| need(s, wide));
+        assert_eq!(sc(0), 4096, "without the arena 4,096 tokens fit exactly");
+        assert!(sc(arena) < sc(0), "with the arena the piece shrinks ({} tokens)", sc(arena));
+    }
+}
+
+/// The switches that are on by default since 15 Dec 2026 (owner: "set them enabled by default"): the bell, the direct rows,
+/// the compact scratch and the expert windows of the prefill. Each is off only at exactly `0`.
+#[cfg(test)]
+mod default_switches_tests {
+    use super::*;
+
+    #[test]
+    fn a_switch_on_by_default_is_off_only_at_zero() {
+        assert!(on_unless_zero(None), "unset is on");
+        assert!(on_unless_zero(Some("1")));
+        assert!(on_unless_zero(Some("yes")), "anything but 0 keeps the default");
+        assert!(!on_unless_zero(Some("0")));
+    }
+
+    #[test]
+    fn the_bell_is_on_unless_it_is_set_to_zero() {
+        assert!(bell_on_of(None), "the default is on");
+        assert!(bell_on_of(Some("1")));
+        assert!(!bell_on_of(Some("0")));
+    }
+
+    #[test]
+    fn the_prefill_uses_the_direct_rows_and_the_compact_scratch_unless_they_are_set_to_zero() {
+        let (ne, ff) = (2048, 512);
+        let both = |dx: Option<&str>, cp: Option<&str>| Model::lm_buffer_flags_of(ne, ff, true, true, false, true, dx, cp);
+        assert_eq!(both(None, None), (true, 0, 0), "unset: direct rows and compact, no routed_x and no gate_up scratch");
+        assert_eq!(both(Some("1"), Some("1")), (true, 0, 0));
+        assert_eq!(both(Some("0"), None), (false, q8b(ne), 0), "direct rows off: the routed rows are stored");
+        assert_eq!(both(None, Some("0")), (true, q8b(ne), 2 * ff * 4), "compact off: both scratches come back");
+        assert_eq!(both(Some("0"), Some("0")), (false, q8b(ne), 2 * ff * 4));
+    }
+
+    #[test]
+    fn a_switch_the_direct_rows_cannot_run_with_beats_their_default() {
+        let (ne, ff) = (2048, 512);
+        let blocked = Model::lm_buffer_flags_of(ne, ff, true, true, false, false, None, None);
+        assert_eq!(blocked, (false, q8b(ne), 0), "QWEN4_MMA6 or QWEN4_MOE_IQ4XS: no direct rows although the switch is on by default");
+        let unsorted = Model::lm_buffer_flags_of(ne, ff, false, true, false, true, None, None);
+        assert_eq!(unsorted, (false, q8b(ne), 0), "QWEN4_MOE_SUB: no direct rows without the sorted path; the compact scratch still goes");
+        let checked = Model::lm_buffer_flags_of(ne, ff, true, true, true, true, None, None);
+        assert_eq!(checked, (false, q8b(ne), 2 * ff * 4), "QWEN4_SILU_CHECK: neither");
+    }
+
+    #[test]
+    fn expert_windows_are_on_by_default_and_off_at_zero() {
+        assert_eq!(Model::lm_window_experts_of(256, None, false), 32, "the default window is 32 experts");
+        assert_eq!(Model::lm_window_experts_of(256, Some("0"), false), 256, "QWEN4_LM_WIN=0: a buffer is a layer");
+        assert_eq!(Model::lm_window_experts_of(256, Some("64"), false), 64);
+        assert_eq!(Model::lm_window_experts_of(256, Some("32"), true), 256, "a switch the windows cannot run with turns them off");
+        assert_eq!(Model::lm_window_experts_of(256, None, true), 256);
+    }
+
+    #[test]
+    fn a_window_that_does_not_fit_the_layer_is_the_layer() {
+        assert_eq!(Model::lm_window_experts_of(256, Some("48"), false), 256, "not a power of two");
+        assert_eq!(Model::lm_window_experts_of(256, Some("512"), false), 256, "above the layer");
+        assert_eq!(Model::lm_window_experts_of(256, Some("abc"), false), 32, "not a number is the default");
+        assert_eq!(Model::lm_window_experts_of(256, Some(""), false), 32, "an empty value is the default");
+        assert_eq!(Model::lm_window_experts_of(16, None, false), 16, "a layer smaller than the default window");
+        assert_eq!(Model::lm_window_experts_of(48, None, false), 48, "the default window does not divide the layer");
+        assert_eq!(Model::lm_window_experts_of(48, Some("16"), false), 16);
+    }
+
+    #[test]
+    fn the_default_window_is_taken_only_when_the_prompt_needs_it() {
+        // plans are (buffers, experts a buffer); a plan needs 1,000 bytes an expert in its buffers and 100 a token
+        let need = |nb: usize, q: usize, s: usize| nb * q * 1_000 + s * 100;
+        let (whole, window) = ((1usize, 256usize), (1usize, 32usize));
+        let cbytes = 380_000;   // a whole layer holds 1,240 tokens in one piece, the window 3,480
+        assert_eq!(Model::lm_plan_for(false, whole, window, 449, cbytes, need), whole, "a short prompt fits one piece with whole layers: one pass a layer");
+        assert_eq!(Model::lm_plan_for(false, whole, window, 1319, cbytes, need), window, "two pieces of whole layers against one of the window: the window");
+        assert_eq!(Model::lm_plan_for(false, whole, window, 4041, cbytes, need), window);
+        assert_eq!(Model::lm_plan_for(true, whole, window, 449, cbytes, need), window, "QWEN4_LM_WIN set: the window, whatever the prompt");
+        assert_eq!(Model::lm_plan_for(false, whole, whole, 4041, cbytes, need), whole, "windows off or asked off: whole layers");
+        assert_eq!(Model::lm_plan_for(false, whole, window, 0, cbytes, need), whole, "an empty prompt fits with whole layers");
+        assert_eq!(Model::lm_plan_for(false, (2, 256), window, 449, 600_000, need), (2, 256), "two whole-layer buffers when the prompt fits with them: as before the windows");
+        assert_eq!(Model::lm_plan_for(false, (2, 256), window, 449, 380_000, need), window, "the prompt does not fit with them: the window");
+        assert_eq!(Model::lm_plan_for(false, (2, 256), (2, 32), 449, 600_000, need), (2, 256), "two window buffers change nothing for a prompt that whole layers hold");
+        assert_eq!(Model::lm_plan_for(false, (2, 256), (2, 32), 4041, 600_000, need), (2, 32), "one that they do not hold takes the window with its two buffers");
+    }
+
+    #[test]
+    fn the_window_gets_two_buffers_when_the_prompt_fits_one_piece_with_them() {
+        // (the value of QWEN4_LM_WINBUF, two fit for the smallest piece, the prompt fits one piece with two)
+        assert!(Model::lm_two_window_buffers(None, true, true), "unset: two by default when the prompt fits one piece with them");
+        assert!(!Model::lm_two_window_buffers(None, true, false), "a prompt of several pieces keeps one buffer: the second would cost it a piece");
+        assert!(!Model::lm_two_window_buffers(None, false, true), "two do not fit at all: one");
+        assert!(Model::lm_two_window_buffers(Some("2"), true, false), "QWEN4_LM_WINBUF=2 asks for two, whatever the prompt");
+        assert!(!Model::lm_two_window_buffers(Some("2"), false, false), "asked for, but they do not fit: one");
+        assert!(!Model::lm_two_window_buffers(Some("0"), true, true), "QWEN4_LM_WINBUF=0 asks for one");
+        assert!(!Model::lm_two_window_buffers(Some("1"), true, true));
+        assert!(!Model::lm_two_window_buffers(Some("abc"), true, true), "a value that is not 2 is one buffer, as before");
+    }
+
+    #[test]
+    fn pf_sub_is_off_unless_wider_than_the_resident_batch() {
+        assert_eq!(lm_wide_sub_of(128, None), 0);
+        assert_eq!(lm_wide_sub_of(128, Some("0")), 0);
+        assert_eq!(lm_wide_sub_of(128, Some("128")), 0, "not wider than the resident tile batch");
+        assert_eq!(lm_wide_sub_of(128, Some("512")), 512);
+        assert_eq!(lm_wide_sub_of(128, Some("abc")), 0);
+        assert_eq!(lm_wide_sub_of(128, Some("")), 0);
+        assert_eq!(lm_wide_sub_of(512, Some("256")), 0);
+    }
+
+    #[test]
+    fn wide_arena_bytes_scale_with_rows() {
+        // the real model's shape (built as in `budget_tests::qwen4_hp`); 16 PLE heads
+        let hp = Hp {
+            n_layer: 40, n_embd: 2048, n_ff_exp: 512,
+            n_head: 16, n_head_kv: 2, head_dim: 256, n_rot: 64,
+            n_expert: 256, n_used: 8, rope_base: 1e6, eps: 1e-6,
+            ssm_conv: 4, ssm_state: 128, ssm_groups: 16, ssm_vheads: 32,
+            recr: vec![true; 40], ple_layer: Some(1),
+            ple_ngram: 2, ple_conv: 4, ple_dim: 256,
+            idx_heads: 4, idx_dim: 128, idx_topk: 2048, kpool: 4,
+        };
+        assert!(abufs_bytes(&hp, 16, 256) > 0);
+        // every buffer is linear in the rows and a multiple of 256 at 256 rows or more,
+        // except `logits`, whose allocation carries a constant +256 (12509): doubling the
+        // rows drops that one 256, so the plain `2 *` identity is out by exactly 256
+        assert_eq!(abufs_bytes(&hp, 16, 512) + 256, 2 * abufs_bytes(&hp, 16, 256));
+        assert_eq!(abufs_bytes(&hp, 16, 1024) + 256, 2 * abufs_bytes(&hp, 16, 512));
     }
 }
 

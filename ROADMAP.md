@@ -1,4 +1,190 @@
 # Roadmap (machine-readable; the manager updates after every merge)
+## Expert windows in the prefill at 4 GB (the Gemini round), 15 December 2026
+
+Branch `wt/issue81-gemini-prefill` (PC worktree `D:\strata8gb\win`), from `wt/issue81-dflash2-dec12` at `8525220`.
+Measured on the owner's PC: 4 GB VRAM flag, 14 GB RAM, 12 threads, 1,048,576-token context, nvfp4c KV, the
+live-tuned profile of `strata8gb-q4/q_win_df2.ps1`, no drafter, the 4,041-token prose prompt, temperature 1.0,
+64 output tokens; "warm" is the second request of a window. Windows start detached through
+`strata8gb-q4/q_launch_gem.ps1` (WMI: a process started from ssh dies with the session) and are read with
+`q_gem_read.ps1`; the notes of the round are `strata8gb-q4/gemini/ROUND1-NOTES.md`.
+
+| Prefill, warm request | Binary (commit) | Time | tok/s | Pieces |
+| --- | --- | ---: | ---: | --- |
+| live profile as it is (`QWEN4_MOE_IQ4XS` on) | df2 `506B6F2C` (f0cfa2c) | 13.70 to 14.37 s | 281 to 295 | 8 of 506 |
+| live profile, `QWEN4_MOE_IQ4XS` removed | df2 | 10.75 s | 376 | 6 of 674 |
+| same, `QWEN4_LM_WIN` off | win `EBBB301A` (5d7d974) | 10.50 s | 385 | 6 of 674 |
+| `QWEN4_LM_WIN=64`, two buffers | win `285594F4` (11224e9) | 5.40 s | 748 | 2 of 2,021 |
+| `QWEN4_LM_WIN=64`, one buffer | win `45AC4D3B` (bb80f19) | 5.30 s | 762 | 2 of 2,021 |
+| **`QWEN4_LM_WIN=32`, one buffer** | win `45AC4D3B` (bb80f19) | **3.99 s** | **1,014** | **1 of 4,041** |
+| `--chunk 512` on the old binary | df2 | 17.77 s | 227 | store 177 slots, chunked path |
+| **32,652-token prompt, `QWEN4_LM_WIN=32`** (15 Dec, `45AC4D3B`) | win | **36.75 s** (warm), 39.15 s first request | **888** | 8 of 4,082 |
+| 32,652-token prompt, switch off (two windows) | win | 74.25 s, 74.36 s | 440, 439 | 39 of 838 |
+| `--chunk 256` on the old binary | df2 | 27.27 s | 148 | |
+
+- **The live profile turns its own `QWEN4_PREFILL_DIRECT_X` off.** It sets `QWEN4_MOE_IQ4XS=1` too, and
+  `lm_buffer_flags` requires that switch off for the direct rows. Removing it: 6 pieces instead of 8, +27%.
+- **A piece is one pass over the 18 GB of experts**: 1.70 s for 506 tokens (upload wait 0.9 s, dense part 0.6 s,
+  expert GEMMs 0.13 s). Per part of the 10.46 s prefill with direct rows (`QWEN4_PPT=2`): upload 2.60 s; norm and
+  hyper-connection mix 2.27 s; GDN 1.49 s; router, copies and launches 1.60 s; attention 1.04 s; expert GEMMs
+  0.99 s; PLE 0.27 s; embeddings 0.12 s.
+- **Expert windows (`QWEN4_LM_WIN=<experts>`, a power of two below 256).** A GPU buffer holds a window of a layer;
+  every layer's experts come up window by window and the routed GEMMs run once per window on the tile list of that
+  window (`q4_tiles_window`, new; the GEMM kernels are unchanged). One buffer unless `QWEN4_LM_WINBUF=2`. The
+  piece of the 4,041-token prompt: 3.93 s = dense 1.99 s + upload wait 1.29 s + expert GEMMs 0.51 s. Decode is
+  unchanged (29.5 to 31.7 tok/s, 307 expert slots).
+- **The pinned staging must stay two whole layers** (11224e9): the first switched-on run died in an access
+  violation, because the decode warm start stages whole layers in the buffer that had been sized for two windows.
+- **Planner facts** (`lm_required_cache_bytes_for`, tests in `lm_cache_tests`): a Q8_1 row is 36 bytes a block;
+  at 4,041 tokens the 64-expert buffer is 0.42 MB short of the store and the 32-expert buffer holds it with 59 MB.
+- **Sampled text is not reproducible run to run** (two windows of one configuration agree for 28 tokens at
+  temperature 1.0), so text equality is no parity check. What the text can show at temperature 0.05 (96 tokens,
+  binary `45AC4D3B`): two runs of the switch-off path agree for 87 characters and then split at a near-tie; two
+  runs of the windowed path agree for 87; switch off against windows on agrees for 87 (both requests). The
+  windowed path is inside the engine's own run-to-run noise at every token up to the engine's first near-tie.
+  Every switched-on answer was coherent prose.
+- **32K tokens (15 Dec): 2.0x.** With the windows 36.75 s (dense 21.1 s, upload wait 10.45 s, expert GEMMs 3.96 s);
+  without 74.3 s. The dense part grows with position (1.98 s a piece for the first 4K tokens, 3.13 s for the last).
+  A piece holds about 4K tokens, so every further piece pays the upload again. A cold file cache costs the windowed
+  path 11 s on its first piece (50.2 s for that request) and the baseline 2.3 s. Decode at 32K context, 16 tokens:
+  28.9 to 29.5 tok/s with the windows.
+- **Decode with the windows (15 Dec, 256 tokens, temperature 1.0): 30.9 tok/s with no drafter, 29.9 with MTP (96 of
+  160 drafts), 29.0 with `QWEN4_CPU_DOT=hidden`.** A step of one token is 30 ms: CPU experts 14.6 ms (201 of the
+  320 experts a step, 72.6 us each), dense weights 9.4 ms (259 GB/s), GPU expert kernels 3.1 ms (about 74 GB/s),
+  router 1.2 ms, gap 1.85 ms. The store's 307 slots hold 37% of a step's experts; the default plan's ~1,700 slots
+  held 71 to 75% on 6 Dec and decoded at 46 to 48 tok/s.
+- **Planner tests on the PC** (`strata8gb-q4/q_test_gem.ps1`, release profile, 61 s): `lm_cache_tests` 4 of 4.
+
+### Switches measured on 15 Dec (one window each: two requests, 256 or 16 output tokens, temperature 1.0; `strata8gb-q4/q_sweep_gem.ps1`)
+
+The live Studio settings (`studio-qwen4.json`, read on 15 Dec): 4 GB VRAM, 12 GB RAM, 10 threads, `mtp` on, and the
+environment `QWEN4_NO_KVSTAGE=1`, `QWEN4_KVC_FUSE=1`, `QWEN4_KV_DISK_DIR`, `QWEN4_PLE_CACHE_ROWS=0`,
+`QWEN4_NO_PREFAULT=1`. None of the "live-tuned" switches of the window harness are in it.
+
+| Change, each on its own | Before | After | What it is |
+| --- | ---: | ---: | --- |
+| prefill, the live settings as they are (warm / cold) | 7.47 s / 13.35 s | | 359 expert slots (`kvc=1024`) |
+| + `QWEN4_PREFILL_DIRECT_X=1`, `QWEN4_PREFILL_COMPACT=1`, `QWEN4_EARLY1=1`, Bell on | 7.47 s | 6.21 s | -17% |
+| + `QWEN4_LM_WIN=32`, `QWEN4_NO_KVSTAGE` unset | | **3.79 s (1,066 tok/s)**; decode 32.1 tok/s | -49% against the live settings |
+| decode, `QWEN4_BELL` off against on (307 slots) | 27.9 tok/s | 30.9 tok/s | +10%; on the live settings 29.4 against 31.0 (means of two requests) |
+| `QWEN4_KVC=4096` (in the live-tuned profile) against the default 1024 | 359 slots | 307 slots | 98 MB of VRAM; decode about 2 to 3% slower at 4K context |
+| `QWEN4_NO_KVSTAGE` unset (windows on) | 3.99 s | 3.85 s | -3% |
+| `QWEN4_GDN6`, `QWEN4_GDN_CK`, `QWEN4_GDN_CK_TC` unset | 3.99 s | 3.77 s | -5%: the tuned linear-attention kernels are slower here |
+| MTP drafter with `QWEN4_MTP_CPU=1` | 29.9 tok/s | 30.8 (307 slots), 32.4 (359 slots) | level with no drafter (32.1) |
+| `QWEN4_PREFILL_LDMATRIX=3`, `QWEN4_FPTC=1` | 3.99 s | 4.00 s, 3.99 s | nothing |
+| `QWEN4_CPU_DOT=hidden` | 30.9 tok/s | 29.0 tok/s | slower |
+| the combined settings on the 32,652-token prompt | 36.75 s | 36.69 s (first request) | nothing at 32K |
+
+Decode varies about 1.5 tok/s between two requests of one window: differences below that are noise.
+Not measured: the prompt cache of the live settings (`kv_disk_dir`), `mtp` off in the settings (24 slots and the
+snapshot rows for the drafter), and whether experts stay in RAM under memory pressure (8.3 of 18.25 GB locked).
+
+### The switches are on by default (15 Dec 2026, commits `80a18d6`, `afc2184`, `5fd3487`; binary `0EA1C356`; not deployed)
+
+The owner: "set them enabled by default why tf re they off", "also add yours one".
+
+- **Engine.** `QWEN4_BELL`, `QWEN4_PREFILL_DIRECT_X`, `QWEN4_PREFILL_COMPACT` and `QWEN4_EARLY1` are on unless the variable is
+  exactly `0`. `QWEN4_LM_WIN` unset is a window of 32 experts, `0` is a whole layer, a number always uses windows of that
+  many experts. The load line says `bell on (...)` or `bell off (...)`, so a window can prove either.
+- **With the default window the prompt decides** (`lm_plan_for`): whole layers while the prompt fits one piece with them,
+  else the 32-expert window. Windows alone made a 449-token prompt slower (1.93 s against 1.78 s): eight small passes a
+  layer cost more than they save when one pass with a whole layer already holds the prompt.
+- **Studio.** A toggle that is on by default (`defaultOn`) reads as ON when unset and writes `0` when turned off; without
+  that, turning it off would remove the key and the engine would stay on. `QWEN4_LM_WIN` and `QWEN4_LM_WINBUF` are in the
+  registry. `QWEN4_DMTP_T1_FIXTURE` (added on 12 Dec without a row) is too: the registry's unit test had failed since.
+- **Which switch does what, windows on, 4,041 tokens (sweep D, one warm request each):** windows only 5.60 s; plus direct
+  rows 5.58 s; plus compact 3.95 s. The compact scratch is the one that matters there.
+
+Measured on the new binary with nothing set, in the environment of the live settings file (`NO_KVSTAGE`, `KVC_FUSE`,
+`PLE_CACHE_ROWS=0`, `NO_PREFAULT`), 12 GB RAM, 10 threads, temperature 1.0 (sweeps E0 and F; "before" is the same binary
+before the change with the switch off, or the old one):
+
+| Prompt | Before | Defaults | Decode, no drafter |
+| --- | ---: | ---: | --- |
+| 449 tokens | 1.78 s (whole layers), 1.93 s (windows) | **1.79 s** | 31.4 tok/s (was 26.9 to 29.4) |
+| 1,319 tokens | 3.62 s (two pieces of whole layers) | **2.01 s** (was 2.38 s with windows alone) | 28.0 to 28.7 tok/s |
+| 4,041 tokens | 7.47 s (the live settings), 5.60 s (windows alone) | **3.99 s (1,012 tok/s)** | 32.0 to 33.0 tok/s (was 28.6 to 30.1) |
+| 4,041 tokens at 6 GB VRAM | 3.45 s | **3.39 s** | |
+| 32,652 tokens | 36.75 s (windows asked for) | same path, not run again | |
+
+- **A soak with the defaults** (one process, Bell and the model's drafter on; `q_win_df2.ps1 -Soak`): a 460-token prompt; the
+  same conversation with its earlier turns, thinking off then on (the second turn read 503 of its 526 tokens from the
+  prefix cache: 0.82 s); 1,329 tokens; the 4,041-token fixture again (4.26 s); a tool call (made); a 34-token prompt after
+  the long one. Seven of seven answered with text or the tool call, the answers about the passage were to the point, and
+  the engine log held no late ring and no panic in nine requests.
+- **The same seven on the live engine binary (master `2f1731b`, `43B7BB62`) with the four switches set to `1`**: seven of
+  seven, no late ring, no panic. That binary does not report `drafts_per_step_cap` or `speculation_method`, so a window on
+  it needs `-NoDraftCapProof` and takes its measured request as failed.
+- **The owner's live settings have the four switches since 15 Dec 02:37** (`strata8gb-q4/q_live_env_gem.ps1`, through
+  `POST /api/config`: the proxy keeps the settings in memory and writes the file itself). The engine was unloaded before
+  and after. Nothing is deployed: the live binary is the master line, so the windows (3.99 s) are not live.
+- **Checks on the PC at `5fd3487`:** the engine's test suite in the release profile: 265 passed, 0 failed, 9 ignored
+  (274 in all; the seven new ones are `default_switches_tests`); Studio's registry test passes (151 switches); the pure
+  switch functions also run on their own (`strata8gb-q4/puretest`, cut verbatim out of `src/qwen4.rs`: 7 of 7); the release
+  build took 2 min 02 s. This Mac was too loaded for its `cargo check` (load 80 from other work), so the checks ran there.
+- **Older harnesses turn the bell off by removing the variable** (`q_win_n.ps1`, `q_win_verify5.ps1`): on this binary that
+  leaves it on. Use `q_win_df2.ps1`, whose Bell argument is `on`, `off` (writes `0`) or `default`.
+
+Not measured: a prompt between 1,300 and 4,000 tokens on the defaults (the rule switches to windows where whole layers no
+longer hold the prompt in one piece); the Bell under a CPU that is busy for more than a second (a late ring ends the step,
+and the proxy's guard starts the engine again).
+
+### Gemini's Part 2 tried (15 Dec 2026, daytime; binary `0EA1C356`, sweeps H, I, J, K; `0a2bf2c` for the two-buffer default)
+
+The owner raised the start gate of a window to 80 C CPU for the day (the PC idles at 71 to 80 C while he uses it). **The
+same run is slower by day than by night**: the 32,652-token prompt 43.9 s by day against 36.7 s at night. Numbers from
+one day are compared only inside the day, in pairs.
+
+| Gemini's proposal (4,041 tokens, warm request) | Result |
+| --- | --- |
+| two 32-expert window buffers instead of one (`QWEN4_LM_WINBUF=2`) | **3.39 s**; 3.46 s and 3.66 s in two later runs against 3.99 s with one buffer. On the 32,652-token prompt two buffers are slower: 53.3 s against 43.9 s (the second buffer costs piece size). **Default since `0a2bf2c` when the prompt fits one piece with them**, one buffer for a prompt of several pieces. |
+| `QWEN4_NO_Q8RI8=1` (fp16 matrix kernels for the dense rows) | 6.42 s: 61% slower |
+| `QWEN4_GDN_CK=1 QWEN4_GDN_CK_TC=1 QWEN4_GDN_CK_TC1=1` | 5.39 s: 35% slower |
+| `QWEN4_NO_KVSTAGE` unset (the K/V of a layer staged in VRAM; Gemini's item 3) | 3.81 s against 3.99 s, on the hot daytime PC; a soak of 7 requests answered 7 of 7 |
+| `QWEN4_SUBMAX=64` (the dense sub-chunk halved) | 5.36 s against 3.99 s: 34% slower, which is 1.07 ms for each of the 1,280 extra sub-chunk-layer passes. The dense part is bound by its fixed cost a pass. |
+| `--chunk 256` at 4 GB (the resident buffers enlarged for good: 359 to 316 slots) | 3.65 s with one buffer, one run; the paired runs of sweep K were stopped at 80 C. Open. |
+| at 6 GB VRAM | The plan there is `tb=512, kvc=4096, pk_host=false`. Windows with one buffer 3.39 s; `--chunk 256` 2.49 s, because the plan then holds the prompt in one piece with whole layers and two buffers (826 slots); `--chunk 512` 3.36 s and `--chunk 1024` 3.37 s take the window again. |
+
+Per-part timing of the defaults with `QWEN4_PPT=2` (it syncs every part, so the wall is 5.51 s instead of 3.99 s):
+`norm_mix_attn` 241 ms, `gdn` 594 ms, `attn` 499 ms, `norm_mix_ffn` 266 ms, `ple` 151 ms, `moe` 3,536 ms of which the wait for
+the host gather of the experts 1,601 ms and their upload 1,377 ms. Unsynced the dense part is about 2.0 s of the 3.99 s.
+
+- A window now stops at 80 C CPU too while the owner uses the PC (`-CpuStop 80`; the stop is 88 C otherwise). With the PC at
+  80 to 85 C from other work, 3 of 6 windows of sweep K were stopped and one was not run.
+- Step 2.1 of Gemini (a wider dense sub-chunk with scratch borrowed during the prefill) is mapped: a read-only study counts
+  about 70 buffer uses in 10 functions and three helpers that fetch the resident buffers themselves (`rmv`, `rl_gdn_conv`,
+  `rl_gdn_rec`); the kernels already run at 512 rows where the plan says so. Both steps are on the branch since `8a13e5e`
+  (`QWEN4_PF_SUB=N`, off by default): the functions take their work buffers as raw addresses (`ABufs`, `a3e009b`, reviewed
+  as no behaviour change), and with the switch on Phase A runs passes of N tokens in one arena carved from the expert
+  cache (`3b56a74`), with checks that panic instead of overrunning. Built on the PC at `14db53c` (`EBABB916`, 2 min 31 s);
+  the engine's test suite and the measurement of the switch are still to run.
+- **The arena is larger than estimated**: 107 MB for 256 rows, 214 MB for 512, 429 MB for 1,024 (4,041 tokens of scratch
+  are about 460 MB). At 4 GB a 4,041-token piece has about 94 MB to spare with two window buffers and 155 MB with one. So
+  `QWEN4_PF_SUB=256` there costs the second window buffer (one piece, one buffer), and 512 makes two pieces. The gain to
+  expect at 4 GB is small or none against two buffers; the estimate of "about 1 s" given to the owner on 15 Dec was wrong.
+  The clean measurement of the pass width is at 6 GB with the batch at 128, switch off against 512.
+- Sweep M (19:31) sent no request: with the stop at 80 C and the PC at 79 to 81 C from other work, the watchdog stopped
+  three windows before their first request and one was not judged.
+- **Measured** (binary `EBABB916`; the engine's test suite at `14db53c`: 269 passed, 0 failed, 9 ignored):
+  - At 6 GB with the batch at 128 (whole layers, two buffers, one piece, 869 slots), one session: switch off 2.92 s;
+    `QWEN4_PF_SUB=512` **2.27 s** (1,782 tok/s), 22% faster. The pass width is worth that much when the scratch is there.
+  - At 4 GB, interleaved: `QWEN4_PF_SUB=256` 3.63 s and 3.61 s (the arena leaves one window buffer; cap 4,352) against
+    the defaults 3.43 s (two buffers). The wider pass and the second buffer take the same VRAM; one without the other is
+    the slower combination. Both together need about 15 to 20 MB less arena at 256 rows.
+  - The first run of the 256 arm (19:39) met a busy PC (decode 6.7 tok/s) and is not a number.
+- Still to do on this switch: a load line that says the pass width and the arena (a window must be able to prove the arm),
+  and the direct rows for `res`, `mq8` and `inj` (no copies in and out of the resident buffers: 8.8 MB less arena at 256 rows).
+
+### Open, in order
+1. A logit-level parity check inside the engine (the API returns no logprobs): the same prompt through the
+   windowed and the whole-layer path in one process, logits compared.
+2. The exposed upload of a piece (1.29 s): overlap the later windows with the dense part.
+3. The dense part (2.0 s a 4K piece): find its cost a layer-group.
+4. Before it goes live: the owner's quality check of the direct rows (`QWEN4_MOE_IQ4XS` off) and of the windows.
+5. Longer prompts: a piece holds about 4K tokens (114 KB of scratch a token), so the upload passes return.
+6. Decode at 4 GB: measure the GB/s of every dense and expert kernel of a one-token step (`QWEN4_BENCHMV`,
+   `QWEN4_BENCHGEMM`: dense 259, expert hits about 74, the card 448 on paper); then the kernels far from the bus.
+   At the store size of 4 GB that is the last lever inside the cap; 50 tok/s needs about 1,700 slots.
+
 
 ## DFlash2/DMTP branch at 4 GB VRAM / 14 GB RAM, 14 December 2026
 

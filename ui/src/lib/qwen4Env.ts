@@ -12,6 +12,9 @@
  *   switches the engine treats as "on unless set to 0" use `"0"` with a
  *   label phrased as the action turning ON performs);
  * - toggle OFF removes the key;
+ * - a toggle with `defaultOn` is on when the variable is unset: the form
+ *   shows it ON, and turning it OFF writes its `offValue` (`"0"`), the only
+ *   value the engine reads as off;
  * - an empty number, path, text or select value removes the key;
  * - editing a known variable merges into the existing env object and never
  *   drops unknown (custom) keys.
@@ -35,6 +38,10 @@ export interface Qwen4EnvVar {
   onValue?: string;
   /** True when the engine checks the exact `onValue` (e.g. only `"1"` counts). */
   exactOnValue?: boolean;
+  /** True when the engine turns this toggle on when the variable is unset. The form shows it ON; OFF writes `offValue`. */
+  defaultOn?: boolean;
+  /** The value written when a `defaultOn` toggle is turned OFF. Defaults to `"0"`. */
+  offValue?: string;
   /** Choices for `kind: "select"`. Unset means the engine default choice. */
   options?: readonly string[];
   /** Shown inside an empty input, usually the engine's built-in default. */
@@ -71,16 +78,25 @@ export function toggleOnValue(entry: Qwen4EnvVar): string {
   return entry.onValue ?? "1";
 }
 
+/** The value a toggle that is on by default writes when turned OFF (`"0"` unless the entry says otherwise). */
+export function toggleOffValue(entry: Qwen4EnvVar): string {
+  return entry.offValue ?? "0";
+}
+
 /** Whether a toggle reads as ON for the current env object. */
 export function envToggleChecked(env: Record<string, string>, entry: Qwen4EnvVar): boolean {
   const raw = env[entry.key];
-  if (raw === undefined) return false;
+  if (raw === undefined) return entry.defaultOn === true;
+  if (entry.defaultOn) return raw !== toggleOffValue(entry);
   if (toggleOnValue(entry) === "0") return raw === "0";
   if (entry.exactOnValue) return raw === toggleOnValue(entry);
   return true;
 }
 
-/** New env object with a toggle turned on (`"1"`, or the entry's `onValue`) or off (key removed). */
+/**
+ * New env object with a toggle turned on (`"1"`, or the entry's `onValue`) or off. Off removes the key, except for a
+ * toggle that is on by default: there it writes `offValue`, because an unset variable would leave the toggle on.
+ */
 export function withEnvToggle(
   env: Record<string, string>,
   entry: Qwen4EnvVar,
@@ -88,6 +104,7 @@ export function withEnvToggle(
 ): Record<string, string> {
   const next = { ...env };
   if (on) next[entry.key] = toggleOnValue(entry);
+  else if (entry.defaultOn) next[entry.key] = toggleOffValue(entry);
   else delete next[entry.key];
   return next;
 }
@@ -350,10 +367,10 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     label: "Overlap CPU expert work with the GPU",
     kind: "toggle",
     group: MEMORY,
-    exactOnValue: true,
-    unsetBehavior: "Unset, or any value other than exactly 1: the engine thread waits for CPU experts itself.",
+    defaultOn: true,
+    unsetBehavior: "Unset: on (the engine's default since 15 Dec 2026). Only the exact value 0 turns it off.",
     explanation:
-      "The GPU works out which experts are missing and rings a bell in shared memory; a separate CPU thread then computes them while the GPU carries on with the rest of the layer. Only the exact value 1 turns this on.",
+      "Experts are small parts of the model that live in RAM when they do not fit on the GPU. The GPU works out which of them a layer is missing and rings a bell in shared memory; a separate CPU thread then computes them while the GPU carries on with the rest of the layer. Off, the engine thread waits and computes them itself, which is slower. Turn it off only to compare the two ways.",
   },
   {
     key: "QWEN4_HYB_ROWS",
@@ -653,6 +670,36 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "Long prompts are read in sub-batches. Larger sub-batches use more GPU memory at once; smaller ones are gentler but carry more overhead.",
   },
   {
+    key: "QWEN4_LM_WIN",
+    label: "Experts per prefill window",
+    kind: "number",
+    group: PREFILL,
+    placeholder: "32",
+    unsetBehavior: "Unset: windows of 32 experts when a prompt needs more than one piece without them; a shorter prompt reads a whole layer at once. 0 always reads whole layers (what the engine did before 15 Dec 2026).",
+    explanation:
+      "A long prompt is read in pieces, and each piece reads every expert of every layer. Reading a layer in small windows takes less GPU memory per piece, so one piece holds more tokens and the prompt needs fewer pieces. A short prompt does not need this and is a little faster with whole layers, so the engine chooses by prompt length. A number here (16, 32, 64, 128) always uses windows of that size; one that does not divide the layer's expert count is ignored.",
+  },
+  {
+    key: "QWEN4_PF_SUB",
+    label: "Dense tokens a pass in the prefill",
+    kind: "number",
+    group: PREFILL,
+    placeholder: "0",
+    unsetBehavior: "Unset, 0, empty, or a number up to the engine's own batch (128 at 4 GB): the engine's own batch, as before. A larger number makes each pass longer, with work buffers borrowed from the expert cache while the prompt is read.",
+    explanation:
+      "The dense part of the prefill (everything except the experts) reads the prompt in passes. A pass has a fixed cost, so fewer, longer passes are faster. Longer passes need bigger work buffers. They are borrowed from the expert cache only while the prompt is read, so a piece of the prompt then holds fewer tokens. Measured so far only as a direction: halving the batch made the prefill 34% slower.",
+  },
+  {
+    key: "QWEN4_LM_WINBUF",
+    label: "Expert window buffers in the prefill",
+    kind: "number",
+    group: INTERNAL,
+    placeholder: "1",
+    unsetBehavior: "Unset: two buffers when the prompt fits in one piece with them, else one (without expert windows: two whole-layer buffers when they fit). 2 always asks for two, 0 or 1 for one.",
+    explanation:
+      "Two buffers let the GPU hold the next window's experts while it works on the current one. On the owner's PC at 4 GB a 4,041-token prompt read in 3.39 s with two against 3.99 s with one. The second buffer leaves less room for the piece itself, so a longer prompt, which needs several pieces, keeps one.",
+  },
+  {
     key: "QWEN4_PRE_S",
     label: "Prefill staging cap (rows)",
     kind: "number",
@@ -667,9 +714,10 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     label: "Compact prefill expert lists",
     kind: "toggle",
     group: PREFILL,
-    unsetBehavior: "Unset: prefill expert lists keep their standard layout.",
+    defaultOn: true,
+    unsetBehavior: "Unset: on (the engine's default since 15 Dec 2026). Only the exact value 0 turns it off.",
     explanation:
-      "During prefill, tokens are grouped by the expert they need. Turning this on packs those groups tighter, which changes the memory traffic of the expert step.",
+      "Prefill is the first read of a prompt. During it, tokens are grouped by the expert they need. Turning this on packs those groups tighter and drops a scratch buffer, so a prompt needs fewer passes over the experts. Turn it off only to compare the two ways.",
   },
   {
     key: "QWEN4_PREFILL_DMA_OVERLAP",
@@ -683,13 +731,13 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
   },
   {
     key: "QWEN4_PREFILL_DIRECT_X",
-    label: "Read prefill inputs directly (experimental)",
+    label: "Read prefill inputs directly",
     kind: "toggle",
     group: PREFILL,
-    exactOnValue: true,
-    unsetBehavior: "Unset, or any value other than exactly 1: prefill uses the standard input path.",
+    defaultOn: true,
+    unsetBehavior: "Unset: on (the engine's default since 15 Dec 2026). Only the exact value 0 turns it off.",
     explanation:
-      "An experimental path that reads prefill inputs straight from their source buffer. It is only attempted under narrow conditions (newer matrix kernels, no MMA6) and only the exact value 1 enables it.",
+      "During prefill, the expert step can read each token's input row straight from the buffer it was written to, instead of keeping a second packed copy. That copy costs GPU memory, and without it a prompt needs fewer passes over the experts. It needs the compact expert lists, and the engine leaves it off on its own with QWEN4_MMA6 or QWEN4_MOE_IQ4XS.",
   },
   {
     key: "QWEN4_PREFILL_LDMATRIX",
@@ -705,10 +753,11 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     key: "QWEN4_EARLY1",
     label: "Start prefill uploads earlier",
     kind: "toggle",
+    defaultOn: true,
     group: PREFILL,
-    unsetBehavior: "Unset: uploads start at the standard point when more than one layer exists.",
+    unsetBehavior: "Unset: on (the engine's default since 15 Dec 2026; with expert windows it is always on). Only the exact value 0 turns it off.",
     explanation:
-      "Uploading means copying expert weights from RAM to the GPU. Turning this on begins that copying one step earlier, which can hide the transfer time behind other work.",
+      "Uploading means copying expert weights from RAM to the GPU. Turning this on asks for the second transfer at the very start, so it follows the first without a pause. The cost is a slightly slower start of the token-embedding build, because the CPU threads share the work.",
   },
   {
     key: "QWEN4_MOE_SUB",
@@ -968,6 +1017,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     unsetBehavior: "Unset or empty: no trace file is written.",
     explanation:
       "The trace appends one line per token, per layer: which experts were picked and whether each was already in GPU memory. It is the raw material for cache simulations. A file that cannot be opened is reported once and the engine carries on.",
+  },
+  {
+    key: "QWEN4_DMTP_T1_FIXTURE",
+    label: "DMTP test fixture output file",
+    kind: "path",
+    group: INTERNAL,
+    placeholder: "D:\\dmtp-t1.bin",
+    unsetBehavior: "Unset: no fixture file is written.",
+    explanation:
+      "For testing the DMTP drafter, a separate small model that guesses the next tokens. When this is set, the engine writes one test file with its inner state at the first sampled token of a one-draft answer, then carries on as usual. The file must not exist yet.",
   },
   {
     key: "QWEN4_PPT",

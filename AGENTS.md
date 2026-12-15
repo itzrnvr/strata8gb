@@ -259,6 +259,11 @@ Benchmarks are gates, not exploration. Every loop is short; big runs are EARNED 
 - Commit message ends with `(issue #N)`. All anchors/claims must be verified against the actual tree
   (python `count()==1` for any patch you apply).
 - Hardware (engine binary execution, benchmarks, GPU lock) is manager-only, on the PC, via SSH.
+- **A measured speed gain ships on by default.** An opt-in switch is for measuring one change against the run before
+  it; once it is measured, the default flips and exactly `0` turns it off. The owner, 15 Dec 2026: "set them enabled
+  by default why tf re they off" (`QWEN4_BELL` and three prefill switches had stayed opt-in after they were measured).
+  A switch that is on by default goes into Studio's registry with `defaultOn: true`, so the page shows it ON when
+  the variable is unset and writes `0` when it is turned off.
 - Never edit: `master`, `.github/`, other workers' branches, or regions outside your Allowed Regions.
 - **Handoff file (required)**: every worker branch commits `docs/handoffs/issue<N>-<slug>.md` — max ~40
   lines, four fixed sections, no prose beyond them:
