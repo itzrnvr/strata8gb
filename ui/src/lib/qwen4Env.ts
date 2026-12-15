@@ -690,6 +690,26 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "The dense part of the prefill (everything except the experts) reads the prompt in passes. A pass has a fixed cost, so fewer, longer passes are faster. Longer passes need bigger work buffers. They are borrowed from the expert cache only while the prompt is read, so a piece of the prompt then holds fewer tokens. Measured so far only as a direction: halving the batch made the prefill 34% slower.",
   },
   {
+    key: "QWEN4_PF_STREAM",
+    label: "Stream the context once a layer during prefill (experimental)",
+    kind: "number",
+    group: PREFILL,
+    placeholder: "0",
+    unsetBehavior: "Unset, 0, or not a power of two from 8,192 to 262,144: the attention reads the context block by block, as before.",
+    explanation:
+      "Cells a tile holds when the attention of a long prompt copies the context's data from RAM to the GPU once a layer a piece, instead of many small reads. Try 65536. It turns on the two-half attention, costs about 62 KB of GPU memory a token of the piece plus two tiles, and adds up the positions in another order, so its result can differ from the old path by rounding.",
+  },
+  {
+    key: "QWEN4_PF_STREAM_CHECK",
+    label: "Compare the streamed attention with the old path",
+    kind: "toggle",
+    group: DIAG,
+    exactOnValue: true,
+    unsetBehavior: "Unset: no comparison.",
+    explanation:
+      "With the streamed attention on, the first attention layer of the first piece is also computed the old way, and the engine prints the largest difference between the two results for each sub-chunk. It is a test aid and slows that piece down.",
+  },
+  {
     key: "QWEN4_PF_ATTN2",
     label: "Attention of a piece in two halves (experimental)",
     kind: "toggle",
