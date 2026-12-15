@@ -102,8 +102,14 @@ context of 292K (43,271 fresh tokens in 9 pieces of 4,808) the span from the fir
 is about 490 ms a layer and piece (about 1.0 ms a token for the 10 layers), and with the per-part timing on `attn` is 2.07 ms
 a token against 1.42 on the old path. The read did not finish inside the request's limit of 150 s with the timing on.
 By reading, not by profiling: with about 100 to 130 registers a thread only 3 to 4 CTAs fit an SM, and every cell is a
-long dependent chain (row loads, 4 x 5 shuffle steps, exponentials), so the kernel is bound by latency. Third mapping in
-work: one CTA of 16 warps a token and tile, a warp a head, the token's cells of the tile dealt round-robin to the 16 warps.
+long dependent chain (row loads, 4 x 5 shuffle steps, exponentials), so the kernel is bound by latency.
+**The third kernel was wrong, by a design error of the manager's** (`23a5bbb`, binary `E9A5E9F1`; engine tests 276 passed,
+0 failed): a warp a head, and the token's cells dealt round-robin to the 16 warps, so each head received one sixteenth of
+its cells. The check caught it on the first run: largest absolute difference 2.07 with NaN, relative 0.8 to 1.2, mean
+difference 0.03 to 0.06. Its speed numbers (68,506 tokens in 84.5 s; 121 to 174 ms a layer and piece of 4,894) belong to
+a wrong kernel and are not used. The check did what it is for; nothing of it is on by default. Next: the same 16 warps a
+token, every warp walking all the token's cells of the tile (the per-head arithmetic of the second mapping), and
+`QWEN4_KERNEL_INFO=1` to print registers and spills of every kernel, which no reading of the source can give.
 
 **Writing at 248K is 11 to 16 tok/s, and 96% of a step is attention.** Two windows of 256 tokens at a context of 258,891
 (10,851 fresh, or the whole prompt restored): 15.6 tok/s and 11.2 tok/s, against 30 to 32 at 4K. Decode profile of the
