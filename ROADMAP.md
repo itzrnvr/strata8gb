@@ -67,8 +67,16 @@ tokens, 4,041-token prompt: two default runs agree for 179 characters; the two-h
 with the defaults for 87; all three texts are plain prose on the passage. So the two-half path is not shown to be
 bit-identical; the acceptance test of the streamed path is a direct comparison of its output with the existing path.
 
-Writing at long context has its own growing cost: each step re-reads the indexer keys from host RAM, 186 MB a step at 291K
-(`QWEN4_PK_HOST=0` keeps them in VRAM: 640 B a context token).
+**Writing at 248K is 11 to 16 tok/s, and 96% of a step is attention.** Two windows of 256 tokens at a context of 258,891
+(10,851 fresh, or the whole prompt restored): 15.6 tok/s and 11.2 tok/s, against 30 to 32 at 4K. Decode profile of the
+second (`QWEN4_PROF=1`, 256 steps): `attn` 19,866 ms (95.7%: 77.6 ms a step, against about 2.5 ms at 4K), `moe` 807 ms,
+`ple` 85 ms. The expert store hit 31% (55,806 misses: 219 a step), and a missed expert cost 250 to 450 us on the CPU
+against 72 us at short context (the bell thread: 15,260 ms in all, overlapped with attention). `QWEN4_PK_HOST=0` (the
+indexer keys in VRAM) does not start at 4 GB: the engine wants them for the whole 1,048,576-token context, 640 MB, and
+says the minimum is 4.01 GB. So the keys need either a store that grows with the context actually read, or a cheaper
+read: the indexer's score against keys in host RAM is the step (from the code: every step scores the query against all
+pooled keys of each attention layer, 159 MB at 248K, read through host-mapped memory). The floor of a turn at 259K with
+everything restored is 2.82 s (a 2.1 GB state read from the disk cache).
 
 - Tools: `strata8gb-q4/lc_next.ps1` builds the next prompt of a step; the fixtures `lc-*.txt` are 4,041-token copies of
   the prose fixture with their lines shuffled; `q_win_df2.ps1 -CoolSec N` waits for a cool CPU inside the window's slot;
