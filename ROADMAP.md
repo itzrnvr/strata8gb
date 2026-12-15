@@ -95,6 +95,16 @@ So the first kernel is slower than the bus it replaces: one CTA a token takes ev
 1.42 ms a token is 26 MB over a bus measured at 17 to 18.5 GB/s. Next: a kernel with four heads a warp and no barriers,
 and the compact block inside the scratch of the expert step, so that pieces stay large.
 
+**The second kernel** (`d129a4f`, binary `DEAC4DED`; engine tests 276 passed, 0 failed): four warps a token, four heads a
+warp, no barriers; the compact block (now 57,492 B a token) sits inside the scratch of the expert step, so a 4,041-token
+prompt is one piece again with two window buffers. The check gives the same numbers as before. It is still slow: at a
+context of 292K (43,271 fresh tokens in 9 pieces of 4,808) the span from the first tile copy to the end of the finish step
+is about 490 ms a layer and piece (about 1.0 ms a token for the 10 layers), and with the per-part timing on `attn` is 2.07 ms
+a token against 1.42 on the old path. The read did not finish inside the request's limit of 150 s with the timing on.
+By reading, not by profiling: with about 100 to 130 registers a thread only 3 to 4 CTAs fit an SM, and every cell is a
+long dependent chain (row loads, 4 x 5 shuffle steps, exponentials), so the kernel is bound by latency. Third mapping in
+work: one CTA of 16 warps a token and tile, a warp a head, the token's cells of the tile dealt round-robin to the 16 warps.
+
 **Writing at 248K is 11 to 16 tok/s, and 96% of a step is attention.** Two windows of 256 tokens at a context of 258,891
 (10,851 fresh, or the whole prompt restored): 15.6 tok/s and 11.2 tok/s, against 30 to 32 at 4K. Decode profile of the
 second (`QWEN4_PROF=1`, 256 steps): `attn` 19,866 ms (95.7%: 77.6 ms a step, against about 2.5 ms at 4K), `moe` 807 ms,
