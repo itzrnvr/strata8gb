@@ -1,6 +1,12 @@
 # Roadmap (machine-readable; the manager updates after every merge)
 ## Expert windows in the prefill at 4 GB (the Gemini round), 15 December 2026
 
+**Live since 15 Dec 2026, 23:26 IST: master `7de5b05`** (PR 141 and PR 140), on the owner's "Yes, pages and all, from
+master": engine `8C4383C3` at the live path, the pages, the proxy, restarted. The engine answered one 16-token request
+through the proxy and was left stopped, as the owner had it. Backups beside the new files: the engine `43B7BB62`,
+`dist.bak-20261215-232623`, `proxy.py.bak-20261215-232623`. The Studio settings carry the four switches as explicit `1`
+(since 02:37), which the new engine does not need.
+
 Branch `wt/issue81-gemini-prefill` (PC worktree `D:\strata8gb\win`), from `wt/issue81-dflash2-dec12` at `8525220`.
 Measured on the owner's PC: 4 GB VRAM flag, 14 GB RAM, 12 threads, 1,048,576-token context, nvfp4c KV, the
 live-tuned profile of `strata8gb-q4/q_win_df2.ps1`, no drafter, the 4,041-token prose prompt, temperature 1.0,
