@@ -128,6 +128,33 @@ Not measured: a prompt between 1,300 and 4,000 tokens on the defaults (the rule 
 longer hold the prompt in one piece); the Bell under a CPU that is busy for more than a second (a late ring ends the step,
 and the proxy's guard starts the engine again).
 
+### Gemini's Part 2 tried (15 Dec 2026, daytime; binary `0EA1C356`, sweeps H, I, J, K; `0a2bf2c` for the two-buffer default)
+
+The owner raised the start gate of a window to 80 C CPU for the day (the PC idles at 71 to 80 C while he uses it). **The
+same run is slower by day than by night**: the 32,652-token prompt 43.9 s by day against 36.7 s at night. Numbers from
+one day are compared only inside the day, in pairs.
+
+| Gemini's proposal (4,041 tokens, warm request) | Result |
+| --- | --- |
+| two 32-expert window buffers instead of one (`QWEN4_LM_WINBUF=2`) | **3.39 s**; 3.46 s and 3.66 s in two later runs against 3.99 s with one buffer. On the 32,652-token prompt two buffers are slower: 53.3 s against 43.9 s (the second buffer costs piece size). **Default since `0a2bf2c` when the prompt fits one piece with them**, one buffer for a prompt of several pieces. |
+| `QWEN4_NO_Q8RI8=1` (fp16 matrix kernels for the dense rows) | 6.42 s: 61% slower |
+| `QWEN4_GDN_CK=1 QWEN4_GDN_CK_TC=1 QWEN4_GDN_CK_TC1=1` | 5.39 s: 35% slower |
+| `QWEN4_NO_KVSTAGE` unset (the K/V of a layer staged in VRAM; Gemini's item 3) | 3.81 s against 3.99 s, on the hot daytime PC; a soak of 7 requests answered 7 of 7 |
+| `QWEN4_SUBMAX=64` (the dense sub-chunk halved) | 5.36 s against 3.99 s: 34% slower, which is 1.07 ms for each of the 1,280 extra sub-chunk-layer passes. The dense part is bound by its fixed cost a pass. |
+| `--chunk 256` at 4 GB (the resident buffers enlarged for good: 359 to 316 slots) | 3.65 s with one buffer, one run; the paired runs of sweep K were stopped at 80 C. Open. |
+| at 6 GB VRAM | The plan there is `tb=512, kvc=4096, pk_host=false`. Windows with one buffer 3.39 s; `--chunk 256` 2.49 s, because the plan then holds the prompt in one piece with whole layers and two buffers (826 slots); `--chunk 512` 3.36 s and `--chunk 1024` 3.37 s take the window again. |
+
+Per-part timing of the defaults with `QWEN4_PPT=2` (it syncs every part, so the wall is 5.51 s instead of 3.99 s):
+`norm_mix_attn` 241 ms, `gdn` 594 ms, `attn` 499 ms, `norm_mix_ffn` 266 ms, `ple` 151 ms, `moe` 3,536 ms of which the wait for
+the host gather of the experts 1,601 ms and their upload 1,377 ms. Unsynced the dense part is about 2.0 s of the 3.99 s.
+
+- A window now stops at 80 C CPU too while the owner uses the PC (`-CpuStop 80`; the stop is 88 C otherwise). With the PC at
+  80 to 85 C from other work, 3 of 6 windows of sweep K were stopped and one was not run.
+- Step 2.1 of Gemini (a wider dense sub-chunk with scratch borrowed during the prefill) is mapped: a read-only study counts
+  about 70 buffer uses in 10 functions and three helpers that fetch the resident buffers themselves (`rmv`, `rl_gdn_conv`,
+  `rl_gdn_rec`); the kernels already run at 512 rows where the plan says so. Step 1 (the functions take their work buffers as
+  raw addresses, no behaviour change) is in work on `wt/issue81-wide-sub`.
+
 ### Open, in order
 1. A logit-level parity check inside the engine (the API returns no logprobs): the same prompt through the
    windowed and the whole-layer path in one process, logits compared.
