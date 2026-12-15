@@ -16983,7 +16983,9 @@ impl<'a> Model<'a> {
         let stream_tilev = if stream_on { carve(stream_cells * stream_vrow) } else { 0 };
         if stream_on {
             assert!(stream_base + (stream_tok_all as u64) <= cbase + (cbytes as u64), "QWEN4_PF_STREAM buffers {stream_base}+{stream_tok_all} outside the expert cache {cbase}+{cbytes}");
-            assert_eq!(stream_oq8_all + (PRE_S * stream_oq8row) as u64, stream_base + (stream_tok_all as u64), "QWEN4_PF_STREAM compact carves do not end where the planner put them");
+            // the one carve is rounded up to 256 bytes; the parts must end within that rounding of its end
+            let stream_parts_end = stream_oq8_all + (PRE_S * stream_oq8row) as u64;
+            assert!(stream_parts_end <= stream_base + (stream_tok_all as u64) && stream_base + (stream_tok_all as u64) - stream_parts_end < 256, "QWEN4_PF_STREAM compact carves end at {stream_parts_end}, the planner put the end at {}", stream_base + (stream_tok_all as u64));
             assert_eq!(stream_tilev + (stream_cells * stream_vrow) as u64, stream_base + (pf_stream_piece_bytes(PRE_S, stream_tok, stream_cells, stream_krow, stream_vrow) as u64), "QWEN4_PF_STREAM carves do not match the planner's piece bytes");
             assert!(stream_tilev + (stream_cells * stream_vrow) as u64 <= cbase + (cbytes as u64), "QWEN4_PF_STREAM tile buffers {stream_tilek}+{} outside the expert cache {cbase}+{cbytes}", stream_cells * (stream_krow + stream_vrow));
             eprintln!("[qwen4] prefill: QWEN4_PF_STREAM on: tiles of {} cells; compact Q, gate, selections, accumulators and Q8_1 rows {:.1} MB ({} bytes a token, {} tokens a piece), tile buffers {:.1} MB", stream_cells, stream_tok_all as f64 / 1e6, stream_tok, PRE_S, (stream_cells * (stream_krow + stream_vrow)) as f64 / 1e6);
