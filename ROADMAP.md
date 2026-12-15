@@ -83,8 +83,17 @@ reuses the Q carve. `QWEN4_PF_STREAM_CHECK=1` computes the first attention layer
 That is rounding (the old path dequantizes to f16, the new to f32, and adds in another order). The first run of the 4K
 prompt took 18.26 s (two pieces of 2,021 with the check on). At a context of 248K, 18,960 fresh tokens in 6 pieces of 3,160
 read in 62.1 s (305 tok/s): slower a token than the old path (2.9 ms), because the pieces are smaller (one expert pass each)
-and the kernel is written for correctness, with a barrier a cell. The per-part timing of both paths on prompts of the same
-shape is the next measurement.
+and the kernel is written for correctness, with a barrier a cell. Measured, per-part timing on, two prompts of the same
+shape at a context of 275K to 283K, per fresh token:
+
+| Path | Pieces | Attention | Experts | Wall | Reading speed, timing off |
+| --- | --- | ---: | ---: | ---: | ---: |
+| the old path | 7 of 5,026 | 1.42 ms | 0.76 ms | 2.80 ms | 338 tok/s |
+| the stream, first kernel | 9 of 3,008 | 1.72 ms | 1.27 ms | 3.50 ms | 268 tok/s |
+
+So the first kernel is slower than the bus it replaces: one CTA a token takes every cell one after another. The old path's
+1.42 ms a token is 26 MB over a bus measured at 17 to 18.5 GB/s. Next: a kernel with four heads a warp and no barriers,
+and the compact block inside the scratch of the expert step, so that pieces stay large.
 
 **Writing at 248K is 11 to 16 tok/s, and 96% of a step is attention.** Two windows of 256 tokens at a context of 258,891
 (10,851 fresh, or the whole prompt restored): 15.6 tok/s and 11.2 tok/s, against 30 to 32 at 4K. Decode profile of the
