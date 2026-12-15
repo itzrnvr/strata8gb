@@ -67,6 +67,25 @@ tokens, 4,041-token prompt: two default runs agree for 179 characters; the two-h
 with the defaults for 87; all three texts are plain prose on the passage. So the two-half path is not shown to be
 bit-identical; the acceptance test of the streamed path is a direct comparison of its output with the existing path.
 
+**Step B is built and passes that test, and is not faster yet** (`QWEN4_PF_STREAM=<tile cells>`, `b661579` and `e0dabeb`,
+off by default; binary `4C39C4CF`; engine test suite 275 passed, 0 failed). With the switch on, half 1 copies each
+sub-chunk's Q, gate, selections and counts into compact piece-wide carves (62,100 B a token: the gate is a value a head and
+dimension, not a head), then per attention layer the context's K and V are copied from host RAM into two tile buffers
+(`tile_cells` rows each) and one CTA a token adds its selected cells of the tile into a running softmax state; the output
+reuses the Q carve. `QWEN4_PF_STREAM_CHECK=1` computes the first attention layer of the first piece both ways:
+
+| Piece of 2,021 tokens, layer 3, 16 sub-chunks | Value |
+| --- | --- |
+| largest absolute difference | 4.8e-4 to 8.8e-4 |
+| largest relative difference (against the largest output) | 3.1e-4 to 5.9e-4 |
+| mean absolute difference | 7.5e-2 is the mean size of an output; 8.2e-6 to 1.2e-5 the mean difference |
+
+That is rounding (the old path dequantizes to f16, the new to f32, and adds in another order). The first run of the 4K
+prompt took 18.26 s (two pieces of 2,021 with the check on). At a context of 248K, 18,960 fresh tokens in 6 pieces of 3,160
+read in 62.1 s (305 tok/s): slower a token than the old path (2.9 ms), because the pieces are smaller (one expert pass each)
+and the kernel is written for correctness, with a barrier a cell. The per-part timing of both paths on prompts of the same
+shape is the next measurement.
+
 **Writing at 248K is 11 to 16 tok/s, and 96% of a step is attention.** Two windows of 256 tokens at a context of 258,891
 (10,851 fresh, or the whole prompt restored): 15.6 tok/s and 11.2 tok/s, against 30 to 32 at 4K. Decode profile of the
 second (`QWEN4_PROF=1`, 256 steps): `attn` 19,866 ms (95.7%: 77.6 ms a step, against about 2.5 ms at 4K), `moe` 807 ms,
