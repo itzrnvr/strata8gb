@@ -12086,6 +12086,13 @@ impl ABufs {
     }
 }
 
+/// Which part of `r_attn` a call runs (`QWEN4_PF_ATTN2`, issue #81): the whole mixer,
+/// only up to the selection (projections, K/V and indexer writes, `selc`/`selcnt`), or
+/// only from the block cache on (attention and the output projection). `Whole` is the
+/// only phase outside the layer-major prefill's two-half path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttnPhase { Whole, First, Second }
+
 /// Per-row work-buffer sizes of `Resident` for `t` rows, copied from `enable_resident`:
 /// PLE buffers 12467, `iqf`/`iqv` 12487, `apart`/`selc`/`selcnt` 12491, `res`..`rstd` 12492,
 /// `gate`/`mixed`/`mq8`/`out` 12493, `qkvz`/`co`/`o`/`oq8` 12494, `qf`/`qbuf` 12495,
@@ -12201,6 +12208,22 @@ fn lm_wide_sub_of(tb: usize, v: Option<&str>) -> usize {
         _ => 0,
     }
 }
+
+/// `QWEN4_PF_ATTN2` (issue #81, step A for streamed attention): on only at exactly `1`.
+fn attn2_on_of(v: Option<&str>) -> bool { v == Some("1") }
+fn attn2_on() -> bool { attn2_on_of(envv("QWEN4_PF_ATTN2")) }
+
+/// Piece-wide attention bytes a token (`QWEN4_PF_ATTN2`): the Q rows, the full fused
+/// projection rows (the second half reads their gate slice, `[head*2*hd+hd]` in
+/// `q4_attn`/`q4_attn_merge`), the selection cells and the counts. Row layouts as in
+/// `abufs_sizes` and the resident allocations (`max_sel`, `selc`/`selcnt`, `qf`, `qbuf`).
+fn attn2_tok_bytes(n_head: usize, n_head_kv: usize, head_dim: usize, max_sel: usize) -> usize {
+    n_head * head_dim * 4 + (2 * n_head + 2 * n_head_kv) * head_dim * 4 + max_sel * 4 + 4
+}
+
+/// Carve bytes of the piece-wide buffers for `pre_s` tokens: one allocation, aligned
+/// up to 256 as `prefill_lm2`'s `carve` closure aligns every carve.
+fn attn2_piece_bytes(pre_s: usize, tok: usize) -> usize { (pre_s * tok + 255) / 256 * 256 }
 
 /// The v2 wide bundle: `ABufs::from_resident(r)` with every arena work address moved to its
 /// `abufs_layout_v2` offset from `base` and the size fields set to the `n`-row sizes. Called
@@ -13108,7 +13131,7 @@ impl<'a> Model<'a> {
         let l = &mt.layer;
         self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
         self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_attn, t);
-        self.r_attn(r, &ABufs::from_resident(r), l, gl, pos0, t)?;
+        self.r_attn(r, &ABufs::from_resident(r), l, gl, pos0, t, AttnPhase::Whole)?;
         self.r_post_norm(r, &ABufs::from_resident(r), gl.hc_ffn_norm.ptr, t);
         self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_ffn, t);
         self.r_moe(r, hp.n_layer, l, gl, t, pos0);
@@ -13169,7 +13192,7 @@ impl<'a> Model<'a> {
         let l = &mt.layer;
         self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
         self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_attn, t);
-        self.r_attn(r, &ABufs::from_resident(r), l, gl, pos0, t)?;
+        self.r_attn(r, &ABufs::from_resident(r), l, gl, pos0, t, AttnPhase::Whole)?;
         st.mtp_pos = pos0 + t;
         Ok(())
     }
@@ -14438,9 +14461,10 @@ impl<'a> Model<'a> {
             done as f64 / 1e9, budget as f64 / 1e9, crate::win::available_ram_bytes() as f64 / 1e9);
     }
 
-    fn r_attn(&self, r: &Resident, a: &ABufs, l: &Layer, gl: &GLayer, pos0: usize, t: usize) -> Result<(), String> {
+    fn r_attn(&self, r: &Resident, a: &ABufs, l: &Layer, gl: &GLayer, pos0: usize, t: usize, phase: AttnPhase) -> Result<(), String> {
         let hp = &self.hp;
-        if r.kv_host {
+        // the second half reads K/V the first half already grew for and wrote
+        if phase != AttnPhase::Second && r.kv_host {
             self.kv_grow(pos0 + t + 64)?;       // before this call reads and writes K/V that far
         }
         let ow = match &l.mixer { Mixer::Attn { o, .. } => o, _ => unreachable!() };
@@ -14454,6 +14478,16 @@ impl<'a> Model<'a> {
         }
         let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
         let qs = l.cat_mix.n_out; // [q|gate per head | k | v] per token
+        // Selection or dense attention, from this call's span alone: the same answer in
+        // both halves, so the second half never disagrees with the first.
+        let ntop = hp.idx_topk / hp.kpool;
+        let max_pools = r.max_ctx / hp.kpool + 1;
+        let use_sel = (pos0 + t) / hp.kpool > ntop && !self.dense_attn;
+        // First half (`QWEN4_PF_ATTN2`): projections into `qf`/`qbuf`/`iqf`/`iqv`, the
+        // K/V and indexer writes, and the selection into `selc`/`selcnt`. The second
+        // half reads `qbuf`, the `qf` gate slice, `selc` and `selcnt`; the rest of this
+        // block (`iqf`/`iqv`, the scores, the raw-key ring) is consumed inside it.
+        if phase != AttnPhase::Second {
         self.rmv_a(&l.cat_mix, a, a.mixed, a.mq8, a.qf, t);
         let koff = (2 * nh * hd * 4) as u64;
         let voff = koff + (nkv * hd * 4) as u64;
@@ -14473,10 +14507,6 @@ impl<'a> Model<'a> {
         let (mut f0, mut f1, mut f2, mut f3, mut f4, mut f5, mut f6, mut f7, mut f8, mut f9) =
             (rk.ptr, ikn.ptr, pk.ptr(), pos0 as i32, t as i32, kp as i32, idd as i32, hp.n_rot as i32, hp.rope_base, hp.eps);
         self.rl(r.f.idx_pool, (t as u32, 1, 1), idd as u32, &mut [cp(&mut f0), cp(&mut f1), cp(&mut f2), cp(&mut f3), cp(&mut f4), cp(&mut f5), cp(&mut f6), cp(&mut f7), cp(&mut f8), cp(&mut f9)]);
-        let ntop = hp.idx_topk / kp;
-        let max_pools = r.max_ctx / kp + 1;
-        let nv_max = (pos0 + t) / kp;
-        let use_sel = nv_max > ntop && !self.dense_attn;
         if use_sel {
             // scores need a [tokens][pools] buffer: work in sub-batches of 16 tokens so it stays small at 1M
             let mut c0 = 0;
@@ -14541,6 +14571,8 @@ impl<'a> Model<'a> {
                 }
                 c0 += tn;
             }
+        }
+        if phase == AttnPhase::First { return Ok(()); }
         }
         // VRAM block cache over host K/V: stamp this call's blocks, slot the uncached ones, copy them over PCIe
         let (kv_tab, kv_k, kv_v) = match kvc {
@@ -16391,6 +16423,17 @@ impl<'a> Model<'a> {
         (n, abufs_bytes_v2(&self.hp, ple_heads, n))
     }
 
+    /// Per-token bytes of the piece-wide buffers of `QWEN4_PF_ATTN2` (issue #81):
+    /// `attn2_tok_bytes` of this model's shape (`max_sel` from the resident buffers, the
+    /// stride the kernels use). 0 while the switch is off (exactly `1` turns it on),
+    /// while DFlash2 taps capture, or without resident buffers. Read once a prefill
+    /// (and once in `can_prefill_lm`), like `lm_wide`.
+    fn lm_attn2_tok(&self) -> usize {
+        if !attn2_on() || df2_taps_enabled() { return 0; }
+        let Some(r) = self.res_gpu.as_ref() else { return 0; };
+        attn2_tok_bytes(self.hp.n_head, self.hp.n_head_kv, self.hp.head_dim, r.max_sel)
+    }
+
     /// Phase-B-only scratch of `prefill_lm2` for a piece of `pre_s` tokens: the expert-step
     /// regions carved after the shared `res`/`mq8`/`inj`/`ids`/`wts`/`sg` arrays, each aligned
     /// up to 256. `n_win` is the expert windows a layer takes. Formulas copied from the `carve`
@@ -16440,11 +16483,13 @@ impl<'a> Model<'a> {
     /// layer, and the tile list of one window). `wide_bytes` is the `QWEN4_PF_SUB` v2 arena
     /// (0 when off): it adds only when it does not fit inside this piece's Phase-B scratch
     /// (`lm_arena_inside_bytes`), where Phase A's dead regions carry it for free.
+    /// `attn2_tok` is the per-token bytes of the `QWEN4_PF_ATTN2` piece-wide buffers
+    /// (0 when off): they add their whole carve, `attn2_piece_bytes(pre_s, attn2_tok)`.
     fn lm_required_cache_bytes_for(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
         pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
-        n_bufs: usize, buf_experts: usize, comb_res: bool, wide_bytes: usize,
+        n_bufs: usize, buf_experts: usize, comb_res: bool, wide_bytes: usize, attn2_tok: usize,
     ) -> usize {
         let align256 = |n: usize| (n + 255) / 256 * 256;
         let hcd = HC * n_embd;
@@ -16470,6 +16515,7 @@ impl<'a> Model<'a> {
             + align256(n_layer * n_win * 3 * n_expert * 8)
             + align256(n_layer * 16)
             + if wide_bytes <= Self::lm_arena_inside_bytes(n_layer, n_expert, n_used, n_ff_exp, n_embd, pre_s, routed_x_bytes, gate_up_bytes, comb_res, n_win) { 0 } else { wide_bytes }
+            + attn2_piece_bytes(pre_s, attn2_tok)
     }
 
     /// Total expert-cache bytes required by `prefill_lm2` for a super-chunk of `pre_s` tokens
@@ -16478,11 +16524,11 @@ impl<'a> Model<'a> {
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
         pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize,
-        n_lay_bufs: usize, wide_bytes: usize,
+        n_lay_bufs: usize, wide_bytes: usize, attn2_tok: usize,
     ) -> usize {
         Self::lm_required_cache_bytes_for(
             n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
-            pre_s, routed_x_bytes, gate_up_bytes, n_lay_bufs, n_expert, true, wide_bytes,
+            pre_s, routed_x_bytes, gate_up_bytes, n_lay_bufs, n_expert, true, wide_bytes, attn2_tok,
         )
     }
 
@@ -16490,11 +16536,11 @@ impl<'a> Model<'a> {
     fn lm_required_cache_bytes(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
-        pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize, wide_bytes: usize,
+        pre_s: usize, routed_x_bytes: usize, gate_up_bytes: usize, wide_bytes: usize, attn2_tok: usize,
     ) -> usize {
         Self::lm_required_cache_bytes_nbufs(
             n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used,
-            pre_s, routed_x_bytes, gate_up_bytes, 2, wide_bytes,
+            pre_s, routed_x_bytes, gate_up_bytes, 2, wide_bytes, attn2_tok,
         )
     }
 
@@ -16507,11 +16553,11 @@ impl<'a> Model<'a> {
     fn lm_buffers(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
-        min_s: usize, n_tok: usize, routed_x_bytes: usize, gate_up_bytes: usize, cbytes: usize, wide_bytes: usize,
+        min_s: usize, n_tok: usize, routed_x_bytes: usize, gate_up_bytes: usize, cbytes: usize, wide_bytes: usize, attn2_tok: usize,
     ) -> (usize, usize) {
         let comb_res = envv("QWEN4_NO_COMBRES").is_none();
         let need = |nb: usize, q: usize, s: usize| Self::lm_required_cache_bytes_for(
-            n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used, s, routed_x_bytes, gate_up_bytes, nb, q, comb_res, wide_bytes,
+            n_layer, n_expert, slot_bytes, n_embd, n_ff_exp, n_used, s, routed_x_bytes, gate_up_bytes, nb, q, comb_res, wide_bytes, attn2_tok,
         );
         let two_fit = |q: usize| need(2, q, min_s.max(1)) <= cbytes;
         // whole layers: two buffers when they fit, as before the expert windows
@@ -16576,12 +16622,13 @@ impl<'a> Model<'a> {
         let hp = &self.hp;
         let (_, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(hp.n_embd, hp.n_ff_exp);
         let (_, wide_bytes) = self.lm_wide();
+        let attn2_tok = self.lm_attn2_tok();
         let pre_s = n_tok.min(256).max(1);
-        let (n_bufs, q) = Self::lm_buffers(hp.n_layer, hp.n_expert, slot, hp.n_embd, hp.n_ff_exp, hp.n_used, pre_s, n_tok, routed_x_bytes, gate_up_bytes, cbytes, wide_bytes);
+        let (n_bufs, q) = Self::lm_buffers(hp.n_layer, hp.n_expert, slot, hp.n_embd, hp.n_ff_exp, hp.n_used, pre_s, n_tok, routed_x_bytes, gate_up_bytes, cbytes, wide_bytes, attn2_tok);
         let need = Self::lm_required_cache_bytes_for(
             hp.n_layer, hp.n_expert, slot,
             hp.n_embd, hp.n_ff_exp, hp.n_used,
-            pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q, envv("QWEN4_NO_COMBRES").is_none(), wide_bytes,
+            pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q, envv("QWEN4_NO_COMBRES").is_none(), wide_bytes, attn2_tok,
         );
         if cbytes < need { Some((cbytes, need)) } else { None }
     }
@@ -16618,6 +16665,9 @@ impl<'a> Model<'a> {
         // `&Resident` inside the Phase A loop, so the arena would read the wrong rows: the
         // switch stays off then (`lm_wide` checks the taps too, for `can_prefill_lm`).
         let (wide_n, wide_bytes) = if df2_on { (0, 0) } else { self.lm_wide() };
+        // QWEN4_PF_ATTN2 (issue #81): attention layers of a piece in two halves (below);
+        // `lm_attn2_tok` is 0 with DFlash2 taps on, as `lm_wide` is.
+        let attn2_tok = if df2_on { 0 } else { self.lm_attn2_tok() };
         let sub = if wide_n > 0 { wide_n } else { r.tb.min(envv("QWEN4_SUBMAX").and_then(|v| v.parse().ok()).unwrap_or(512)) };
         let api = &g.cu.api;
         // carve the VRAM expert cache: [expert buffer 0][expert buffer 1][res][mq8][inj][ids][wts][sg]
@@ -16635,21 +16685,22 @@ impl<'a> Model<'a> {
         let (direct_x, routed_x_bytes, gate_up_bytes) = Self::lm_buffer_flags(ne, ff);
         let min_s = toks.len().min(256).max(1);
         let comb_res = envv("QWEN4_NO_COMBRES").is_none();
-        let (n_bufs, q_exp) = Self::lm_buffers(hp.n_layer, nx, slot, ne, ff, k, min_s, toks.len(), routed_x_bytes, gate_up_bytes, cbytes, wide_bytes);
+        let (n_bufs, q_exp) = Self::lm_buffers(hp.n_layer, nx, slot, ne, ff, k, min_s, toks.len(), routed_x_bytes, gate_up_bytes, cbytes, wide_bytes, attn2_tok);
         let n_win = nx / q_exp;                     // expert windows a layer takes
         let lbuf = q_exp * slot;                    // bytes of one GPU expert buffer
-        let need_for = |pre_s: usize| Self::lm_required_cache_bytes_for(hp.n_layer, nx, slot, ne, ff, k, pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q_exp, comb_res, wide_bytes);
+        let need_for = |pre_s: usize| Self::lm_required_cache_bytes_for(hp.n_layer, nx, slot, ne, ff, k, pre_s, routed_x_bytes, gate_up_bytes, n_bufs, q_exp, comb_res, wide_bytes, attn2_tok);
         // the arena counts against the cache only outside the expert step's scratch; the staging
         // fit and the per-token seed below use the smallest piece (the largest extra), while the
         // exact `need_for` (per-piece extra) governs the super-chunk size and the piece count below
         let wide_extra = |s: usize| if wide_bytes <= Self::lm_arena_inside_bytes(hp.n_layer, nx, k, ff, ne, s, routed_x_bytes, gate_up_bytes, comb_res, n_win) { 0 } else { wide_bytes };
+        let attn2_extra = |s: usize| attn2_piece_bytes(s, attn2_tok);
         let overlap_experts = match envv("QWEN4_PREFILL_DMA_OVERLAP").as_deref() {
             Some("1") => true,
             Some("0") => false,
             _ => n_bufs == 1 || n_win > 1,
         };
         let per_tok = hcd * 4 + q8b(ne) + HC * 4 + 2 * k * 4 + 4
-            + (k + 1) * (routed_x_bytes + gate_up_bytes + q8b(ff) + ne * 4) + if comb_res { 0 } else { ne * 4 } + 2 * k * 4;
+            + (k + 1) * (routed_x_bytes + gate_up_bytes + q8b(ff) + ne * 4) + if comb_res { 0 } else { ne * 4 } + 2 * k * 4 + attn2_tok;
         // host K/V: room for one layer's whole K/V (the layer-major prefill needs one layer at a time)
         let hbf = |f: i32| match f { 0 => hp.head_dim * 2, 1 => hp.head_dim, 2 => hp.head_dim / 32 * 34, 4 => hp.head_dim / 16 * 10, _ => hp.head_dim / 32 * 18 };
         let (krow, vrow) = (hp.n_head_kv * hbf(self.kv_fmt.0), hp.n_head_kv * hbf(self.kv_fmt.1));
@@ -16657,10 +16708,10 @@ impl<'a> Model<'a> {
         self.kv_grow(cells_end + 64)?;           // before the host K/V is staged and written
         let stage_kv = r.kv_host && envv("QWEN4_NO_KVSTAGE").is_none() && {
             let need = cells_end * (krow + vrow) + 4096;
-            cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192 + wide_extra(min_s)) >= need + 4096 * per_tok
+            cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192 + wide_extra(min_s) + attn2_extra(min_s)) >= need + 4096 * per_tok
         };
         let kv_stage_bytes = if stage_kv { (cells_end * krow + 255) / 256 * 256 + (cells_end * vrow + 255) / 256 * 256 } else { 0 };
-        let avail = cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192 + kv_stage_bytes + wide_extra(min_s));
+        let avail = cbytes.saturating_sub(n_bufs * lbuf + 16 * 256 + 8192 + kv_stage_bytes + wide_extra(min_s) + attn2_extra(min_s));
         let s_cap = Self::lm_super_chunk(PRE_MAX, min_s, avail, per_tok,
             envv("QWEN4_PRE_S").and_then(|v| v.parse::<usize>().ok()), cbytes, |s| need_for(s) + kv_stage_bytes);
         // a piece is as long as the prompt makes it, not a multiple of 256: when one piece fewer fits at that
@@ -16698,6 +16749,20 @@ impl<'a> Model<'a> {
         let shp = carve(hp.n_layer * 16);                          // per layer: shared gate|up, shared down
         let gpu_sort = envv("QWEN4_HOST_SORT").is_none();
         let (kst, vst) = if stage_kv { (carve(cells_end * krow), carve(cells_end * vrow)) } else { (0u64, 0u64) }; // [u64 shared gate|up, u64 shared down][seg_start 256][seg_cnt 256][sh start, sh cnt][perm][inv]
+        // QWEN4_PF_ATTN2 (issue #81): the piece-wide buffers the attention second half reads
+        // (`qbuf`, the `qf` gate slice, `selc`, `selcnt`), one carve: Q rows, then fused
+        // projection rows, then selection cells, then counts, each a token a row.
+        let attn2_bytes = attn2_piece_bytes(PRE_S, attn2_tok);
+        let attn2_base = if attn2_tok > 0 { carve(attn2_bytes) } else { 0 };
+        let (attn2_qrow, attn2_qfrow, attn2_selrow) = (hp.n_head * hp.head_dim * 4, (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4, r.max_sel * 4);
+        let attn2_qf_all = attn2_base + (PRE_S * attn2_qrow) as u64;
+        let attn2_selc_all = attn2_qf_all + (PRE_S * attn2_qfrow) as u64;
+        let attn2_selcnt_all = attn2_selc_all + (PRE_S * attn2_selrow) as u64;
+        if attn2_tok > 0 {
+            assert!(attn2_base + (attn2_bytes as u64) <= cbase + (cbytes as u64), "QWEN4_PF_ATTN2 buffers {attn2_base}+{attn2_bytes} outside the expert cache {cbase}+{cbytes}");
+            assert!(attn2_selcnt_all + (PRE_S * 4) as u64 <= attn2_base + (attn2_bytes as u64), "QWEN4_PF_ATTN2 buffers {attn2_base}+{attn2_bytes} do not hold the counts ending at {}", attn2_selcnt_all + (PRE_S * 4) as u64);
+            eprintln!("[qwen4] prefill: QWEN4_PF_ATTN2 on: attention layers run in two halves; piece-wide Q, fused projections and selections {:.1} MB ({} bytes a token, {} tokens a piece)", attn2_bytes as f64 / 1e6, attn2_tok, PRE_S);
+        }
         let phase_b_bytes = Self::lm_phase_b_bytes(hp.n_layer, nx, k, ff, ne, PRE_S, routed_x_bytes, gate_up_bytes, comb_res, n_win);
         let wide_inside = wide_n > 0 && wide_bytes <= Self::lm_arena_inside_bytes(hp.n_layer, nx, k, ff, ne, PRE_S, routed_x_bytes, gate_up_bytes, comb_res, n_win);
         let wide_base = if wide_inside { xg_all } else if wide_n > 0 { carve(wide_bytes) } else { 0 };
@@ -16987,6 +17052,103 @@ impl<'a> Model<'a> {
                         r.kv_over[0].store(kst, std::sync::atomic::Ordering::Relaxed);
                     }
                     // ---- phase A: everything up to the routing, per sub-chunk
+                    if attn2_tok > 0 && !hp.recr[il] {
+                        // QWEN4_PF_ATTN2 (issue #81): an attention layer's piece in two halves.
+                        // Half 1 runs every sub-chunk to the selection, into the piece-wide
+                        // buffers; half 2 runs every sub-chunk from the block cache on. DFlash2
+                        // taps are off in this mode (`lm_attn2_tok`), so no tap capture here.
+                        let mut c0 = 0;
+                        while c0 < n {
+                            let len = (n - c0).min(sub);
+                            let mut a = if wide_n > 0 { a_wide } else { ABufs::from_resident(r) };
+                            let rs = res_all + (c0 * hcd * 4) as u64;
+                            // in place, as with QWEN4_PF_SUB: the res mid-state and the inj gate
+                            // the attention-side mix writes are read by the post-norm in half 2,
+                            // past the resident buffers' reuse by later sub-chunks. `mq8` keeps
+                            // today's addressing (piece rows when wide, resident otherwise).
+                            a.res = rs;
+                            a.inj = inj_all + (c0 * HC * 4) as u64;
+                            if wide_n > 0 {
+                                a.mq8 = mq8_all + (c0 * q8b(ne)) as u64;
+                            }
+                            a.qbuf = attn2_base + (c0 * attn2_qrow) as u64;
+                            a.qf = attn2_qf_all + (c0 * attn2_qfrow) as u64;
+                            a.selc = attn2_selc_all + (c0 * attn2_selrow) as u64;
+                            a.selcnt = attn2_selcnt_all + (c0 * 4) as u64;
+                            let tp_ple = if ppt && Some(il) == hp.ple_layer { g.cu.sync()?; Some(Instant::now()) } else { None };
+                            if Some(il) == hp.ple_layer {
+                                let tpg = Instant::now();
+                                if ple_rows.is_none() {
+                                    if let Some(h) = ple_pre.take() { ple_rows = Some(h.join().map_err(|_| "PLE thread panicked".to_string())??.into()); }
+                                }
+                                let e = match ple_rows.as_mut().and_then(|q| q.pop_front()) {
+                                    Some(e) => e,
+                                    None => match ple_chan.as_ref() {
+                                        Some(rx) => rx.recv().map_err(|e| e.to_string())??,
+                                        None => self.ple_gather(&st.tokens[..pos_base + c0 + len], len)?,
+                                    },
+                                };
+                                if prog { eprintln!("[qwen4] PLE gather layer {} tokens {}..{}: {:.1} ms", il, pos_base + c0, pos_base + c0 + len, tpg.elapsed().as_secs_f64() * 1e3); }
+                                self.r_ple(r, &a, e, len, false)?;
+                            }
+                            if let Some(t) = tp_ple { g.cu.sync()?; ppt_add(PPT_PLE, t, Some(hp.recr[il])); }
+                            let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
+                            if self.xn_lazy(&l.hc_attn, len) {
+                                self.r_norm_lazy(r, &a, a.res, gl.hc_attn_norm.ptr, len);
+                                self.r_hc_mix_lazy(r, &a, &l.hc_attn, gl.hc_attn_norm.ptr, len);
+                            } else {
+                                self.r_norm(r, &a, a.res, gl.hc_attn_norm.ptr, len);
+                                self.r_hc_mix(r, &a, &l.hc_attn, len);
+                            }
+                            if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_ATTN, t, Some(hp.recr[il])); }
+                            let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
+                            self.r_attn(r, &a, l, gl, pos_base + c0, len, AttnPhase::First)?;
+                            if let Some(t) = tp {
+                                g.cu.sync()?;
+                                ppt_add(PPT_ATTN, t, Some(false))
+                            }
+                            c0 += len;
+                        }
+                        let mut c0 = 0;
+                        while c0 < n {
+                            let len = (n - c0).min(sub);
+                            let mut a = if wide_n > 0 { a_wide } else { ABufs::from_resident(r) };
+                            let rs = res_all + (c0 * hcd * 4) as u64;
+                            a.res = rs;
+                            a.inj = inj_all + (c0 * HC * 4) as u64;
+                            if wide_n > 0 {
+                                a.mq8 = mq8_all + (c0 * q8b(ne)) as u64;
+                            }
+                            a.qbuf = attn2_base + (c0 * attn2_qrow) as u64;
+                            a.qf = attn2_qf_all + (c0 * attn2_qfrow) as u64;
+                            a.selc = attn2_selc_all + (c0 * attn2_selrow) as u64;
+                            a.selcnt = attn2_selcnt_all + (c0 * 4) as u64;
+                            let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
+                            self.r_attn(r, &a, l, gl, pos_base + c0, len, AttnPhase::Second)?;
+                            if let Some(t) = tp {
+                                g.cu.sync()?;
+                                ppt_add(PPT_ATTN, t, Some(false))
+                            }
+                            let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
+                            if self.xn_lazy(&l.hc_ffn, len) {
+                                self.r_post_norm_lazy(r, &a, gl.hc_ffn_norm.ptr, len);
+                                self.r_hc_mix_lazy(r, &a, &l.hc_ffn, gl.hc_ffn_norm.ptr, len);
+                            } else {
+                                self.r_post_norm(r, &a, gl.hc_ffn_norm.ptr, len);
+                                self.r_hc_mix(r, &a, &l.hc_ffn, len);
+                            }
+                            if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_FFN, t, Some(hp.recr[il])); }
+                            self.rmv_a(&l.gate_inp, &a, a.mixed, a.mq8, a.logits, len);
+                            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
+                                (a.logits, nx as i32, k as i32, ids_all + (c0 * k * 4) as u64, wts_all + (c0 * k * 4) as u64, gl.gsh.ptr, a.mixed, ne as i32, sg_all + (c0 * 4) as u64);
+                            self.rl(r.f.route2, (len as u32, 1, 1), nx as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+                            if wide_n == 0 {
+                                // `res` and `inj` are already in place (above); `mq8` copies back
+                                g.cu.dtod_async(mq8_all + (c0 * q8b(ne)) as u64, a.mq8, len * q8b(ne), g.cu.st_main)?;
+                            }
+                            c0 += len;
+                        }
+                    } else {
                     let mut c0 = 0;
                     while c0 < n {
                         let len = (n - c0).min(sub);
@@ -17037,7 +17199,7 @@ impl<'a> Model<'a> {
                         }
                         if let Some(t) = tp { g.cu.sync()?; ppt_add(PPT_NORM_ATTN, t, Some(hp.recr[il])); }
                         let tp = if ppt { g.cu.sync()?; Some(Instant::now()) } else { None };
-                        if hp.recr[il] { self.r_gdn(r, &a, il, l, gl, len, false); } else { self.r_attn(r, &a, l, gl, pos_base + c0, len)?; }
+                        if hp.recr[il] { self.r_gdn(r, &a, il, l, gl, len, false); } else { self.r_attn(r, &a, l, gl, pos_base + c0, len, AttnPhase::Whole)?; }
                         if let Some(t) = tp {
                             g.cu.sync()?;
                             if hp.recr[il] { ppt_add(PPT_GDN, t, Some(true)) } else { ppt_add(PPT_ATTN, t, Some(false)) }
@@ -17061,6 +17223,7 @@ impl<'a> Model<'a> {
                             g.cu.dtod_async(rs, a.res, len * hcd * 4, g.cu.st_main)?;
                         }
                         c0 += len;
+                    }
                     }
                     if staged {
                         // the new cells back to host memory
@@ -18033,7 +18196,7 @@ impl<'a> Model<'a> {
             if hp.recr[il] {
                 self.r_gdn(r, &ABufs::from_resident(r), il, l, gl, t, snap);
             } else {
-                self.r_attn(r, &ABufs::from_resident(r), l, gl, st.pos, t)?;
+                self.r_attn(r, &ABufs::from_resident(r), l, gl, st.pos, t, AttnPhase::Whole)?;
             }
             self.r_post_norm(r, &ABufs::from_resident(r), gl.hc_ffn_norm.ptr, t);
             self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_ffn, t);
@@ -19170,8 +19333,8 @@ mod lm_cache_tests {
     fn small_expert_cache_triggers_chunked_fallback_and_large_allows_lm() {
         // Qwen4-35B-A3B geometry
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_000, 2048, 512, 8);
-        let need_2buf = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 0);
-        let need_1buf = Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 1, 0);
+        let need_2buf = Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 0, 0);
+        let need_1buf = Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, q8b(ne), 2 * ff * 4, 1, 0, 0);
         // 250 slots (0.475 GB) is below 1-buffer minimum and falls back to chunked
         assert!(250 * slot < need_1buf, "250 slots ({}) must be below 1-buf need ({})", 250 * slot, need_1buf);
         // 360 slots (0.684 GB, 4.0 GB VRAM budget!) fits 1-buffer layer-major prefill
@@ -19191,7 +19354,7 @@ mod lm_cache_tests {
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
         let (rx, gu) = (q8b(ne), 0);      // compact gate|up, routed rows gathered
         let a = |n: usize| (n + 255) / 256 * 256;
-        let for_ = |pre_s: usize, nb: usize, q: usize, comb_res: bool| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, rx, gu, nb, q, comb_res, 0);
+        let for_ = |pre_s: usize, nb: usize, q: usize, comb_res: bool| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, rx, gu, nb, q, comb_res, 0, 0);
         let (whole, win) = (for_(2021, 1, n_expert, true), for_(2021, 1, 64, true));
         let ntile = (2021 * k + 63) / 64 + n_expert + 1;
         // 192 experts less in the buffer, three slot tables more a layer, and the tile list of a window
@@ -19199,8 +19362,8 @@ mod lm_cache_tests {
         let cbytes = 307 * slot;
         assert!(whole > cbytes && win <= cbytes, "a 2,021-token super-chunk: whole layer {whole}, 64-expert window {win}, cache {cbytes}");
         // the whole-layer functions keep their numbers
-        assert_eq!(Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 1, 0), for_(256, 1, n_expert, true));
-        assert_eq!(Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 0), for_(256, 2, n_expert, true));
+        assert_eq!(Model::lm_required_cache_bytes_nbufs(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 1, 0, 0), for_(256, 1, n_expert, true));
+        assert_eq!(Model::lm_required_cache_bytes(n_layer, n_expert, slot, ne, ff, k, 256, rx, gu, 0, 0), for_(256, 2, n_expert, true));
         // two 64-expert buffers are 128 experts: still less than one layer buffer
         assert!(for_(256, 2, 64, true) < for_(256, 1, n_expert, true));
         // without the fused combine the unfused output rows are back
@@ -19213,7 +19376,7 @@ mod lm_cache_tests {
     fn expert_windows_hold_a_4k_prompt_in_one_super_chunk() {
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
         let cbytes = 307 * slot;
-        let need = |pre_s: usize, q: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, q, true, 0);
+        let need = |pre_s: usize, q: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, q, true, 0, 0);
         assert!(need(3840, 64) <= cbytes && need(4096, 64) > cbytes);
         assert!(need(4096, 32) <= cbytes);
         // at the prompt's own length the 64-expert buffer is 0.42 MB short (a Q8_1 row is 36 bytes a block of 32)
@@ -19241,7 +19404,7 @@ mod lm_cache_tests {
     #[test]
     fn wide_arena_bytes_are_part_of_the_scratch() {
         let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
-        let need = |pre_s: usize, wide: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, q8b(ne), 0, 1, 32, true, wide);
+        let need = |pre_s: usize, wide: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, q8b(ne), 0, 1, 32, true, wide, 0);
         assert_eq!(need(256, 5_000_000), need(256, 0), "5 MB fits inside the phase-B scratch at 256 tokens");
         let huge = 500_000_000usize;
         assert_eq!(need(256, huge) - need(256, 0), huge, "past the scratch the arena adds exactly its bytes");
@@ -19358,6 +19521,16 @@ mod default_switches_tests {
     }
 
     #[test]
+    fn pf_attn2_is_on_only_at_exactly_one() {
+        assert!(!attn2_on_of(None), "unset is off");
+        assert!(!attn2_on_of(Some("0")));
+        assert!(!attn2_on_of(Some("abc")), "not a number is off");
+        assert!(!attn2_on_of(Some("")), "empty is off");
+        assert!(!attn2_on_of(Some("2")), "only exactly 1 turns it on");
+        assert!(attn2_on_of(Some("1")));
+    }
+
+    #[test]
     fn wide_arena_bytes_scale_with_rows() {
         // the real model's shape (built as in `budget_tests::qwen4_hp`); 16 PLE heads
         let hp = Hp {
@@ -19396,9 +19569,37 @@ mod default_switches_tests {
             idx_heads: 4, idx_dim: 128, idx_topk: 2048, kpool: 4,
         };
         let arena = abufs_bytes_v2(&hp, 16, 256);
-        let need = |pre_s: usize, wide: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, 32, true, wide);
+        let need = |pre_s: usize, wide: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, 32, true, wide, 0);
         assert_eq!(need(4041, arena), need(4041, 0), "the arena fits inside the scratch at 4,041 tokens");
         assert_eq!(need(256, arena) - need(256, 0), arena, "at 256 tokens the scratch is smaller than the arena");
+    }
+
+    /// `QWEN4_PF_ATTN2` (issue #81): the piece-wide buffers add exactly their carve, and
+    /// with the switch off (0 a token) the numbers are the ones above.
+    #[test]
+    fn attn2_buffers_add_exactly_their_carve() {
+        let (n_layer, n_expert, slot, ne, ff, k) = (40, 256, 1_900_544, 2048, 512, 8);
+        let tok = attn2_tok_bytes(16, 2, 256, 2048 + 4);
+        assert_eq!(tok, 61_460, "Q rows + fused projection rows + selection cells + counts a token");
+        let need = |pre_s: usize, a2: usize| Model::lm_required_cache_bytes_for(n_layer, n_expert, slot, ne, ff, k, pre_s, 0, 0, 1, 32, true, 0, a2);
+        assert_eq!(need(5385, tok) - need(5385, 0), attn2_piece_bytes(5385, tok));
+        assert_eq!(need(5385, tok) - need(5385, 0), 330_962_176, "the carve adds exactly its bytes at 5,385 tokens");
+        assert_eq!(need(256, tok) - need(256, 0), 15_733_760, "256 tokens: {} a token, already 256-aligned", tok);
+        assert_eq!(attn2_piece_bytes(0, tok), 0, "an empty piece carves nothing");
+    }
+
+    /// The piece-wide bytes of the real shape at 5,385 tokens, buffer by buffer (issue #81).
+    #[test]
+    fn attn2_piece_bytes_at_5385_tokens() {
+        // Q rows: n_head * head_dim * 4; fused rows: (2*n_head + 2*n_head_kv) * head_dim * 4
+        // (the gate slice the second half reads sits inside them); selections:
+        // (idx_topk + kpool) * 4; counts: 4.
+        assert_eq!(5385 * 16 * 256 * 4, 88_227_840, "Q");
+        assert_eq!(5385 * (2 * 16 + 2 * 2) * 256 * 4, 198_512_640, "fused projections");
+        assert_eq!(5385 * (2048 + 4) * 4, 44_200_080, "selections");
+        assert_eq!(5385 * 4, 21_540, "counts");
+        assert_eq!(88_227_840 + 198_512_640 + 44_200_080 + 21_540, 330_962_100, "raw bytes");
+        assert_eq!(attn2_piece_bytes(5385, attn2_tok_bytes(16, 2, 256, 2048 + 4)), 330_962_176, "aligned carve");
     }
 }
 
