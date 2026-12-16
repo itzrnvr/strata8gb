@@ -16,9 +16,17 @@ budget of 24 GB locked 13.3 to 14.3 GB of routed experts.
 | writing at 259K context, 256 tokens | 11 to 16 tok/s | **36.0 to 40.3 tok/s** |
 
 So at 7 GB the long-context wall of the 4 GB budget (indexer keys and context blocks over PCIe, small pieces) moves a
-long way; at 4K the gains are small, and reading (1,600 tok/s at best) and writing (37 tok/s with the drafter) stay
-short of 3,000 and 50. Reading at 4K is the resident copy of all 18.3 GB of experts per piece (about 1.3 s of CPU gather
-plus 1.1 s of bus time); writing at 4K is the 9.4 ms dense read a token and the CPU experts.
+long way; at 4K the gains are smaller.
+
+**Decode profile at 7 GB** (`QWEN4_PROF=1`, 4,041-token prompt, 256 tokens, no drafter, 09:41): 41.0 tok/s (24.4 ms a
+step), prefill 2.31 s warm (1,748 tok/s). Step: `attn` 13.4 ms (78.8%), `moe` 3.5 ms, `ple` 0.2 ms; the bell thread's CPU
+experts 8.5 ms a step (2,185 ms in all), overlapped. 24,001 CPU expert evaluations in 256 tokens (94 a step against 219 at
+4 GB: about 71% of the lookups hit the store, against 31% at 4 GB), 3,003 promotions (11.7 a step, about 22 MB a step of
+background copy). The model's own drafter at 7 GB is now slower than none: 36.2 and 36.9 tok/s (chain17), because a verify
+step of two rows costs more than the tokens it adds.
+
+Reading at 4K is the copy of all 18.3 GB of experts per piece (about 1.3 s of CPU gather plus 1.1 s of bus time);
+writing at 4K is 13.4 ms a step of dense work in the attention layers plus the CPU experts that hide behind it.
 
 ## Long context, measured in 3-minute steps (16 December 2026, 02:05 to 02:45; binary `043C08C2` at `992a988`)
 
