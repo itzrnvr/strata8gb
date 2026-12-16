@@ -1714,16 +1714,14 @@ mod tests {
         out
     }
 
-    /// The dot functions are the known ones: seven in the engine's CPU module and `dot_tokens` here. A function of
+    /// The dot functions are the known ones: five in the engine's CPU module and `dot_tokens` here. A function of
     /// either file whose name starts with `dot_` fails this test until it is written into the list below, so that a
     /// new way to compute a dot product on the CPU path cannot arrive unnoticed (issue 81).
     #[test]
     fn the_dot_functions_are_the_known_ones() {
-        const KNOWN: [(&str, &str); 8] = [
+        const KNOWN: [(&str, &str); 6] = [
             ("qwen4_cpu.rs", "dot_ref"),
             ("qwen4_cpu.rs", "dot_k45"),
-            ("qwen4_cpu.rs", "dot_q4k"),
-            ("qwen4_cpu.rs", "dot_q5k"),
             ("qwen4_cpu.rs", "dot_iq4xs_abs"),
             ("qwen4_cpu.rs", "dot_iq4xs"),
             ("qwen4_cpu.rs", "dot_a"),
