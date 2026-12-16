@@ -1406,9 +1406,9 @@ impl Xpf {
                 let sl = [l.gate_exps.expert(*e, ff).data, l.up_exps.expert(*e, ff).data, l.down_exps.expert(*e, ne).data];
                 for (i, h) in sl.iter().enumerate() {
                     let mut buf = vec![0u8; h.len()];
-                    let r = unsafe { (api.cu_memcpy_dtoh)(buf.as_mut_ptr() as *mut c_void, host[(il * 256 + *e) * 3 + i], h.len()) };
-                    if r != 0 || buf.as_slice() != *h {
-                        return Err(format!("layer {il} expert {e} slice {i}: the device address reads other bytes (CUresult {r})"));
+                    let r = g.cu.dtoh(&mut buf, host[(il * 256 + *e) * 3 + i]);
+                    if r.is_err() || buf.as_slice() != *h {
+                        return Err(format!("layer {il} expert {e} slice {i}: the device address reads other bytes ({r:?})"));
                     }
                     checked += 1;
                 }
