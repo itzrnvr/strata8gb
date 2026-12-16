@@ -588,7 +588,9 @@ fn engine_env() -> &'static EngineEnv {
     E.get_or_init(|| {
         let share = std::env::var_os("QWEN4_NO_CPUSHARE").is_none();
         let multi = share && std::env::var("QWEN4_CPU_MULTI").map(|v| v != "0").unwrap_or(true);
-        let pf = std::env::var("QWEN4_CPU_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize).min(8);
+        // off by default: 2 and 4 rows ahead measured no gain on the 8-row verify (16 Dec 2026, 61.3 and 63.2 ms of CPU
+        // experts a pass against 61.9 without); the weights stream at about 24 GB/s either way
+        let pf = std::env::var("QWEN4_CPU_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(8);
         eprintln!("[qwen4-cpu] expert sharing {}, multi-token dot {} (QWEN4_CPU_MULTI=0 turns it off), prefetch {} rows ahead (QWEN4_CPU_PF)",
             if share { "on" } else { "off" }, if multi { "on" } else { "off" }, pf);
         EngineEnv { share, multi, pf }

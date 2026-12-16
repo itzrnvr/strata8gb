@@ -308,6 +308,36 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "A kernel is the small, fast maths routine that multiplies numbers. These four choices are alternative versions of the routine the CPU uses for expert maths; they should all give identical answers.",
   },
   {
+    key: "QWEN4_CPU_MULTI",
+    label: "Multi-token CPU expert maths",
+    kind: "number",
+    group: MEMORY,
+    placeholder: "1",
+    unsetBehavior: "Unset or any value but 0: on. Exactly 0 turns it off.",
+    explanation:
+      "When several tokens of one step need the same expert, the CPU unpacks each weight row once and multiplies it with all of them. The answers are bit for bit the same; a check pass of 8 tokens spends about 10% less time on CPU experts.",
+  },
+  {
+    key: "QWEN4_CPU_PF",
+    label: "CPU expert prefetch distance",
+    kind: "number",
+    group: MEMORY,
+    placeholder: "0",
+    unsetBehavior: "Unset: 0, no software prefetch. At most 8.",
+    explanation:
+      "Asks the CPU to start loading the weights of a row this many rows ahead. Measured on the PC with no gain, so it is off by default.",
+  },
+  {
+    key: "QWEN4_CPU_PIN",
+    label: "Pin CPU expert threads",
+    kind: "number",
+    group: MEMORY,
+    placeholder: "0",
+    unsetBehavior: "Unset or 0: the operating system places the threads.",
+    explanation:
+      "Pins each CPU expert worker to its own core, this many logical processors apart (2 means one per physical core), at a raised priority. Measured on the PC with no gain at 8 rows and a loss at 2 rows, so it is off by default.",
+  },
+  {
     key: "QWEN4_NO_WARM",
     label: "Turn off expert warm-up at load",
     kind: "toggle",
@@ -545,10 +575,30 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     label: "DFlash2 confidence threshold",
     kind: "number",
     group: MTP,
-    placeholder: "0",
-    unsetBehavior: "Unset or outside 0–1: verify every proposed position.",
+    placeholder: "0.5",
+    unsetBehavior: "Unset or outside 0–1: 0.5. Exactly 0 verifies every proposed position.",
     explanation:
-      "Verify the first proposal, then skip the remaining suffix at the first candidate below this threshold. Confidence is relative to the drafter's shortlist and leaves target sampling settings unchanged.",
+      "Verify the first proposal, then skip the remaining suffix at the first candidate below this threshold. With sampling the confidence is the drafter's probability of the token it drew. Leaves target sampling settings unchanged.",
+  },
+  {
+    key: "QWEN4_DF2_SAMPLE",
+    label: "DFlash2 drafts drawn from the drafter",
+    kind: "number",
+    group: MTP,
+    placeholder: "1",
+    unsetBehavior: "Unset or any value but 0: on when the temperature is above 0. Exactly 0: the drafter's best token.",
+    explanation:
+      "Each draft token is drawn from the drafter's own probabilities, and the check keeps it with probability min(1, p/q), drawing a replacement from what is left of the model's probabilities. The output follows the model's sampling exactly either way.",
+  },
+  {
+    key: "QWEN4_DF2_QTEMP",
+    label: "DFlash2 drafter temperature scale",
+    kind: "number",
+    group: MTP,
+    placeholder: "1",
+    unsetBehavior: "Unset or not above 0: 1, the request's own temperature.",
+    explanation:
+      "Multiplies the temperature at which DFlash2 draws its drafts. Below 1 the drafts are bolder guesses at the most likely token. The output follows the model's sampling exactly whatever the value.",
   },
   {
     key: "QWEN4_DF2_DISK_CACHE",

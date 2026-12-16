@@ -2452,9 +2452,13 @@ fn mtp_pmin() -> f32 {
     envv("QWEN4_MTP_PMIN").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(1.0)).unwrap_or(0.0)
 }
 
+/// The drafter's confidence below which a DFlash2 window ends early (the first proposal is always verified). Sampled,
+/// the confidence is q of the drawn token. 0.5 by default since 16 Dec 2026: at width 7, temperature 0.55, 7 GB, it
+/// took the code prompt from 36.1 to 42.2 tok/s (verify 102 to 82 ms a pass) and the prose prompt from 13.6 to 22.7.
+/// Exactly 0 verifies every position.
 pub(crate) fn df2_pmin() -> f32 {
     envv("QWEN4_DF2_PMIN").and_then(|v| v.parse::<f32>().ok())
-        .filter(|p| (0.0..=1.0).contains(p)).unwrap_or(0.0)
+        .filter(|p| (0.0..=1.0).contains(p)).unwrap_or(0.5)
 }
 
 pub(crate) fn df2_disk_cache_enabled() -> bool {
@@ -13759,9 +13763,10 @@ impl<'a> Model<'a> {
             }
             anchor = correction;
         }
-        eprintln!("[qwen4] DF2: {} of {} drafts accepted over {} passes ({:.2} a pass); verify {:.1} ms/pass, draft {:.1} ms/pass; width {}; q {}; by position: {}",
+        eprintln!("[qwen4] DF2: {} of {} drafts accepted over {} passes ({:.2} a pass); verify {:.1} ms/pass, draft {:.1} ms/pass; width {}, {} positions a pass, early stop p_min {:.2}; q {}; by position: {}",
             stats.accepted, stats.drafted, stats.steps, stats.accepted as f64 / stats.steps.max(1) as f64,
             1e3 * stats.t_verify / stats.steps.max(1) as f64, 1e3 * stats.t_draft / stats.steps.max(1) as f64, drafts,
+            format!("{:.2}", stats.verified_positions as f64 / stats.steps.max(1) as f64), min_confidence,
             if df2_sample { format!("sampled (temp {:.2}, top_p {:.2})", q_temp, sp.top_p) } else { "argmax point mass".to_string() },
             mtp_pos_line(&stats.by_pos));
         Ok((emitted, stats))
