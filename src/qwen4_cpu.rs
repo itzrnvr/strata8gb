@@ -331,6 +331,124 @@ mod avx {
         hsum(acc)
     }
 
+    /// `dot_k45` of one row against up to `MULTI` activations (issue 81: the tokens of a verify pass that share an
+    /// expert). Each 256-block of the row is unpacked once (nibbles, high bits, the scale shuffles, the mins) and every
+    /// token reuses it from registers and L1. Per token the integer sums, the scale products and the order of the
+    /// float accumulation are `dot_k45`'s, so each output is bit-identical to `dot_k45(row, ys[t], q5)`.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_k45_multi(row: *const u8, ys: &[&[BlockQ8K]], q5: bool, out: &mut [f32]) {
+        let n = ys.len();
+        debug_assert!(n >= 1 && n <= MULTI && out.len() >= n);
+        let m4 = _mm256_set1_epi8(0xF);
+        let one = _mm256_set1_epi8(1);
+        let bs = if q5 { 176 } else { 144 };
+        let mut acc = [_mm256_setzero_ps(); MULTI];
+        let mut accm = [_mm_setzero_ps(); MULTI];
+        let mut lo = [_mm256_setzero_si256(); 4];
+        let mut hi = [_mm256_setzero_si256(); 4];
+        let mut sl = [_mm256_setzero_si256(); 4];
+        let mut shh = [_mm256_setzero_si256(); 4];
+        for i in 0..ys[0].len() {
+            let b = row.add(i * bs);
+            let wd = h2f(b);
+            let wdmin = h2f(b.add(2));
+            let ms = k4_scales(b.add(4));
+            let mins = _mm256_extracti128_si256(ms, 1);
+            let sc128 = _mm256_castsi256_si128(ms);
+            let scales = _mm256_set_m128i(sc128, sc128);
+            let (qs, qh) = if q5 { (b.add(48), b.add(16)) } else { (b.add(16), b) };
+            let hbits = if q5 { _mm256_loadu_si256(qh as *const __m256i) } else { _mm256_setzero_si256() };
+            for j in 0..4 {
+                sl[j] = _mm256_shuffle_epi8(scales, _mm256_set1_epi16((((4 * j + 1) << 8) | (4 * j)) as i16));
+                shh[j] = _mm256_shuffle_epi8(scales, _mm256_set1_epi16((((4 * j + 3) << 8) | (4 * j + 2)) as i16));
+                let bits = _mm256_loadu_si256(qs.add(32 * j) as *const __m256i);
+                let mut l = _mm256_and_si256(bits, m4);
+                let mut h = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
+                if q5 {
+                    let h0 = _mm256_and_si256(_mm256_srl_epi16(hbits, _mm_cvtsi32_si128((2 * j) as i32)), one);
+                    let h1 = _mm256_and_si256(_mm256_srl_epi16(hbits, _mm_cvtsi32_si128((2 * j + 1) as i32)), one);
+                    l = _mm256_or_si256(l, _mm256_slli_epi16(h0, 4));
+                    h = _mm256_or_si256(h, _mm256_slli_epi16(h1, 4));
+                }
+                lo[j] = l;
+                hi[j] = h;
+            }
+            for t in 0..n {
+                let yb = ys[t].get_unchecked(i);
+                let d = yb.d * wd;
+                let dmin = -yb.d * wdmin;
+                let q8sums = _mm256_loadu_si256(yb.bsums.as_ptr() as *const __m256i);
+                let q8s = _mm_hadd_epi16(_mm256_castsi256_si128(q8sums), _mm256_extracti128_si256(q8sums, 1));
+                let prod = _mm_madd_epi16(mins, q8s);
+                accm[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), accm[t]);
+                let q8 = yb.qs.as_ptr();
+                let mut sumi = _mm256_setzero_si256();
+                for j in 0..4 {
+                    let pl = _mm256_madd_epi16(sl[j], _mm256_maddubs_epi16(lo[j], _mm256_loadu_si256(q8.add(64 * j) as *const __m256i)));
+                    let ph = _mm256_madd_epi16(shh[j], _mm256_maddubs_epi16(hi[j], _mm256_loadu_si256(q8.add(64 * j + 32) as *const __m256i)));
+                    sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(pl, ph));
+                }
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[t]);
+            }
+        }
+        for t in 0..n {
+            let a = accm[t];
+            let a = _mm_add_ps(a, _mm_movehl_ps(a, a));
+            let a = _mm_add_ss(a, _mm_movehdup_ps(a));
+            out[t] = hsum(acc[t]) + _mm_cvtss_f32(a);
+        }
+    }
+
+    /// `dot_iq4xs_abs` of one row against up to `MULTI` activations: the 4-bit codes are looked up once a block into
+    /// their signed values v and |v|, and each token pays only maddubs(|v|, sign(y, v)) (the same byte products and
+    /// i16 pair sums as maddubs(|y|, sign(v, y)), so every integer lane and each output is bit-identical to
+    /// `dot_iq4xs_abs(row, ys[t], |ys[t]|)`). No |y| is needed.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq4xs_multi(row: *const u8, ys: &[&[BlockQ8K]], out: &mut [f32]) {
+        let n = ys.len();
+        debug_assert!(n >= 1 && n <= MULTI && out.len() >= n);
+        let m4 = _mm_set1_epi8(0xF);
+        let t128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+        let values = _mm256_set_m128i(t128, t128);
+        let mut acc = [_mm256_setzero_ps(); MULTI];
+        let mut v = [_mm256_setzero_si256(); 8];
+        let mut av = [_mm256_setzero_si256(); 8];
+        let mut ls = [_mm256_setzero_si256(); 8];
+        for i in 0..ys[0].len() {
+            let b = row.add(i * 136);
+            let wd = h2f(b);
+            let sh = u16::from_le_bytes([*b.add(2), *b.add(3)]) as u32;
+            let slo = u32::from_le_bytes([*b.add(4), *b.add(5), *b.add(6), *b.add(7)]);
+            for ib in 0..8 {
+                let s = (((slo >> (4 * ib)) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)) as i16 - 32;
+                let q = _mm_loadu_si128(b.add(8 + 16 * ib) as *const __m128i);
+                let vv = _mm256_shuffle_epi8(values, _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q, 4), m4), _mm_and_si128(q, m4)));
+                v[ib] = vv;
+                av[ib] = _mm256_sign_epi8(vv, vv);
+                ls[ib] = _mm256_set1_epi16(s);
+            }
+            for t in 0..n {
+                let yb = ys[t].get_unchecked(i);
+                let d = yb.d * wd;
+                let q8 = yb.qs.as_ptr();
+                let mut s0 = _mm256_setzero_si256();
+                let mut s1 = _mm256_setzero_si256();
+                for ib in (0..8).step_by(2) {
+                    let y0 = _mm256_loadu_si256(q8.add(32 * ib) as *const __m256i);
+                    let y1 = _mm256_loadu_si256(q8.add(32 * ib + 32) as *const __m256i);
+                    let p0 = _mm256_maddubs_epi16(av[ib], _mm256_sign_epi8(y0, v[ib]));
+                    let p1 = _mm256_maddubs_epi16(av[ib + 1], _mm256_sign_epi8(y1, v[ib + 1]));
+                    s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(p0, ls[ib]));
+                    s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(p1, ls[ib + 1]));
+                }
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(s0, s1)), acc[t]);
+            }
+        }
+        for t in 0..n {
+            out[t] = hsum(acc[t]);
+        }
+    }
+
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_iq4xs(row: *const u8, y: &[BlockQ8K]) -> f32 {
         let m4 = _mm_set1_epi8(0xF);
@@ -413,6 +531,53 @@ pub fn dot(t: GgmlType, row: &[u8], y: &[BlockQ8K]) -> f32 {
         }
     }
     dot_ref(t, row, y)
+}
+
+/// Activations one `dot_multi` call takes: the rows of a verify pass (an anchor and up to 7 drafts).
+pub const MULTI: usize = 8;
+
+/// `dot` of one weight row against several activations (issue 81): the row is unpacked once a block for all of them.
+/// Each `out[k]` is bit-identical to `dot(t, row, ys[k])` (and to `dot_a` for IQ4_XS).
+#[inline]
+pub fn dot_multi(t: GgmlType, row: &[u8], ys: &[&[BlockQ8K]], out: &mut [f32]) {
+    debug_assert!(out.len() >= ys.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() && !ys.is_empty() && ys.len() <= MULTI {
+        unsafe {
+            match t {
+                GgmlType::Q4_K => return avx::dot_k45_multi(row.as_ptr(), ys, false, out),
+                GgmlType::Q5_K => return avx::dot_k45_multi(row.as_ptr(), ys, true, out),
+                GgmlType::IQ4_XS => return avx::dot_iq4xs_multi(row.as_ptr(), ys, out),
+                _ => {}
+            }
+        }
+    }
+    for (k, y) in ys.iter().enumerate() {
+        out[k] = dot(t, row, y);
+    }
+}
+
+/// The switches of `moe_engine`, read once a process (they were read on every call).
+struct EngineEnv {
+    share: bool, // QWEN4_NO_CPUSHARE unset: one work item for the pairs of one expert
+    multi: bool, // QWEN4_CPU_MULTI not exactly 0: those pairs go through `dot_multi`, the row unpacked once
+}
+
+fn engine_env() -> &'static EngineEnv {
+    static E: OnceLock<EngineEnv> = OnceLock::new();
+    E.get_or_init(|| {
+        let share = std::env::var_os("QWEN4_NO_CPUSHARE").is_none();
+        let multi = share && std::env::var("QWEN4_CPU_MULTI").map(|v| v != "0").unwrap_or(true);
+        eprintln!("[qwen4-cpu] expert sharing {}, multi-token dot {} (QWEN4_CPU_MULTI=0 turns it off)",
+            if share { "on" } else { "off" }, if multi { "on" } else { "off" });
+        EngineEnv { share, multi }
+    })
+}
+
+/// `QWEN4_CPU_PIN`: workers of the expert pool pinned one a physical core, `step` logical CPUs apart (2 on an SMT
+/// part: worker t on CPU 2t), and raised in priority. Unset or 0: not pinned (the OS schedules them).
+pub fn pin_step_from_env() -> usize {
+    std::env::var("QWEN4_CPU_PIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- spin pool
@@ -637,7 +802,9 @@ pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: u
     sc.gu.resize(m * 2 * ff, 0.0);
     // the same expert for several tokens (MTP verify): one work item per weight row computes every token's dot, so
     // the row comes from DRAM once (same dot function, same results). QWEN4_NO_CPUSHARE: one item per pair.
-    let share = std::env::var_os("QWEN4_NO_CPUSHARE").is_none();
+    // With QWEN4_CPU_MULTI (on unless exactly 0) the row is also unpacked once for all of them (`dot_multi`).
+    let env = engine_env();
+    let (share, multi) = (env.share, env.multi);
     let mut grp: Vec<(usize, usize)> = Vec::with_capacity(m); // (first member in `mem`, count)
     let mut mem: Vec<usize> = Vec::with_capacity(m);
     {
@@ -672,6 +839,31 @@ pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: u
                 for r in r0..(r0 + CHUNK).min(rows) {
                     let (u, rr) = (r / (2 * ff), r % (2 * ff));
                     let (st, cnt) = grp[u];
+                    if multi && cnt > 1 {
+                        // the tokens that share this expert: the row is unpacked once for up to MULTI of them
+                        let e0 = &ex[mem[st]];
+                        let (t, w) = if rr < ff {
+                            let rb = e0.tg.row_bytes(ne);
+                            (e0.tg, &e0.gate[rr * rb..(rr + 1) * rb])
+                        } else {
+                            let rb = e0.tu.row_bytes(ne);
+                            let q = rr - ff;
+                            (e0.tu, &e0.up[q * rb..(q + 1) * rb])
+                        };
+                        for part in mem[st..st + cnt].chunks(MULTI) {
+                            let none: &[BlockQ8K] = &[];
+                            let mut ys = [none; MULTI];
+                            for (j, &k) in part.iter().enumerate() {
+                                ys[j] = &xq[ex[k].x * bx..(ex[k].x + 1) * bx];
+                            }
+                            let mut o = [0.0f32; MULTI];
+                            dot_multi(t, w, &ys[..part.len()], &mut o);
+                            for (j, &k) in part.iter().enumerate() {
+                                unsafe { *gu.0.add(k * 2 * ff + rr) = o[j] };
+                            }
+                        }
+                        continue;
+                    }
                     for &k in &mem[st..st + cnt] {
                         let e = &ex[k];
                         let (y, ya) = (&xq[e.x * bx..(e.x + 1) * bx], &xa[e.x * bx..(e.x + 1) * bx]);
@@ -689,18 +881,50 @@ pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: u
             }
         });
     }
-    // hidden: silu(g) * u, in Q8_K
+    // hidden: silu(g) * u, in Q8_K, and |q| of its blocks: one pair a work item over the pool (a verify pass has
+    // hundreds of pairs; on the caller alone this was a serial tail between the two parallel phases)
     sc.hq.resize(m * bh, BlockQ8K::default());
-    let mut h = vec![0.0f32; ff];
-    for k in 0..m {
-        let g = &sc.gu[k * 2 * ff..k * 2 * ff + ff];
-        let u = &sc.gu[k * 2 * ff + ff..(k + 1) * 2 * ff];
-        for i in 0..ff {
-            h[i] = g[i] / (1.0 + (-g[i]).exp()) * u[i];
+    sc.ha.resize(m * bh, [0i8; QK]);
+    {
+        #[derive(Clone, Copy)]
+        struct PQ(*mut BlockQ8K, *mut [i8; QK]);
+        unsafe impl Send for PQ {}
+        unsafe impl Sync for PQ {}
+        let dst = PQ(sc.hq.as_mut_ptr(), sc.ha.as_mut_ptr());
+        let gu = &sc.gu;
+        let next = AtomicUsize::new(0);
+        let hidden = |k: usize, h: &mut [f32]| {
+            let dst = dst;
+            let g = &gu[k * 2 * ff..k * 2 * ff + ff];
+            let u = &gu[k * 2 * ff + ff..(k + 1) * 2 * ff];
+            for i in 0..ff {
+                h[i] = g[i] / (1.0 + (-g[i]).exp()) * u[i];
+            }
+            // disjoint: pair k owns blocks k * bh .. (k + 1) * bh of both arrays
+            let (hq, ha) = unsafe {
+                (std::slice::from_raw_parts_mut(dst.0.add(k * bh), bh), std::slice::from_raw_parts_mut(dst.1.add(k * bh), bh))
+            };
+            quantize_q8k(h, hq);
+            abs_blocks_into(hq, ha);
+        };
+        if m < 4 {
+            let mut h = vec![0.0f32; ff];
+            for k in 0..m {
+                hidden(k, &mut h);
+            }
+        } else {
+            pool.run(&|_tid| {
+                let mut h = vec![0.0f32; ff];
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= m {
+                        break;
+                    }
+                    hidden(k, &mut h);
+                }
+            });
         }
-        quantize_q8k(&h, &mut sc.hq[k * bh..(k + 1) * bh]);
     }
-    abs_blocks(&sc.hq, &mut sc.ha);
     // phase 2: down rows
     {
         let rows = nu * ne;
@@ -715,6 +939,24 @@ pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: u
             for r in r0..(r0 + 2 * CHUNK).min(rows) {
                 let (u, rr) = (r / ne, r % ne);
                 let (st, cnt) = grp[u];
+                if multi && cnt > 1 {
+                    let e0 = &ex[mem[st]];
+                    let rb = e0.td.row_bytes(ff);
+                    let w = &e0.down[rr * rb..(rr + 1) * rb];
+                    for part in mem[st..st + cnt].chunks(MULTI) {
+                        let none: &[BlockQ8K] = &[];
+                        let mut ys = [none; MULTI];
+                        for (j, &k) in part.iter().enumerate() {
+                            ys[j] = &hq[k * bh..(k + 1) * bh];
+                        }
+                        let mut o = [0.0f32; MULTI];
+                        dot_multi(e0.td, w, &ys[..part.len()], &mut o);
+                        for (j, &k) in part.iter().enumerate() {
+                            unsafe { *ex[k].out.add(rr) = o[j] };
+                        }
+                    }
+                    continue;
+                }
                 for &k in &mem[st..st + cnt] {
                     let e = &ex[k];
                     let rb = e.td.row_bytes(ff);
@@ -849,6 +1091,94 @@ mod tests {
                     want_abs[j] = wantb.qs[j].unsigned_abs() as i8;
                 }
                 assert_eq!(sc.xa[bx + b], want_abs, "referenced row 1 abs block {b}");
+            }
+        }
+    }
+
+    fn q8k_of(n: usize, s: &mut u64) -> Vec<BlockQ8K> {
+        let x: Vec<f32> = (0..n).map(|_| (rng(s) as f32 / u32::MAX as f32 - 0.5) * 3.0).collect();
+        let mut y = vec![BlockQ8K::default(); n / QK];
+        quantize_q8k(&x, &mut y);
+        y
+    }
+
+    #[test]
+    fn dot_multi_gives_each_token_the_bits_of_dot() {
+        // issue 81: one unpack of the row for up to MULTI tokens must not change any token's result
+        let mut s = 0xd07_3417u64;
+        for t in [GgmlType::IQ4_XS, GgmlType::Q4_K, GgmlType::Q5_K] {
+            for n in [256usize, 512, 2048] {
+                let row = make_row(t, n, &mut s);
+                for cnt in 1..=MULTI {
+                    let acts: Vec<Vec<BlockQ8K>> = (0..cnt).map(|_| q8k_of(n, &mut s)).collect();
+                    let ys: Vec<&[BlockQ8K]> = acts.iter().map(|v| v.as_slice()).collect();
+                    let mut out = vec![0.0f32; cnt];
+                    dot_multi(t, &row, &ys, &mut out);
+                    for k in 0..cnt {
+                        let want = dot(t, &row, ys[k]);
+                        assert_eq!(out[k].to_bits(), want.to_bits(), "{:?} n {n} token {k} of {cnt}: {} against {}", t as u32, out[k], want);
+                        let mut ya = Vec::new();
+                        abs_blocks(ys[k], &mut ya);
+                        assert_eq!(out[k].to_bits(), dot_a(t, &row, ys[k], &ya).to_bits(), "dot_a {:?} n {n}", t as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moe_engine_matches_a_pair_by_pair_reference_bit_for_bit() {
+        // the shapes of a verify pass: 8 token rows, experts shared by 1 to 8 of them, both layer kinds of the model
+        // (IQ4_XS gate/up with Q4_K down; Q4_K gate/up with Q5_K down)
+        let pool = SpinPool::new(3);
+        let (ne, ff) = (512usize, 256usize);
+        for (tg, td) in [(GgmlType::IQ4_XS, GgmlType::Q4_K), (GgmlType::Q4_K, GgmlType::Q5_K)] {
+            let mut s = 0xbeef_0081u64 + tg as u64;
+            let experts: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..5).map(|_| {
+                let gate: Vec<u8> = (0..ff).flat_map(|_| make_row(tg, ne, &mut s)).collect();
+                let up: Vec<u8> = (0..ff).flat_map(|_| make_row(tg, ne, &mut s)).collect();
+                let down: Vec<u8> = (0..ne).flat_map(|_| make_row(td, ff, &mut s)).collect();
+                (gate, up, down)
+            }).collect();
+            let nx = 8;
+            let x: Vec<f32> = (0..nx * ne).map(|_| (rng(&mut s) as f32 / u32::MAX as f32 - 0.5) * 2.0).collect();
+            // expert 0 in all 8 rows, 1 in 5, 2 in 3, 3 in 2, 4 in 1
+            let mut pairs = Vec::new();
+            for r in 0..8 { pairs.push((r, 0usize)); }
+            for r in [0usize, 2, 3, 5, 7] { pairs.push((r, 1)); }
+            for r in [1usize, 4, 6] { pairs.push((r, 2)); }
+            for r in [3usize, 6] { pairs.push((r, 3)); }
+            pairs.push((5, 4));
+            let mut out = vec![0.0f32; pairs.len() * ne];
+            let ex: Vec<CpuExpert> = pairs.iter().enumerate().map(|(p, &(row, e))| {
+                let (gate, up, down) = &experts[e];
+                CpuExpert { gate, up, down, tg, tu: tg, td, x: row, out: unsafe { out.as_mut_ptr().add(p * ne) } }
+            }).collect();
+            let mut sc = Scratch::new();
+            let units = moe_engine(&pool, &mut sc, &x, ne, ff, &ex);
+            assert_eq!(units, if std::env::var_os("QWEN4_NO_CPUSHARE").is_some() { pairs.len() } else { 5 });
+            let (bx, bh) = (ne / QK, ff / QK);
+            for (p, &(row, e)) in pairs.iter().enumerate() {
+                let (gate, up, down) = &experts[e];
+                let mut y = vec![BlockQ8K::default(); bx];
+                quantize_q8k(&x[row * ne..(row + 1) * ne], &mut y);
+                let mut ya = Vec::new();
+                abs_blocks(&y, &mut ya);
+                let (rg, rd) = (tg.row_bytes(ne), td.row_bytes(ff));
+                let mut h = vec![0.0f32; ff];
+                for i in 0..ff {
+                    let g = dot_a(tg, &gate[i * rg..(i + 1) * rg], &y, &ya);
+                    let u = dot_a(tg, &up[i * rg..(i + 1) * rg], &y, &ya);
+                    h[i] = g / (1.0 + (-g).exp()) * u;
+                }
+                let mut hq = vec![BlockQ8K::default(); bh];
+                quantize_q8k(&h, &mut hq);
+                let mut ha = Vec::new();
+                abs_blocks(&hq, &mut ha);
+                for i in 0..ne {
+                    let want = dot_a(td, &down[i * rd..(i + 1) * rd], &hq, &ha);
+                    assert_eq!(out[p * ne + i].to_bits(), want.to_bits(), "pair {p} (row {row}, expert {e}) output {i}");
+                }
             }
         }
     }

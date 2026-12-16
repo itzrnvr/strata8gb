@@ -1393,7 +1393,10 @@ impl CpuMoe {
         };
         let (ev_ids, ev_evict) = (mk_ev()?, mk_ev()?);
         // behind an Arc where the bell thread shares them (QWEN4_BELL=1)
-        let pool = std::sync::Arc::new(crate::qwen4_cpu::SpinPool::new(nt));
+        // QWEN4_CPU_PIN=2: one worker a physical core (see `pin_step_from_env`); unset: the OS places them
+        let pin = crate::qwen4_cpu::pin_step_from_env();
+        if pin > 0 { eprintln!("[qwen4-cpu] expert pool: {nt} threads, workers pinned {pin} logical CPUs apart"); }
+        let pool = std::sync::Arc::new(crate::qwen4_cpu::SpinPool::new_pinned(nt, pin));
         let scratch = std::sync::Arc::new(Mutex::new(crate::qwen4_cpu::Scratch::new()));
         let miss_cnt = std::sync::Arc::new(Mutex::new((vec![0u8; 64 * 256], 0)));
         let pending = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -4541,6 +4544,13 @@ impl Rng {
         self.0 ^= self.0 << 17;
         ((self.0 >> 40) as f32) / ((1u64 << 24) as f32)
     }
+    /// One step of the generator as a 64-bit word: the seed of a GPU draw (the DFlash2 selector's sampler).
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
 }
 
 const TOPK: usize = 32;
@@ -4839,6 +4849,72 @@ fn spec_accept(logits: &[f32], d: i32, sp: &Sampling, ctx: &[i32], cnt: &mut Opt
     (false, last as i32)
 }
 
+/// The target's sampling distribution of a logits row, exactly as `spec_accept` builds it: the penalties of `sp`, top-k,
+/// temperature, min-p, top-p, renormalised. Parallel (token, p) in candidate order. Draws no random number.
+fn target_dist(logits: &[f32], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>) -> (Vec<usize>, Vec<f32>) {
+    let pen = penalised(logits, sp, ctx, cnt);
+    let logits: &[f32] = pen.as_deref().unwrap_or(logits);
+    let (mut idx, lv) = cands(logits, sp.top_k.max(1));
+    let mx = lv[0];
+    let mut pr: Vec<f32> = lv.iter().map(|&l| ((l - mx) / sp.temp).exp()).collect();
+    let sm: f32 = pr.iter().sum();
+    pr.iter_mut().for_each(|v| *v /= sm);
+    let nmax = sp.min_p_keep(&pr);
+    let mut cum = 0.0;
+    let mut n = nmax;
+    for (i, v) in pr.iter().enumerate().take(nmax) {
+        cum += v;
+        if cum >= sp.top_p { n = i + 1; break; }
+    }
+    idx.truncate(n);
+    pr.truncate(n);
+    let tot: f32 = pr.iter().sum();
+    pr.iter_mut().for_each(|v| *v /= tot);
+    (idx, pr)
+}
+
+/// Speculative sampling of a draft drawn from its own distribution `q` (issue 81, DFlash2's sampled selector): the
+/// draft stands with probability min(1, p(d) / q(d)); otherwise the token is drawn from max(p - q, 0) renormalised.
+/// The output follows the target distribution p exactly, whatever q is, as long as d was drawn from q. With q a point
+/// mass on d this is `spec_accept`. Greedy (temp 0) is `spec_accept`'s greedy rule.
+fn spec_accept_q(logits: &[f32], d: i32, q: &[(i32, f32)], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>,
+                 rng: &mut Rng) -> (bool, i32) {
+    if sp.temp <= 0.0 {
+        return spec_accept(logits, d, sp, ctx, cnt, rng);
+    }
+    let (idx, pr) = target_dist(logits, sp, ctx, cnt);
+    let qof = |t: i32| q.iter().find(|&&(id, _)| id == t).map(|&(_, v)| v).unwrap_or(0.0);
+    let pd = idx.iter().position(|&i| i as i32 == d).map(|k| pr[k]).unwrap_or(0.0);
+    let qd = qof(d);
+    if qd <= 0.0 {
+        // not a draw from q (cannot happen for a sampled row): the point-mass rule keeps the output exact
+        return spec_accept(logits, d, sp, ctx, cnt, rng);
+    }
+    if rng.next() * qd < pd {
+        return (true, d);
+    }
+    let res: Vec<f32> = idx.iter().zip(&pr).map(|(&i, &p)| (p - qof(i as i32)).max(0.0)).collect();
+    let tot: f32 = res.iter().sum();
+    if !(tot > 0.0) {
+        // p <= q everywhere on p's support means p == q there and the draft is always kept: only float rounding
+        // lands here; a draw from p is the limit of the residual
+        let mut r = rng.next();
+        for (k, &i) in idx.iter().enumerate() {
+            r -= pr[k];
+            if r <= 0.0 { return (false, i as i32); }
+        }
+        return (false, idx[idx.len() - 1] as i32);
+    }
+    let mut r = rng.next() * tot;
+    for (k, &i) in idx.iter().enumerate() {
+        if res[k] <= 0.0 { continue; }
+        r -= res[k];
+        if r <= 0.0 { return (false, i as i32); }
+    }
+    let last = idx.iter().zip(&res).rev().find(|(_, &v)| v > 0.0).map(|(&i, _)| i).unwrap_or(idx[0]);
+    (false, last as i32)
+}
+
 /// The top-1 probability of a draft logits row as the call returns it (issue #120's early stop): the softmax over the
 /// candidates the row holds — the whole vocabulary for a full row, the GPU's compact row's K best entries otherwise —
 /// at the temperature the logits come with (none: the draft is greedy). The draft's token is the row's best entry.
@@ -4858,11 +4934,22 @@ fn top1_prob(row: &[f32]) -> f32 {
 /// The first rejection ends the walk: it returns the drafts accepted and the target's token at that position (`None`
 /// when every draft was accepted and the target's next token is a sample from the last row).
 fn window_accept(rows: &[f32], w: usize, drafts: &[i32], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>, rng: &mut Rng) -> (usize, Option<i32>) {
+    window_accept_q(rows, w, drafts, None, sp, ctx, cnt, rng)
+}
+
+/// `window_accept` with each draft's own distribution: `qs[i]` is the q draft i was drawn from (`spec_accept_q`).
+/// `None`, or a row without q, is a point mass on the draft (`spec_accept`).
+fn window_accept_q(rows: &[f32], w: usize, drafts: &[i32], qs: Option<&[Vec<(i32, f32)>]>, sp: &Sampling, ctx: &[i32],
+                   cnt: &mut Option<Counts>, rng: &mut Rng) -> (usize, Option<i32>) {
     let k = drafts.len();
     debug_assert!(rows.len() >= k * w && w > 0, "row k, the token after the window, is the caller's");
     for i in 0..k {
         let end = ctx.len().saturating_sub(k - i);
-        let (ok, y) = spec_accept(&rows[i * w..(i + 1) * w], drafts[i], sp, &ctx[..end], cnt, rng);
+        let row = &rows[i * w..(i + 1) * w];
+        let (ok, y) = match qs.and_then(|q| q.get(i)).filter(|q| !q.is_empty()) {
+            Some(q) => spec_accept_q(row, drafts[i], q, sp, &ctx[..end], cnt, rng),
+            None => spec_accept(row, drafts[i], sp, &ctx[..end], cnt, rng),
+        };
         if !ok {
             return (i, Some(y));
         }
@@ -13549,7 +13636,7 @@ impl<'a> Model<'a> {
     }
 
     /// Verify a nonempty block of deterministic proposals with the target sampler and retain the accepted prefix.
-    fn verify_draft_window(&self, st: &mut State, x: i32, drafts: &[i32], sp: &Sampling,
+    fn verify_draft_window(&self, st: &mut State, x: i32, drafts: &[i32], qs: Option<&[Vec<(i32, f32)>]>, sp: &Sampling,
                            cnt: &mut Option<Counts>, rng: &mut Rng, stats: &mut MtpStats,
                            df2_tap_stage: Option<u64>) -> Result<(usize, i32), String> {
         if drafts.is_empty() || drafts.len() > SNAP_ROWS_MAX {
@@ -13589,7 +13676,7 @@ impl<'a> Model<'a> {
         stats.steps += 1;
         stats.verified_positions += k + 1;
         // acceptance position by position, the penalties' context ending at each row's own token
-        let (a, y) = window_accept(&lg, w, drafts, sp, &st.tokens, cnt, rng);
+        let (a, y) = window_accept_q(&lg, w, drafts, qs, sp, &st.tokens, cnt, rng);
         stats.accepted += a;
         stats.drafted += if a < k { a + 1 } else { k };
         for i in 0..=a.min(k - 1) {
@@ -13622,6 +13709,11 @@ impl<'a> Model<'a> {
         let mut drafter = self.dflash2.as_ref().ok_or("DFlash2 pack is absent")?.lock().map_err(|_| "DFlash2 lock poisoned")?;
         let tap_stage = drafter.d_tap_stage.as_ref().ok_or("Qwen4 DFlash2 tap staging buffer missing")?.ptr;
         let min_confidence = df2_pmin();
+        // issue 81: the selector draws each draft from its own q at the request's temperature and top_p, and the check
+        // is min(1, p/q) with the residual max(p - q, 0) (exact for any q). Exactly QWEN4_DF2_SAMPLE=0: the selector's
+        // argmax as a point mass (the old rule). QWEN4_DF2_QTEMP scales q's temperature (1 = the request's).
+        let df2_sample = sp.temp > 0.0 && envv("QWEN4_DF2_SAMPLE").as_deref() != Some("0");
+        let q_temp = sp.temp * envv("QWEN4_DF2_QTEMP").and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0).unwrap_or(1.0);
         let mut anchor_embedding = vec![0.0; self.hp.n_embd];
         let mut mask_embedding = anchor_embedding.clone();
         self.tok_embd.row(drafter.mask_token as usize, &mut mask_embedding);
@@ -13637,8 +13729,9 @@ impl<'a> Model<'a> {
             }
             let started = Instant::now();
             self.tok_embd.row(anchor as usize, &mut anchor_embedding);
-            let proposals = drafter.draft_block_qwen4(&gpu.cu, &gpu.k, &anchor_embedding, &mask_embedding,
-                st.pos, anchor, width, min_confidence, |hidden, rows| {
+            let sample = if df2_sample { Some((q_temp, sp.top_p, rng.next_u64())) } else { None };
+            let (proposals, qs) = drafter.draft_block_qwen4(&gpu.cu, &gpu.k, &anchor_embedding, &mask_embedding,
+                st.pos, anchor, width, min_confidence, sample, |hidden, rows| {
                     self.rq8(hidden, resident.mq8.ptr, self.hp.n_embd, rows);
                     self.rmv(&self.output, hidden, resident.mq8.ptr, resident.out_logits.ptr, rows);
                     resident.out_logits.ptr
@@ -13650,7 +13743,8 @@ impl<'a> Model<'a> {
                 return Err("DFlash2 returned a token outside the target vocabulary".into());
             }
             let pos = st.pos;
-            let (accepted, correction) = self.verify_draft_window(st, anchor, block, sp, cnt, rng, &mut stats, Some(tap_stage))?;
+            let qrows = if qs.is_empty() { None } else { Some(qs.as_slice()) };
+            let (accepted, correction) = self.verify_draft_window(st, anchor, block, qrows, sp, cnt, rng, &mut stats, Some(tap_stage))?;
             let kept = st.pos.checked_sub(pos).filter(|&n| n == accepted + 1)
                 .ok_or("DFlash2 verification kept an unexpected number of rows")?;
             // The rejected suffix is never projected into the drafter's ring.
@@ -13665,6 +13759,11 @@ impl<'a> Model<'a> {
             }
             anchor = correction;
         }
+        eprintln!("[qwen4] DF2: {} of {} drafts accepted over {} passes ({:.2} a pass); verify {:.1} ms/pass, draft {:.1} ms/pass; width {}; q {}; by position: {}",
+            stats.accepted, stats.drafted, stats.steps, stats.accepted as f64 / stats.steps.max(1) as f64,
+            1e3 * stats.t_verify / stats.steps.max(1) as f64, 1e3 * stats.t_draft / stats.steps.max(1) as f64, drafts,
+            if df2_sample { format!("sampled (temp {:.2}, top_p {:.2})", q_temp, sp.top_p) } else { "argmax point mass".to_string() },
+            mtp_pos_line(&stats.by_pos));
         Ok((emitted, stats))
     }
 
@@ -13697,7 +13796,7 @@ impl<'a> Model<'a> {
             drafts.push(cands(&dl, 1).0[0] as i32);
         }
         stats.t_draft += td.elapsed().as_secs_f64();
-        let (a, next_x) = self.verify_draft_window(st, x, &drafts, sp, cnt, rng, stats, None)?;
+        let (a, next_x) = self.verify_draft_window(st, x, &drafts, None, sp, cnt, rng, stats, None)?;
         // the next step's first draft: the block over the accepted drafts and the next certain token, seeded by the
         // window's own trunk residuals, which also gives the chain's next seed row
         let td = Instant::now();
@@ -19220,6 +19319,54 @@ mod mtp_draft_tests {
         assert_eq!(mtp_pos_line(&[(5, 0)]), "0/5 (0%)");
         assert_eq!(mtp_pos_line(&[(5, 5), (0, 0), (9, 1)]), "5/5 (100%)", "a position that was never reached ends the line");
         assert_eq!(mtp_pos_line(&[]), "");
+    }
+
+    #[test]
+    fn a_draft_drawn_from_q_and_checked_with_p_over_q_gives_the_target_distribution() {
+        // issue 81: whatever q the selector draws from, the emitted token follows p. Six tokens, p from the logits at
+        // temperature 0.7 with top_p 0.9 (which drops the tail), q a different distribution that also covers a token
+        // p does not have. The acceptance rate must be sum min(p, q), above the point-mass rule's p(argmax q).
+        let logits = vec![2.0f32, 1.5, 1.0, 0.2, -0.5, -3.0];
+        let sp = Sampling { temp: 0.7, top_k: 20, top_p: 0.9, ..Default::default() };
+        let mut cnt = None;
+        let (idx, pr) = target_dist(&logits, &sp, &[], &mut cnt);
+        let mut p = [0.0f64; 6];
+        for (k, &i) in idx.iter().enumerate() { p[i] = pr[k] as f64; }
+        let q: Vec<(i32, f32)> = vec![(1, 0.45), (0, 0.25), (2, 0.15), (5, 0.10), (3, 0.05)];
+        let (mut rng, mut draw) = (Rng(0x1234_5678_9abc), Rng(0x0fed_cba9));
+        let n = 400_000usize;
+        let (mut hist, mut kept) = ([0usize; 6], 0usize);
+        for _ in 0..n {
+            let mut u = draw.next();
+            let mut d = q[q.len() - 1].0;
+            for &(t, v) in &q { if u < v { d = t; break; } u -= v; }
+            let (ok, y) = spec_accept_q(&logits, d, &q, &sp, &[], &mut cnt, &mut rng);
+            if ok { kept += 1; assert_eq!(y, d); }
+            hist[y as usize] += 1;
+        }
+        for t in 0..6 {
+            let f = hist[t] as f64 / n as f64;
+            assert!((f - p[t]).abs() < 4e-3, "token {t}: {f:.4} against p {:.4}", p[t]);
+        }
+        let qd = |t: usize| q.iter().find(|&&(id, _)| id as usize == t).map(|&(_, v)| v as f64).unwrap_or(0.0);
+        let want: f64 = (0..6).map(|t| p[t].min(qd(t))).sum();
+        let rate = kept as f64 / n as f64;
+        assert!((rate - want).abs() < 4e-3, "acceptance {rate:.4} against sum min(p, q) {want:.4}");
+        assert!(rate > p[1] + 0.05, "sampled acceptance {rate:.3} beats the point mass on q's argmax, p = {:.3}", p[1]);
+        // q == p: every draft stands
+        let qp: Vec<(i32, f32)> = idx.iter().zip(&pr).map(|(&i, &v)| (i as i32, v)).collect();
+        let mut stood = 0;
+        for _ in 0..20_000 {
+            let mut u = draw.next();
+            let mut d = qp[qp.len() - 1].0;
+            for &(t, v) in &qp { if u < v { d = t; break; } u -= v; }
+            if spec_accept_q(&logits, d, &qp, &sp, &[], &mut cnt, &mut rng).0 { stood += 1; }
+        }
+        assert!(stood >= 19_990, "q == p keeps {stood} of 20000");
+        // greedy is the old rule
+        let g = Sampling { temp: 0.0, ..Default::default() };
+        assert_eq!(spec_accept_q(&logits, 0, &q, &g, &[], &mut cnt, &mut rng), (true, 0));
+        assert_eq!(spec_accept_q(&logits, 1, &q, &g, &[], &mut cnt, &mut rng), (false, 0));
     }
 }
 

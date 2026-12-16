@@ -12023,6 +12023,83 @@ extern "C" __global__ void df2_select_q4_kernel(
     }
 }
 
+// Issue 81: the selector as a sampler. The same scores as df2_select_q4_kernel (head logit + the pairwise term of the
+// token chosen at the row before), but row i's token is DRAWN from q_i = softmax(score / temp) over the top-k
+// candidates, cut to top_p by probability, renormalised, and the chain continues from the drawn token. out_q holds
+// q_i per candidate (0 for a candidate top_p dropped) in candidate order, so the host can verify each draft with
+// min(1, p/q) and draw a rejection from max(p - q, 0). out_prob is q_i of the drawn token. The uniforms come from a
+// splitmix64 hash of (seed, row): no device RNG state, one 64-bit seed from the host's sampler a call.
+__device__ __forceinline__ float df2_u01(unsigned long long seed, int i) {
+    unsigned long long z = seed + 0x9E3779B97F4A7C15ull * (unsigned long long)(i + 1);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return (float)(z >> 40) * (1.0f / 16777216.0f);
+}
+
+extern "C" __global__ void df2_select_q4_sample_kernel(
+    const float* __restrict__ hp, const float* __restrict__ unary, const int32_t* __restrict__ tok,
+    const uint8_t* __restrict__ pred_cb, const uint8_t* __restrict__ succ_cb,
+    int rank, int topk, int rows, int32_t anchor_tok, int32_t* __restrict__ out_tok, float* __restrict__ out_prob,
+    float* __restrict__ out_q, float temp, float top_p, unsigned long long seed) {
+    __shared__ float vp[256], sc[16];
+    __shared__ int prev;
+    int tid = (int)threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (tid == 0) prev = anchor_tok;
+    __syncthreads();
+    size_t row_b = (size_t)(rank >> 5) * 18;
+    float inv_t = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
+    for (int i = 0; i < rows; ++i) {
+        vp[tid] = df2_q4at(pred_cb + (size_t)prev * row_b, tid) * hp[(size_t)i * rank + tid];
+        __syncthreads();
+        for (int j = w * 2; j < w * 2 + 2 && j < topk; ++j) {
+            int t = tok[i * topk + j];
+            const uint8_t* sr = succ_cb + (size_t)t * row_b;
+            float acc = 0.0f;
+            for (int e = 0; e < 8; ++e) acc += df2_q4at(sr, lane * 8 + e) * vp[lane * 8 + e];
+            acc = warp_sum(acc);
+            if (lane == 0) sc[j] = unary[i * topk + j] + acc;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = sc[0];
+            for (int j = 1; j < topk; ++j) if (sc[j] > bv) bv = sc[j];
+            float pr[16];
+            int ord[16];
+            float z = 0.0f;
+            for (int j = 0; j < topk; ++j) {
+                float s = sc[j];
+                pr[j] = (s == -INFINITY || !(s == s)) ? 0.0f : expf((s - bv) * inv_t);
+                z += pr[j];
+                ord[j] = j;
+            }
+            for (int j = 0; j < topk; ++j) pr[j] = (z > 0.0f) ? pr[j] / z : 0.0f;
+            // candidate order by probability, descending, ties by candidate index (insertion sort of <= 16)
+            for (int a = 1; a < topk; ++a) {
+                int o = ord[a], b = a - 1;
+                while (b >= 0 && (pr[ord[b]] < pr[o] || (pr[ord[b]] == pr[o] && ord[b] > o))) { ord[b + 1] = ord[b]; --b; }
+                ord[b + 1] = o;
+            }
+            int keep = topk;
+            if (top_p > 0.0f && top_p < 1.0f) {
+                float cum = 0.0f;
+                for (int a = 0; a < topk; ++a) { cum += pr[ord[a]]; if (cum >= top_p) { keep = a + 1; break; } }
+            }
+            float tot = 0.0f;
+            for (int a = 0; a < keep; ++a) tot += pr[ord[a]];
+            for (int a = keep; a < topk; ++a) pr[ord[a]] = 0.0f;
+            for (int j = 0; j < topk; ++j) { pr[j] = (tot > 0.0f) ? pr[j] / tot : 0.0f; out_q[i * topk + j] = pr[j]; }
+            float u = df2_u01(seed, i), cum = 0.0f;
+            int pick = ord[0];
+            for (int a = 0; a < keep; ++a) { cum += pr[ord[a]]; pick = ord[a]; if (u < cum) break; }
+            out_tok[i] = tok[i * topk + pick];
+            out_prob[i] = pr[pick];
+            prev = out_tok[i];
+        }
+        __syncthreads();
+    }
+}
+
 // ---- Issue #43: the reference's prompt path for the full-attention layers ----
 // A prompt's rows do not take the answer-token tiles: the reference gates those with rows == 1 and rows <= 4
 // (poly/inkling2_zha.cu:2434, :2451).  A prompt's rows score the chunk summaries on tiles of 64 rows a group
@@ -13656,6 +13733,7 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
         pub df2_topk_part: CuFunction,
         pub df2_topk_merge: CuFunction,
         pub df2_select_q4: CuFunction,
+        pub df2_select_q4_sample: CuFunction, // issue 81: the selector as a sampler (q per draft position)
     }
 
     unsafe impl Send for CudaKernels {}
@@ -13938,6 +14016,7 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
                 df2_topk_part: get_fn("df2_topk_part_kernel")?,
                 df2_topk_merge: get_fn("df2_topk_merge_kernel")?,
                 df2_select_q4: get_fn("df2_select_q4_kernel")?,
+                df2_select_q4_sample: get_fn("df2_select_q4_sample_kernel")?,
             })
         }
 
@@ -18428,8 +18507,9 @@ mod engine {
             anchor_tok: i32,
             width: usize,
             min_confidence: f32,
+            sample: Option<(f32, f32, u64)>,
             mut project_head: F,
-        ) -> Result<Vec<i32>, String>
+        ) -> Result<(Vec<i32>, Vec<Vec<(i32, f32)>>), String>
         where
             F: FnMut(u64, usize) -> u64,
         {
@@ -18601,36 +18681,73 @@ mod engine {
                     self.d_hsel.ptr, self.d_topv.ptr, self.d_toptok.ptr, self.pred_cb.dev, self.succ_cb.dev,
                     self.rank as i32, self.top_k as i32, ndraft as i32, anchor_tok, self.d_out_tok.ptr, self.d_out_prob.ptr,
                 );
-                kernels.launch(cu, kernels.df2_select_q4, (1, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [
-                    cptr(&mut php), cptr(&mut pun), cptr(&mut ptki), cptr(&mut ppr), cptr(&mut psu),
-                    cptr(&mut rnk_i), cptr(&mut tk_i), cptr(&mut nr_i), cptr(&mut anc_i), cptr(&mut pot), cptr(&mut pop),
-                ])?;
+                match sample {
+                    None => kernels.launch(cu, kernels.df2_select_q4, (1, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [
+                        cptr(&mut php), cptr(&mut pun), cptr(&mut ptki), cptr(&mut ppr), cptr(&mut psu),
+                        cptr(&mut rnk_i), cptr(&mut tk_i), cptr(&mut nr_i), cptr(&mut anc_i), cptr(&mut pot), cptr(&mut pop),
+                    ])?,
+                    Some((temp, top_p, seed)) => {
+                        // q goes to d_cv: the top-k partials are merged by now, and d_cv holds ndraft * blocks * k floats
+                        let (mut pq, mut tf, mut tpf, mut sd) = (self.d_cv.ptr, temp, top_p, seed);
+                        kernels.launch(cu, kernels.df2_select_q4_sample, (1, 1, 1), (256, 1, 1), 0, cu.st_main, &mut [
+                            cptr(&mut php), cptr(&mut pun), cptr(&mut ptki), cptr(&mut ppr), cptr(&mut psu),
+                            cptr(&mut rnk_i), cptr(&mut tk_i), cptr(&mut nr_i), cptr(&mut anc_i), cptr(&mut pot), cptr(&mut pop),
+                            cptr(&mut pq), cptr(&mut tf), cptr(&mut tpf), cptr(&mut sd),
+                        ])?
+                    }
+                }
             }
 
+            let k = self.top_k;
             let mut out_tok = vec![0i32; ndraft];
-            let mut confidence = [0.0f32; 7];
+            let mut confidence = [0.0f32; 8];
+            let mut qv = vec![0.0f32; if sample.is_some() { ndraft * k } else { 0 }];
+            let mut qi = vec![0i32; qv.len()];
             let copies = (|| -> Result<(), String> {
                 cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(out_tok.as_mut_ptr() as *mut u8, ndraft * 4) }, self.d_out_tok.ptr, cu.st_main)?;
-                if min_confidence > 0.0 && ndraft > 1 {
+                if (min_confidence > 0.0 && ndraft > 1) || sample.is_some() {
                     cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(confidence.as_mut_ptr() as *mut u8, ndraft * 4) },
                         self.d_out_prob.ptr, cu.st_main)?;
+                }
+                if !qv.is_empty() {
+                    cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(qv.as_mut_ptr() as *mut u8, qv.len() * 4) }, self.d_cv.ptr, cu.st_main)?;
+                    cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(qi.as_mut_ptr() as *mut u8, qi.len() * 4) }, self.d_toptok.ptr, cu.st_main)?;
                 }
                 Ok(())
             })();
             let done = cu.sync();
             copies?;
             done?;
+            // q of each row: the candidates with a nonzero probability (the drawn token is always one of them)
+            let mut qs: Vec<Vec<(i32, f32)>> = Vec::with_capacity(if qv.is_empty() { 0 } else { ndraft });
+            if !qv.is_empty() {
+                for r in 0..ndraft {
+                    let mut row: Vec<(i32, f32)> = Vec::with_capacity(k);
+                    for j in 0..k {
+                        let (id, q) = (qi[r * k + j], qv[r * k + j]);
+                        if q > 0.0 && id >= 0 && !row.iter().any(|&(t, _)| t == id) {
+                            row.push((id, q));
+                        }
+                    }
+                    if !row.iter().any(|&(t, _)| t == out_tok[r]) {
+                        return Err(format!("Qwen4 DF2 sampler: row {r} drew {} outside its own q", out_tok[r]));
+                    }
+                    qs.push(row);
+                }
+            }
             if min_confidence > 0.0 && ndraft > 1 {
-                // Confidence is the selector's softmax within its own top-k.
-                // Always verify the first proposal; trim only the speculative suffix.
+                // Greedy: the selector's softmax within its own top-k. Sampled: q of the drawn token (the guess at
+                // min(1, p/q) before the check). Always verify the first proposal; trim only the speculative suffix,
+                // which is always exact (a shorter window only ends the round sooner).
                 if let Some(row) = (1..ndraft).find(|&row| confidence[row] < min_confidence) {
                     out_tok.truncate(row);
+                    qs.truncate(row);
                 }
             }
 
             self.total_rounds += 1;
             self.total_draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
-            Ok(out_tok)
+            Ok((out_tok, qs))
         }
 
         /// Peak memory accounting for a drafter load: `(device_bytes, host_bytes)`. Device peak is
