@@ -344,16 +344,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     group: MEMORY,
     unsetBehavior: "Off: the CPU computes every expert missing from GPU memory.",
     explanation:
-      "Part of the experts missing from GPU memory are copied over PCIe straight from RAM and computed on the card while the CPU computes the rest. The model file's expert pages are registered with the GPU driver for this, and a few expert slots are set aside as staging.",
+      "Part of the experts missing from GPU memory are computed on the card, which reads their weights straight from RAM over PCIe, while the CPU computes the rest. The model file's expert pages are registered with the GPU driver for this.",
   },
   {
     key: "QWEN4_PCIE_SLOTS",
-    label: "PCIe split staging slots",
+    label: "PCIe split: most experts a layer on the card",
     kind: "number",
     group: MEMORY,
     placeholder: "12",
-    unsetBehavior: "Unset: 12 slots, at most 32. They leave the GPU expert cache.",
-    explanation: "How many missed experts of one layer may go over PCIe at once.",
+    unsetBehavior: "Unset: 12, at most 16.",
+    explanation: "How many missed experts of one layer the card may compute from RAM at once.",
   },
   {
     key: "QWEN4_PCIE_REG_GB",
@@ -375,12 +375,12 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
   },
   {
     key: "QWEN4_PCIE_DMA_US",
-    label: "PCIe split: copy cost of an expert (us)",
+    label: "PCIe split: bus cost of an expert (us)",
     kind: "number",
     group: MEMORY,
     placeholder: "160",
     unsetBehavior: "Unset: 160 microseconds.",
-    explanation: "The cost model's time to copy one expert over PCIe.",
+    explanation: "The cost model's time for the card to read one expert from RAM over PCIe.",
   },
   {
     key: "QWEN4_PCIE_FIXED_US",
@@ -389,7 +389,7 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     group: MEMORY,
     placeholder: "40",
     unsetBehavior: "Unset: 40 microseconds.",
-    explanation: "The cost model's fixed time of a layer's copies and launches.",
+    explanation: "The cost model's fixed time of a layer's split (the wait and two kernel launches).",
   },
   {
     key: "QWEN4_NO_WARM",
