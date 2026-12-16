@@ -1142,6 +1142,7 @@ struct BellShared {
     hx: usize, hout: usize, hids: usize,
     layers: Vec<BellLayer>,
     ne: usize, ff: usize, k: usize,
+    split: Option<PcieSplit>, // QWEN4_PCIE_SPLIT=1: part of the misses over PCIe (see `PcieSplit`)
 }
 
 /// The three expert tensors of a layer, for the bell thread: the slices the engine thread's own job reads, with the borrow of
@@ -1155,6 +1156,219 @@ impl BellLayer {
             Mat { dev: 0, dev_ty: m.dev_ty, ty: m.ty, data: unsafe { std::slice::from_raw_parts(m.data.as_ptr(), m.data.len()) }, n_in: m.n_in, n_out: m.n_out, rb: m.rb }
         };
         Self { gate: unbounded(&l.gate_exps), up: unbounded(&l.up_exps), down: unbounded(&l.down_exps) }
+    }
+}
+
+/// Issue 81, 16 Dec 2026: `QWEN4_PCIE_SPLIT=1` (off by default, an experiment). Part of a ring's missed experts go
+/// over PCIe instead of to the CPU. The bell thread copies their weights from the model mapping (registered with
+/// CUDA, so the copy engine reads RAM itself, no CPU bounce) into staging slots taken off the end of the expert cache,
+/// and runs the card's own expert kernels on them on a side stream. They write their unweighted rows straight into
+/// `hout`, the rows the combine reads for every missed pair, so the combine sees no difference. The CPU computes the
+/// rest at the same time; the ack waits for both. Measured on the PC beforehand: direct copies from the registered
+/// mapping run at 12 to 13 GB/s, the RAM gives about 47 GB/s to the CPU and the copy engine together, and the CPU
+/// experts use about 24 of it.
+#[derive(Clone, Copy, Debug)]
+struct PcieCfg { slots: usize, reg_gb: f64, cpu_us: f64, dma_us: f64, fixed_us: f64 }
+
+fn pcie_cfg() -> Option<PcieCfg> {
+    if envv("QWEN4_PCIE_SPLIT") != Some("1") {
+        return None;
+    }
+    let f = |k: &str, d: f64| envv(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(d);
+    Some(PcieCfg {
+        slots: (f("QWEN4_PCIE_SLOTS", 12.0) as usize).clamp(1, 32),
+        reg_gb: f("QWEN4_PCIE_REG_GB", 12.0),
+        cpu_us: f("QWEN4_PCIE_CPU_US", 75.0).max(1.0),
+        dma_us: f("QWEN4_PCIE_DMA_US", 160.0).max(1.0),
+        fixed_us: f("QWEN4_PCIE_FIXED_US", 40.0),
+    })
+}
+
+/// Which of a ring's distinct missed experts go over PCIe: the largest n whose copies (fixed + n * dma) end no later
+/// than the CPU's share ((D - n) * cpu), at most `slots`, the experts with the most pairs first (ties: the lower id).
+/// `experts` is (expert, pairs). A ring of one or two experts stays on the CPU with the default costs.
+fn pcie_pick(experts: &[(usize, usize)], slots: usize, cpu_us: f64, dma_us: f64, fixed_us: f64) -> Vec<usize> {
+    let d = experts.len() as f64;
+    let n = ((cpu_us * d - fixed_us) / (cpu_us + dma_us)).floor();
+    let n = if n.is_finite() && n >= 1.0 { (n as usize).min(slots).min(experts.len()) } else { 0 };
+    let mut v = experts.to_vec();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(n);
+    v.into_iter().map(|x| x.0).collect()
+}
+
+/// The arguments of this layer's `q4_moe_gu5` / `q4_moe_down5` launches, published by the engine thread before it rings
+/// (fused path only). The bell thread launches the same kernels with its staging table and `hout` as the output.
+#[derive(Clone, Copy)]
+struct SplitArgs { gu: usize, down: usize, ty_gu: i32, ty_d: i32, down_off: i64, ids: u64, mq8: u64, ge: u64, dsh: u64, sh_gu_ty: i32, sh_gu_w: u64, sh_d_ty: i32, sh_d_w: u64 }
+
+static PCIE_RINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PCIE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PCIE_CPU_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // distinct, rings that split
+static PCIE_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);   // the side stream after the CPU
+static PCIE_CPU_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);    // the CPU part of those rings
+
+/// The split's counters since the last reset, one line (nothing when no ring split).
+fn pcie_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let rings = PCIE_RINGS.load(Relaxed);
+    if rings == 0 { return; }
+    eprintln!("[qwen4] PCIe split: {} rings split, {:.1} experts a ring over PCIe and {:.1} on the CPU; CPU part {:.0} us a ring, then {:.0} us waiting for the card",
+        rings, PCIE_EXPERTS.load(Relaxed) as f64 / rings as f64, PCIE_CPU_EXPERTS.load(Relaxed) as f64 / rings as f64,
+        PCIE_CPU_NS.load(Relaxed) as f64 / 1e3 / rings as f64, PCIE_WAIT_NS.load(Relaxed) as f64 / 1e3 / rings as f64);
+}
+
+struct PcieSplit {
+    api: std::sync::Arc<crate::cu::CudaApi>,
+    ctx: usize,
+    stream: usize,
+    stab_host: usize, // pinned: 256 slot pointers, the staging table of the ring being answered
+    stab_dev: GpuAlloc,
+    stage: u64, // the first staging slot (the end of the expert cache memory)
+    slot_bytes: usize,
+    cfg: PcieCfg,
+    eligible: Vec<bool>, // a layer whose three expert tensors are registered
+    dout: u64,
+    args: Mutex<Vec<Option<SplitArgs>>>,
+    off: std::sync::atomic::AtomicBool,
+}
+
+impl PcieSplit {
+    fn new(g: &Gpu, cfg: PcieCfg, layers: &[Layer], slot_bytes: usize, dout: u64) -> Result<Self, String> {
+        let api = std::sync::Arc::clone(&g.cu.api);
+        // 1. register the expert tensors, layer by layer from the first, within the budget. Tensors share a page at their
+        //    ends: a range is clipped where it meets one already registered (a copy across the seam still works).
+        let mut done: Vec<(usize, usize)> = Vec::new();
+        let mut eligible = vec![false; layers.len()];
+        let budget = (cfg.reg_gb * 1e9) as usize;
+        let mut total = 0usize;
+        let t0 = Instant::now();
+        'layers: for (il, l) in layers.iter().enumerate() {
+            let mut ok = true;
+            for m in [&l.gate_exps, &l.up_exps, &l.down_exps] {
+                let lo = m.data.as_ptr() as usize & !4095;
+                let hi = (m.data.as_ptr() as usize + m.data.len() + 4095) & !4095;
+                let (mut a, mut b) = (lo, hi);
+                for &(x, y) in &done {
+                    if a >= x && a < y { a = y; }
+                    if b > x && b <= y { b = x; }
+                }
+                if a >= b { continue; }
+                if total + (b - a) > budget { break 'layers; }
+                let r = unsafe { (api.cu_mem_host_register)(a as *mut std::ffi::c_void, b - a, 0x08 | 0x02) };
+                if r != 0 {
+                    eprintln!("[qwen4] PCIe split: registering layer {il} stopped (CUresult {r}) after {:.2} GB", total as f64 / 1e9);
+                    ok = false;
+                    break 'layers;
+                }
+                done.push((a, b));
+                total += b - a;
+            }
+            eligible[il] = ok;
+        }
+        let n_ok = eligible.iter().filter(|&&e| e).count();
+        if n_ok == 0 {
+            return Err("no layer's experts could be registered".into());
+        }
+        // 2. staging slots: the last `slots` slots of the cache leave it for good (every cache loop, the warm start and the
+        //    prefill's carve run over 0..n_slots, so nothing else touches them; reserve() would not survive a cache reset)
+        let stage = {
+            let mut c = g.experts.as_ref().ok_or("no expert cache")?.lock().unwrap();
+            if c.slot_bytes != slot_bytes || c.n_slots < cfg.slots + 128 {
+                return Err(format!("expert cache of {} slots is too small for {} staging slots", c.n_slots, cfg.slots));
+            }
+            c.n_slots -= cfg.slots;
+            c.base + (c.n_slots * c.slot_bytes) as u64
+        };
+        let mut st: crate::cu::CuStream = std::ptr::null_mut();
+        // non-blocking: the side stream must never wait for the legacy stream (the combine spins there until the ack)
+        unsafe { api.ck((api.cu_stream_create)(&mut st, 1), "PCIe split stream")? };
+        let (sh, _) = g.cu.alloc_pinned(256 * 8)?;
+        let stab_dev = GpuAlloc::zero(&g.cu, 256 * 8)?;
+        eprintln!("[qwen4] PCIe split on (QWEN4_PCIE_SPLIT=1): {:.2} GB of experts registered in {:.2} s, layers with direct copies {} of {}, {} staging slots off the cache; cost model cpu {:.0} us, copy {:.0} us an expert, fixed {:.0} us",
+            total as f64 / 1e9, t0.elapsed().as_secs_f64(), n_ok, layers.len(), cfg.slots, cfg.cpu_us, cfg.dma_us, cfg.fixed_us);
+        Ok(Self { api, ctx: g.cu.ctx as usize, stream: st as usize, stab_host: sh as usize, stab_dev, stage, slot_bytes, cfg,
+            eligible, dout, args: Mutex::new(vec![None; layers.len()]), off: std::sync::atomic::AtomicBool::new(false) })
+    }
+
+    fn bind(&self) {
+        unsafe { let _ = (self.api.cu_ctx_set_current)(self.ctx as crate::cu::CuContext); }
+    }
+
+    fn publish(&self, il: usize, a: Option<SplitArgs>) {
+        if let Some(slot) = self.args.lock().unwrap().get_mut(il) { *slot = a; }
+    }
+
+    /// Queue the PCIe share of ring `jobs` on the side stream; the experts it took. Nothing taken: empty. On an error the
+    /// split turns itself off, and whatever was queued is waited for, so the CPU then overwrites every row it might
+    /// have touched.
+    fn launch(&self, il: usize, rows: usize, jobs: &[(usize, usize)], l: &BellLayer, k: usize, ff: usize, ne: usize) -> Vec<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.off.load(Relaxed) || !self.eligible.get(il).copied().unwrap_or(false) {
+            return Vec::new();
+        }
+        let Some(a) = self.args.lock().unwrap().get(il).copied().flatten() else { return Vec::new() };
+        let mut cnt: Vec<(usize, usize)> = Vec::new();
+        for &(e, _) in jobs {
+            match cnt.iter_mut().find(|c| c.0 == e) { Some(c) => c.1 += 1, None => cnt.push((e, 1)) }
+        }
+        let pick = pcie_pick(&cnt, self.cfg.slots, self.cfg.cpu_us, self.cfg.dma_us, self.cfg.fixed_us);
+        if pick.is_empty() {
+            return pick;
+        }
+        match unsafe { self.enqueue(&a, rows, &pick, l, k, ff, ne) } {
+            Ok(()) => {
+                PCIE_RINGS.fetch_add(1, Relaxed);
+                PCIE_EXPERTS.fetch_add(pick.len() as u64, Relaxed);
+                PCIE_CPU_EXPERTS.fetch_add((cnt.len() - pick.len()) as u64, Relaxed);
+                pick
+            }
+            Err(e) => {
+                self.off.store(true, Relaxed);
+                let _ = self.wait();
+                eprintln!("[qwen4] PCIe split turned off: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    unsafe fn enqueue(&self, a: &SplitArgs, rows: usize, pick: &[usize], l: &BellLayer, k: usize, ff: usize, ne: usize) -> Result<(), String> {
+        let api = &self.api;
+        let st = self.stream as crate::cu::CuStream;
+        let stab = self.stab_host as *mut u64;
+        std::ptr::write_bytes(stab, 0, 256);
+        for (j, &e) in pick.iter().enumerate() {
+            if e >= 256 { return Err(format!("expert {e}")); }
+            let dst = self.stage + (j * self.slot_bytes) as u64;
+            *stab.add(e) = dst;
+            let mut o = 0usize;
+            for p in [l.gate.expert(e, ff).data, l.up.expert(e, ff).data, l.down.expert(e, ne).data] {
+                if o + p.len() > self.slot_bytes { return Err("an expert larger than a slot".into()); }
+                api.ck((api.cu_memcpy_htod_async)(dst + o as u64, p.as_ptr() as *const std::ffi::c_void, p.len(), st), "PCIe split copy")?;
+                o += p.len();
+            }
+        }
+        api.ck((api.cu_memcpy_htod_async)(self.stab_dev.ptr, stab as *const std::ffi::c_void, 256 * 8, st), "PCIe split table")?;
+        let pairs = rows * k;
+        let launch = |f: usize, grid: (u32, u32), block: u32, args: &mut [*mut std::ffi::c_void]| -> Result<(), String> {
+            api.ck((api.cu_launch_kernel)(f as crate::cu::CuFunction, grid.0, grid.1, 1, block, 1, 1, 0, st, args.as_mut_ptr(), std::ptr::null_mut()), "PCIe split kernel")
+        };
+        // gate|up of the staged experts' pairs only: grid y = pairs leaves out the shared expert, and every pair whose
+        // expert is not staged reads 0 from this table and returns (the main stream's kernels computed those, or the CPU does)
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
+            (a.ty_gu, self.stab_dev.ptr, a.ids, a.mq8, a.ge, k as i32, ne as i32, (2 * ff) as i32, pairs as i32, a.sh_gu_ty, a.sh_gu_w);
+        launch(a.gu, ((2 * ff / 16) as u32, pairs as u32), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10)])?;
+        // down, unweighted, into hout's rows of those pairs: the rows the combine reads for a missed pair
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8, mut b9, mut b10, mut b11) =
+            (a.ty_d, self.stab_dev.ptr, a.ids, a.ge, self.dout, ff as i32, ne as i32, pairs as i32, a.down_off, a.sh_d_ty, a.sh_d_w, a.dsh);
+        launch(a.down, ((ne / 32) as u32, pairs as u32), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8), cp(&mut b9), cp(&mut b10), cp(&mut b11)])?;
+        // hand the queued work to WDDM now, or it may wait for the sync below and nothing would overlap the CPU
+        let _ = (api.cu_stream_query)(st);
+        Ok(())
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        unsafe { self.api.ck((self.api.cu_stream_sync)(self.stream as crate::cu::CuStream), "PCIe split sync") }
     }
 }
 
@@ -1413,6 +1627,13 @@ impl CpuMoe {
                 touched: Mutex::new(Vec::new()), fail: Mutex::new(None),
                 hx: hx as usize, hout: hout as usize, hids: hids as usize,
                 layers: layers.iter().map(BellLayer::of).collect(), ne, ff, k,
+                split: match pcie_cfg() {
+                    Some(cfg) => match PcieSplit::new(g, cfg, layers, slot_bytes, dout as u64) {
+                        Ok(sp) => Some(sp),
+                        Err(e) => { eprintln!("[qwen4] PCIe split off: {e}"); None }
+                    },
+                    None => None,
+                },
             });
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread = bell_thread(h as usize, std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop));
@@ -1664,16 +1885,38 @@ impl BellShared {
                 // every pair's id, before the ack: the next layer's router overwrites them once the card is past the combine
                 ids = (0..rows * self.k).map(|i| unsafe { std::ptr::read_volatile((self.hids as *const i32).add(i)) } as usize).collect();
                 let x = unsafe { std::slice::from_raw_parts(self.hx as *const f32, rows * self.ne) };
-                let list: Vec<crate::qwen4_cpu::CpuExpert> = js.iter().map(|&(e, s)| cpu_expert(&l.gate, &l.up, &l.down, e, s, self.k, self.ff, self.ne, self.hout)).collect();
-                jobs = js;
+                // QWEN4_PCIE_SPLIT=1: the PCIe share is queued first, so its copies run while the CPU computes the rest
+                let on_card: Vec<usize> = match self.split.as_ref() {
+                    Some(sp) => sp.launch(il, rows, &js, l, self.k, self.ff, self.ne),
+                    None => Vec::new(),
+                };
+                let mk = |sel: &dyn Fn(usize) -> bool| -> Vec<crate::qwen4_cpu::CpuExpert> {
+                    js.iter().filter(|&&(e, _)| sel(e)).map(|&(e, s)| cpu_expert(&l.gate, &l.up, &l.down, e, s, self.k, self.ff, self.ne, self.hout)).collect()
+                };
+                let list = mk(&|e| !on_card.contains(&e));
                 let mut sc = self.scratch.lock().unwrap();
                 // a debug build catches a panic here and still gives the ack; the release profile of this crate aborts on a
                 // panic, so there the process ends at once (the card's own bound of a second ends each of its waits)
-                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &list)));
+                let mut run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &list)));
                 let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 CPU_HISTN[m].fetch_add(1, Relaxed);
                 self.cpu_experts.fetch_add(list.len() as u64, Relaxed);
+                if !on_card.is_empty() {
+                    PCIE_CPU_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                    let tw = Instant::now();
+                    let waited = self.split.as_ref().unwrap().wait();
+                    PCIE_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Relaxed);
+                    if let Err(e) = waited {
+                        // the card's rows of these pairs may be missing: the CPU computes them, and the split stays off
+                        eprintln!("[qwen4] PCIe split turned off: {e}");
+                        self.split.as_ref().unwrap().off.store(true, Relaxed);
+                        let rest = mk(&|e| on_card.contains(&e));
+                        let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &rest)));
+                        if r2.is_err() { run = r2; }
+                    }
+                }
+                jobs = js;
                 // the GPU timer's per-unit counter: `moe` returns the units it computed (the price is per unit)
                 if let Ok(nu) = &run { self.cpu_distinct.fetch_add(*nu as u64, Relaxed); }
                 run.err().map(panic_text)
@@ -1720,6 +1963,7 @@ impl BellShared {
 fn bell_thread(bell_addr: usize, sh: std::sync::Arc<BellShared>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<()> {
     use std::sync::atomic::Ordering;
     std::thread::Builder::new().name("q4bell".into()).spawn(move || {
+        if let Some(sp) = sh.split.as_ref() { sp.bind(); } // the side stream's copies and launches come from this thread
         let bell = bell_addr as *const Q4Bell;
         let mut last = 0u32;
         let mut idle_spins = 0u32;
@@ -13724,6 +13968,7 @@ impl<'a> Model<'a> {
         let mut anchor = sample(logits, sp, &st.tokens, cnt, rng);
         let mut emitted = 0;
         let mut stats = MtpStats::new(drafts);
+        for c in [&PCIE_RINGS, &PCIE_EXPERTS, &PCIE_CPU_EXPERTS, &PCIE_WAIT_NS, &PCIE_CPU_NS] { c.store(0, std::sync::atomic::Ordering::Relaxed); }
         while emitted < n_gen && !stop.contains(&anchor) {
             let width = drafts.min(n_gen - emitted - 1).min(resident.max_ctx.saturating_sub(st.pos + 1));
             if width == 0 {
@@ -13769,6 +14014,7 @@ impl<'a> Model<'a> {
             format!("{:.2}", stats.verified_positions as f64 / stats.steps.max(1) as f64), min_confidence,
             if df2_sample { format!("sampled (temp {:.2}, top_p {:.2})", q_temp, sp.top_p) } else { "argmax point mass".to_string() },
             mtp_pos_line(&stats.by_pos));
+        pcie_line();
         Ok((emitted, stats))
     }
 
@@ -15586,6 +15832,15 @@ impl<'a> Model<'a> {
             }
             if hybrid_fused(t, k) {
                 b.combine.store(true, Relaxed);
+            }
+            if let Some(sp) = b.shared.split.as_ref() {
+                // QWEN4_PCIE_SPLIT=1: what the bell thread needs to run this layer's expert kernels on its staged experts.
+                // Only the fused path launches q4_moe_gu5/q4_moe_down5 with these buffers; elsewhere the CPU takes every miss.
+                sp.publish(il, if fuse2 {
+                    Some(SplitArgs { gu: r.f.moe_gu5, down: r.f.moe_down5, ty_gu: l.gate_exps.ty as i32, ty_d: l.down_exps.ty as i32,
+                        down_off: (ff * (l.gate_exps.rb + l.up_exps.rb)) as i64, ids: r.ids.ptr, mq8: r.mq8.ptr, ge: r.ge.ptr, dsh: r.dsh.ptr,
+                        sh_gu_ty: l.cat_sh.dev_ty as i32, sh_gu_w: l.cat_sh.dev, sh_d_ty: l.down_sh.dev_ty as i32, sh_d_w: l.down_sh.dev })
+                } else { None });
             }
             let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5) = (r.ids.ptr, r.wts.ptr, pairs as i32, t as i32, k as i32, il as i32);
             let (mut b6, mut b7, mut b8, mut b9) = (cm.dtab.ptr + (il * 256 * 8) as u64, r.mixed.ptr, cm.dx, ne as i32);
@@ -19372,6 +19627,32 @@ mod mtp_draft_tests {
         let g = Sampling { temp: 0.0, ..Default::default() };
         assert_eq!(spec_accept_q(&logits, 0, &q, &g, &[], &mut cnt, &mut rng), (true, 0));
         assert_eq!(spec_accept_q(&logits, 1, &q, &g, &[], &mut cnt, &mut rng), (false, 0));
+    }
+}
+
+#[cfg(test)]
+mod pcie_split_tests {
+    use super::*;
+
+    #[test]
+    fn the_pcie_share_balances_the_cpu_and_the_copies() {
+        // default costs: cpu 75 us an expert, a copy 160 us, 40 us fixed. n = floor((75 D - 40) / 235)
+        let ex = |d: usize| -> Vec<(usize, usize)> { (0..d).map(|e| (e, 1)).collect() };
+        assert!(pcie_pick(&ex(1), 12, 75.0, 160.0, 40.0).is_empty(), "one expert stays on the CPU");
+        assert!(pcie_pick(&ex(3), 12, 75.0, 160.0, 40.0).is_empty(), "three: a copy would end later than the CPU");
+        assert_eq!(pcie_pick(&ex(4), 12, 75.0, 160.0, 40.0).len(), 1);
+        assert_eq!(pcie_pick(&ex(20), 12, 75.0, 160.0, 40.0).len(), 6, "an 8-row ring: about a third");
+        assert_eq!(pcie_pick(&ex(60), 12, 75.0, 160.0, 40.0).len(), 12, "never more than the staging slots");
+        for d in 1..64 {
+            let n = pcie_pick(&ex(d), 64, 75.0, 160.0, 40.0).len();
+            assert!(n < d, "the CPU always keeps one: {n} of {d}");
+            if n > 0 { assert!(40.0 + 160.0 * n as f64 <= 75.0 * (d - n) as f64 + 1e-9, "the copies end first at {n} of {d}"); }
+            assert!(40.0 + 160.0 * (n + 1) as f64 > 75.0 * (d - n - 1) as f64, "one more copy would end later at {n} of {d}");
+        }
+        // the experts with the most pairs go first, ties to the lower id
+        let mixed = [(9usize, 1usize), (3, 4), (7, 2), (1, 4), (5, 1), (2, 1), (4, 1), (6, 1)];
+        assert_eq!(pcie_pick(&mixed, 12, 75.0, 160.0, 40.0), vec![1, 3]);
+        assert!(pcie_pick(&[], 12, 75.0, 160.0, 40.0).is_empty());
     }
 }
 

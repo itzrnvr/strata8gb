@@ -430,6 +430,8 @@ mod cu {
         pub cu_mem_host_alloc: extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult,
         pub cu_mem_free_host: extern "system" fn(*mut c_void) -> CuResult,
         pub cu_mem_host_get_dev_ptr: extern "system" fn(*mut CuDevPtr, *mut c_void, c_uint) -> CuResult,
+        // issue 81: page-lock a range of the model mapping for direct DMA (the copy engine reads it, no CPU bounce)
+        pub cu_mem_host_register: extern "system" fn(*mut c_void, usize, c_uint) -> CuResult,
         pub cu_module_load_data: extern "system" fn(*mut CuModule, *const c_void) -> CuResult,
         pub cu_module_unload: extern "system" fn(CuModule) -> CuResult,
         pub cu_module_get_function: extern "system" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
@@ -591,6 +593,7 @@ mod cu {
                     cu_mem_host_alloc: std::mem::transmute(win::load_sym(nvcuda, "cuMemHostAlloc")?),
                     cu_mem_free_host: std::mem::transmute(win::load_sym(nvcuda, "cuMemFreeHost")?),
                     cu_mem_host_get_dev_ptr: std::mem::transmute(win::load_sym(nvcuda, "cuMemHostGetDevicePointer_v2")?),
+                    cu_mem_host_register: std::mem::transmute(win::load_sym(nvcuda, "cuMemHostRegister_v2")?),
                     cu_module_load_data: std::mem::transmute(win::load_sym(nvcuda, "cuModuleLoadData")?),
                     cu_module_unload: std::mem::transmute(win::load_sym(nvcuda, "cuModuleUnload")?),
                     cu_module_get_function: std::mem::transmute(win::load_sym(nvcuda, "cuModuleGetFunction")?),
