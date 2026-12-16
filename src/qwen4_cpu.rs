@@ -561,6 +561,26 @@ pub fn dot_multi(t: GgmlType, row: &[u8], ys: &[&[BlockQ8K]], out: &mut [f32]) {
 struct EngineEnv {
     share: bool, // QWEN4_NO_CPUSHARE unset: one work item for the pairs of one expert
     multi: bool, // QWEN4_CPU_MULTI not exactly 0: those pairs go through `dot_multi`, the row unpacked once
+    pf: usize,   // QWEN4_CPU_PF: rows ahead whose weights are prefetched inside a work item (0: none)
+}
+
+/// Software prefetch of `len` bytes at `p` into L1, a cache line at a time. The weights stream from the page cache
+/// in 4 KB pages, and the hardware streamer does not cross a page: a row ahead hides that latency.
+#[inline(always)]
+fn prefetch(p: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let mut o = 0usize;
+        while o < len {
+            _mm_prefetch(p.add(o) as *const i8, _MM_HINT_T0);
+            o += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (p, len);
+    }
 }
 
 fn engine_env() -> &'static EngineEnv {
@@ -568,9 +588,10 @@ fn engine_env() -> &'static EngineEnv {
     E.get_or_init(|| {
         let share = std::env::var_os("QWEN4_NO_CPUSHARE").is_none();
         let multi = share && std::env::var("QWEN4_CPU_MULTI").map(|v| v != "0").unwrap_or(true);
-        eprintln!("[qwen4-cpu] expert sharing {}, multi-token dot {} (QWEN4_CPU_MULTI=0 turns it off)",
-            if share { "on" } else { "off" }, if multi { "on" } else { "off" });
-        EngineEnv { share, multi }
+        let pf = std::env::var("QWEN4_CPU_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(2usize).min(8);
+        eprintln!("[qwen4-cpu] expert sharing {}, multi-token dot {} (QWEN4_CPU_MULTI=0 turns it off), prefetch {} rows ahead (QWEN4_CPU_PF)",
+            if share { "on" } else { "off" }, if multi { "on" } else { "off" }, pf);
+        EngineEnv { share, multi, pf }
     })
 }
 
@@ -804,7 +825,7 @@ pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: u
     // the row comes from DRAM once (same dot function, same results). QWEN4_NO_CPUSHARE: one item per pair.
     // With QWEN4_CPU_MULTI (on unless exactly 0) the row is also unpacked once for all of them (`dot_multi`).
     let env = engine_env();
-    let (share, multi) = (env.share, env.multi);
+    let (share, multi, pf) = (env.share, env.multi, env.pf);
     let mut grp: Vec<(usize, usize)> = Vec::with_capacity(m); // (first member in `mem`, count)
     let mut mem: Vec<usize> = Vec::with_capacity(m);
     {
@@ -836,9 +857,24 @@ pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: u
                 if r0 >= rows {
                     break;
                 }
-                for r in r0..(r0 + CHUNK).min(rows) {
+                let r1 = (r0 + CHUNK).min(rows);
+                for r in r0..r1 {
                     let (u, rr) = (r / (2 * ff), r % (2 * ff));
                     let (st, cnt) = grp[u];
+                    if pf > 0 {
+                        // the weight row `pf` rows on, inside this item and this expert (gate and up are separate arrays)
+                        let ra = r + pf;
+                        if ra < r1 && ra / (2 * ff) == u {
+                            let (ea, rra) = (&ex[mem[st]], ra % (2 * ff));
+                            if rra < ff {
+                                let rb = ea.tg.row_bytes(ne);
+                                prefetch(ea.gate[rra * rb..].as_ptr(), rb);
+                            } else {
+                                let rb = ea.tu.row_bytes(ne);
+                                prefetch(ea.up[(rra - ff) * rb..].as_ptr(), rb);
+                            }
+                        }
+                    }
                     if multi && cnt > 1 {
                         // the tokens that share this expert: the row is unpacked once for up to MULTI of them
                         let e0 = &ex[mem[st]];
@@ -936,9 +972,19 @@ pub fn moe_engine(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: u
             if r0 >= rows {
                 break;
             }
-            for r in r0..(r0 + 2 * CHUNK).min(rows) {
+            let r1 = (r0 + 2 * CHUNK).min(rows);
+            for r in r0..r1 {
                 let (u, rr) = (r / ne, r % ne);
                 let (st, cnt) = grp[u];
+                if pf > 0 {
+                    // down rows are short (2 blocks): look twice as far ahead
+                    let ra = r + 2 * pf;
+                    if ra < r1 && ra / ne == u {
+                        let ea = &ex[mem[st]];
+                        let rb = ea.td.row_bytes(ff);
+                        prefetch(ea.down[(ra % ne) * rb..].as_ptr(), rb);
+                    }
+                }
                 if multi && cnt > 1 {
                     let e0 = &ex[mem[st]];
                     let rb = e0.td.row_bytes(ff);
