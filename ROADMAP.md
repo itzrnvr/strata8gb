@@ -1,4 +1,19 @@
 # Roadmap (machine-readable; the manager updates after every merge)
+
+## Agent guardrails (17 December 2026, wt/agent-guards)
+
+- **Dead code is denied by the compiler** (`#![deny(dead_code)]` in `src/main.rs`; no `#[allow(dead_code)]`).
+  The clean-up gated the test-only reference modules (`qwen4_gdn`, `qwen4_hc`, `qwen4_qsa`, `qwen4_dflash2`) and
+  test helpers under `#[cfg(test)]`, removed unused FFI/fields/functions and stopped loading 8 unused kernels;
+  10 unused `Resident` buffers (~8 MB VRAM) are no longer allocated. Binary and test builds pass.
+- **Runtime honesty in the engine:** startup prints `PATH AUDIT` (the decode path that runs and why) and
+  `SWITCH AUDIT` for every set `QWEN4_*` (ACTIVE/INERT/OFF), including the `QWEN4_PRED` trap under `r_moe_tab`;
+  every server request logs `FEATURE COUNTERS` and `timings.feature_counters` carries `moe paths`, `PRED`
+  runs/prefetch/coverage and `CPU_DOT` calls. The harness (`q_win_df2.ps1`) refuses a requested INERT switch and
+  fails an arm whose counter stays 0.
+- `scripts/check_agent_rules.py` (run by `q_check_gem.ps1`/`q_df2s_check.ps1` and before commits) checks the
+  compiler deny, the audit/counter hooks, and registry ↔ source parity (152 QWEN4 switches).
+- Repository and control-desk `AGENTS.md` were rewritten lean with these rules mandatory for every agent.
 ## Expert windows in the prefill at 4 GB (the Gemini round), 15 December 2026
 
 **Live since 15 Dec 2026, 23:26 IST: master `7de5b05`** (PR 141 and PR 140), on the owner's "Yes, pages and all, from

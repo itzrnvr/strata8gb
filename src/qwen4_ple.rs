@@ -102,7 +102,6 @@ pub enum PleFormat {
     Q5_1,
     Q8_0,
     Iq4Nl,
-    Fp8E4m3 { scale: f32 },
 }
 
 impl PleFormat {
@@ -133,7 +132,6 @@ impl PleFormat {
             Self::Q5_0 => (32, 22),
             Self::Q5_1 => (32, 24),
             Self::Q8_0 => (32, 34),
-            Self::Fp8E4m3 { .. } => (1, 1),
         }
     }
 
@@ -143,11 +141,6 @@ impl PleFormat {
             return Err(invalid(
                 "PLE row width is incompatible with GGML block size",
             ));
-        }
-        if let Self::Fp8E4m3 { scale } = self {
-            if !scale.is_finite() || scale <= 0.0 {
-                return Err(invalid("invalid PLE FP8 scale"));
-            }
         }
         (width / values)
             .checked_mul(bytes)
@@ -169,11 +162,6 @@ impl PleFormat {
                     } else {
                         f32::from_bits(u32::from(bits) << 16)
                     };
-                }
-            }
-            Self::Fp8E4m3 { scale } => {
-                for (&src, dst) in raw.iter().zip(out) {
-                    *dst = FP8_E4M3[src as usize] * scale;
                 }
             }
             Self::Q8_0 => {
@@ -226,24 +214,6 @@ impl PleFormat {
 const IQ4_NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
-const FP8_E4M3: [f32; 256] = {
-    let mut values = [0.0; 256];
-    let mut i = 0;
-    while i < 256 {
-        let exponent = (i >> 3) & 15;
-        let mantissa = i & 7;
-        let value = if exponent == 0 {
-            mantissa as f32 / 512.0
-        } else if exponent == 15 && mantissa == 7 {
-            f32::NAN
-        } else {
-            (8 + mantissa) as f32 * (1_u32 << exponent) as f32 / 1024.0
-        };
-        values[i] = if i & 128 != 0 { -value } else { value };
-        i += 1;
-    }
-    values
-};
 
 fn half(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
@@ -468,6 +438,7 @@ mod windows_io {
     }
 
     /// Raw overlapped direct-I/O latency: `batches` rounds of `qd` random 4 KB page reads; mean microseconds a round.
+    #[cfg(test)]
     pub fn bench_raw(path: &Path, batches: usize, qd: usize) -> io::Result<f64> {
         use std::os::windows::fs::OpenOptionsExt;
         let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING).open(path)?;
@@ -637,9 +608,6 @@ mod windows_io {
             })
         }
 
-        pub fn head_dim(&self) -> usize {
-            self.width
-        }
 
         pub fn stats(&self) -> PleIoStats {
             self.stats
@@ -902,8 +870,6 @@ mod tests {
 
         assert_eq!(half(1).to_bits(), 0x3380_0000);
         assert_eq!(half(0x8000).to_bits(), 0x8000_0000);
-        assert_eq!(FP8_E4M3[0x7e], 448.0);
-        assert!(FP8_E4M3[0x7f].is_nan());
     }
 
     #[cfg(windows)]

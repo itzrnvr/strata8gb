@@ -1,4 +1,6 @@
-#![allow(non_camel_case_types, non_snake_case, dead_code, unused_imports, unused_variables, unused_unsafe)]
+#![allow(non_camel_case_types, non_snake_case, unused_imports, unused_variables, unused_unsafe)]
+// Dead code is an error: an unreachable feature path once hid a switch that never ran (QWEN4_PRED, 16 Dec 2026).
+#![deny(dead_code)]
 
 // strata8gb — Single-file Rust + NVRTC/CUDA + AVX2 engine for Inkling 2 Mini
 // Target host: NVIDIA RTX 3070 Ti Laptop GPU (8 GiB VRAM, sm_86) + AMD Ryzen 7 6800H (8C/16T AVX2+FMA) + 32 GiB RAM
@@ -24,15 +26,19 @@ use std::time::{Duration, Instant};
 mod qwen4_cpu;
 mod qwen4_cpu_bench;
 mod qwen4_cpu_dot;
+#[cfg(test)]
 mod qwen4_gdn;
+#[cfg(test)]
 mod qwen4_hc;
 mod qwen4_ple;
+#[cfg(test)]
 mod qwen4_qsa;
 mod qwen4;
 mod kvstore;
 mod qwen4_api;
 mod qwen4_serve;
 mod qwen4_trace;
+#[cfg(test)]
 mod qwen4_dflash2;
 mod qwen4_dflash2_pack;
 mod ptx_cache;
@@ -217,16 +223,6 @@ mod win {
         (done, locked, refused, err)
     }
 
-    /// Lock address ranges in RAM until the process ends (VirtualLock): whole ranges in the given order while they
-    /// fit in `budget` bytes, stopping at the first one the system refuses. Returns (bytes locked, ranges locked,
-    /// refused, the system's error code). Locked pages stay in the working set. The file cache drops its pages first
-    /// whenever memory is tight, and the model's expert weights must not be dropped: a decode step reads its
-    /// experts from host RAM. Locked pages are charged against the process working set, so its minimum goes up first
-    /// (with the default 1 MB minimum every lock beyond 64 KB fails with error 1453, working set quota).
-    pub fn lock_in_ram(spans: &[(usize, usize)], budget: usize) -> (usize, usize, bool, u32) {
-        let (done, locked, refused, err) = lock_in_ram_budgeted(spans, budget, 0, 0);
-        (done, locked.len(), refused, err)
-    }
 
     pub struct MmapFile {
         file_handle: *mut c_void,
@@ -287,15 +283,7 @@ mod win {
             unsafe { std::slice::from_raw_parts(self.base, self.len) }
         }
 
-        #[inline]
-        pub fn base_ptr(&self) -> *const u8 {
-            self.base
-        }
 
-        #[inline]
-        pub fn len(&self) -> usize {
-            self.len
-        }
     }
 
     impl Drop for MmapFile {
@@ -374,7 +362,6 @@ mod cu {
     pub const CUBLAS_OP_N: c_int = 0;
     pub const CUBLAS_OP_T: c_int = 1;
     pub const CUDA_R_16F: c_int = 2;
-    pub const CUDA_R_16BF: c_int = 14;
     pub const CUDA_R_32F: c_int = 0;
     pub const CUBLAS_COMPUTE_32F: c_int = 68;
     pub const CUBLAS_GEMM_DEFAULT_TENSOR_OP: c_int = 99;
@@ -400,14 +387,11 @@ mod cu {
         _cublas: *mut c_void,
         pub cu_init: extern "system" fn(c_uint) -> CuResult,
         pub cu_device_get: extern "system" fn(*mut CuDevice, c_int) -> CuResult,
-        pub cu_device_get_name: extern "system" fn(*mut c_char, c_int, CuDevice) -> CuResult,
         pub cu_device_total_mem: extern "system" fn(*mut usize, CuDevice) -> CuResult,
         pub cu_device_get_attr: extern "system" fn(*mut c_int, c_int, CuDevice) -> CuResult,
         pub cu_ctx_create: extern "system" fn(*mut CuContext, c_uint, CuDevice) -> CuResult,
         pub cu_ctx_set_current: extern "system" fn(CuContext) -> CuResult,
-        pub cu_ctx_sync: extern "system" fn() -> CuResult,
         pub cu_stream_create: extern "system" fn(*mut CuStream, c_uint) -> CuResult,
-        pub cu_stream_destroy: extern "system" fn(CuStream) -> CuResult,
         pub cu_stream_sync: extern "system" fn(CuStream) -> CuResult,
         pub cu_stream_query: extern "system" fn(CuStream) -> CuResult,
         pub cu_stream_wait_event: extern "system" fn(CuStream, CuEvent, c_uint) -> CuResult,
@@ -421,9 +405,6 @@ mod cu {
         pub cu_mem_free: extern "system" fn(CuDevPtr) -> CuResult,
         pub cu_mem_get_info: extern "system" fn(*mut usize, *mut usize) -> CuResult,
         pub cu_memset_d8_async: extern "system" fn(CuDevPtr, u8, usize, CuStream) -> CuResult,
-        pub cu_memset_d32_async: extern "system" fn(CuDevPtr, u32, usize, CuStream) -> CuResult,
-        pub cu_memcpy_htod: extern "system" fn(CuDevPtr, *const c_void, usize) -> CuResult,
-        pub cu_memcpy_dtoh: extern "system" fn(*mut c_void, CuDevPtr, usize) -> CuResult,
         pub cu_memcpy_htod_async: extern "system" fn(CuDevPtr, *const c_void, usize, CuStream) -> CuResult,
         pub cu_memcpy_dtoh_async: extern "system" fn(*mut c_void, CuDevPtr, usize, CuStream) -> CuResult,
         pub cu_memcpy_dtod_async: extern "system" fn(CuDevPtr, CuDevPtr, usize, CuStream) -> CuResult,
@@ -431,7 +412,6 @@ mod cu {
         pub cu_mem_free_host: extern "system" fn(*mut c_void) -> CuResult,
         pub cu_mem_host_get_dev_ptr: extern "system" fn(*mut CuDevPtr, *mut c_void, c_uint) -> CuResult,
         pub cu_module_load_data: extern "system" fn(*mut CuModule, *const c_void) -> CuResult,
-        pub cu_module_unload: extern "system" fn(CuModule) -> CuResult,
         pub cu_module_get_function: extern "system" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
         pub cu_module_get_global: extern "system" fn(*mut CuDevPtr, *mut usize, CuModule, *const c_char) -> CuResult,
         pub cu_func_set_attribute: extern "system" fn(CuFunction, c_int, c_int) -> CuResult,
@@ -464,7 +444,6 @@ mod cu {
         pub nvrtc_log: extern "system" fn(*mut c_void, *mut c_char) -> c_int,
         pub nvrtc_destroy: extern "system" fn(*mut *mut c_void) -> c_int,
         pub cublas_create: Option<extern "system" fn(*mut CublasHandle) -> c_int>,
-        pub cublas_destroy: Option<extern "system" fn(CublasHandle) -> c_int>,
         pub cublas_set_stream: Option<extern "system" fn(CublasHandle, CuStream) -> c_int>,
         pub cublas_gemm_ex: Option<
             extern "system" fn(
@@ -484,33 +463,6 @@ mod cu {
                 *const c_void,
                 *mut c_void,
                 c_int,
-                c_int,
-                c_int,
-                c_int,
-            ) -> c_int,
-        >,
-        pub cublas_gemm_strided_batched_ex: Option<
-            extern "system" fn(
-                CublasHandle,
-                c_int,
-                c_int,
-                c_int,
-                c_int,
-                c_int,
-                *const c_void,
-                *const c_void,
-                c_int,
-                c_int,
-                i64,
-                *const c_void,
-                c_int,
-                c_int,
-                i64,
-                *const c_void,
-                *mut c_void,
-                c_int,
-                c_int,
-                i64,
                 c_int,
                 c_int,
                 c_int,
@@ -542,17 +494,15 @@ mod cu {
                 ])
                 .unwrap_or(ptr::null_mut());
 
-                let (cublas_create, cublas_destroy, cublas_set_stream, cublas_gemm_ex, cublas_gemm_strided_batched_ex) =
+                let (cublas_create, cublas_set_stream, cublas_gemm_ex) =
                     if !cublas.is_null() {
                         (
                             win::load_sym(cublas, "cublasCreate_v2").ok().map(|p| std::mem::transmute(p)),
-                            win::load_sym(cublas, "cublasDestroy_v2").ok().map(|p| std::mem::transmute(p)),
                             win::load_sym(cublas, "cublasSetStream_v2").ok().map(|p| std::mem::transmute(p)),
                             win::load_sym(cublas, "cublasGemmEx").ok().map(|p| std::mem::transmute(p)),
-                            win::load_sym(cublas, "cublasGemmStridedBatchedEx").ok().map(|p| std::mem::transmute(p)),
                         )
                     } else {
-                        (None, None, None, None, None)
+                        (None, None, None)
                     };
 
                 Ok(Self {
@@ -561,14 +511,11 @@ mod cu {
                     _cublas: cublas,
                     cu_init: std::mem::transmute(win::load_sym(nvcuda, "cuInit")?),
                     cu_device_get: std::mem::transmute(win::load_sym(nvcuda, "cuDeviceGet")?),
-                    cu_device_get_name: std::mem::transmute(win::load_sym(nvcuda, "cuDeviceGetName")?),
                     cu_device_total_mem: std::mem::transmute(win::load_sym(nvcuda, "cuDeviceTotalMem_v2")?),
                     cu_device_get_attr: std::mem::transmute(win::load_sym(nvcuda, "cuDeviceGetAttribute")?),
                     cu_ctx_create: std::mem::transmute(win::load_sym(nvcuda, "cuCtxCreate_v2")?),
                     cu_ctx_set_current: std::mem::transmute(win::load_sym(nvcuda, "cuCtxSetCurrent")?),
-                    cu_ctx_sync: std::mem::transmute(win::load_sym(nvcuda, "cuCtxSynchronize")?),
                     cu_stream_create: std::mem::transmute(win::load_sym(nvcuda, "cuStreamCreate")?),
-                    cu_stream_destroy: std::mem::transmute(win::load_sym(nvcuda, "cuStreamDestroy_v2")?),
                     cu_stream_sync: std::mem::transmute(win::load_sym(nvcuda, "cuStreamSynchronize")?),
                     cu_stream_query: std::mem::transmute(win::load_sym(nvcuda, "cuStreamQuery")?),
                     cu_stream_wait_event: std::mem::transmute(win::load_sym(nvcuda, "cuStreamWaitEvent")?),
@@ -582,9 +529,6 @@ mod cu {
                     cu_mem_free: std::mem::transmute(win::load_sym(nvcuda, "cuMemFree_v2")?),
                     cu_mem_get_info: std::mem::transmute(win::load_sym(nvcuda, "cuMemGetInfo_v2")?),
                     cu_memset_d8_async: std::mem::transmute(win::load_sym(nvcuda, "cuMemsetD8Async")?),
-                    cu_memset_d32_async: std::mem::transmute(win::load_sym(nvcuda, "cuMemsetD32Async")?),
-                    cu_memcpy_htod: std::mem::transmute(win::load_sym(nvcuda, "cuMemcpyHtoD_v2")?),
-                    cu_memcpy_dtoh: std::mem::transmute(win::load_sym(nvcuda, "cuMemcpyDtoH_v2")?),
                     cu_memcpy_htod_async: std::mem::transmute(win::load_sym(nvcuda, "cuMemcpyHtoDAsync_v2")?),
                     cu_memcpy_dtoh_async: std::mem::transmute(win::load_sym(nvcuda, "cuMemcpyDtoHAsync_v2")?),
                     cu_memcpy_dtod_async: std::mem::transmute(win::load_sym(nvcuda, "cuMemcpyDtoDAsync_v2")?),
@@ -592,7 +536,6 @@ mod cu {
                     cu_mem_free_host: std::mem::transmute(win::load_sym(nvcuda, "cuMemFreeHost")?),
                     cu_mem_host_get_dev_ptr: std::mem::transmute(win::load_sym(nvcuda, "cuMemHostGetDevicePointer_v2")?),
                     cu_module_load_data: std::mem::transmute(win::load_sym(nvcuda, "cuModuleLoadData")?),
-                    cu_module_unload: std::mem::transmute(win::load_sym(nvcuda, "cuModuleUnload")?),
                     cu_module_get_function: std::mem::transmute(win::load_sym(nvcuda, "cuModuleGetFunction")?),
                     cu_module_get_global: std::mem::transmute(win::load_sym(nvcuda, "cuModuleGetGlobal_v2")?),
                     cu_func_set_attribute: std::mem::transmute(win::load_sym(nvcuda, "cuFuncSetAttribute")?),
@@ -606,10 +549,8 @@ mod cu {
                     nvrtc_log: std::mem::transmute(win::load_sym(nvrtc, "nvrtcGetProgramLog")?),
                     nvrtc_destroy: std::mem::transmute(win::load_sym(nvrtc, "nvrtcDestroyProgram")?),
                     cublas_create,
-                    cublas_destroy,
                     cublas_set_stream,
                     cublas_gemm_ex,
-                    cublas_gemm_strided_batched_ex,
                 })
             }
         }
@@ -632,6 +573,7 @@ mod cu {
             // outside the temp folder since 7 Dec 2026 (it was emptied on the PC): a file of the old place is used once
             let old_dir = ptx_cache::old_dir(&cache_dir, &temp);
             if let Some(f) = ptx_cache::load(&cache_path, old_dir.as_deref()) {
+                debug_assert!(!f.from_old || old_dir.is_some(), "a PTX found in the old folder needs that folder");
                 if let Some(e) = &f.write_err {
                     ptx_not_cached(&cache_path, e, "a file of the old cache folder (the temp folder) serves until that folder is emptied");
                 }
@@ -695,7 +637,7 @@ mod cu {
 
     pub struct CuContextState {
         pub api: Arc<CudaApi>,
-        pub dev: CuDevice,
+        pub _dev: CuDevice,
         pub ctx: CuContext,
         pub st_main: CuStream,
         pub st_swap: CuStream,
@@ -743,7 +685,7 @@ mod cu {
                 }
                 Ok(Self {
                     api,
-                    dev,
+                    _dev: dev,
                     ctx,
                     st_main,
                     st_swap,
@@ -848,9 +790,6 @@ mod cu {
             unsafe { self.api.ck((self.api.cu_stream_sync)(self.st_main), "cuStreamSynchronize") }
         }
 
-        pub fn sync_swap(&self) -> Result<(), String> {
-            unsafe { self.api.ck((self.api.cu_stream_sync)(self.st_swap), "cuStreamSynchronize(swap)") }
-        }
 
         #[inline]
         pub fn kick(&self) {
@@ -996,12 +935,6 @@ mod json {
         pub fn as_arr(&self) -> Option<&[Val]> {
             match self {
                 Val::Arr(v) => Some(v.as_slice()),
-                _ => None,
-            }
-        }
-        pub fn as_obj(&self) -> Option<&[(String, Val)]> {
-            match self {
-                Val::Obj(v) => Some(v.as_slice()),
                 _ => None,
             }
         }
@@ -3029,44 +2962,6 @@ mod quant {
         (q2, s_sign, sc_v)
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn dot_iq3_s_q8_K_1row_c<const COLS: usize>(
-        n: usize,
-        w_row: *const u8,
-        ys: &[*const u8; 5],
-        out: &mut [f32; 5],
-    ) {
-        let nb = n / 256;
-        let lut = f16_lut_ptr();
-        let (sign8, scales_ymm) = iq3_luts();
-        let grid = IQ3S_GRID.as_ptr();
-        let mut acc = [_mm256_setzero_ps(); 5];
-        for i in 0..nb {
-            let wp = w_row.add(i * 110);
-            if i + 1 < nb {
-                _mm_prefetch(wp.add(110) as *const i8, _MM_HINT_T0);
-                _mm_prefetch(wp.add(174) as *const i8, _MM_HINT_T0);
-            }
-            let dw = *lut.add(ptr::read_unaligned(wp as *const u16).to_le() as usize);
-            let yoff = i * 292;
-            let mut si = [_mm256_setzero_si256(); 5];
-            for ib32 in 0..8 {
-                let (q2, s_sign, sc_v) = iq3s_load_q2_sign(wp, ib32, grid, sign8, scales_ymm);
-                let q8_off = yoff + 4 + ib32 * 32;
-                for m in 0..COLS {
-                    let q8 = _mm256_loadu_si256(ys[m].add(q8_off) as *const __m256i);
-                    let prod = _mm256_maddubs_epi16(q2, _mm256_sign_epi8(q8, s_sign));
-                    si[m] = _mm256_add_epi32(si[m], _mm256_madd_epi16(prod, sc_v));
-                }
-            }
-            for m in 0..COLS {
-                let dy = ptr::read_unaligned(ys[m].add(yoff) as *const f32);
-                acc[m] = _mm256_fmadd_ps(_mm256_set1_ps(dw * dy), _mm256_cvtepi32_ps(si[m]), acc[m]);
-            }
-        }
-        for m in 0..COLS { out[m] = hsum256_ps(acc[m]); }
-    }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
@@ -3816,12 +3711,6 @@ mod gguf {
                 other => other.as_i64().map(|x| x as f64),
             }
         }
-        pub fn as_bool(&self) -> Option<bool> {
-            match self {
-                MetaVal::Bool(b) => Some(*b),
-                _ => None,
-            }
-        }
         pub fn as_arr(&self) -> Option<&[MetaVal]> {
             match self {
                 MetaVal::Arr(a) => Some(a.as_slice()),
@@ -3832,7 +3721,6 @@ mod gguf {
 
     #[derive(Clone, Debug)]
     pub struct TensorInfo {
-        pub name: String,
         pub dims: Vec<usize>,
         pub ty: GgmlType,
         pub offset: usize,
@@ -3969,7 +3857,7 @@ mod gguf {
                 let n_rows: usize = dims.iter().skip(1).product();
                 let nbytes = ty.row_bytes(dims[0]) * n_rows.max(1);
                 by_name.insert(name.clone(), idx);
-                tensors.push(TensorInfo { name, dims, ty, offset, nbytes });
+                tensors.push(TensorInfo { dims, ty, offset, nbytes });
             }
             let data_start = (c.p + alignment - 1) / alignment * alignment;
             Ok(Self { mmap, version, alignment, data_start, meta, tensors, by_name })
@@ -4710,7 +4598,6 @@ mod tok {
         pub ranks: HashMap<u64, u32>, // packed (left_id << 32) | right_id -> rank
         pub eos_id: i32,
         pub eot_id: i32,
-        pub pad_id: i32,
         pub ignore_merges: bool,
         b2u: [char; 256],
         u2b: HashMap<char, u8>,
@@ -4809,7 +4696,6 @@ mod tok {
                 ranks,
                 eos_id,
                 eot_id,
-                pad_id,
                 ignore_merges,
                 b2u,
                 u2b,
@@ -5415,18 +5301,6 @@ mod cuda_src {
         pub norm_out: [u64; 3],
         pub q8_out: [u64; 3],
         pub eps: f32,
-        pub pad: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct Df2SegDesc {
-        pub q: [u64; 3],
-        pub d: [u64; 3],
-        pub y: [u64; 3],
-        pub n_out: [i32; 3],
-        pub row0: [i32; 3],
-        pub n_segs: i32,
         pub pad: i32,
     }
 
@@ -13545,12 +13419,10 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
     pub const ZPF_ATTEND_SMEM_BYTES: u32 = 2 * 64 * 136 * 2 + 64 * 3 * 16 * 4;
 
     pub struct CudaKernels {
-        pub module: CuModule,
+        pub _module: CuModule,
         pub quantize_q8_1: CuFunction,
         pub rms_norm: CuFunction,
         pub situ_rows: CuFunction,
-        pub moe_gather_f16: CuFunction,
-        pub situ_to_f16: CuFunction,
         pub moe_sum_rows: CuFunction,
         pub f32_to_f16: CuFunction,
         pub dequant_to_f16: CuFunction,
@@ -13570,7 +13442,6 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
         pub ink_ctrl_down: CuFunction,
         pub ink_ctrl_down_rows: CuFunction,
         pub ink_ctrl_down_prep: CuFunction,
-        pub ink_control3_gate: CuFunction,
         pub ink_control3_gate_rms_q8: CuFunction,
         pub ink_control3_gate_rms_q8_rows: CuFunction,
         pub ink_qkv_win: CuFunction,
@@ -13600,8 +13471,6 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
         pub moe_pack_count: CuFunction,
         pub moe_pack_prefix: CuFunction,
         pub moe_pack_emit: CuFunction,
-        pub moe_sum_add_prefill: CuFunction,
-        pub decay_uses: CuFunction,
         pub ink_softcap: CuFunction,
         pub argmax_f32: CuFunction,
         pub zha_store_q4: CuFunction,
@@ -13706,12 +13575,10 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
             set_const("c_kvalues_fp4", fp4_b)?;
 
             Ok(Self {
-                module,
+                _module: module,
                 quantize_q8_1: get_fn("quantize_q8_1_kernel")?,
                 rms_norm: get_fn("rms_norm_kernel")?,
                 situ_rows: get_fn("situ_rows_kernel")?,
-                moe_gather_f16: get_fn("moe_gather_f16_kernel")?,
-                situ_to_f16: get_fn("situ_to_f16_kernel")?,
                 moe_sum_rows: get_fn("moe_sum_rows_kernel")?,
                 f32_to_f16: get_fn("f32_to_f16_kernel")?,
                 dequant_to_f16: get_fn("dequant_to_f16_kernel")?,
@@ -13731,7 +13598,6 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
                 ink_ctrl_down: get_fn("ink_ctrl_down_kernel")?,
                 ink_ctrl_down_rows: get_fn("ink_ctrl_down_rows_kernel")?,
                 ink_ctrl_down_prep: get_fn("ink_ctrl_down_prep_kernel")?,
-                ink_control3_gate: get_fn("ink_control3_gate_kernel")?,
                 ink_control3_gate_rms_q8: get_fn("ink_control3_gate_rms_q8_kernel")?,
                 ink_control3_gate_rms_q8_rows: get_fn("ink_control3_gate_rms_q8_rows_kernel")?,
                 ink_qkv_win: get_fn("ink_qkv_win_kernel")?,
@@ -13778,8 +13644,6 @@ zha_pf_attend_tree_mma_kernel(const float* __restrict__ q, const float* __restri
                 moe_pack_count: get_fn("moe_pack_count_kernel")?,
                 moe_pack_prefix: get_fn("moe_pack_prefix_kernel")?,
                 moe_pack_emit: get_fn("moe_pack_emit_kernel")?,
-                moe_sum_add_prefill: get_fn("moe_sum_add_prefill_kernel")?,
-                decay_uses: get_fn("decay_uses_kernel")?,
                 ink_softcap: get_fn("ink_softcap_kernel")?,
                 argmax_f32: get_fn("argmax_f32_kernel")?,
                 zha_store_q4: get_fn("zha_store_q4_kernel")?,
@@ -15101,7 +14965,7 @@ mod engine {
     }
 
     pub struct ZhaLayerCache {
-        pub refs_slot_idx: usize,
+        pub _refs_slot_idx: usize,
         pub csz: usize,
         pub rcnt: usize,
         pub max_chunks: usize,
@@ -15806,7 +15670,7 @@ mod engine {
         FullDense {
             k: GpuAlloc,
             v: GpuAlloc,
-            cap: usize,
+            _cap: usize,
             fmt: KvFmt,
             k_rb: usize,
             v_rb: usize,
@@ -15865,8 +15729,8 @@ mod engine {
     pub struct ExpertSlotMeta {
         pub layer: i32,
         pub expert: i32,
-        pub gu_off: usize,
-        pub dn_off: usize,
+        pub _gu_off: usize,
+        pub _dn_off: usize,
     }
 
     /// A layer's experts take the decode path in the host's arithmetic (issue #63): IQ3_S gate/up over a Q8_K
@@ -16226,11 +16090,11 @@ mod engine {
     }
 
     pub struct HybridMoECache {
-        pub slot_pools: Vec<GpuAlloc>,
+        pub _slot_pools: Vec<GpuAlloc>,
         pub slot_addrs: Vec<u64>,
         pub slot_cap: Vec<usize>,
         pub slot_stride: usize,
-        pub max_slots: usize,
+        pub _max_slots: usize,
         pub assigned_slots: usize,
         pub resident: Vec<Vec<i32>>,       // [24][128] -> slot idx or -1
         pub h_gu_slots: Vec<Vec<u64>>,     // [24][128] -> GPU ptr or 0
@@ -16483,7 +16347,7 @@ mod engine {
             let mut resident = vec![vec![-1i32; spec.n_expert]; spec.n_layer];
             let mut h_gu_slots = vec![vec![0u64; spec.n_expert]; spec.n_layer];
             let mut h_dn_slots = vec![vec![0u64; spec.n_expert]; spec.n_layer];
-            let mut slot_meta = vec![ExpertSlotMeta { layer: -1, expert: -1, gu_off: 0, dn_off: 0 }; n_slots];
+            let mut slot_meta = vec![ExpertSlotMeta { layer: -1, expert: -1, _gu_off: 0, _dn_off: 0 }; n_slots];
             let mut layer_gpu_count = vec![0usize; spec.n_layer];
             let swap_pin = PinnedAlloc::new(cu, max_stride)?;
             let swap_pin2 = PinnedAlloc::new(cu, max_stride)?;
@@ -16519,7 +16383,7 @@ mod engine {
                 resident[il][e] = si as i32;
                 h_gu_slots[il][e] = p_gu;
                 h_dn_slots[il][e] = p_dn;
-                slot_meta[si] = ExpertSlotMeta { layer: il as i32, expert: e as i32, gu_off: 0, dn_off: lw.gu_exp_bytes };
+                slot_meta[si] = ExpertSlotMeta { layer: il as i32, expert: e as i32, _gu_off: 0, _dn_off: lw.gu_exp_bytes };
                 layer_gpu_count[il] += 1;
                 Ok(())
             };
@@ -16726,11 +16590,11 @@ mod engine {
             }));
 
             Ok(Self {
-                slot_pools,
+                _slot_pools: slot_pools,
                 slot_addrs,
                 slot_cap,
                 slot_stride,
-                max_slots: n_slots,
+                _max_slots: n_slots,
                 assigned_slots: cur_slot,
                 resident,
                 h_gu_slots,
@@ -16762,187 +16626,7 @@ mod engine {
             })
         }
 
-        fn place_expert(
-            cu: &CuContextState,
-            pool_base: CuDevPtr,
-            slot_stride: usize,
-            slot_idx: usize,
-            il: usize,
-            e: usize,
-            lw: &LayerWeights,
-            resident: &mut [Vec<i32>],
-            h_gu: &mut [Vec<u64>],
-            h_dn: &mut [Vec<u64>],
-            meta: &mut Vec<ExpertSlotMeta>,
-        ) -> Result<(), String> {
-            let p_gu = pool_base + (slot_idx * slot_stride) as u64;
-            let p_dn = p_gu + lw.gu_exp_bytes as u64;
-            let gu_b = unsafe { std::slice::from_raw_parts((lw.gu_host_ptr as *const u8).add(e * lw.gu_exp_bytes), lw.gu_exp_bytes) };
-            let dn_b = unsafe { std::slice::from_raw_parts((lw.dn_host_ptr as *const u8).add(e * lw.dn_exp_bytes), lw.dn_exp_bytes) };
-            cu.htod_async(p_gu, gu_b, cu.st_main)?;
-            cu.htod_async(p_dn, dn_b, cu.st_main)?;
-            cu.sync()?;
-            resident[il][e] = slot_idx as i32;
-            h_gu[il][e] = p_gu;
-            h_dn[il][e] = p_dn;
-            meta.push(ExpertSlotMeta { layer: il as i32, expert: e as i32, gu_off: slot_idx * slot_stride, dn_off: slot_idx * slot_stride + lw.gu_exp_bytes });
-            Ok(())
-        }
 
-        /// Grouped batched CPU MoE for 64-row prefill (handles up to 64*8=512 misses in one pass per layer).
-        pub fn run_prefill_cpu_moe(
-            &self,
-            spec: &ModelSpec,
-            lw: &LayerWeights,
-            il: usize,
-            rows: usize,
-            ids: &[i32],
-            wts: &[f32],
-            hx: &[f32],
-            skip_from: usize,
-            hy_out: &mut [f32],
-        ) -> bool {
-            let n_embd = spec.n_embd;
-            let n_ff = spec.n_ff;
-            let n_used = spec.n_used;
-            let mut grp_jobs: Vec<Vec<(usize, f32)>> = vec![Vec::new(); spec.n_expert];
-            let mut active_eids: Vec<usize> = Vec::with_capacity(spec.n_expert);
-            let mut total_jobs = 0usize;
-            for r in 0..rows {
-                for k in 0..n_used.min(skip_from) {
-                    let e = ids[r * n_used + k];
-                    if e >= 0 && (e as usize) < spec.n_expert && self.resident[il][e as usize] < 0 {
-                        let eu = e as usize;
-                        if grp_jobs[eu].is_empty() { active_eids.push(eu); }
-                        grp_jobs[eu].push((r, wts[r * n_used + k]));
-                        total_jobs += 1;
-                    }
-                }
-            }
-            if total_jobs == 0 {
-                return false;
-            }
-            let _ = quant::f16_lut_ptr();
-            let _ = quant::iq3_luts();
-            #[cfg(target_arch = "x86_64")]
-            let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-            #[cfg(not(target_arch = "x86_64"))]
-            let use_avx2 = false;
-
-            let qrb_in = lw.gu_ty.q8_act_type().row_bytes(n_embd);
-            let qrb_dn = lw.dn_ty.q8_act_type().row_bytes(n_ff);
-            let mut xq_buf = vec![0u8; rows * qrb_in];
-            for r in 0..rows {
-                quant::quantize_for_type(lw.gu_ty, &hx[r * n_embd..(r + 1) * n_embd], &mut xq_buf[r * qrb_in..(r + 1) * qrb_in]);
-            }
-            hy_out[..rows * n_embd].fill(0.0);
-
-            // Flatten job table so each active expert owns a contiguous range [job_off[u]..job_off[u]+gl)
-            let mut job_off = Vec::with_capacity(active_eids.len());
-            let mut job_row = Vec::with_capacity(total_jobs);
-            let mut job_wt = Vec::with_capacity(total_jobs);
-            for &eu in &active_eids {
-                job_off.push(job_row.len());
-                for &(r, w) in &grp_jobs[eu] {
-                    job_row.push(r);
-                    job_wt.push(w);
-                }
-            }
-            let mut h_all = vec![0.0f32; total_jobs * n_ff];
-            let mut aq_all = vec![0u8; total_jobs * qrb_dn];
-            let dn_is_q8_0 = lw.dn_ty.q8_act_type() == GgmlType::Q8_0 && (n_ff % 32 == 0);
-
-            let gu_base = lw.gu_host_ptr;
-            let gu_bytes = lw.gu_exp_bytes;
-            let gu_ty = lw.gu_ty;
-            let rb_gu = gu_ty.row_bytes(n_embd);
-            let dn_base = lw.dn_host_ptr;
-            let dn_bytes = lw.dn_exp_bytes;
-            let dn_ty = lw.dn_ty;
-            let rb_dn = dn_ty.row_bytes(n_ff);
-            let beta = spec.situ_beta;
-            let lb = spec.situ_lb;
-            let h_addr = h_all.as_mut_ptr() as usize;
-            let aq_addr = aq_all.as_mut_ptr() as usize;
-            let hy_addr = hy_out.as_mut_ptr() as usize;
-
-            let tiles_gu = n_ff / 32;
-            let total_gu_tasks = active_eids.len() * tiles_gu;
-            let next_gu = AtomicUsize::new(0);
-            self.pool.run(|_, _| {
-                let ha = unsafe { std::slice::from_raw_parts_mut(h_addr as *mut f32, total_jobs * n_ff) };
-                let aqa = unsafe { std::slice::from_raw_parts_mut(aq_addr as *mut u8, total_jobs * qrb_dn) };
-                let mut g_col = [0.0f32; 64];
-                let mut u_col = [0.0f32; 64];
-                let mut ys = [ptr::null::<u8>(); 64];
-                loop {
-                    let task = next_gu.fetch_add(1, AtomicOrd::Relaxed);
-                    if task >= total_gu_tasks { break; }
-                    let u = task / tiles_gu;
-                    let t_blk = task % tiles_gu;
-                    let r0 = t_blk * 32;
-                    let r1 = r0 + 32;
-                    let eid = active_eids[u];
-                    let j0 = job_off[u];
-                    let gl = grp_jobs[eid].len().min(64);
-                    let gu_sl = unsafe { std::slice::from_raw_parts((gu_base as *const u8).add(eid * gu_bytes), gu_bytes) };
-                    for m in 0..gl {
-                        ys[m] = xq_buf[job_row[j0 + m] * qrb_in..].as_ptr();
-                    }
-                    for rr in r0..r1 {
-                        let gw = &gu_sl[rr * rb_gu..(rr + 1) * rb_gu];
-                        let uw = &gu_sl[(n_ff + rr) * rb_gu..(n_ff + rr + 1) * rb_gu];
-                        quant::gemv_1row_cols_cpu(gu_ty, n_embd, gw, &ys[..gl], qrb_in, &mut g_col[..gl], use_avx2);
-                        quant::gemv_1row_cols_cpu(gu_ty, n_embd, uw, &ys[..gl], qrb_in, &mut u_col[..gl], use_avx2);
-                        for m in 0..gl {
-                            ha[(j0 + m) * n_ff + rr] = quant::situ(g_col[m], u_col[m], beta, lb);
-                        }
-                    }
-                    if dn_is_q8_0 {
-                        let q0 = t_blk * 34;
-                        for m in 0..gl {
-                            let j = j0 + m;
-                            quant::quantize_row_q8_0(&ha[j * n_ff + r0..j * n_ff + r1], &mut aqa[j * qrb_dn + q0..j * qrb_dn + q0 + 34]);
-                        }
-                    }
-                }
-            });
-            if !dn_is_q8_0 {
-                for j in 0..total_jobs {
-                    quant::quantize_for_type(dn_ty, &h_all[j * n_ff..(j + 1) * n_ff], &mut aq_all[j * qrb_dn..(j + 1) * qrb_dn]);
-                }
-            }
-            let tiles_dn = n_embd / 32;
-            let next_dn = AtomicUsize::new(0);
-            self.pool.run(|_, _| {
-                let aqa = unsafe { std::slice::from_raw_parts(aq_addr as *const u8, total_jobs * qrb_dn) };
-                let hy_m = unsafe { std::slice::from_raw_parts_mut(hy_addr as *mut f32, rows * n_embd) };
-                let mut d_col = [0.0f32; 64];
-                let mut ys = [ptr::null::<u8>(); 64];
-                loop {
-                    let tile = next_dn.fetch_add(1, AtomicOrd::Relaxed);
-                    if tile >= tiles_dn { break; }
-                    let r0 = tile * 32;
-                    let r1 = r0 + 32;
-                    for (u, &eid) in active_eids.iter().enumerate() {
-                        let j0 = job_off[u];
-                        let gl = grp_jobs[eid].len().min(64);
-                        let dn_sl = unsafe { std::slice::from_raw_parts((dn_base as *const u8).add(eid * dn_bytes), dn_bytes) };
-                        for m in 0..gl {
-                            ys[m] = aqa[(j0 + m) * qrb_dn..].as_ptr();
-                        }
-                        for rr in r0..r1 {
-                            let dw = &dn_sl[rr * rb_dn..(rr + 1) * rb_dn];
-                            quant::gemv_1row_cols_cpu(dn_ty, n_ff, dw, &ys[..gl], qrb_dn, &mut d_col[..gl], use_avx2);
-                            for m in 0..gl {
-                                hy_m[job_row[j0 + m] * n_embd + rr] += job_wt[j0 + m] * d_col[m];
-                            }
-                        }
-                    }
-                }
-            });
-            true
-        }
 
         /// Promotes the hottest uncached core/dense expert into the coldest GPU slot between decode steps.
         /// `decode` says which rule this call follows: the decode rule (decayed recent use, a slot taken at twice
@@ -16973,7 +16657,7 @@ mod engine {
                         self.resident[nil][ne] = slot as i32;
                         self.h_gu_slots[nil][ne] = p_gu;
                         self.h_dn_slots[nil][ne] = p_dn;
-                        self.slot_meta[slot] = ExpertSlotMeta { layer: nil as i32, expert: ne as i32, gu_off: 0, dn_off: (p_dn - p_gu) as usize };
+                        self.slot_meta[slot] = ExpertSlotMeta { layer: nil as i32, expert: ne as i32, _gu_off: 0, _dn_off: (p_dn - p_gu) as usize };
                         self.layer_gpu_count[nil] += 1;
                         if !install_dirty.contains(&nil) { install_dirty.push(nil); }
                     }
@@ -17221,13 +16905,13 @@ mod engine {
                 dirty[oil] = true;
                 if async_on {
                     // decode: the slot has no owner until the copy lands, and the install waits for the event
-                    self.slot_meta[cold_slot] = ExpertSlotMeta { layer: -1, expert: -1, gu_off: 0, dn_off: 0 };
+                    self.slot_meta[cold_slot] = ExpertSlotMeta { layer: -1, expert: -1, _gu_off: 0, _dn_off: 0 };
                     self.sw_pending.push((cold_slot, nil, ne, p_gu, p_dn));
                 } else {
                     // prefill keeps its blocking trade: the table must be right before the next chunk is staged
                     self.resident[nil][ne] = cold_slot as i32; self.h_gu_slots[nil][ne] = p_gu; self.h_dn_slots[nil][ne] = p_dn;
                     self.layer_gpu_count[nil] += 1;
-                    self.slot_meta[cold_slot] = ExpertSlotMeta { layer: nil as i32, expert: ne as i32, gu_off: 0, dn_off: gu_len };
+                    self.slot_meta[cold_slot] = ExpertSlotMeta { layer: nil as i32, expert: ne as i32, _gu_off: 0, _dn_off: gu_len };
                     dirty[nil] = true;
                 }
                 swaps += 1; self.total_swaps += 1; staged += trade_bytes;
@@ -17385,11 +17069,6 @@ mod engine {
             }
         }
 
-        pub fn clear(&mut self) {
-            self.active_tokens.clear();
-            self.active_ckpts.clear();
-            self.parked.clear();
-        }
     }
 
     // ---- DFlash2 Speculative Block-Diffusion Drafter (DF2P v1 + SM80 INT8 MMA + Q4 Codebooks) ----
@@ -17518,7 +17197,7 @@ mod engine {
         // issue #59 iteration 2: a diagnostic reserve.  STRATA8GB_DF2_RSV=<MiB> holds that much DRAM back inside the
         // drafter, so one round can hand the MoE master's free-VRAM level (187 => ~902 slots) while still reading the
         // packed weights: if acceptance returns with it, the fault is the slot count, not the weight read path.
-        pub pack_rsv: Vec<GpuAlloc>,
+        pub _pack_rsv: Vec<GpuAlloc>,
         pub total_drafts: usize,
         pub total_accepted: usize,
         pub total_rounds: usize,
@@ -17836,7 +17515,7 @@ mod engine {
                 d_toptok,
                 d_out_tok,
                 d_out_prob,
-                pack_rsv,
+                _pack_rsv: pack_rsv,
                 is_qwen4: qwen4,
                 load_peak_bytes,
                 d_tap_stage,
@@ -18943,7 +18622,7 @@ mod engine {
         // the zeroed flags never read as filled for seq 0).
         pub seq_base: usize,
         pub tick: AtomicUsize,
-        pub bg_seq: u64,
+        pub _bg_seq: u64,
         pub direct: bool,
         pub il: usize,
         pub pool_off: usize,
@@ -18951,7 +18630,7 @@ mod engine {
     impl StagerRec {
         pub fn new() -> Self {
             StagerRec { win_base: 0, n_windows: 0, exp_stride: 0, gu_len: 0, dn_len: 0, gu_host: 0, dn_host: 0,
-                flat: Vec::new(), woff: Vec::new(), seq_base: 0, tick: AtomicUsize::new(0), bg_seq: 0, direct: false, il: 0, pool_off: 0 }
+                flat: Vec::new(), woff: Vec::new(), seq_base: 0, tick: AtomicUsize::new(0), _bg_seq: 0, direct: false, il: 0, pool_off: 0 }
         }
     }
 
@@ -19050,7 +18729,7 @@ mod engine {
         pub d_dec_situ_q80: CuDevPtr,
         pub d_dec_pick_job: CuDevPtr,
         pub d_dec_zero_slots: CuDevPtr,
-        pub d_dec_own: Option<GpuAlloc>,
+        pub _d_dec_own: Option<GpuAlloc>,
         pub d_logits: GpuAlloc,
         pub d_argmax: GpuAlloc,
         pub target_topk: Option<TargetTopK>, // the verify rows' target candidates (this issue); with a draft model only
@@ -19527,7 +19206,7 @@ mod engine {
                     };
 
                     let mut zc = ZhaLayerCache {
-                        refs_slot_idx: sidx,
+                        _refs_slot_idx: sidx,
                         csz,
                         rcnt,
                         max_chunks,
@@ -19628,7 +19307,7 @@ mod engine {
                     kvs.push(VisitKv::FullDense {
                         k: GpuAlloc::zero(&cu, cap * k_rb)?,
                         v: GpuAlloc::zero(&cu, cap * v_rb)?,
-                        cap,
+                        _cap: cap,
                         fmt: opts.kv_fmt,
                         k_rb,
                         v_rb,
@@ -19866,7 +19545,7 @@ mod engine {
                 d_dec_situ_q80: d_dec_base + (8 * (n_embd / 256) * 292) as u64,
                 d_dec_pick_job: d_dec_base + (8 * (n_embd / 256) * 292 + 64 * (n_ff / 32) * 34) as u64,
                 d_dec_zero_slots: d_dec_base + (8 * (n_embd / 256) * 292 + 64 * (n_ff / 32) * 34 + 64 * 4) as u64,
-                d_dec_own,
+                _d_dec_own: d_dec_own,
                 d_logits: GpuAlloc::zero(&cu, 8 * spec.n_vocab * 4)?,
                 d_argmax: GpuAlloc::zero(&cu, 8 * 4)?,
                 target_topk: if opts.draft_model.is_some() {

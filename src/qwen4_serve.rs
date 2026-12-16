@@ -719,6 +719,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         if drafts != drafts_max { format!("; spec.drafts {} a step", drafts) } else { String::new() }
     );
     eprintln!("[qwen4-serve] {}", line);
+    eprintln!("[qwen4-serve] {}", crate::qwen4::feature_counters_line());
     if scan.calls() > 0 {
         // a live round sees at a glance whether the model's answer became tool calls or stayed text
         eprintln!("[qwen4-serve] request {}: {} tool call(s), finishing {:?}", n, scan.calls(), finish);
@@ -761,6 +762,7 @@ fn handle_job(model: &Model<'_>, tok: &Tokenizer, s: &mut TcpStream, body: &[u8]
         ("dflash2_gpu_tap_rows", Val::Num(mtp_stats.df2_gpu_tap_rows as f64)),
         ("dflash2_drafted", Val::Num(dr as f64)),
         ("dflash2_accepted", Val::Num(acc as f64)),
+        ("feature_counters", Val::Str(crate::qwen4::feature_counters_line())),
     ]);
     // the OpenAI usage of section C for the chat API; `POST /v1/completions` keeps its old object
     let usage = if job == Job::Raw {

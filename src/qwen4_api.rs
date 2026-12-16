@@ -447,6 +447,7 @@ pub enum ToolChoice {
 }
 
 /// The template's prompt for a conversation, with the generation prompt (`add_generation_prompt=true`).
+#[cfg(test)]
 pub fn render_template(messages: &[Val], tools: Option<&[Val]>, effort: &str, preserve_thinking: bool) -> Result<String, String> {
     render_template_choice(messages, tools, effort, preserve_thinking, &ToolChoice::Auto)
 }
@@ -1784,6 +1785,7 @@ pub fn turn_key(before: u64, content: &str) -> u64 {
 }
 
 /// The key of the message at `i` when it is a text turn: the digest of the messages before it and its own text.
+#[cfg(test)]
 pub fn turn_key_at(messages: &[Val], i: usize) -> u64 {
     let before = digest_of(&messages[..i.min(messages.len())]);
     turn_key(before, &messages.get(i).map(message_text).unwrap_or_default())
