@@ -1197,15 +1197,9 @@ fn pcie_pick(experts: &[(usize, usize)], slots: usize, cpu_us: f64, dma_us: f64,
     v.into_iter().map(|x| x.0).collect()
 }
 
-/// The arguments of this layer's `q4_moe_gu5` / `q4_moe_down5` launches, published by the engine thread before it rings
-/// (fused path only). The bell thread launches the same kernels with its staging table and `hout` as the output.
-#[derive(Clone, Copy)]
-struct SplitArgs { gu: usize, down: usize, ty_gu: i32, ty_d: i32, down_off: i64, ids: u64, mq8: u64, ge: u64, dsh: u64, sh_gu_ty: i32, sh_gu_w: u64, sh_d_ty: i32, sh_d_w: u64 }
-
 static PCIE_RINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PCIE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PCIE_CPU_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // distinct, rings that split
-static PCIE_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);   // the side stream after the CPU
 static PCIE_CPU_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);    // the CPU part of those rings
 
 /// The split's counters since the last reset, one line (nothing when no ring split).
@@ -1213,9 +1207,9 @@ fn pcie_line() {
     use std::sync::atomic::Ordering::Relaxed;
     let rings = PCIE_RINGS.load(Relaxed);
     if rings == 0 { return; }
-    eprintln!("[qwen4] PCIe split: {} rings split, {:.1} experts a ring over PCIe and {:.1} on the CPU; CPU part {:.0} us a ring, then {:.0} us waiting for the card",
+    eprintln!("[qwen4] PCIe split: {} rings split, {:.1} experts a ring over PCIe and {:.1} on the CPU; the CPU part {:.0} us a ring",
         rings, PCIE_EXPERTS.load(Relaxed) as f64 / rings as f64, PCIE_CPU_EXPERTS.load(Relaxed) as f64 / rings as f64,
-        PCIE_CPU_NS.load(Relaxed) as f64 / 1e3 / rings as f64, PCIE_WAIT_NS.load(Relaxed) as f64 / 1e3 / rings as f64);
+        PCIE_CPU_NS.load(Relaxed) as f64 / 1e3 / rings as f64);
 }
 
 struct PcieSplit {
@@ -1228,13 +1222,15 @@ struct PcieSplit {
     slot_bytes: usize,
     cfg: PcieCfg,
     eligible: Vec<bool>, // a layer whose three expert tensors are registered
-    dout: u64,
-    args: Mutex<Vec<Option<SplitArgs>>>,
+    flag_host: usize,    // pinned: [ring, experts staged], copied after the weights
+    flag_dev: GpuAlloc,  // what q4_split_wait spins on
+    // the engine thread queued q4_split_wait for the layer (fused path, eligible): then every ring of it gets its flag
+    armed: Vec<std::sync::atomic::AtomicBool>,
     off: std::sync::atomic::AtomicBool,
 }
 
 impl PcieSplit {
-    fn new(g: &Gpu, cfg: PcieCfg, layers: &[Layer], slot_bytes: usize, dout: u64) -> Result<Self, String> {
+    fn new(g: &Gpu, cfg: PcieCfg, layers: &[Layer], slot_bytes: usize) -> Result<Self, String> {
         let api = std::sync::Arc::clone(&g.cu.api);
         // 1. register the expert tensors, layer by layer from the first, within the budget. Tensors share a page at their
         //    ends: a range is clipped where it meets one already registered (a copy across the seam still works).
@@ -1244,7 +1240,6 @@ impl PcieSplit {
         let mut total = 0usize;
         let t0 = Instant::now();
         'layers: for (il, l) in layers.iter().enumerate() {
-            let mut ok = true;
             for m in [&l.gate_exps, &l.up_exps, &l.down_exps] {
                 let lo = m.data.as_ptr() as usize & !4095;
                 let hi = (m.data.as_ptr() as usize + m.data.len() + 4095) & !4095;
@@ -1258,13 +1253,13 @@ impl PcieSplit {
                 let r = unsafe { (api.cu_mem_host_register)(a as *mut std::ffi::c_void, b - a, 0x08 | 0x02) };
                 if r != 0 {
                     eprintln!("[qwen4] PCIe split: registering layer {il} stopped (CUresult {r}) after {:.2} GB", total as f64 / 1e9);
-                    ok = false;
                     break 'layers;
                 }
                 done.push((a, b));
                 total += b - a;
             }
-            eligible[il] = ok;
+            // reached only when all three tensors of the layer are registered (a break above leaves it false)
+            eligible[il] = true;
         }
         let n_ok = eligible.iter().filter(|&&e| e).count();
         if n_ok == 0 {
@@ -1285,62 +1280,86 @@ impl PcieSplit {
         unsafe { api.ck((api.cu_stream_create)(&mut st, 1), "PCIe split stream")? };
         let (sh, _) = g.cu.alloc_pinned(256 * 8)?;
         let stab_dev = GpuAlloc::zero(&g.cu, 256 * 8)?;
+        let (fh, _) = g.cu.alloc_pinned(16)?;
+        let flag_dev = GpuAlloc::zero(&g.cu, 16)?;
         eprintln!("[qwen4] PCIe split on (QWEN4_PCIE_SPLIT=1): {:.2} GB of experts registered in {:.2} s, layers with direct copies {} of {}, {} staging slots off the cache; cost model cpu {:.0} us, copy {:.0} us an expert, fixed {:.0} us",
             total as f64 / 1e9, t0.elapsed().as_secs_f64(), n_ok, layers.len(), cfg.slots, cfg.cpu_us, cfg.dma_us, cfg.fixed_us);
         Ok(Self { api, ctx: g.cu.ctx as usize, stream: st as usize, stab_host: sh as usize, stab_dev, stage, slot_bytes, cfg,
-            eligible, dout, args: Mutex::new(vec![None; layers.len()]), off: std::sync::atomic::AtomicBool::new(false) })
+            eligible, flag_host: fh as usize, flag_dev, armed: (0..layers.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            off: std::sync::atomic::AtomicBool::new(false) })
     }
 
     fn bind(&self) {
         unsafe { let _ = (self.api.cu_ctx_set_current)(self.ctx as crate::cu::CuContext); }
     }
 
-    fn publish(&self, il: usize, a: Option<SplitArgs>) {
-        if let Some(slot) = self.args.lock().unwrap().get_mut(il) { *slot = a; }
+    /// Whether the engine thread queues q4_split_wait for layer `il`, and records it for the bell thread. The two must
+    /// agree on every layer: a wait without its flag would end late (a second) and fail the engine.
+    fn arm(&self, il: usize, fused: bool) -> bool {
+        let on = fused && self.eligible.get(il).copied().unwrap_or(false);
+        if let Some(a) = self.armed.get(il) { a.store(on, std::sync::atomic::Ordering::Relaxed); }
+        on
     }
 
     /// Queue the PCIe share of ring `jobs` on the side stream; the experts it took. Nothing taken: empty. On an error the
     /// split turns itself off, and whatever was queued is waited for, so the CPU then overwrites every row it might
     /// have touched.
-    fn launch(&self, il: usize, rows: usize, jobs: &[(usize, usize)], l: &BellLayer, k: usize, ff: usize, ne: usize) -> Vec<usize> {
+    fn launch(&self, il: usize, ring: u32, jobs: &[(usize, usize)], l: &BellLayer, ff: usize, ne: usize) -> Vec<usize> {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.off.load(Relaxed) || !self.eligible.get(il).copied().unwrap_or(false) {
-            return Vec::new();
+        if !self.armed.get(il).map(|a| a.load(Relaxed)).unwrap_or(false) {
+            return Vec::new(); // no wait queued for this layer: nothing may be staged, no flag is expected
         }
-        let Some(a) = self.args.lock().unwrap().get(il).copied().flatten() else { return Vec::new() };
         let mut cnt: Vec<(usize, usize)> = Vec::new();
         for &(e, _) in jobs {
             match cnt.iter_mut().find(|c| c.0 == e) { Some(c) => c.1 += 1, None => cnt.push((e, 1)) }
         }
-        let pick = pcie_pick(&cnt, self.cfg.slots, self.cfg.cpu_us, self.cfg.dma_us, self.cfg.fixed_us);
-        if pick.is_empty() {
-            return pick;
-        }
-        match unsafe { self.enqueue(&a, rows, &pick, l, k, ff, ne) } {
-            Ok(()) => {
+        let pick = if self.off.load(Relaxed) { Vec::new() } else { pcie_pick(&cnt, self.cfg.slots, self.cfg.cpu_us, self.cfg.dma_us, self.cfg.fixed_us) };
+        let staged = if pick.is_empty() { Ok(()) } else { unsafe { self.enqueue(&pick, l, ff, ne) } };
+        // the flag always follows (0 experts when none were staged or the copies failed): the card waits for it
+        let n = if staged.is_ok() { pick.len() } else { 0 };
+        let flagged = unsafe { self.flag(ring, n) };
+        match (staged, flagged) {
+            (Ok(()), Ok(())) if n > 0 => {
                 PCIE_RINGS.fetch_add(1, Relaxed);
-                PCIE_EXPERTS.fetch_add(pick.len() as u64, Relaxed);
-                PCIE_CPU_EXPERTS.fetch_add((cnt.len() - pick.len()) as u64, Relaxed);
+                PCIE_EXPERTS.fetch_add(n as u64, Relaxed);
+                PCIE_CPU_EXPERTS.fetch_add((cnt.len() - n) as u64, Relaxed);
                 pick
             }
-            Err(e) => {
+            (Ok(()), Ok(())) => Vec::new(),
+            (s, f) => {
+                // the CPU takes every expert of this ring; with the flag lost too the card's wait ends late and the
+                // engine fails at its next hybrid layer, as for a ring the host never answered
                 self.off.store(true, Relaxed);
-                let _ = self.wait();
-                eprintln!("[qwen4] PCIe split turned off: {e}");
+                eprintln!("[qwen4] PCIe split turned off: {:?} {:?}", s.err(), f.err());
                 Vec::new()
             }
         }
     }
 
-    unsafe fn enqueue(&self, a: &SplitArgs, rows: usize, pick: &[usize], l: &BellLayer, k: usize, ff: usize, ne: usize) -> Result<(), String> {
+    unsafe fn flag(&self, ring: u32, n: usize) -> Result<(), String> {
+        let st = self.stream as crate::cu::CuStream;
+        let fh = self.flag_host as *mut u32;
+        *fh = ring;
+        *fh.add(1) = n as u32;
+        self.api.ck((self.api.cu_memcpy_htod_async)(self.flag_dev.ptr, fh as *const std::ffi::c_void, 8, st), "PCIe split flag")?;
+        // hand the queued copies to WDDM now, not at some later sync
+        let _ = (self.api.cu_stream_query)(st);
+        Ok(())
+    }
+
+    /// The staging table and the weights of `pick`, in that order, on the side stream (copies only).
+    unsafe fn enqueue(&self, pick: &[usize], l: &BellLayer, ff: usize, ne: usize) -> Result<(), String> {
         let api = &self.api;
         let st = self.stream as crate::cu::CuStream;
         let stab = self.stab_host as *mut u64;
         std::ptr::write_bytes(stab, 0, 256);
         for (j, &e) in pick.iter().enumerate() {
-            if e >= 256 { return Err(format!("expert {e}")); }
+            if e >= 256 || j >= self.cfg.slots { return Err(format!("expert {e} in slot {j}")); }
+            *stab.add(e) = self.stage + (j * self.slot_bytes) as u64;
+        }
+        api.ck((api.cu_memcpy_htod_async)(self.stab_dev.ptr, stab as *const std::ffi::c_void, 256 * 8, st), "PCIe split table")?;
+        for (j, &e) in pick.iter().enumerate() {
             let dst = self.stage + (j * self.slot_bytes) as u64;
-            *stab.add(e) = dst;
             let mut o = 0usize;
             for p in [l.gate.expert(e, ff).data, l.up.expert(e, ff).data, l.down.expert(e, ne).data] {
                 if o + p.len() > self.slot_bytes { return Err("an expert larger than a slot".into()); }
@@ -1348,27 +1367,8 @@ impl PcieSplit {
                 o += p.len();
             }
         }
-        api.ck((api.cu_memcpy_htod_async)(self.stab_dev.ptr, stab as *const std::ffi::c_void, 256 * 8, st), "PCIe split table")?;
-        let pairs = rows * k;
-        let launch = |f: usize, grid: (u32, u32), block: u32, args: &mut [*mut std::ffi::c_void]| -> Result<(), String> {
-            api.ck((api.cu_launch_kernel)(f as crate::cu::CuFunction, grid.0, grid.1, 1, block, 1, 1, 0, st, args.as_mut_ptr(), std::ptr::null_mut()), "PCIe split kernel")
-        };
-        // gate|up of the staged experts' pairs only: grid y = pairs leaves out the shared expert, and every pair whose
-        // expert is not staged reads 0 from this table and returns (the main stream's kernels computed those, or the CPU does)
-        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
-            (a.ty_gu, self.stab_dev.ptr, a.ids, a.mq8, a.ge, k as i32, ne as i32, (2 * ff) as i32, pairs as i32, a.sh_gu_ty, a.sh_gu_w);
-        launch(a.gu, ((2 * ff / 16) as u32, pairs as u32), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10)])?;
-        // down, unweighted, into hout's rows of those pairs: the rows the combine reads for a missed pair
-        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8, mut b9, mut b10, mut b11) =
-            (a.ty_d, self.stab_dev.ptr, a.ids, a.ge, self.dout, ff as i32, ne as i32, pairs as i32, a.down_off, a.sh_d_ty, a.sh_d_w, a.dsh);
-        launch(a.down, ((ne / 32) as u32, pairs as u32), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8), cp(&mut b9), cp(&mut b10), cp(&mut b11)])?;
-        // hand the queued work to WDDM now, or it may wait for the sync below and nothing would overlap the CPU
-        let _ = (api.cu_stream_query)(st);
         Ok(())
     }
-
-    fn wait(&self) -> Result<(), String> {
-        unsafe { self.api.ck((self.api.cu_stream_sync)(self.stream as crate::cu::CuStream), "PCIe split sync") }
     }
 }
 
@@ -1628,7 +1628,7 @@ impl CpuMoe {
                 hx: hx as usize, hout: hout as usize, hids: hids as usize,
                 layers: layers.iter().map(BellLayer::of).collect(), ne, ff, k,
                 split: match pcie_cfg() {
-                    Some(cfg) => match PcieSplit::new(g, cfg, layers, slot_bytes, dout as u64) {
+                    Some(cfg) => match PcieSplit::new(g, cfg, layers, slot_bytes) {
                         Ok(sp) => Some(sp),
                         Err(e) => { eprintln!("[qwen4] PCIe split off: {e}"); None }
                     },
@@ -1887,7 +1887,7 @@ impl BellShared {
                 let x = unsafe { std::slice::from_raw_parts(self.hx as *const f32, rows * self.ne) };
                 // QWEN4_PCIE_SPLIT=1: the PCIe share is queued first, so its copies run while the CPU computes the rest
                 let on_card: Vec<usize> = match self.split.as_ref() {
-                    Some(sp) => sp.launch(il, rows, &js, l, self.k, self.ff, self.ne),
+                    Some(sp) => sp.launch(il, r, &js, l, self.ff, self.ne), // r: the ring this answers
                     None => Vec::new(),
                 };
                 let mk = |sel: &dyn Fn(usize) -> bool| -> Vec<crate::qwen4_cpu::CpuExpert> {
@@ -1897,24 +1897,14 @@ impl BellShared {
                 let mut sc = self.scratch.lock().unwrap();
                 // a debug build catches a panic here and still gives the ack; the release profile of this crate aborts on a
                 // panic, so there the process ends at once (the card's own bound of a second ends each of its waits)
-                let mut run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &list)));
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &list)));
                 let m = list.len().min(HYB_PAIRS);
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 CPU_HISTN[m].fetch_add(1, Relaxed);
                 self.cpu_experts.fetch_add(list.len() as u64, Relaxed);
+                // the staged experts' rows come from the card's own kernels, after q4_split_wait, before the combine
                 if !on_card.is_empty() {
                     PCIE_CPU_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-                    let tw = Instant::now();
-                    let waited = self.split.as_ref().unwrap().wait();
-                    PCIE_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Relaxed);
-                    if let Err(e) = waited {
-                        // the card's rows of these pairs may be missing: the CPU computes them, and the split stays off
-                        eprintln!("[qwen4] PCIe split turned off: {e}");
-                        self.split.as_ref().unwrap().off.store(true, Relaxed);
-                        let rest = mk(&|e| on_card.contains(&e));
-                        let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &rest)));
-                        if r2.is_err() { run = r2; }
-                    }
                 }
                 jobs = js;
                 // the GPU timer's per-unit counter: `moe` returns the units it computed (the price is per unit)
@@ -6776,6 +6766,31 @@ extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_hb(float* __
     float inv = rsqrtf(block_sum(ss, part) / (float)ne + eps);
     float* y = xn + (size_t)r * ne;
     for (int i = threadIdx.x; i < ne; i += blockDim.x) y[i] = x[i] * inv * w[h * ne + i];
+}
+
+// QWEN4_PCIE_SPLIT (issue 81), on the main stream right before the staged experts' gate|up and down: thread 0 waits until
+// the copy engine wrote this layer's ring into flag[0]. The bell thread queues the staging table, the weights and then the
+// flag on its own stream, all copies, so this wait never depends on a kernel of another stream (WDDM does not promise
+// that one runs while a kernel of this stream spins). Bounded as the combine's wait is. flag[1] is how many experts were
+// staged; with no ring, none staged, or a wait that ended late or aborted, the table is zeroed and the staged kernels
+// compute nothing (each of their blocks reads 0 for its pair's expert and returns).
+extern "C" __global__ void q4_split_wait(const uint32_t* seq, const volatile uint32_t* flag, unsigned long long* stab, Q4Bell* bell) {
+    __shared__ int go;
+    if (threadIdx.x == 0) {
+        uint32_t s = seq[1];
+        int ok = 0;
+        if (s != 0u) {
+            unsigned long long t0 = q4_globaltimer();
+            while (flag[0] != s && !bell->abort_flag && !bell->late) {
+                __nanosleep(500);
+                if (q4_globaltimer() - t0 > Q4_BELL_WAIT_NS) { bell->late = 1; __threadfence_system(); break; }
+            }
+            ok = (flag[0] == s && flag[1] != 0u) ? 1 : 0;
+        }
+        go = ok;
+    }
+    __syncthreads();
+    if (!go) for (int i = threadIdx.x; i < 256; i += blockDim.x) stab[i] = 0ull;
 }
 
 // MoE combine (routed experts * weights + gated shared expert) + residual add + next block's grouped RMSNorm
@@ -12420,7 +12435,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, attn_stream_tc: usize, attn_stream_merge: usize, attn_stream_finish: usize, pf_stream_gate: usize, pf_stream_gate_scatter: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, attn_stream_tc: usize, attn_stream_merge: usize, attn_stream_finish: usize, pf_stream_gate: usize, pf_stream_gate_scatter: usize, split_wait: usize,
 }
 
 impl Fns {
@@ -13027,7 +13042,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, attn_stream_tc: get("q4_pf_stream_attn_tc")?, attn_stream_merge: get("q4_pf_stream_merge_tc")?, attn_stream_finish: get("q4_pf_stream_finish")?, pf_stream_gate: get("q4_pf_stream_gate")?, pf_stream_gate_scatter: get("q4_pf_stream_gate_scatter")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, attn_stream_tc: get("q4_pf_stream_attn_tc")?, attn_stream_merge: get("q4_pf_stream_merge_tc")?, attn_stream_finish: get("q4_pf_stream_finish")?, pf_stream_gate: get("q4_pf_stream_gate")?, pf_stream_gate_scatter: get("q4_pf_stream_gate_scatter")?, split_wait: get("q4_split_wait")?,
         };
         // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
         // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
@@ -13968,7 +13983,7 @@ impl<'a> Model<'a> {
         let mut anchor = sample(logits, sp, &st.tokens, cnt, rng);
         let mut emitted = 0;
         let mut stats = MtpStats::new(drafts);
-        for c in [&PCIE_RINGS, &PCIE_EXPERTS, &PCIE_CPU_EXPERTS, &PCIE_WAIT_NS, &PCIE_CPU_NS] { c.store(0, std::sync::atomic::Ordering::Relaxed); }
+        for c in [&PCIE_RINGS, &PCIE_EXPERTS, &PCIE_CPU_EXPERTS, &PCIE_CPU_NS] { c.store(0, std::sync::atomic::Ordering::Relaxed); }
         while emitted < n_gen && !stop.contains(&anchor) {
             let width = drafts.min(n_gen - emitted - 1).min(resident.max_ctx.saturating_sub(st.pos + 1));
             if width == 0 {
@@ -15826,6 +15841,7 @@ impl<'a> Model<'a> {
         // QWEN4_BELL=1: the card decides the misses from the device table, as this layer's expert kernels read it, and rings.
         // A host thread computes them while this thread queues the rest of the layer: no wait below, no CPU job here.
         let bell = cm.bell.as_ref();
+        let mut split_armed = false;
         if let Some(b) = bell {
             if let Some(m) = cm.bell_failure() {
                 panic!("the bell thread did not answer a ring: {m}");
@@ -15833,15 +15849,8 @@ impl<'a> Model<'a> {
             if hybrid_fused(t, k) {
                 b.combine.store(true, Relaxed);
             }
-            if let Some(sp) = b.shared.split.as_ref() {
-                // QWEN4_PCIE_SPLIT=1: what the bell thread needs to run this layer's expert kernels on its staged experts.
-                // Only the fused path launches q4_moe_gu5/q4_moe_down5 with these buffers; elsewhere the CPU takes every miss.
-                sp.publish(il, if fuse2 {
-                    Some(SplitArgs { gu: r.f.moe_gu5, down: r.f.moe_down5, ty_gu: l.gate_exps.ty as i32, ty_d: l.down_exps.ty as i32,
-                        down_off: (ff * (l.gate_exps.rb + l.up_exps.rb)) as i64, ids: r.ids.ptr, mq8: r.mq8.ptr, ge: r.ge.ptr, dsh: r.dsh.ptr,
-                        sh_gu_ty: l.cat_sh.dev_ty as i32, sh_gu_w: l.cat_sh.dev, sh_d_ty: l.down_sh.dev_ty as i32, sh_d_w: l.down_sh.dev })
-                } else { None });
-            }
+            // QWEN4_PCIE_SPLIT=1: armed before the ring, so the bell thread knows a wait is queued for this layer
+            split_armed = b.shared.split.as_ref().map(|sp| sp.arm(il, fuse2)).unwrap_or(false);
             let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5) = (r.ids.ptr, r.wts.ptr, pairs as i32, t as i32, k as i32, il as i32);
             let (mut b6, mut b7, mut b8, mut b9) = (cm.dtab.ptr + (il * 256 * 8) as u64, r.mixed.ptr, cm.dx, ne as i32);
             let (mut b10, mut b11, mut b12) = (b.dev, b.seq.ptr, b.mask.ptr);
@@ -15868,6 +15877,20 @@ impl<'a> Model<'a> {
             let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8, mut b9, mut b10, mut b11) =
                 (ty_d, tab, r.ids.ptr, r.ge.ptr, r.ed.ptr, ff as i32, ne as i32, pairs as i32, down_off, l.down_sh.dev_ty as i32, l.down_sh.dev, r.dsh.ptr);
             self.rl(down, ((ne / 32) as u32, (pairs + t) as u32, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8), cp(&mut b9), cp(&mut b10), cp(&mut b11)]);
+            if split_armed {
+                // QWEN4_PCIE_SPLIT=1: the staged experts, in stream order before the combine. The wait spins on a word the
+                // copy engine writes (never on another stream's kernel); then the same two kernels with the staging table,
+                // the routed pairs only (grid y = pairs), down rows into hout, the rows the combine reads for a missed pair.
+                let (b, sp) = (bell.unwrap(), bell.unwrap().shared.split.as_ref().unwrap());
+                let (mut w0, mut w1, mut w2, mut w3) = (b.seq.ptr, sp.flag_dev.ptr, sp.stab_dev.ptr, b.dev);
+                self.rl(r.f.split_wait, (1, 1, 1), 32, &mut [cp(&mut w0), cp(&mut w1), cp(&mut w2), cp(&mut w3)]);
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
+                    (ty_gu, sp.stab_dev.ptr, r.ids.ptr, r.mq8.ptr, r.ge.ptr, k as i32, ne as i32, (2 * ff) as i32, pairs as i32, l.cat_sh.dev_ty as i32, l.cat_sh.dev);
+                self.rl(r.f.moe_gu5, ((2 * ff / 16) as u32, pairs as u32, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10)]);
+                let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8, mut b9, mut b10, mut b11) =
+                    (ty_d, sp.stab_dev.ptr, r.ids.ptr, r.ge.ptr, cm.dout, ff as i32, ne as i32, pairs as i32, down_off, l.down_sh.dev_ty as i32, l.down_sh.dev, r.dsh.ptr);
+                self.rl(r.f.moe_down5, ((ne / 32) as u32, pairs as u32, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8), cp(&mut b9), cp(&mut b10), cp(&mut b11)]);
+            }
         } else {
         self.rmv(&l.cat_sh, r.mixed.ptr, r.mq8.ptr, sh_gu, t);
         let ids4 = |ty: i32, x: u64, y: u64, every: usize, n_in: usize, n_out: usize, woff: i64| {
