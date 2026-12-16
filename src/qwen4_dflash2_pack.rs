@@ -63,9 +63,6 @@ pub const EXPECTED_VOCAB: usize = 248320;
 pub const EXPECTED_ROPE_THETA: f64 = 10000000.0;
 pub const EXPECTED_EPS: f64 = 1e-6;
 pub const EXPECTED_TAPS: [usize; 5] = [19, 23, 27, 31, 35];
-/// Official conv kernel_projection output width:
-/// 2 * conv_kernel * (hidden / conv_group) = 2 * 2 * (2048 / 16) = 512.
-pub const EXPECTED_CONV_OUT: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TensorDtype {
@@ -255,10 +252,12 @@ impl Qwen4Dflash2Config {
         self.taps.len() * self.hidden
     }
     /// Bytes of one selector codebook row (Q4_0, not tiled).
+    #[cfg(test)]
     pub fn codebook_row_bytes(&self) -> usize {
         (self.rank / 32) * 18
     }
     /// Draft tokens proposed per block pass (block includes the anchor token).
+    #[cfg(test)]
     pub fn ndraft(&self) -> usize {
         self.block - 1
     }
@@ -338,6 +337,7 @@ pub struct Qwen4Dflash2Pack {
 
 impl Qwen4Dflash2Pack {
     pub(crate) fn image(&self) -> &[u8] {
+        debug_assert!(self.blob_start <= self.data.len(), "DF2P image is shorter than its index");
         &self.data
     }
 
@@ -449,12 +449,6 @@ impl Qwen4Dflash2Pack {
         Ok(Qwen4Dflash2Pack { cfg, tensors, blob_start, data })
     }
 
-    /// [`Self::open_bytes`] plus the full official tensor-set check.
-    pub fn open_official_bytes(data: Vec<u8>) -> Result<Self, String> {
-        let pack = Self::open_bytes(data)?;
-        pack.validate_official_tensors()?;
-        Ok(pack)
-    }
 
     /// Read a pack file (size-capped by [`MAX_PACK_BYTES`]) and parse it
     /// structurally. See [`Self::open_official_bytes`] for the full check.
@@ -517,6 +511,7 @@ impl Qwen4Dflash2Pack {
     pub fn config(&self) -> &Qwen4Dflash2Config {
         &self.cfg
     }
+    #[cfg(test)]
     pub fn tensor_count(&self) -> usize {
         self.tensors.len()
     }
@@ -529,6 +524,7 @@ impl Qwen4Dflash2Pack {
         names
     }
     /// Raw stored bytes of a tensor, whatever its dtype.
+    #[cfg(test)]
     pub fn tensor_slice(&self, name: &str) -> Result<(&TensorInfo, &[u8]), String> {
         let t = self
             .tensors
@@ -541,6 +537,7 @@ impl Qwen4Dflash2Pack {
     /// A Q4_0 matrix in plain row order (the converter's layout). The caller
     /// tiles it for the tensor-core GEMM; tiling here would hide the padding
     /// the tile kernel applies to the last 16-row group.
+    #[cfg(test)]
     pub fn matrix_q4_0(&self, name: &str) -> Result<(&TensorInfo, &[u8]), String> {
         let (t, bytes) = self.tensor_slice(name)?;
         if t.dtype != TensorDtype::Q4_0 {
@@ -552,55 +549,11 @@ impl Qwen4Dflash2Pack {
         Ok((t, bytes))
     }
 
-    /// One selector codebook (predecessor or successor) in plain Q4_0 row
-    /// order: `vocab` rows of [`Qwen4Dflash2Config::codebook_row_bytes`]
-    /// bytes each. This is the `df2_q4at` layout; do not tile it.
-    pub fn codebook_q4_0(&self, name: &str) -> Result<(&TensorInfo, &[u8]), String> {
-        let (t, bytes) = self.tensor_slice(name)?;
-        if name != "candidate_selector.predecessor_codebook"
-            && name != "candidate_selector.successor_codebook"
-        {
-            return Err(format!("Qwen4 DF2P tensor {name} is not a selector codebook"));
-        }
-        if t.dtype != TensorDtype::Q4_0 || t.rows != self.cfg.vocab || t.cols != self.cfg.rank {
-            return Err(format!(
-                "Qwen4 DF2P codebook {name} is {} {}x{}, expected q4_0 {}x{}",
-                t.dtype.as_str(),
-                t.rows,
-                t.cols,
-                self.cfg.vocab,
-                self.cfg.rank
-            ));
-        }
-        Ok((t, bytes))
-    }
 
-    /// Dequantized copy of a Q4_0 matrix (owned f32, row-major [rows, cols]).
-    ///
-    /// Adapter for the CPU-reference forward in `src/qwen4_dflash2.rs`, whose
-    /// `Df2Matrix` data variants are F32 / BF16 / Q8_0: integration builds
-    /// `Df2Matrix::f32(rows, cols, &self.matrix_f32(name)?)` from these
-    /// values (keeping the Vecs alive for the runtime's lifetime). That
-    /// materialises 4 bytes a weight (~1.6 GB for the whole official file),
-    /// so it is the correctness path only. The GPU fast path must consume
-    /// [`Self::matrix_q4_0`] / [`Self::codebook_q4_0`] slices directly and
-    /// tile on device; a Q4_0 variant in the forward's `Df2Data` would also
-    /// read these slices with zero extra RAM (block decode identical to
-    /// [`dequant_q4_0`]). Field mapping for the forward's `DFlash2Weights`:
-    /// fc.weight -> fc, hidden_norm.weight -> hidden_norm, norm.weight ->
-    /// final_norm, candidate_selector.hidden_projection.weight ->
-    /// selector_hidden_proj, the two codebooks -> pred/succ_codebook, and
-    /// per layer the input/post layernorms, q/k norms, q/k/v/o/gate/up/down
-    /// projections, conv kernel_projections and base kernels by their pack
-    /// names. The base_kernel f32 bytes are the flattened [2, conv_kernel,
-    /// hidden] tensor the forward expects (8192 values).
-    pub fn matrix_f32(&self, name: &str) -> Result<Vec<f32>, String> {
-        let (t, bytes) = self.matrix_q4_0(name)?;
-        dequant_q4_0(bytes, t.rows, t.cols)
-    }
 
     /// Stored bytes of an f32 vector tensor (norms, base kernels), ready to
     /// upload verbatim.
+    #[cfg(test)]
     pub fn f32_tensor_bytes(&self, name: &str) -> Result<(&TensorInfo, &[u8]), String> {
         let (t, bytes) = self.tensor_slice(name)?;
         if t.dtype != TensorDtype::F32 {
@@ -610,6 +563,7 @@ impl Qwen4Dflash2Pack {
     }
 
     /// Decoded f32 values of an f32 vector tensor (CPU-side use and tests).
+    #[cfg(test)]
     pub fn f32_values(&self, name: &str) -> Result<Vec<f32>, String> {
         let (t, bytes) = self.f32_tensor_bytes(name)?;
         let mut out = Vec::with_capacity(t.rows * t.cols);
@@ -683,6 +637,7 @@ impl Qwen4Dflash2Pack {
 
 /// fp16 bits -> f32 (round-to-nearest via the exact integer path for normals;
 /// subnormals and inf/nan are handled by the same formula).
+#[cfg(test)]
 pub fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) & 1) as u32;
     let exp = ((bits >> 10) & 0x1f) as i32;
@@ -712,6 +667,7 @@ pub fn f16_to_f32(bits: u16) -> f32 {
 /// Dequantize a whole Q4_0 buffer (CPU reference; tests and CPU fallbacks).
 /// Layout per 32-value block: fp16 scale, then 16 bytes holding values
 /// 0..=15 in the low nibbles and 16..=31 in the high nibbles.
+#[cfg(test)]
 pub fn dequant_q4_0(bytes: &[u8], rows: usize, cols: usize) -> Result<Vec<f32>, String> {
     if cols % 32 != 0 {
         return Err(format!("dequant_q4_0: {cols} cols is not a multiple of 32"));

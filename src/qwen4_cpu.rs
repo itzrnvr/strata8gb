@@ -220,79 +220,7 @@ mod avx {
         _mm_cvtss_f32(s)
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn dot_q4k(row: *const u8, y: &[BlockQ8K]) -> f32 {
-        let m4 = _mm256_set1_epi8(0xF);
-        let mut acc = _mm256_setzero_ps();
-        let mut accm = 0.0f32;
-        for (i, yb) in y.iter().enumerate() {
-            let b = row.add(i * 144);
-            let bs = std::slice::from_raw_parts(b, 16);
-            let d = yb.d * f16(bs, 0);
-            let dmin = yb.d * f16(bs, 2);
-            let (sc, mn) = scales_k4(&bs[4..16]);
-            let mut sm = 0i32;
-            for s in 0..8 {
-                sm += mn[s] as i32 * (yb.bsums[2 * s] as i32 + yb.bsums[2 * s + 1] as i32);
-            }
-            accm -= dmin * sm as f32;
-            let q4 = b.add(16);
-            let q8 = yb.qs.as_ptr();
-            let mut sumi = _mm256_setzero_si256();
-            for j in 0..4 {
-                let bits = _mm256_loadu_si256(q4.add(32 * j) as *const __m256i);
-                let lo = _mm256_and_si256(bits, m4);
-                let hi = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m4);
-                let pl = _mm256_maddubs_epi16(lo, _mm256_loadu_si256(q8.add(64 * j) as *const __m256i));
-                let ph = _mm256_maddubs_epi16(hi, _mm256_loadu_si256(q8.add(64 * j + 32) as *const __m256i));
-                let pl = _mm256_madd_epi16(pl, _mm256_set1_epi16(sc[2 * j] as i16));
-                let ph = _mm256_madd_epi16(ph, _mm256_set1_epi16(sc[2 * j + 1] as i16));
-                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(pl, ph));
-            }
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
-        }
-        hsum(acc) + accm
-    }
 
-    #[target_feature(enable = "avx2,fma")]
-    pub unsafe fn dot_q5k(row: *const u8, y: &[BlockQ8K]) -> f32 {
-        let m4 = _mm256_set1_epi8(0xF);
-        let one = _mm256_set1_epi8(1);
-        let mut acc = _mm256_setzero_ps();
-        let mut accm = 0.0f32;
-        for (i, yb) in y.iter().enumerate() {
-            let b = row.add(i * 176);
-            let bs = std::slice::from_raw_parts(b, 16);
-            let d = yb.d * f16(bs, 0);
-            let dmin = yb.d * f16(bs, 2);
-            let (sc, mn) = scales_k4(&bs[4..16]);
-            let mut sm = 0i32;
-            for s in 0..8 {
-                sm += mn[s] as i32 * (yb.bsums[2 * s] as i32 + yb.bsums[2 * s + 1] as i32);
-            }
-            accm -= dmin * sm as f32;
-            let hbits = _mm256_loadu_si256(b.add(16) as *const __m256i);
-            let q5 = b.add(48);
-            let q8 = yb.qs.as_ptr();
-            let mut sumi = _mm256_setzero_si256();
-            for j in 0..4 {
-                let bits = _mm256_loadu_si256(q5.add(32 * j) as *const __m256i);
-                let sl = _mm_cvtsi32_si128((2 * j) as i32);
-                let sh = _mm_cvtsi32_si128((2 * j + 1) as i32);
-                let hl = _mm256_slli_epi16(_mm256_and_si256(_mm256_srl_epi16(hbits, sl), one), 4);
-                let hh = _mm256_slli_epi16(_mm256_and_si256(_mm256_srl_epi16(hbits, sh), one), 4);
-                let lo = _mm256_or_si256(_mm256_and_si256(bits, m4), hl);
-                let hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(bits, 4), m4), hh);
-                let pl = _mm256_maddubs_epi16(lo, _mm256_loadu_si256(q8.add(64 * j) as *const __m256i));
-                let ph = _mm256_maddubs_epi16(hi, _mm256_loadu_si256(q8.add(64 * j + 32) as *const __m256i));
-                let pl = _mm256_madd_epi16(pl, _mm256_set1_epi16(sc[2 * j] as i16));
-                let ph = _mm256_madd_epi16(ph, _mm256_set1_epi16(sc[2 * j + 1] as i16));
-                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(pl, ph));
-            }
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
-        }
-        hsum(acc) + accm
-    }
 
     /// IQ4_XS with |y| precomputed once per activation: maddubs(|y|, sign(v, y)) saves a vpsignb per 32 values.
     #[target_feature(enable = "avx2,fma,f16c")]
@@ -603,9 +531,12 @@ const CHUNK: usize = 16; // rows a work item (dynamic: fast threads take more)
 /// out_e = down_e(silu(gate_e x) * up_e x) for every listed expert; x has `nx` rows of `ne` floats. Returns the units
 /// it computed: one for each expert whose weights it read once (its pairs share the read), which is what a call
 /// costs, not the number of pairs.
+pub static CPU_DOT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn moe(pool: &SpinPool, sc: &mut Scratch, x: &[f32], ne: usize, ff: usize, ex: &[CpuExpert]) -> usize {
     // QWEN4_CPU_DOT (issue 81): one branch a call. Unset, empty or unknown keeps the engine's kernel and its loops.
     if let Some(k) = crate::qwen4_cpu_dot::selected() {
+        CPU_DOT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return crate::qwen4_cpu_dot::moe(k, pool, sc, x, ne, ff, ex);
     }
     moe_engine(pool, sc, x, ne, ff, ex)

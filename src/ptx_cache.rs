@@ -125,6 +125,7 @@ pub fn load(path: &Path, old: Option<&Path>) -> Option<Found> {
 /// The files of a source folder that ask the CUDA API for a compiled PTX (a call of `compile_or_load_ptx` on the
 /// API value), and how many times each. `warm_ptx` in main.rs holds every ask: its unit test pins this count, so an
 /// ask that appears is not missed.
+#[cfg(test)]
 pub fn compile_asks(src_dir: &Path) -> io::Result<BTreeMap<String, usize>> {
     let mut asks = BTreeMap::new();
     for entry in fs::read_dir(src_dir)? {
@@ -141,6 +142,7 @@ pub fn compile_asks(src_dir: &Path) -> io::Result<BTreeMap<String, usize>> {
 }
 
 /// The line calls the PTX compile through the API value.
+#[cfg(test)]
 fn asks_ptx(line: &str) -> bool {
     const CALL: &str = "compile_or_load_ptx(";
     line.match_indices(CALL).any(|(i, _)| i > 0 && line.as_bytes()[i - 1] == b'.')

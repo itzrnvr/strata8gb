@@ -122,6 +122,7 @@ pub fn scales_k4(q: &[u8]) -> ([u8; 8], [u8; 8]) {
 /// route: `vpmullw` by `256 >> 2k` moves them to bits 8 and 9, `vpsrlw` 4 and `vpand` 0x30 keep them. All in the 16
 /// bits of a lane, as the instructions compute it.
 #[inline]
+#[cfg(test)]
 fn field16(lo: u16, k: usize) -> i16 {
     ((lo.wrapping_mul(256 >> (2 * k)) >> 4) & 0x30) as i16
 }
@@ -135,6 +136,7 @@ fn field16(lo: u16, k: usize) -> i16 {
 ///   (`vpsrlw` 8), each as `field16`; the low 64 bits of the two are put side by side (`vpunpcklqdq`), so sub-block
 ///   `ib` is lane `ib`;
 /// * `ls - 32 = (n | (16 * h)) - 32`.
+#[cfg(test)]
 pub fn iq4xs_scales(b: &[u8]) -> [i16; 8] {
     let sh = u16::from_le_bytes([b[2], b[3]]);
     let mut s = [0i16; 8];
@@ -148,12 +150,14 @@ pub fn iq4xs_scales(b: &[u8]) -> [i16; 8] {
 
 /// `vpmaddubsw` on one pair: `u8 x i8 + u8 x i8`, saturated to i16.
 #[inline]
+#[cfg(test)]
 fn maddubs_pair(a0: u8, b0: i8, a1: u8, b1: i8) -> i16 {
     (a0 as i32 * b0 as i32 + a1 as i32 * b1 as i32).clamp(-32768, 32767) as i16
 }
 
 /// `vpsignb` on one byte: `a` with the sign of `b` (0 when `b` is 0; -128 stays -128).
 #[inline]
+#[cfg(test)]
 fn sign_byte(a: i8, b: i8) -> i8 {
     if b > 0 {
         a
@@ -165,17 +169,20 @@ fn sign_byte(a: i8, b: i8) -> i8 {
 }
 
 /// The 8-lane float accumulator's last sum (the engine's `hsum`): `((l0+l4)+(l2+l6)) + ((l1+l5)+(l3+l7))`.
+#[cfg(test)]
 pub fn hsum8(a: [f32; 8]) -> f32 {
     let s = [a[0] + a[4], a[1] + a[5], a[2] + a[6], a[3] + a[7]];
     (s[0] + s[2]) + (s[1] + s[3])
 }
 
 /// The 4-lane float accumulator's last sum (`accm` in the engine's `dot_k45`): `(l0+l2) + (l1+l3)`.
+#[cfg(test)]
 pub fn hsum4(a: [f32; 4]) -> f32 {
     (a[0] + a[2]) + (a[1] + a[3])
 }
 
 /// Twin of `x86::dot_iq4xs`: one IQ4_XS row against the Q8_K activations of one token.
+#[cfg(test)]
 pub fn twin_iq4xs(row: &[u8], y: &[BlockQ8K], ya: &[[i8; QK]]) -> f32 {
     let mut acc = [0.0f32; 8];
     for (i, yb) in y.iter().enumerate() {
@@ -223,6 +230,7 @@ pub fn twin_iq4xs(row: &[u8], y: &[BlockQ8K], ya: &[[i8; QK]]) -> f32 {
 }
 
 /// Twin of `x86::dot_k45`: one Q4_K (`q5` false) or Q5_K (`q5` true) row against the Q8_K activations of one token.
+#[cfg(test)]
 pub fn twin_k45(row: &[u8], y: &[BlockQ8K], q5: bool) -> f32 {
     let bs = if q5 { BLOCK_BYTES_Q5K } else { BLOCK_BYTES_Q4K };
     let mut acc = [0.0f32; 8];
@@ -275,6 +283,7 @@ pub fn twin_k45(row: &[u8], y: &[BlockQ8K], q5: bool) -> f32 {
 }
 
 /// The twin of the dot a weight type uses.
+#[cfg(test)]
 pub fn twin_dot(t: GgmlType, row: &[u8], y: &[BlockQ8K], ya: &[[i8; QK]]) -> f32 {
     match t {
         GgmlType::IQ4_XS => twin_iq4xs(row, y, ya),
@@ -354,20 +363,25 @@ trait Isa: Copy {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(not(target_arch = "x86_64"))]
 struct Vi([u8; 32]);
 #[derive(Clone, Copy)]
+#[cfg(not(target_arch = "x86_64"))]
 struct Vf([f32; 8]);
 
 /// The instructions as scalar code, on every target. Each one is written from the instruction's definition in the
 /// Intel manual (the pages of the SDM's "Operation" sections), not from what the kernels need.
 #[derive(Clone, Copy)]
+#[cfg(not(target_arch = "x86_64"))]
 pub struct Soft;
 
 #[inline(always)]
+#[cfg(not(target_arch = "x86_64"))]
 fn sat16(v: i32) -> i16 {
     v.clamp(-32768, 32767) as i16
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 impl Vi {
     #[inline(always)]
     fn w(self) -> [u16; 16] {
@@ -419,6 +433,7 @@ impl Vi {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 impl Isa for Soft {
     type I = Vi;
     type F = Vf;

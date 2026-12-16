@@ -180,6 +180,7 @@ impl RouteTrace {
     }
 
     /// What the generation in progress has written so far.
+    #[cfg(test)]
     pub fn progress(&self) -> Progress {
         self.sink.lock().map(|sink| sink.part).unwrap_or_else(|p| p.into_inner().part)
     }

@@ -169,7 +169,6 @@ pub enum DFlash2Error {
     TokenOutOfRange { token: i32 },
     DraftWidth { got: usize, max: usize },
     PositionOverflow,
-    HeadShape { got: usize, want: usize },
     TensorLength { name: &'static str, got: usize, want: usize },
 }
 
@@ -184,7 +183,6 @@ impl fmt::Display for DFlash2Error {
             Self::TokenOutOfRange { token } => write!(f, "DFlash2 token {token} out of vocab range"),
             Self::DraftWidth { got, max } => write!(f, "DFlash2 draft width {got} unsupported: want 1..={max}"),
             Self::PositionOverflow => write!(f, "DFlash2 position overflow"),
-            Self::HeadShape { got, want } => write!(f, "target head hidden length {got}, want {want}"),
             Self::TensorLength { name, got, want } => write!(f, "DFlash2 tensor {name} byte/element length {got}, want {want}"),
         }
     }
@@ -226,14 +224,14 @@ impl<'a> Df2Matrix<'a> {
         }
         Ok(Self { rows, cols, data: Df2Data::Q4_0(data) })
     }
-
-    /// Stored bytes of this matrix in the loader's dtype (the resource-cap accounting unit).
     pub fn stored_bytes(&self) -> usize {
         match self.data {
             Df2Data::F32(d) => d.len() * 4,
             Df2Data::Q4_0(d) => d.len(),
         }
     }
+
+
 
     fn elem(&self, idx: usize) -> f32 {
         match self.data {
@@ -382,27 +380,6 @@ impl<'a> DFlash2Weights<'a> {
         Ok(())
     }
 
-    /// Total stored bytes across every tensor (loader dtype accounting).
-    pub fn stored_bytes(&self) -> usize {
-        let mut total = self.fc.stored_bytes()
-            + self.selector_hidden_proj.stored_bytes()
-            + self.pred_codebook.stored_bytes()
-            + self.succ_codebook.stored_bytes()
-            + (self.hidden_norm.len() + self.final_norm.len()) * 4;
-        for w in self.layers {
-            total += w.attn_conv_kernel_proj.stored_bytes()
-                + w.mlp_conv_kernel_proj.stored_bytes()
-                + w.q_proj.stored_bytes()
-                + w.k_proj.stored_bytes()
-                + w.v_proj.stored_bytes()
-                + w.o_proj.stored_bytes()
-                + w.gate_proj.stored_bytes()
-                + w.up_proj.stored_bytes()
-                + w.down_proj.stored_bytes()
-                + (w.in_ln.len() + w.post_ln.len() + w.attn_conv_base.len() + w.mlp_conv_base.len() + w.q_norm.len() + w.k_norm.len()) * 4;
-        }
-        total
-    }
 }
 
 /// Target embedding lookup for block rows. `out` has length `hidden`.
@@ -466,13 +443,7 @@ impl<'a> DFlash2Runtime<'a> {
         }
     }
 
-    pub fn config(&self) -> &DFlash2Config {
-        &self.cfg
-    }
 
-    pub fn stored_weight_bytes(&self) -> usize {
-        self.weights.stored_bytes()
-    }
 
     pub fn reset(&mut self) {
         self.slot_pos.fill(-1);

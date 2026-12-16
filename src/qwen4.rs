@@ -89,6 +89,40 @@ fn envv(name: &str) -> Option<&'static str> {
     ENV.get_or_init(|| std::env::vars().filter(|(k, _)| k.starts_with("QWEN4_")).collect()).get(name).map(|s| s.as_str())
 }
 
+/// Per-feature execution counters (16 Dec 2026): printed after every server request, so a
+/// switch that is set but never reaches its code shows zero instead of looking active.
+pub static FEAT_MOE_TAB_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FEAT_MOE_PLAIN_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FEAT_PRED_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FEAT_PRED_PREFETCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FEAT_PRED_PREFETCHED_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FEAT_PRED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FEAT_PRED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Status of the prediction switch given the decode path and its value. Pure, so it is unit-tested.
+fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
+    let n = value.trim().parse::<usize>().unwrap_or(0).min(16);
+    if n == 0 { return "OFF".into(); }
+    if decode_is_tab {
+        "INERT: decode calls r_moe_tab and returns before the prediction block; it runs only with QWEN4_TAB=0 (which disables the fast table path)".into()
+    } else {
+        format!("ACTIVE in r_moe (predicts {n} experts a layer; only rows <= 8; check PRED counters are non-zero)")
+    }
+}
+
+/// One line of per-request feature counters. The counters are cumulative for the process.
+pub fn feature_counters_line() -> String {
+    use std::sync::atomic::Ordering as O;
+    format!(
+        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
+        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed),
+        FEAT_PRED_RUNS.load(O::Relaxed), FEAT_PRED_PREFETCHES.load(O::Relaxed),
+        FEAT_PRED_PREFETCHED_EXPERTS.load(O::Relaxed),
+        FEAT_PRED_HITS.load(O::Relaxed), FEAT_PRED_TOTAL.load(O::Relaxed),
+        crate::qwen4_cpu::CPU_DOT_CALLS.load(O::Relaxed),
+    )
+}
+
 /// Rows a call may carry on the hybrid paths: `HYB_ROWS`, less with `QWEN4_HYB_ROWS` (2 is the engine before the
 /// window widened: 3 to 8 rows take the synchronous staging path again).
 fn hyb_rows() -> usize { hyb_rows_of(envv("QWEN4_HYB_ROWS")) }
@@ -1107,6 +1141,7 @@ pub struct Q4Bell {
 }
 
 impl Q4Bell {
+    #[cfg(test)]
     fn zeroed() -> Self {
         Self { ring: 0, pad0: [0; 15], ack: 0, pad1: [0; 15], abort_flag: 0, pad2: [0; 15], layer: 0, n: 0, rows: 0, late: 0,
             e: [0; HYB_PAIRS], w: [0.0; HYB_PAIRS], row: [0; HYB_PAIRS] }
@@ -1290,31 +1325,6 @@ impl ExpertCache {
     }
     fn release(&mut self, s: usize) {
         self.resv[s] = false;
-    }
-    /// Device pointer of (layer, expert); uploads the three row blocks on a miss.
-    fn get(&mut self, cu: &CuContextState, layer: usize, e: usize, parts: [&[u8]; 3]) -> Result<u64, String> {
-        self.clock += 1;
-        let key = (layer as u16, e as u16);
-        if let Some(&s) = self.map.get(&key) {
-            self.stamp[s] = self.clock;
-            self.hits += 1;
-            return Ok(self.base + (s * self.slot_bytes) as u64);
-        }
-        self.misses += 1;
-        let s = (0..self.n_slots).min_by_key(|&i| self.stamp[i]).unwrap();
-        if let Some(old) = self.owner[s].take() {
-            self.map.remove(&old);
-        }
-        let mut off = 0usize;
-        let dst = self.base + (s * self.slot_bytes) as u64;
-        for part in parts {
-            cu.htod_async(dst + off as u64, part, cu.st_main)?;
-            off += part.len();
-        }
-        self.owner[s] = Some(key);
-        self.map.insert(key, s);
-        self.stamp[s] = self.clock;
-        Ok(dst)
     }
 }
 
@@ -1525,9 +1535,6 @@ impl CpuMoe {
             g.cu.htod_async(self.dtab.ptr + (i * 8) as u64, src, g.cu.st_main).unwrap();
         }
     }
-    fn tab_get(&self, layer: usize, e: usize) -> u64 {
-        unsafe { *(self.htab as *const u64).add(layer * 256 + e) }
-    }
     /// Rebuild the whole table from the cache map (after the cache changed outside the hybrid path).
     fn tab_rebuild(&self, g: &Gpu, c: &ExpertCache) {
         let h = self.htab as *mut u64;
@@ -1631,9 +1638,11 @@ fn cpu_expert<'m>(gate: &Mat<'m>, up: &Mat<'m>, down: &Mat<'m>, e: usize, s: usi
 /// wait is over when `ack` is that ring (one ring is outstanding at a time: the next is rung behind the combine of the last),
 /// or when the card stopped waiting for an earlier ring (`late`): then every later layer waits no longer, or a stuck host
 /// thread would cost each of them its full second (review of 7 Dec).
+#[cfg(test)]
 fn bell_wait_over(ack: u32, s: u32, late: bool) -> bool { s == 0 || ack == s || late }
 
 /// The ring counter of `q4_tab_bell`: one up, and never 0, which the combine reads as "no ring".
+#[cfg(test)]
 fn next_ring(counter: &mut u32) -> u32 {
     *counter = counter.wrapping_add(1);
     if *counter == 0 {
@@ -2575,8 +2584,10 @@ impl Df2TapCapture {
         Self { rows: Vec::new(), slot_pos: Vec::new(), slot_mask: Vec::new(), scratch: Vec::new(),
                hidden: 0, committed_end: 0, handed_end: 0, pending_start: None, poisoned: false }
     }
+    #[cfg(test)]
     pub(crate) fn committed_end(&self) -> usize { self.committed_end }
     pub(crate) fn handed_end(&self) -> usize { self.handed_end }
+    #[cfg(test)]
     pub(crate) fn is_poisoned(&self) -> bool { self.poisoned }
     pub(crate) fn poison(&mut self) { self.poisoned = true; }
 
@@ -2678,6 +2689,7 @@ impl Df2TapCapture {
     /// Commit the kept rows of a verify window. accepted counts accepted drafts, so the kept rows
     /// are the certain token plus that many drafts. Rows past them stay uncommitted in the ring
     /// until the token that replaces a rejected draft runs and overwrites its slot.
+    #[cfg(test)]
     pub(crate) fn commit_verify(&mut self, accepted: usize) -> Result<(), String> {
         let from = self.pending_start.unwrap_or(self.committed_end);
         self.commit(from, accepted + 1, from)
@@ -2897,14 +2909,14 @@ fn chunk_slices(buffers: &[(&str, usize)], prev_pos: usize, pos: usize) -> Vec<(
 /// with value `{0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}[m]`, negated under the sign bit. This scalar reference
 /// mirrors the GPU kernels in `Q4_CU` exactly (warp quantize in `kv_put_warp`, paired `prmt` dequant in
 /// `q4_attn_tc`, scalar reads in `kv_get`); the CPU forward keeps its f32 state and never reads these bytes.
-#[allow(dead_code)]
+#[cfg(test)]
 const NVFP4C_MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
-#[allow(dead_code)]
+#[cfg(test)]
 const NVFP4C_THRESH: [f32; 7] = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0];
 
 /// The E2M1 code of `x` at group scale `scale` (the f32 `amax / 6`, before its FP16 rounding): the nearest
 /// magnitude at the midpoints above, ties away from zero; 0 (positive zero) for `x == 0` or a zero scale.
-#[allow(dead_code)]
+#[cfg(test)]
 fn nvfp4c_code(x: f32, scale: f32) -> u8 {
     if x == 0.0 || scale == 0.0 { return 0; }
     let t = x.abs() / scale;
@@ -2913,7 +2925,7 @@ fn nvfp4c_code(x: f32, scale: f32) -> u8 {
 }
 
 /// Quantize one head vector (length a multiple of 16) into nvfp4c bytes.
-#[allow(dead_code)]
+#[cfg(test)]
 fn nvfp4c_quantize_head(xs: &[f32]) -> Vec<u8> {
     debug_assert!(xs.len() % 16 == 0);
     let mut out = vec![0u8; xs.len() / 16 * 10];
@@ -2929,7 +2941,7 @@ fn nvfp4c_quantize_head(xs: &[f32]) -> Vec<u8> {
 }
 
 /// Dequantize nvfp4c bytes (a multiple of 10) back to f32 values, by the stored FP16 scale.
-#[allow(dead_code)]
+#[cfg(test)]
 fn nvfp4c_dequantize_head(bytes: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(bytes.len() / 10 * 16);
     for grp in bytes.chunks_exact(10) {
@@ -3378,6 +3390,50 @@ fn load_df2_gpu_pack(cu: &Arc<CuContextState>, k: &CudaKernels, hp: &Hp, vocab: 
 }
 
 impl<'a> Model<'a> {
+    /// Always-on startup audit: the decode path that will actually run and why, and every set
+    /// QWEN4_* switch with its status. A switch that is inert on this path says so loudly.
+    pub fn print_feature_audit(&self) {
+        let cpu_on = self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).is_some();
+        let tab_on = envv("QWEN4_TAB").map(|v| v != "0").unwrap_or(true);
+        let supported = self.layers.iter().all(|l| {
+            [l.gate_exps.ty, l.up_exps.ty, l.down_exps.ty].iter().all(|&ty| crate::qwen4_cpu::supported(ty))
+                && l.gate_exps.ty == l.up_exps.ty
+        });
+        let rows_ok = hybrid_ok(1, self.hp.n_used);
+        let tab_path = cpu_on && tab_on && rows_ok && supported;
+        let why = if tab_path {
+            format!("CPU experts on, QWEN4_TAB on, rows <= {} (hybrid limit), expert types supported", hyb_rows())
+        } else if !cpu_on { "CPU expert path is off".to_string() }
+        else if !tab_on { "QWEN4_TAB=0 turns the fast table path off".to_string() }
+        else if !supported { "an expert weight type is not supported by the CPU path".to_string() }
+        else { "hybrid row/pair limit does not allow decode rows".to_string() };
+        eprintln!("[qwen4] PATH AUDIT: decode = {} [{}]; MTP layer and chunked prefill use r_moe (non-hybrid)",
+            if tab_path { "r_moe_tab (hybrid table + CPU experts)" } else { "r_moe (non-hybrid path, prediction reachable)" }, why);
+        let host_slots = self.gpu.as_ref().and_then(|g| g.host_tier.as_ref()).and_then(|h| h.lock().ok().map(|h| h.n_slots)).unwrap_or(0);
+        if host_slots > 0 {
+            eprintln!("[qwen4] PATH AUDIT: host tier active, {} slots", host_slots);
+        }
+        let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("QWEN4_")).collect();
+        vars.sort();
+        let mut saw_pred = false;
+        for (k, v) in &vars {
+            let status = match k.as_str() {
+                "QWEN4_PRED" => { saw_pred = true; pred_switch_status(v, tab_path) }
+                "QWEN4_TAB" => if tab_on { "on (default)".into() } else { "OFF: decode uses r_moe (slower hybrid path)".into() },
+                "QWEN4_HOST_TIER" => if host_slots > 0 { format!("ACTIVE (host tier {host_slots} slots)") } else { "INERT: no host tier allocated (set host_cache_gb > 0)".into() },
+                "QWEN4_CPU_DOT" => match crate::qwen4_cpu_dot::select(Some(std::ffi::OsStr::new(v))) {
+                    Some(k) => format!("ACTIVE kernel {}", k.name()),
+                    None => "INERT: empty or unknown value; engine kernel used".into(),
+                },
+                "QWEN4_BELL" => if bell_on() { "on".into() } else { "off".into() },
+                _ => "set (no startup path check; confirm its feature counter is non-zero)".into(),
+            };
+            eprintln!("[qwen4] SWITCH AUDIT: {k}={v} -> {status}");
+        }
+        if !saw_pred { eprintln!("[qwen4] SWITCH AUDIT: QWEN4_PRED -> OFF (unset)"); }
+        eprintln!("[qwen4] SWITCH AUDIT: {} QWEN4_* variables set; {} counter line prints after every request", vars.len(), "FEATURE COUNTERS");
+    }
+
     pub fn bell_enabled(&self) -> bool {
         self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).is_some_and(|cm| cm.bell.is_some())
     }
@@ -3392,27 +3448,6 @@ impl<'a> Model<'a> {
         self.dflash2.as_ref().map(|d| d.lock().unwrap().vram_bytes).unwrap_or(0)
     }
 
-    /// Pinned host bytes held by the loaded drafter (selector codebooks and staging), 0 when none is loaded.
-    pub fn dflash2_pinned_bytes(&self) -> usize {
-        self.dflash2.as_ref().map(|d| { let d = d.lock().unwrap(); d.pred_cb.bytes + d.succ_cb.bytes + d.h_xq_pin.bytes + d.h_xd_pin.bytes }).unwrap_or(0)
-    }
-
-    /// Load the official Qwen4 DFlash2 pack at `path` onto the GPU and hold it in `self.dflash2`.
-    /// Returns the drafter's device VRAM bytes. The GPU must already be enabled (`enable_gpu` loads
-    /// a `--draft-model` itself, before the expert store is planned, so the CLI path needs no call here).
-    pub fn load_df2_gpu(&mut self, path: &Path) -> Result<usize, String> {
-        if self.dflash2.is_some() {
-            return Err("a Qwen4 DF2 drafter is already loaded".into());
-        }
-        let loaded = {
-            let g = self.gpu.as_ref().ok_or("--draft-model needs the GPU; enable_gpu has not run")?;
-            let cu = Arc::clone(&g.cu);
-            load_df2_gpu_pack(&cu, &g.k, &self.hp, self.output.n_out, path)?
-        };
-        let vram = loaded.drafter.vram_bytes;
-        self.dflash2 = Some(Mutex::new(loaded.drafter));
-        Ok(vram)
-    }
 }
 
 
@@ -4026,10 +4061,6 @@ impl<'a> Model<'a> {
             eprintln!("[parity] {:24} rel {:.5}  max|cpu| {:.3e}", n, (num / den.max(1e-30)).sqrt(), mx);
         }
         Ok(())
-    }
-    fn mv1(&self, w: &Mat, x: &[f32], y: &mut [f32]) {
-        assert_eq!(y.len(), w.n_out);
-        mv(self.gpu.as_ref(), &[Job { w: *w, x, y: SPtr(y.as_mut_ptr()), nc: 1 }]);
     }
 
     fn mvb(&self, w: &Mat, x: &[f32], y: &mut [f32], t: usize) {
@@ -5182,6 +5213,9 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         }
     } else {
         fast = false;
+    }
+    if fast {
+        model.print_feature_audit();
     }
     if check {
         return model.check_kernels();
@@ -11880,13 +11914,12 @@ pub fn resident_ptx_source() -> String {
 
 struct Fns {
     moe_mma8s23: usize, moe_mma8s12: usize, moe_mma8s13: usize, moe_mma8sd23: usize, moe_mma8sd12: usize, moe_mma8sd13: usize, moe_mma8p23: usize, moe_mma8p12: usize, moe_mma8p13: usize,
-    hc_norm: usize, hc_act: usize, hc_mixout: usize, hc_mixout_q8: usize, hc_post: usize,
-    gdn_conv: usize, gdn_l2: usize, gdn_rec: usize,
+    hc_norm: usize, hc_act: usize, hc_mixout: usize, hc_mixout_q8: usize,
+    gdn_rec: usize,
     attn_prep: usize, attn: usize, attn2p: usize, idx_prep: usize, idx_pool: usize, idx_score: usize, idx_select: usize,
-    moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize,
 }
 
 impl Fns {
@@ -12021,7 +12054,7 @@ pub struct Resident {
     pub pred_hit: std::sync::atomic::AtomicU64, pub pred_tot: std::sync::atomic::AtomicU64,
     ev_pre: usize,               // CUDA event recorded after a prefetch's DMA on st_swap
     pre_pending: Mutex<Option<usize>>, // layer whose prefetch the main stream has not waited for yet
-    iqf: GpuAlloc, ikr: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc, apart: GpuAlloc,
+    iqf: GpuAlloc, iqv: GpuAlloc, isc: GpuAlloc, selc: GpuAlloc, selcnt: GpuAlloc, apart: GpuAlloc,
     /// what the recurrent kernels keep of the state on this call (`snap_mode`): 0 when the pass keeps nothing
     snap_n: std::sync::atomic::AtomicI32,
     /// QWEN4_COMMIT: the projection rows [qkvz | beta alpha] the pass of a verify window read, of every recurrent layer
@@ -12034,11 +12067,11 @@ pub struct Resident {
     snap_off: usize,
     res: GpuAlloc, xn: GpuAlloc, lo: GpuAlloc, act: GpuAlloc, inj: GpuAlloc, rstd: GpuAlloc, isel: GpuAlloc, pfsel: GpuAlloc, gate: GpuAlloc,
     mixed: GpuAlloc, mq8: GpuAlloc, out: GpuAlloc,
-    qkvz: GpuAlloc, ba: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
-    qf: GpuAlloc, kk: GpuAlloc, vv: GpuAlloc, qbuf: GpuAlloc, sc: GpuAlloc,
+    qkvz: GpuAlloc, co: GpuAlloc, o: GpuAlloc, oq8: GpuAlloc,
+    qf: GpuAlloc, qbuf: GpuAlloc, sc: GpuAlloc,
     logits: GpuAlloc, ids: GpuAlloc, wts: GpuAlloc, sg: GpuAlloc,
-    ge: GpuAlloc, ue: GpuAlloc, eact: GpuAlloc, eq8: GpuAlloc, ed: GpuAlloc,
-    gs: GpuAlloc, us: GpuAlloc, ash: GpuAlloc, ashq8: GpuAlloc, dsh: GpuAlloc,
+    ge: GpuAlloc, eq8: GpuAlloc, ed: GpuAlloc,
+    dsh: GpuAlloc,
     ple: Option<(GpuAlloc, GpuAlloc, GpuAlloc, GpuAlloc, GpuAlloc, GpuAlloc, GpuAlloc, GpuAlloc, GpuAlloc, GpuAlloc, GpuAlloc)>,
     // emb, key, value, pg, pmv, norm_key, norm_query, norm_conv, conv_w, hist, emb_host_unused
     out_logits: GpuAlloc,
@@ -12301,15 +12334,15 @@ impl<'a> Model<'a> {
             Ok(f as usize)
         };
         let f = Fns {
-            hc_norm: get("q4_hc_norm")?, hc_act: get("q4_hc_act")?, hc_mixout: get("q4_hc_mixout")?, hc_mixout_q8: get("q4_hc_mixout_q8")?, hc_post: get("q4_hc_post")?,
-            gdn_conv: get("q4_gdn_conv")?, gdn_l2: get("q4_gdn_l2")?, gdn_rec: get("q4_gdn_rec")?,
+            hc_norm: get("q4_hc_norm")?, hc_act: get("q4_hc_act")?, hc_mixout: get("q4_hc_mixout")?, hc_mixout_q8: get("q4_hc_mixout_q8")?,
+            gdn_rec: get("q4_gdn_rec")?,
             attn_prep: get("q4_attn_prep")?, attn: get("q4_attn")?, attn2p: get("q4_attn2p")?,
             idx_prep: get("q4_idx_prep")?, idx_pool: get("q4_idx_pool")?, idx_score: get("q4_idx_score")?, idx_select: get("q4_idx_select")?,
-            moe_route: get("q4_moe_route")?, silu_mul: get("q4_silu_mul")?, moe_combine: get("q4_moe_combine")?,
+           
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
         };
         // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
         // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
@@ -12484,15 +12517,15 @@ impl<'a> Model<'a> {
             kv_cells: std::sync::atomic::AtomicUsize::new(kv_first), kv_over: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)],
             f, layers, head_norm: up(&self.head.norm)?, max_ctx,
             max_sel: hp.idx_topk + hp.kpool,
-            iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, ikr: z(t * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
+            iqf: z(t * (hp.idx_heads + 1) * hp.idx_dim * 4)?, iqv: z(t * hp.idx_heads * hp.idx_dim * 4)?,
             snap_n: std::sync::atomic::AtomicI32::new(0),
             keep: z(keep_b)?, keep_nq, roll, snap_off: usize::from(roll == Roll::CommitChecked),
             isc: z((isc_budget / ((max_ctx / hp.kpool.max(1) + 1) * 4)).clamp(16, t.max(16)) * (max_ctx / hp.kpool.max(1) + 1) * 4)?,
             apart: z(2 * t.max(64) * hp.n_head * (hp.head_dim + 2) * 4)?, selc: z(t * (hp.idx_topk + hp.kpool) * 4)?, selcnt: z(t * 4)?,
             res: z(t * hcd * 4)?, xn: z(t * hcd * 4)?, lo: z(t * 512 * 4)?, act: z(t * 512 * 4)?, inj: z(t * HC * 4)?, rstd: z(t * HC * 4)?, isel: z(ISEL_TN * ISEL_STRIDE * 8)?, pfsel: z(2 * (PF_TOP * 4 + 8) * 4 + 64)?,
             gate: z(t * hcd * 4)?, mixed: z(t * ne * 4)?, mq8: z(t * q8b(ne))?, out: z(t * ne * 4)?,
-            qkvz: z(t * 16384 * 4)?, ba: z(t * 128 * 4)?, co: z(t * ch * 4)?, o: z(t * 8192 * 4)?, oq8: z(t * q8b(8192))?,
-            qf: z(t * (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4)?, kk: z(t * 1024 * 4)?, vv: z(t * 1024 * 4)?,
+            qkvz: z(t * 16384 * 4)?, co: z(t * ch * 4)?, o: z(t * 8192 * 4)?, oq8: z(t * q8b(8192))?,
+            qf: z(t * (2 * hp.n_head + 2 * hp.n_head_kv) * hp.head_dim * 4)?,
             qbuf: z(t * hp.n_head * hp.head_dim * 4)?, sc: z(if envv("QWEN4_ATTN2P").is_some() || envv("QWEN4_SCBIG").is_some() { 8 * hp.n_head * max_ctx * 4 } else { 16 })?, tb: t,
             grp: z(GRP_BYTES * MAX_GRP)?, h_grp: { let (h, _) = cu.alloc_pinned(GRP_BYTES * MAX_GRP)?; h as usize },
             hpre: if tb > 8 && envv("QWEN4_PREFETCH").is_some() { let (h, _) = cu.alloc_pinned(PRE_BYTES)?; h as usize } else { 0 },
@@ -12507,8 +12540,8 @@ impl<'a> Model<'a> {
             ev_t0: { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (cu.api.cu_event_create)(&mut e, 0) }; e as usize },
             ev_t1: { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (cu.api.cu_event_create)(&mut e, 0) }; e as usize }, pred_hit: std::sync::atomic::AtomicU64::new(0), pred_tot: std::sync::atomic::AtomicU64::new(0),
             logits: z(t * hp.n_expert * 4 + 256)?, ids: z(pairs * 4)?, wts: z(pairs * 4)?, sg: z(t * 4)?,
-            ge: z((pairs + t) * 2 * ff * 4)?, ue: z(16)?, eact: z(16)?, eq8: z((pairs + t) * q8b(ff))?, ed: z(pairs * ne * 4)?,
-            gs: z(t * ff * 4)?, us: z(t * ff * 4)?, ash: z(t * ff * 4)?, ashq8: z(t * q8b(ff))?, dsh: z(t * ne * 4)?,
+            ge: z((pairs + t) * 2 * ff * 4)?, eq8: z((pairs + t) * q8b(ff))?, ed: z(pairs * ne * 4)?,
+            dsh: z(t * ne * 4)?,
             ple,
             out_logits: z(4 * self.output.n_out * 4 + 4 * 128 * 32 * 8 + 4 * 64 * 4 + 1024)?,
             h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32), d_res: dres as u64, h_ple: SPtr(hple as *mut f32), d_ple: dple as u64,
@@ -14628,6 +14661,7 @@ impl<'a> Model<'a> {
             && l.gate_exps.ty == l.up_exps.ty {
             return self.r_moe_tab(r, il, l, gl, t, pos);
         }
+        FEAT_MOE_PLAIN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (ne, ff, k) = (hp.n_embd, hp.n_ff_exp, hp.n_used);
         let pairs = t * k;
         // experts predicted for this layer by the previous one: stream them in while this layer's pre-MoE work runs
@@ -14636,10 +14670,13 @@ impl<'a> Model<'a> {
             if *pl == il {
                 let tp = Instant::now();
                 self.r_prefetch_list(r, il, list);
+                FEAT_PRED_PREFETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                FEAT_PRED_PREFETCHED_EXPERTS.fetch_add(list.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 prof_add(4, tp);
             }
         }
         let npred = if t <= 8 && il + 1 < hp.n_layer { envv("QWEN4_PRED").and_then(|v| v.parse().ok()).unwrap_or(0usize).min(16) } else { 0 };
+        if npred > 0 { FEAT_PRED_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, t);
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
             (r.logits.ptr, hp.n_expert as i32, k as i32, r.ids.ptr, r.wts.ptr, gl.gsh.ptr, r.mixed.ptr, ne as i32, r.sg.ptr);
@@ -14698,6 +14735,8 @@ impl<'a> Model<'a> {
                 let hit = ids.iter().filter(|e| list.contains(e)).count();
                 r.pred_hit.fetch_add(hit as u64, std::sync::atomic::Ordering::Relaxed);
                 r.pred_tot.fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                FEAT_PRED_HITS.fetch_add(hit as u64, std::sync::atomic::Ordering::Relaxed);
+                FEAT_PRED_TOTAL.fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if npred > 0 {
@@ -15035,6 +15074,7 @@ impl<'a> Model<'a> {
     /// uncached experts on the CPU while the GPU runs the cached ones, and uploads their rows before the combine.
     /// `pos` is the pass's `State.pos`: where a routing-trace line says the pass was (`QWEN4_TRACE`).
     fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, pos: usize) {
+        FEAT_MOE_TAB_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         use std::sync::atomic::Ordering::Relaxed;
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
@@ -16362,6 +16402,7 @@ impl<'a> Model<'a> {
 
     /// Total expert-cache bytes required by `prefill_lm2` for a super-chunk of `pre_s` tokens
     /// with `n_lay_bufs` (1 or 2) GPU layer buffers (without optional KV staging).
+    #[cfg(test)]
     fn lm_required_cache_bytes_nbufs(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
@@ -16375,6 +16416,7 @@ impl<'a> Model<'a> {
     }
 
     /// Total expert-cache bytes required by `prefill_lm2` for 2 layer buffers (kept for tests/compat).
+    #[cfg(test)]
     fn lm_required_cache_bytes(
         n_layer: usize, n_expert: usize, slot_bytes: usize,
         n_embd: usize, n_ff_exp: usize, n_used: usize,
@@ -19379,5 +19421,29 @@ mod budget_tests {
         assert!(spans[ranked[0]].is_mtp);
         assert_eq!((spans[ranked[1]].layer, spans[ranked[1]].expert), (2, 3));
         assert_eq!((spans[ranked[2]].layer, spans[ranked[2]].expert), (0, 2));
+    }
+}
+
+#[cfg(test)]
+mod feature_audit_tests {
+    use super::*;
+
+    #[test]
+    fn pred_switch_status_names_the_live_path_trap() {
+        assert_eq!(pred_switch_status("0", true), "OFF");
+        assert_eq!(pred_switch_status("", false), "OFF");
+        let inert = pred_switch_status("8", true);
+        assert!(inert.contains("INERT") && inert.contains("r_moe_tab") && inert.contains("QWEN4_TAB=0"), "{inert}");
+        let active = pred_switch_status("8", false);
+        assert!(active.contains("ACTIVE") && active.contains("8"), "{active}");
+    }
+
+    #[test]
+    fn feature_counters_line_lists_paths_and_prediction() {
+        let line = feature_counters_line();
+        assert!(line.contains("FEATURE COUNTERS"), "{line}");
+        assert!(line.contains("moe paths r_moe_tab=") && line.contains("r_moe="), "{line}");
+        assert!(line.contains("PRED runs=") && line.contains("coverage="), "{line}");
+        assert!(line.contains("CPU_DOT calls="), "{line}");
     }
 }

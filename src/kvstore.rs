@@ -162,6 +162,7 @@ fn hash_block(prev: &[u8; 32], tokens: &[u32]) -> [u8; 32] {
 /// 32 zero bytes. A trailing partial block (fewer than `BLOCK_TOKENS`
 /// tokens) gets no hash here; see [`partial_hash`]. Returns
 /// `tokens.len() / BLOCK_TOKENS` hashes.
+#[cfg(test)]
 pub fn chain_hashes(tokens: &[u32]) -> Vec<[u8; 32]> {
     chain_hashes_with_seed(tokens, [0; 32])
 }
@@ -341,6 +342,7 @@ impl Store {
     /// the restored token count is `manifest.tokens`, otherwise it is
     /// `common_blocks * BLOCK_TOKENS`. The candidate with the most
     /// restored tokens wins; ties go to the newest `created_unix`.
+    #[cfg(test)]
     pub fn find_longest(&self, hashes: &[[u8; 32]]) -> Option<Manifest> {
         self.find_longest_matching(hashes, |_| true)
     }
@@ -405,6 +407,7 @@ impl Store {
     }
 
     /// Sum of `bytes` over all parsable manifests in the store.
+    #[cfg(test)]
     pub fn total_bytes(&self) -> u64 {
         self.load_all().iter().map(|l| l.manifest.bytes).sum()
     }
