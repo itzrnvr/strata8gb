@@ -1,4 +1,111 @@
 # Roadmap (machine-readable; the manager updates after every merge)
+## The PCIe split of a verify pass's missed experts, measured (16 December 2026, night)
+
+Branch `wt/issue81-df2-specsample`, final binary `AD37A638`. `QWEN4_PCIE_SPLIT=1`, **off by default: no measured gain.**
+Same windows as below (7 GB, 24 GB RAM, 0.55, Q4 DFlash2 pack, width 1 then width 7).
+
+**Probes first** (`strata8gb-q4/regprobe/regprobe*.py`, ctypes, in the queue): CUDA registers the read-only model
+mapping (`cuMemHostRegister`, read-only and device-mapped) up to at least 14 GB (16 GB: out of memory); the copy engine
+reads it at 12.0 to 13.1 GB/s; 8 CPU threads read the file at 40.8 to 42.8 GB/s alone; both together 46.8 to 48.2 GB/s.
+
+**Three forms, in order:**
+1. The bell thread copies chosen experts into staging slots and launches the expert kernels on a side stream, then
+   waits: hung at ring 40 (the first ring big enough to split), and the engine failed itself after a second (the
+   combine's bound).
+2. The bell thread only copies (weights, table, then a flag); the wait and the kernels on the main stream: the same
+   hang at ring 40. Common to both: CUDA calls from the bell thread while the main stream spins on the host. Do not
+   make CUDA calls from the bell thread.
+3. No CUDA call on the bell thread: it writes its choice into pinned memory (as it writes `ack`); on the main stream
+   `q4_split_wait` reads it, `q4_split_copy` pulls the experts from RAM into staging slots (16-byte loads from 184
+   blocks), and the layer's own `q4_moe_gu5` / `q4_moe_down5` run on them into `hout`. Works: 162 expert slices read
+   back through their device addresses matched the host bytes at load; acceptance unchanged.
+   - On this driver a registered page's device address is not its host address, and two registrations are not
+     contiguous on the device: addresses are per expert slice, from the registration that holds the whole slice
+     (6,912 of 10,240 experts at a 12 GB budget).
+   - Reading the weights directly inside the expert kernels (no copy kernel) ran at about 2.4 GB/s and made width 1
+     45% slower (40.2 to 58.2 ms a pass): too few, too small reads in flight.
+
+**Measured with form 3** (code prompt, width 7, alternating arms; "idle" = split armed, nothing sent):
+
+| arm | verify a pass | CPU part a ring |
+| --- | ---: | ---: |
+| idle, run 1 / run 2 | 87.2 / 84.0 ms | |
+| split, run 1 / run 2 | 81.8 / 93.5 ms | 951 / 1,118 us (4.2 / 4.5 experts on the card, 11.1 / 11.7 on the CPU) |
+
+Prose at width 7: 71.0 ms with the split, 59.7 ms without (earlier window). Width 1 moves 41 to 54 ms in every arm.
+Registration and the idle launches cost nothing (idle width 1: 40.6 against 40.2 without). Why no gain: while the card
+pulls experts across the bus the CPU's own experts slow from 75 to 80 us to 86 to 96 us each (same RAM), and the
+card's share (about 4 x 165 us plus four launches) ends about when the CPU's does: a few ms a pass at best, inside a
+10 ms spread between identical runs.
+
+**Why prefetch did not help, measured** (`strata8gb --cpu-bench`, 40 experts = 72 MB, from RAM, 8 threads):
+reading an expert's bytes in the engine's own work split 36.3 us; the expert maths with 1 token 46.8 us, 2 tokens
+71.8 us, 8 tokens 154.8 us. With one token the path runs at 78% of the read rate; each further token on the same expert
+adds about 15 us of arithmetic. The rows arrive in time already (the hardware streams them), so a software prefetch
+has nothing to hide. 16 threads: 174.6 us with one token (SMT siblings fight over the same units).
+
+**`QWEN4_PRED` never runs on the decode path.** Its code sits in `r_moe` after the early return into `r_moe_tab`
+(taken whenever rows <= 8, the layer is a trunk layer and CPU experts are on, unless `QWEN4_TAB=0`). The live Studio
+settings carry `QWEN4_PRED=8`, `QWEN4_HOST_TIER=1` and a 1 GB pinned host tier since 16 Dec: they change nothing but the
+pinned RAM. Removing them is the owner's call.
+
+**Next**: the multi-token CPU kernel keeps its unpacked weights in arrays that spill to the stack and reloads them for
+each token; a j-outer, token-inner form with the 8 tokens' int32 sums in registers would cut the 15 us a token.
+
+## DFlash2 at width 7: sampled selector, multi-token CPU experts, confidence trim (16 December 2026, evening)
+
+Branch `wt/issue81-df2-specsample` (from `wt/issue81-gemini-prefill`), PC worktree `D:\strata8gb\win`, final binary
+`BE690DF7` (tip `15601a6`). Every window: 7 GB VRAM, 24 GB RAM, lean profile, Bell default, the Q4 DFlash2 pack, two
+requests a process (width 1, then width 7), top_p 0.95, top_k 20, seed 42, `strata8gb-q4/q_win_df2.ps1` inside the
+shared queue. Unit tests on the PC: 6 of 6 (bit-identity of the new CPU dot on AVX2, a pair-by-pair reference of
+`moe_engine`, and a 400,000-draw check that min(1, p/q) plus the residual gives exactly the target distribution);
+Studio registry test 13 of 13.
+
+**What changed**
+- The selector samples (`df2_select_q4_sample_kernel`): each draft is drawn from q = softmax(score / T) over the 16
+  candidates, cut to top_p, and the chain continues from the drawn token. The host gets q per position and
+  `spec_accept_q` keeps a draft with probability min(1, p/q), else draws from max(p - q, 0). `QWEN4_DF2_SAMPLE=0`
+  restores the argmax point mass; `QWEN4_DF2_QTEMP` scales q's temperature.
+- `dot_multi` (Q4_K, Q5_K, IQ4_XS, AVX2): a weight row shared by several tokens is unpacked once a block for up to 8
+  of them, bit-identical per token. The silu/quantize step between the two phases runs on the pool. The switches
+  of `moe_engine` are read once. `QWEN4_CPU_MULTI=0` turns the kernel off. `QWEN4_CPU_PIN`, `QWEN4_CPU_PF`: measured,
+  off by default.
+- `QWEN4_DF2_PMIN` defaults to 0.5 (exactly 0: every position is verified).
+
+**Measured, width 7 at temperature 0.55**
+
+| arm | prompt | verify a pass | accepted a pass | position 1 | tok/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| argmax point mass (old rule) | prose 4,041 | 103.6 ms | 0.63 | 40% | 14.1 |
+| sampled q | prose | 101.7 ms | 0.56 | 43% | 13.6 |
+| sampled q, `QWEN4_DF2_QTEMP=0.6` | prose | 103.0 ms | 0.66 | 48% | 14.3 |
+| sampled q, trim 0.5 (the default now) | prose | 55.4 to 59.5 ms | 0.58 to 0.63 | 44 to 46% | 22.7 to 23.4 |
+| sampled q | code 624 | 102.9 ms | 3.27 | 87% | 36.1 |
+| sampled q, `QWEN4_CPU_MULTI=0` | code | 107.0 ms | 2.56 | 76% | 29.6 |
+| sampled q, trim 0.5 (the default now) | code | 78.5 to 82.1 ms | 2.69 to 3.00 | 83% | 40.5 to 42.2 |
+| width 4, sampled q | code | 76.1 ms | 2.49 | 85% | 40.4 |
+| width 1 (same processes) | code / prose | 35 to 47 ms | 0.83 to 0.90 / 0.40 to 0.46 | | 39 to 44 / 29 to 30 |
+
+At temperature 1.0 on prose, width 7: sampled q 0.37 accepted a pass, verify 98.7 ms, 12.3 tok/s (old binary: 0.49
+and 120.3 ms, 11.3 tok/s).
+
+**What the numbers say**
+- The verification rule is not what holds prose back: position 1 keeps about 40% at 0.55 under every rule, and the
+  native MTP keeps more on the same prose. On code the same drafter keeps 80 to 93% at positions 1 to 4 (3.27
+  accepted a pass, 4.27 tokens), so the drafter and its taps work; prose is the hard workload for it.
+- CPU expert time follows the distinct missed experts, about 75 us each at 2 rows and at 8 rows (about 24 GB/s from
+  RAM): 825 distinct experts and 61.9 ms of a 103 ms pass at 8 rows (68.5 ms with `QWEN4_CPU_MULTI=0`). Prefetch 2 or 4
+  rows ahead: 61.3 and 63.2 ms. 12 pool threads: 29.8 tok/s and 16: 10.7, against 36.1 with 8. Pinning: no gain at 8
+  rows, 52.8 against 35.2 ms a pass at 2 rows.
+- The rest of an 8-row pass is about 41 ms (dense work, GPU experts, combines), against about 17 ms at 2 rows.
+
+**Next, in order**
+1. Split the misses of a verify pass between the CPU and the copy engine: the copy engine idles while the CPU reads
+   825 experts. About 1/3 of them over PCIe (about 13 GB/s) in parallel with the CPU (24 GB/s) would bring the CPU part
+   from about 62 to about 40 ms a pass at 8 rows.
+2. A GPU timeline of the 8-row pass (`q_win_df2.ps1` GpuTime on) for the 41 ms outside the CPU experts.
+3. MTP at one draft on the code prompt at 7 GB, the baseline the DFlash2 numbers above are to be compared against.
+
 ## At 7 GB VRAM (16 December 2026, 09:12; the owner: "lets run it at full 7gb vram use"; live binary `8C4383C3`)
 
 The live settings now say `vram_limit_gb` 7 and `ram_limit_gb` 24 (were 4 and 12), set through the proxy's settings API;

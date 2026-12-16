@@ -1142,6 +1142,7 @@ struct BellShared {
     hx: usize, hout: usize, hids: usize,
     layers: Vec<BellLayer>,
     ne: usize, ff: usize, k: usize,
+    split: Option<PcieSplit>, // QWEN4_PCIE_SPLIT=1: part of the misses over PCIe (see `PcieSplit`)
 }
 
 /// The three expert tensors of a layer, for the bell thread: the slices the engine thread's own job reads, with the borrow of
@@ -1155,6 +1156,228 @@ impl BellLayer {
             Mat { dev: 0, dev_ty: m.dev_ty, ty: m.ty, data: unsafe { std::slice::from_raw_parts(m.data.as_ptr(), m.data.len()) }, n_in: m.n_in, n_out: m.n_out, rb: m.rb }
         };
         Self { gate: unbounded(&l.gate_exps), up: unbounded(&l.up_exps), down: unbounded(&l.down_exps) }
+    }
+}
+
+/// Issue 81, 16 Dec 2026: `QWEN4_PCIE_SPLIT=1` (off by default, an experiment). Part of a ring's missed experts are
+/// computed by the card, reading their weights straight from RAM over PCIe, while the CPU computes the rest. The model
+/// mapping's expert tensors are registered with CUDA (read-only, device-mapped), so their host addresses are device
+/// addresses. The bell thread makes no CUDA call: it writes its choice into a pinned `Q4Split` the way it writes `ack`.
+/// On the main stream after the layer's GPU experts, `q4_split_wait` reads it and builds a staging table, `q4_split_copy`
+/// pulls those experts from RAM into staging slots (wide loads from every block), and the layer's own `q4_moe_gu5` /
+/// `q4_moe_down5` run on them; their down rows go into `hout`, the rows the combine reads for a missed pair. (Reading the
+/// weights directly inside the expert kernels ran at about 2.4 GB/s: too few, too small reads in flight.)
+/// (Two earlier forms that issued copies from the bell thread hung on WDDM at the first split ring: a CUDA call from that
+/// thread, or a copy, could not complete while the main stream's combine spun waiting for the host.)
+/// Measured beforehand: the copy engine reads the registered mapping at 12 to 13 GB/s, the RAM gives about 47 GB/s to the
+/// CPU and the bus together, and the CPU experts use about 24 of it.
+#[derive(Clone, Copy, Debug)]
+struct PcieCfg { slots: usize, reg_gb: f64, cpu_us: f64, dma_us: f64, fixed_us: f64 }
+
+fn pcie_cfg() -> Option<PcieCfg> {
+    if envv("QWEN4_PCIE_SPLIT") != Some("1") {
+        return None;
+    }
+    let f = |k: &str, d: f64| envv(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(d);
+    Some(PcieCfg {
+        slots: (f("QWEN4_PCIE_SLOTS", 12.0) as usize).clamp(1, 16),
+        reg_gb: f("QWEN4_PCIE_REG_GB", 12.0),
+        cpu_us: f("QWEN4_PCIE_CPU_US", 75.0).max(1.0),
+        dma_us: f("QWEN4_PCIE_DMA_US", 160.0).max(1.0),
+        fixed_us: f("QWEN4_PCIE_FIXED_US", 40.0),
+    })
+}
+
+/// Which of a ring's distinct missed experts go to the card: the largest n whose reads over the bus (fixed + n * dma) end
+/// no later than the CPU's share ((D - n) * cpu), at most `slots`, the experts with the most pairs first (ties: the lower
+/// id). `experts` is (expert, pairs). A ring of one to three experts stays on the CPU with the default costs.
+fn pcie_pick(experts: &[(usize, usize)], slots: usize, cpu_us: f64, dma_us: f64, fixed_us: f64) -> Vec<usize> {
+    let d = experts.len() as f64;
+    let n = ((cpu_us * d - fixed_us) / (cpu_us + dma_us)).floor();
+    let n = if n.is_finite() && n >= 1.0 { (n as usize).min(slots).min(experts.len()) } else { 0 };
+    let mut v = experts.to_vec();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(n);
+    v.into_iter().map(|x| x.0).collect()
+}
+
+/// Mirror of `struct Q4Split` of the kernel source: one 128-byte line, pinned and device-mapped.
+#[repr(C)]
+struct Q4Split { ring: u32, n: u32, e: [i32; 16], gate: [u64; 16], up: [u64; 16], down: [u64; 16] }
+
+static PCIE_RINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PCIE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PCIE_CPU_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // distinct, rings that split
+static PCIE_CPU_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);    // the CPU part of those rings
+
+/// The split's counters since the last reset, one line (nothing when no ring split).
+fn pcie_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let rings = PCIE_RINGS.load(Relaxed);
+    if rings == 0 { return; }
+    eprintln!("[qwen4] PCIe split: {} rings split, {:.1} experts a ring on the card and {:.1} on the CPU; the CPU part {:.0} us a ring",
+        rings, PCIE_EXPERTS.load(Relaxed) as f64 / rings as f64, PCIE_CPU_EXPERTS.load(Relaxed) as f64 / rings as f64,
+        PCIE_CPU_NS.load(Relaxed) as f64 / 1e3 / rings as f64);
+}
+
+struct PcieSplit {
+    cfg: PcieCfg,
+    eligible: Vec<bool>,              // a layer with at least one expert the card can read
+    // per layer, per expert: the device addresses of its gate, up and down slices (0: a slice is not inside one registration)
+    dev: Vec<Vec<[u64; 3]>>,
+    stage: u64,                       // the first staging slot: the end of the expert cache memory, off the cache for good
+    slot_bytes: usize,
+    stab: GpuAlloc,                   // the layer's staging table, built by q4_split_wait (expert -> slot, 0 = not staged)
+    split_host: usize,                // pinned Q4Split: what the bell thread chose for the last ring of an armed layer
+    split_dev: u64,
+    zc: GpuAlloc,                     // q4_split_wait -> q4_split_copy: [n, experts..., their slice addresses]
+    // the engine thread queued q4_split_wait for the layer (fused path, eligible): every ring of it is then answered here
+    armed: Vec<std::sync::atomic::AtomicBool>,
+}
+
+impl PcieSplit {
+    fn new(g: &Gpu, cfg: PcieCfg, layers: &[Layer], ne: usize, ff: usize, slot_bytes: usize) -> Result<Self, String> {
+        let api = &g.cu.api;
+        // register the expert tensors, layer by layer from the first, within the budget. Tensors share a page at their
+        // ends: a range is clipped where it meets one already registered.
+        let mut done: Vec<(usize, usize)> = Vec::new();
+        let mut eligible = vec![false; layers.len()];
+        let budget = (cfg.reg_gb * 1e9) as usize;
+        let mut total = 0usize;
+        let t0 = Instant::now();
+        'layers: for (il, l) in layers.iter().enumerate() {
+            for m in [&l.gate_exps, &l.up_exps, &l.down_exps] {
+                let lo = m.data.as_ptr() as usize & !4095;
+                let hi = (m.data.as_ptr() as usize + m.data.len() + 4095) & !4095;
+                let (mut a, mut b) = (lo, hi);
+                for &(x, y) in &done {
+                    if a >= x && a < y { a = y; }
+                    if b > x && b <= y { b = x; }
+                }
+                if a >= b { continue; }
+                if total + (b - a) > budget { break 'layers; }
+                let r = unsafe { (api.cu_mem_host_register)(a as *mut c_void, b - a, 0x08 | 0x02) };
+                if r != 0 {
+                    eprintln!("[qwen4] PCIe split: registering layer {il} stopped (CUresult {r}) after {:.2} GB", total as f64 / 1e9);
+                    break 'layers;
+                }
+                done.push((a, b));
+                total += b - a;
+            }
+        }
+        // the driver's device address of every expert slice, from the registration that holds the whole slice (on this
+        // PC's driver a registered page's device address is not its host address, and two registrations are not
+        // contiguous on the device: a slice across a seam is left to the CPU)
+        let mut regs: Vec<(usize, usize, u64)> = Vec::new();
+        for &(a, b) in &done {
+            let mut d: crate::cu::CuDevPtr = 0;
+            let r = unsafe { (api.cu_mem_host_get_dev_ptr)(&mut d, a as *mut c_void, 0) };
+            if r == 0 && d != 0 { regs.push((a, b, d)); }
+        }
+        let at = |p: usize, n: usize| -> u64 {
+            regs.iter().find(|&&(a, b, _)| p >= a && p + n <= b).map(|&(a, _, d)| d + (p - a) as u64).unwrap_or(0)
+        };
+        let mut dev: Vec<Vec<[u64; 3]>> = Vec::with_capacity(layers.len());
+        let mut n_exp = 0usize;
+        for (il, l) in layers.iter().enumerate() {
+            let mut v = vec![[0u64; 3]; 256];
+            for e in 0..256 {
+                let (g, u, d) = (l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data);
+                let x = [at(g.as_ptr() as usize, g.len()), at(u.as_ptr() as usize, u.len()), at(d.as_ptr() as usize, d.len())];
+                // q4_split_copy moves 16-byte words: every address and length a multiple of 16, and the three fit a slot
+                let fits = g.len() + u.len() + d.len() <= slot_bytes && [g.len(), u.len(), d.len()].iter().all(|&n| n % 16 == 0);
+                if fits && x.iter().all(|&a| a != 0 && a % 16 == 0) { v[e] = x; n_exp += 1; eligible[il] = true; }
+            }
+            dev.push(v);
+        }
+        let n_ok = eligible.iter().filter(|&&e| e).count();
+        if n_ok == 0 {
+            return Err("no layer's experts could be registered and mapped".into());
+        }
+        // read back, through the device addresses, the three slices of the first and the last readable expert of every
+        // layer on the split, and compare them with the host bytes: an address the card would read wrong ends the split
+        let mut checked = 0usize;
+        for (il, l) in layers.iter().enumerate() {
+            let rd: Vec<usize> = (0..256).filter(|&e| dev[il][e][0] != 0).collect();
+            for &e in [rd.first(), rd.last()].iter().flatten() {
+                let host = [l.gate_exps.expert(*e, ff).data, l.up_exps.expert(*e, ff).data, l.down_exps.expert(*e, ne).data];
+                for (i, h) in host.iter().enumerate() {
+                    let mut buf = vec![0u8; h.len()];
+                    let r = unsafe { (api.cu_memcpy_dtoh)(buf.as_mut_ptr() as *mut c_void, dev[il][*e][i], h.len()) };
+                    if r != 0 || buf.as_slice() != *h {
+                        return Err(format!("layer {il} expert {e} slice {i}: the device address reads other bytes (CUresult {r})"));
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        eprintln!("[qwen4] PCIe split: {checked} expert slices read back through their device addresses match the host bytes");
+        // staging slots: the last `slots` slots of the cache leave it for good. Every cache loop, the warm start and the
+        // prefill's carve run over 0..n_slots, so nothing else touches them (reserve() would not survive a cache reset).
+        let stage = {
+            let mut c = g.experts.as_ref().ok_or("no expert cache")?.lock().unwrap();
+            if c.slot_bytes != slot_bytes || c.n_slots < cfg.slots + 128 {
+                return Err(format!("expert cache of {} slots is too small for {} staging slots", c.n_slots, cfg.slots));
+            }
+            c.n_slots -= cfg.slots;
+            c.base + (c.n_slots * c.slot_bytes) as u64
+        };
+        let stab = GpuAlloc::zero(&g.cu, 256 * 8)?;
+        let (sh, sd) = g.cu.alloc_pinned(std::mem::size_of::<Q4Split>())?; // zeroed: ring 0 never matches a real ring
+        let zc = GpuAlloc::zero(&g.cu, 18 * 4 + 48 * 8)?;
+        eprintln!("[qwen4] PCIe split on (QWEN4_PCIE_SPLIT=1): {:.2} GB of experts registered in {:.2} s, layers on the split {} of {}, at most {} experts a ring on the card; cost model cpu {:.0} us, bus {:.0} us an expert, fixed {:.0} us",
+            total as f64 / 1e9, t0.elapsed().as_secs_f64(), n_ok, layers.len(), cfg.slots, cfg.cpu_us, cfg.dma_us, cfg.fixed_us);
+        eprintln!("[qwen4] PCIe split: {} of {} experts readable by the card", n_exp, layers.len() * 256);
+        Ok(Self { cfg, eligible, dev, stage, slot_bytes, stab, split_host: sh as usize, split_dev: sd as u64, zc,
+            armed: (0..layers.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect() })
+    }
+
+    /// Whether the engine thread queues the split's kernels for layer `il`, and records it for the bell thread. The two must
+    /// agree on every layer: a wait whose ring is never answered here ends late (a second) and fails the engine.
+    fn arm(&self, il: usize, fused: bool) -> bool {
+        let on = fused && self.eligible.get(il).copied().unwrap_or(false);
+        if let Some(a) = self.armed.get(il) { a.store(on, std::sync::atomic::Ordering::Relaxed); }
+        on
+    }
+
+    /// The bell thread's answer for ring `ring` of layer `il`: the experts the card computes (empty: none). Every ring of an
+    /// armed layer is answered, with n = 0 when nothing goes to the card. Plain stores into pinned memory, no CUDA call.
+    fn launch(&self, il: usize, ring: u32, jobs: &[(usize, usize)]) -> Vec<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.armed.get(il).map(|a| a.load(Relaxed)).unwrap_or(false) {
+            return Vec::new();
+        }
+        let mut cnt: Vec<(usize, usize)> = Vec::new();
+        for &(e, _) in jobs {
+            match cnt.iter_mut().find(|c| c.0 == e) { Some(c) => c.1 += 1, None => cnt.push((e, 1)) }
+        }
+        // only experts the card can read are candidates; the cost model sees all of the ring's experts as the CPU's work
+        let dev = &self.dev[il];
+        let readable: Vec<(usize, usize)> = cnt.iter().copied().filter(|&(e, _)| e < 256 && dev[e][0] != 0).collect();
+        let n_want = pcie_pick(&cnt, self.cfg.slots, self.cfg.cpu_us, self.cfg.dma_us, self.cfg.fixed_us).len();
+        // the n_want readable experts with the most pairs (ties: the lower id)
+        let mut rd = readable;
+        rd.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let pick: Vec<usize> = rd.into_iter().take(n_want).map(|x| x.0).collect();
+        let sp = self.split_host as *mut Q4Split;
+        unsafe {
+            for (j, &e) in pick.iter().enumerate() {
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).e[j]), e as i32);
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).gate[j]), dev[e][0]);
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).up[j]), dev[e][1]);
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).down[j]), dev[e][2]);
+            }
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).n), pick.len() as u32);
+            // the experts first, then the ring the card waits for
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).ring), ring);
+        }
+        if !pick.is_empty() {
+            PCIE_RINGS.fetch_add(1, Relaxed);
+            PCIE_EXPERTS.fetch_add(pick.len() as u64, Relaxed);
+            PCIE_CPU_EXPERTS.fetch_add((cnt.len() - pick.len()) as u64, Relaxed);
+        }
+        pick
     }
 }
 
@@ -1393,7 +1616,10 @@ impl CpuMoe {
         };
         let (ev_ids, ev_evict) = (mk_ev()?, mk_ev()?);
         // behind an Arc where the bell thread shares them (QWEN4_BELL=1)
-        let pool = std::sync::Arc::new(crate::qwen4_cpu::SpinPool::new(nt));
+        // QWEN4_CPU_PIN=2: one worker a physical core (see `pin_step_from_env`); unset: the OS places them
+        let pin = crate::qwen4_cpu::pin_step_from_env();
+        if pin > 0 { eprintln!("[qwen4-cpu] expert pool: {nt} threads, workers pinned {pin} logical CPUs apart"); }
+        let pool = std::sync::Arc::new(crate::qwen4_cpu::SpinPool::new_pinned(nt, pin));
         let scratch = std::sync::Arc::new(Mutex::new(crate::qwen4_cpu::Scratch::new()));
         let miss_cnt = std::sync::Arc::new(Mutex::new((vec![0u8; 64 * 256], 0)));
         let pending = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -1410,6 +1636,13 @@ impl CpuMoe {
                 touched: Mutex::new(Vec::new()), fail: Mutex::new(None),
                 hx: hx as usize, hout: hout as usize, hids: hids as usize,
                 layers: layers.iter().map(BellLayer::of).collect(), ne, ff, k,
+                split: match pcie_cfg() {
+                    Some(cfg) => match PcieSplit::new(g, cfg, layers, ne, ff, slot_bytes) {
+                        Ok(sp) => Some(sp),
+                        Err(e) => { eprintln!("[qwen4] PCIe split off: {e}"); None }
+                    },
+                    None => None,
+                },
             });
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread = bell_thread(h as usize, std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop));
@@ -1661,8 +1894,15 @@ impl BellShared {
                 // every pair's id, before the ack: the next layer's router overwrites them once the card is past the combine
                 ids = (0..rows * self.k).map(|i| unsafe { std::ptr::read_volatile((self.hids as *const i32).add(i)) } as usize).collect();
                 let x = unsafe { std::slice::from_raw_parts(self.hx as *const f32, rows * self.ne) };
-                let list: Vec<crate::qwen4_cpu::CpuExpert> = js.iter().map(|&(e, s)| cpu_expert(&l.gate, &l.up, &l.down, e, s, self.k, self.ff, self.ne, self.hout)).collect();
-                jobs = js;
+                // QWEN4_PCIE_SPLIT=1: the card's share is answered first, so it reads those experts while the CPU computes the rest
+                let on_card: Vec<usize> = match self.split.as_ref() {
+                    Some(sp) => sp.launch(il, r, &js), // r: the ring this answers
+                    None => Vec::new(),
+                };
+                let mk = |sel: &dyn Fn(usize) -> bool| -> Vec<crate::qwen4_cpu::CpuExpert> {
+                    js.iter().filter(|&&(e, _)| sel(e)).map(|&(e, s)| cpu_expert(&l.gate, &l.up, &l.down, e, s, self.k, self.ff, self.ne, self.hout)).collect()
+                };
+                let list = mk(&|e| !on_card.contains(&e));
                 let mut sc = self.scratch.lock().unwrap();
                 // a debug build catches a panic here and still gives the ack; the release profile of this crate aborts on a
                 // panic, so there the process ends at once (the card's own bound of a second ends each of its waits)
@@ -1671,6 +1911,11 @@ impl BellShared {
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 CPU_HISTN[m].fetch_add(1, Relaxed);
                 self.cpu_experts.fetch_add(list.len() as u64, Relaxed);
+                // the card's experts' rows come from its own expert kernels on the staging slots, before the combine
+                if !on_card.is_empty() {
+                    PCIE_CPU_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                }
+                jobs = js;
                 // the GPU timer's per-unit counter: `moe` returns the units it computed (the price is per unit)
                 if let Ok(nu) = &run { self.cpu_distinct.fetch_add(*nu as u64, Relaxed); }
                 run.err().map(panic_text)
@@ -2449,9 +2694,13 @@ fn mtp_pmin() -> f32 {
     envv("QWEN4_MTP_PMIN").and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(1.0)).unwrap_or(0.0)
 }
 
+/// The drafter's confidence below which a DFlash2 window ends early (the first proposal is always verified). Sampled,
+/// the confidence is q of the drawn token. 0.5 by default since 16 Dec 2026: at width 7, temperature 0.55, 7 GB, it
+/// took the code prompt from 36.1 to 42.2 tok/s (verify 102 to 82 ms a pass) and the prose prompt from 13.6 to 22.7.
+/// Exactly 0 verifies every position.
 pub(crate) fn df2_pmin() -> f32 {
     envv("QWEN4_DF2_PMIN").and_then(|v| v.parse::<f32>().ok())
-        .filter(|p| (0.0..=1.0).contains(p)).unwrap_or(0.0)
+        .filter(|p| (0.0..=1.0).contains(p)).unwrap_or(0.5)
 }
 
 pub(crate) fn df2_disk_cache_enabled() -> bool {
@@ -4541,6 +4790,13 @@ impl Rng {
         self.0 ^= self.0 << 17;
         ((self.0 >> 40) as f32) / ((1u64 << 24) as f32)
     }
+    /// One step of the generator as a 64-bit word: the seed of a GPU draw (the DFlash2 selector's sampler).
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
 }
 
 const TOPK: usize = 32;
@@ -4839,6 +5095,72 @@ fn spec_accept(logits: &[f32], d: i32, sp: &Sampling, ctx: &[i32], cnt: &mut Opt
     (false, last as i32)
 }
 
+/// The target's sampling distribution of a logits row, exactly as `spec_accept` builds it: the penalties of `sp`, top-k,
+/// temperature, min-p, top-p, renormalised. Parallel (token, p) in candidate order. Draws no random number.
+fn target_dist(logits: &[f32], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>) -> (Vec<usize>, Vec<f32>) {
+    let pen = penalised(logits, sp, ctx, cnt);
+    let logits: &[f32] = pen.as_deref().unwrap_or(logits);
+    let (mut idx, lv) = cands(logits, sp.top_k.max(1));
+    let mx = lv[0];
+    let mut pr: Vec<f32> = lv.iter().map(|&l| ((l - mx) / sp.temp).exp()).collect();
+    let sm: f32 = pr.iter().sum();
+    pr.iter_mut().for_each(|v| *v /= sm);
+    let nmax = sp.min_p_keep(&pr);
+    let mut cum = 0.0;
+    let mut n = nmax;
+    for (i, v) in pr.iter().enumerate().take(nmax) {
+        cum += v;
+        if cum >= sp.top_p { n = i + 1; break; }
+    }
+    idx.truncate(n);
+    pr.truncate(n);
+    let tot: f32 = pr.iter().sum();
+    pr.iter_mut().for_each(|v| *v /= tot);
+    (idx, pr)
+}
+
+/// Speculative sampling of a draft drawn from its own distribution `q` (issue 81, DFlash2's sampled selector): the
+/// draft stands with probability min(1, p(d) / q(d)); otherwise the token is drawn from max(p - q, 0) renormalised.
+/// The output follows the target distribution p exactly, whatever q is, as long as d was drawn from q. With q a point
+/// mass on d this is `spec_accept`. Greedy (temp 0) is `spec_accept`'s greedy rule.
+fn spec_accept_q(logits: &[f32], d: i32, q: &[(i32, f32)], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>,
+                 rng: &mut Rng) -> (bool, i32) {
+    if sp.temp <= 0.0 {
+        return spec_accept(logits, d, sp, ctx, cnt, rng);
+    }
+    let (idx, pr) = target_dist(logits, sp, ctx, cnt);
+    let qof = |t: i32| q.iter().find(|&&(id, _)| id == t).map(|&(_, v)| v).unwrap_or(0.0);
+    let pd = idx.iter().position(|&i| i as i32 == d).map(|k| pr[k]).unwrap_or(0.0);
+    let qd = qof(d);
+    if qd <= 0.0 {
+        // not a draw from q (cannot happen for a sampled row): the point-mass rule keeps the output exact
+        return spec_accept(logits, d, sp, ctx, cnt, rng);
+    }
+    if rng.next() * qd < pd {
+        return (true, d);
+    }
+    let res: Vec<f32> = idx.iter().zip(&pr).map(|(&i, &p)| (p - qof(i as i32)).max(0.0)).collect();
+    let tot: f32 = res.iter().sum();
+    if !(tot > 0.0) {
+        // p <= q everywhere on p's support means p == q there and the draft is always kept: only float rounding
+        // lands here; a draw from p is the limit of the residual
+        let mut r = rng.next();
+        for (k, &i) in idx.iter().enumerate() {
+            r -= pr[k];
+            if r <= 0.0 { return (false, i as i32); }
+        }
+        return (false, idx[idx.len() - 1] as i32);
+    }
+    let mut r = rng.next() * tot;
+    for (k, &i) in idx.iter().enumerate() {
+        if res[k] <= 0.0 { continue; }
+        r -= res[k];
+        if r <= 0.0 { return (false, i as i32); }
+    }
+    let last = idx.iter().zip(&res).rev().find(|(_, &v)| v > 0.0).map(|(&i, _)| i).unwrap_or(idx[0]);
+    (false, last as i32)
+}
+
 /// The top-1 probability of a draft logits row as the call returns it (issue #120's early stop): the softmax over the
 /// candidates the row holds — the whole vocabulary for a full row, the GPU's compact row's K best entries otherwise —
 /// at the temperature the logits come with (none: the draft is greedy). The draft's token is the row's best entry.
@@ -4858,11 +5180,22 @@ fn top1_prob(row: &[f32]) -> f32 {
 /// The first rejection ends the walk: it returns the drafts accepted and the target's token at that position (`None`
 /// when every draft was accepted and the target's next token is a sample from the last row).
 fn window_accept(rows: &[f32], w: usize, drafts: &[i32], sp: &Sampling, ctx: &[i32], cnt: &mut Option<Counts>, rng: &mut Rng) -> (usize, Option<i32>) {
+    window_accept_q(rows, w, drafts, None, sp, ctx, cnt, rng)
+}
+
+/// `window_accept` with each draft's own distribution: `qs[i]` is the q draft i was drawn from (`spec_accept_q`).
+/// `None`, or a row without q, is a point mass on the draft (`spec_accept`).
+fn window_accept_q(rows: &[f32], w: usize, drafts: &[i32], qs: Option<&[Vec<(i32, f32)>]>, sp: &Sampling, ctx: &[i32],
+                   cnt: &mut Option<Counts>, rng: &mut Rng) -> (usize, Option<i32>) {
     let k = drafts.len();
     debug_assert!(rows.len() >= k * w && w > 0, "row k, the token after the window, is the caller's");
     for i in 0..k {
         let end = ctx.len().saturating_sub(k - i);
-        let (ok, y) = spec_accept(&rows[i * w..(i + 1) * w], drafts[i], sp, &ctx[..end], cnt, rng);
+        let row = &rows[i * w..(i + 1) * w];
+        let (ok, y) = match qs.and_then(|q| q.get(i)).filter(|q| !q.is_empty()) {
+            Some(q) => spec_accept_q(row, drafts[i], q, sp, &ctx[..end], cnt, rng),
+            None => spec_accept(row, drafts[i], sp, &ctx[..end], cnt, rng),
+        };
         if !ok {
             return (i, Some(y));
         }
@@ -6443,6 +6776,52 @@ extern "C" __global__ void __launch_bounds__(1024) q4_moe_post_norm_hb(float* __
     for (int i = threadIdx.x; i < ne; i += blockDim.x) y[i] = x[i] * inv * w[h * ne + i];
 }
 
+// QWEN4_PCIE_SPLIT (issue 81): the bell thread's choice for this layer's ring, written into pinned host memory the card
+// reads, the way it writes `ack` (no CUDA call on the host side): e[0..n), then ring. Mirror: `Q4Split` in Rust.
+struct Q4Split {
+    volatile uint32_t ring;
+    volatile uint32_t n;
+    volatile int32_t e[16];
+    volatile unsigned long long gate[16], up[16], down[16]; // device addresses of expert e[j]'s three slices
+};
+
+// On the main stream after the layer's GPU experts: thread 0 waits until the bell thread answered this layer's ring in
+// `sp` (bounded as the combine's wait), then hands the experts on through device memory: zc[0] = n, zc[1..17) = the
+// experts, from int 18 on three u64 arrays of 16 (the device addresses of their gate, up and down slices in RAM), and the
+// staging table: expert e[j] -> staging slot j. No ring, or a wait that ended late or aborted: n = 0, an empty table, and
+// the copy and the expert kernels after it do nothing.
+extern "C" __global__ void q4_split_wait(const uint32_t* seq, const Q4Split* sp, int32_t* zc, Q4Bell* bell,
+        unsigned long long* stab, unsigned long long stage, long long slot) {
+    // the staging table of this layer starts empty: a pair whose expert is not staged reads 0 and its block returns
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) stab[i] = 0ull;
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    uint32_t s = seq[1];
+    int n = 0;
+    if (s != 0u) {
+        unsigned long long t0 = q4_globaltimer();
+        while (sp->ring != s && !bell->abort_flag && !bell->late) {
+            __nanosleep(500);
+            __threadfence_system();
+            if (q4_globaltimer() - t0 > Q4_BELL_WAIT_NS) { bell->late = 1; __threadfence_system(); break; }
+        }
+        __threadfence_system();
+        if (sp->ring == s) {
+            n = (int)sp->n;
+            if (n < 0 || n > 16) n = 0;
+            unsigned long long* zp = (unsigned long long*)(zc + 18);
+            for (int j = 0; j < n; ++j) {
+                int e = sp->e[j];
+                if (e < 0 || e >= 256) { n = 0; break; }
+                zc[1 + j] = e; zp[j] = sp->gate[j]; zp[16 + j] = sp->up[j]; zp[32 + j] = sp->down[j];
+                stab[e] = stage + (unsigned long long)j * (unsigned long long)slot;
+            }
+            if (n == 0) for (int i = 0; i < 256; ++i) stab[i] = 0ull;
+        }
+    }
+    zc[0] = n;
+}
+
 // MoE combine (routed experts * weights + gated shared expert) + residual add + next block's grouped RMSNorm
 extern "C" __global__ void q4_moe_post_norm(float* __restrict__ res, const float* __restrict__ ed, const float* __restrict__ wts, int k,
                                             const float* __restrict__ dsh, const float* __restrict__ sg, const float* __restrict__ inj,
@@ -7695,6 +8074,47 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_down5(int ty, const uin
     float* yo = pr < npairs ? y + (size_t)pr * n_out : ysh + (size_t)(pr - npairs) * n_out;
 #pragma unroll
     for (int r = 0; r < 4; ++r) { float sm = warp_sum(acc[r]); if (lane == 0) yo[row0 + r] = sm; }
+}
+
+// QWEN4_PCIE_SPLIT (issue 81): copy the experts q4_split_wait handed over from RAM (the registered model mapping, read
+// through the driver's device addresses) into staging slot j: gate at 0, up at glen, down at glen + ulen, the layout of a
+// cache slot. Wide 16-byte loads from every block, four in flight a thread: the bus is only fast with many large reads
+// in flight (direct reads inside the expert kernels ran at about 2.4 GB/s). The expert kernels then read the slots from
+// VRAM with the arithmetic of a cache hit.
+extern "C" __global__ void __launch_bounds__(256) q4_split_copy(const int32_t* __restrict__ zc, unsigned long long stage, long long slot,
+        long long glen, long long ulen, long long dlen) {
+    int n = zc[0];
+    if (n <= 0) return;
+    const unsigned long long* zp = (const unsigned long long*)(zc + 18);
+    long long per = (glen + ulen + dlen) >> 4;      // 16-byte chunks an expert (lengths are multiples of 16: checked on the host)
+    long long total = per * n;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long c0 = (long long)blockIdx.x * blockDim.x + threadIdx.x; c0 < total; c0 += 4 * stride) {
+        uint4 v[4];
+        long long cs[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            long long c = c0 + u * stride;
+            cs[u] = c;
+            if (c < total) {
+                int j = (int)(c / per);
+                long long o = (c - (long long)j * per) << 4;
+                const uint8_t* src = o < glen ? (const uint8_t*)(uintptr_t)zp[j] + o
+                                   : o < glen + ulen ? (const uint8_t*)(uintptr_t)zp[16 + j] + (o - glen)
+                                   : (const uint8_t*)(uintptr_t)zp[32 + j] + (o - glen - ulen);
+                v[u] = *(const uint4*)src;
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            long long c = cs[u];
+            if (c < total) {
+                int j = (int)(c / per);
+                long long o = (c - (long long)j * per) << 4;
+                *(uint4*)(uintptr_t)(stage + (unsigned long long)j * (unsigned long long)slot + (unsigned long long)o) = v[u];
+            }
+        }
+    }
 }
 
 // In two-token verification the same routed expert can occur in both
@@ -12085,7 +12505,7 @@ struct Fns {
     moe_route: usize, silu_mul: usize, moe_combine: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, attn_stream_tc: usize, attn_stream_merge: usize, attn_stream_finish: usize, pf_stream_gate: usize, pf_stream_gate_scatter: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma4: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec3: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, attn_stream_tc: usize, attn_stream_merge: usize, attn_stream_finish: usize, pf_stream_gate: usize, pf_stream_gate_scatter: usize, split_wait: usize, split_copy: usize,
 }
 
 impl Fns {
@@ -12692,7 +13112,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, attn_stream_tc: get("q4_pf_stream_attn_tc")?, attn_stream_merge: get("q4_pf_stream_merge_tc")?, attn_stream_finish: get("q4_pf_stream_finish")?, pf_stream_gate: get("q4_pf_stream_gate")?, pf_stream_gate_scatter: get("q4_pf_stream_gate_scatter")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma4: get("q4_moe_mma4")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec3: get("q4_gdn_rec3")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, attn_stream_tc: get("q4_pf_stream_attn_tc")?, attn_stream_merge: get("q4_pf_stream_merge_tc")?, attn_stream_finish: get("q4_pf_stream_finish")?, pf_stream_gate: get("q4_pf_stream_gate")?, pf_stream_gate_scatter: get("q4_pf_stream_gate_scatter")?, split_wait: get("q4_split_wait")?, split_copy: get("q4_split_copy")?,
         };
         // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
         // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
@@ -13549,7 +13969,7 @@ impl<'a> Model<'a> {
     }
 
     /// Verify a nonempty block of deterministic proposals with the target sampler and retain the accepted prefix.
-    fn verify_draft_window(&self, st: &mut State, x: i32, drafts: &[i32], sp: &Sampling,
+    fn verify_draft_window(&self, st: &mut State, x: i32, drafts: &[i32], qs: Option<&[Vec<(i32, f32)>]>, sp: &Sampling,
                            cnt: &mut Option<Counts>, rng: &mut Rng, stats: &mut MtpStats,
                            df2_tap_stage: Option<u64>) -> Result<(usize, i32), String> {
         if drafts.is_empty() || drafts.len() > SNAP_ROWS_MAX {
@@ -13589,7 +14009,7 @@ impl<'a> Model<'a> {
         stats.steps += 1;
         stats.verified_positions += k + 1;
         // acceptance position by position, the penalties' context ending at each row's own token
-        let (a, y) = window_accept(&lg, w, drafts, sp, &st.tokens, cnt, rng);
+        let (a, y) = window_accept_q(&lg, w, drafts, qs, sp, &st.tokens, cnt, rng);
         stats.accepted += a;
         stats.drafted += if a < k { a + 1 } else { k };
         for i in 0..=a.min(k - 1) {
@@ -13622,12 +14042,18 @@ impl<'a> Model<'a> {
         let mut drafter = self.dflash2.as_ref().ok_or("DFlash2 pack is absent")?.lock().map_err(|_| "DFlash2 lock poisoned")?;
         let tap_stage = drafter.d_tap_stage.as_ref().ok_or("Qwen4 DFlash2 tap staging buffer missing")?.ptr;
         let min_confidence = df2_pmin();
+        // issue 81: the selector draws each draft from its own q at the request's temperature and top_p, and the check
+        // is min(1, p/q) with the residual max(p - q, 0) (exact for any q). Exactly QWEN4_DF2_SAMPLE=0: the selector's
+        // argmax as a point mass (the old rule). QWEN4_DF2_QTEMP scales q's temperature (1 = the request's).
+        let df2_sample = sp.temp > 0.0 && envv("QWEN4_DF2_SAMPLE").as_deref() != Some("0");
+        let q_temp = sp.temp * envv("QWEN4_DF2_QTEMP").and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.0).unwrap_or(1.0);
         let mut anchor_embedding = vec![0.0; self.hp.n_embd];
         let mut mask_embedding = anchor_embedding.clone();
         self.tok_embd.row(drafter.mask_token as usize, &mut mask_embedding);
         let mut anchor = sample(logits, sp, &st.tokens, cnt, rng);
         let mut emitted = 0;
         let mut stats = MtpStats::new(drafts);
+        for c in [&PCIE_RINGS, &PCIE_EXPERTS, &PCIE_CPU_EXPERTS, &PCIE_CPU_NS] { c.store(0, std::sync::atomic::Ordering::Relaxed); }
         while emitted < n_gen && !stop.contains(&anchor) {
             let width = drafts.min(n_gen - emitted - 1).min(resident.max_ctx.saturating_sub(st.pos + 1));
             if width == 0 {
@@ -13637,8 +14063,9 @@ impl<'a> Model<'a> {
             }
             let started = Instant::now();
             self.tok_embd.row(anchor as usize, &mut anchor_embedding);
-            let proposals = drafter.draft_block_qwen4(&gpu.cu, &gpu.k, &anchor_embedding, &mask_embedding,
-                st.pos, anchor, width, min_confidence, |hidden, rows| {
+            let sample = if df2_sample { Some((q_temp, sp.top_p, rng.next_u64())) } else { None };
+            let (proposals, qs) = drafter.draft_block_qwen4(&gpu.cu, &gpu.k, &anchor_embedding, &mask_embedding,
+                st.pos, anchor, width, min_confidence, sample, |hidden, rows| {
                     self.rq8(hidden, resident.mq8.ptr, self.hp.n_embd, rows);
                     self.rmv(&self.output, hidden, resident.mq8.ptr, resident.out_logits.ptr, rows);
                     resident.out_logits.ptr
@@ -13650,7 +14077,8 @@ impl<'a> Model<'a> {
                 return Err("DFlash2 returned a token outside the target vocabulary".into());
             }
             let pos = st.pos;
-            let (accepted, correction) = self.verify_draft_window(st, anchor, block, sp, cnt, rng, &mut stats, Some(tap_stage))?;
+            let qrows = if qs.is_empty() { None } else { Some(qs.as_slice()) };
+            let (accepted, correction) = self.verify_draft_window(st, anchor, block, qrows, sp, cnt, rng, &mut stats, Some(tap_stage))?;
             let kept = st.pos.checked_sub(pos).filter(|&n| n == accepted + 1)
                 .ok_or("DFlash2 verification kept an unexpected number of rows")?;
             // The rejected suffix is never projected into the drafter's ring.
@@ -13665,6 +14093,13 @@ impl<'a> Model<'a> {
             }
             anchor = correction;
         }
+        eprintln!("[qwen4] DF2: {} of {} drafts accepted over {} passes ({:.2} a pass); verify {:.1} ms/pass, draft {:.1} ms/pass; width {}, {} positions a pass, early stop p_min {:.2}; q {}; by position: {}",
+            stats.accepted, stats.drafted, stats.steps, stats.accepted as f64 / stats.steps.max(1) as f64,
+            1e3 * stats.t_verify / stats.steps.max(1) as f64, 1e3 * stats.t_draft / stats.steps.max(1) as f64, drafts,
+            format!("{:.2}", stats.verified_positions as f64 / stats.steps.max(1) as f64), min_confidence,
+            if df2_sample { format!("sampled (temp {:.2}, top_p {:.2})", q_temp, sp.top_p) } else { "argmax point mass".to_string() },
+            mtp_pos_line(&stats.by_pos));
+        pcie_line();
         Ok((emitted, stats))
     }
 
@@ -13697,7 +14132,7 @@ impl<'a> Model<'a> {
             drafts.push(cands(&dl, 1).0[0] as i32);
         }
         stats.t_draft += td.elapsed().as_secs_f64();
-        let (a, next_x) = self.verify_draft_window(st, x, &drafts, sp, cnt, rng, stats, None)?;
+        let (a, next_x) = self.verify_draft_window(st, x, &drafts, None, sp, cnt, rng, stats, None)?;
         // the next step's first draft: the block over the accepted drafts and the next certain token, seeded by the
         // window's own trunk residuals, which also gives the chain's next seed row
         let td = Instant::now();
@@ -15476,6 +15911,7 @@ impl<'a> Model<'a> {
         // QWEN4_BELL=1: the card decides the misses from the device table, as this layer's expert kernels read it, and rings.
         // A host thread computes them while this thread queues the rest of the layer: no wait below, no CPU job here.
         let bell = cm.bell.as_ref();
+        let mut split_armed = false;
         if let Some(b) = bell {
             if let Some(m) = cm.bell_failure() {
                 panic!("the bell thread did not answer a ring: {m}");
@@ -15483,6 +15919,8 @@ impl<'a> Model<'a> {
             if hybrid_fused(t, k) {
                 b.combine.store(true, Relaxed);
             }
+            // QWEN4_PCIE_SPLIT=1: armed before the ring, so the bell thread knows a wait is queued for this layer
+            split_armed = b.shared.split.as_ref().map(|sp| sp.arm(il, fuse2)).unwrap_or(false);
             let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5) = (r.ids.ptr, r.wts.ptr, pairs as i32, t as i32, k as i32, il as i32);
             let (mut b6, mut b7, mut b8, mut b9) = (cm.dtab.ptr + (il * 256 * 8) as u64, r.mixed.ptr, cm.dx, ne as i32);
             let (mut b10, mut b11, mut b12) = (b.dev, b.seq.ptr, b.mask.ptr);
@@ -15509,6 +15947,24 @@ impl<'a> Model<'a> {
             let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8, mut b9, mut b10, mut b11) =
                 (ty_d, tab, r.ids.ptr, r.ge.ptr, r.ed.ptr, ff as i32, ne as i32, pairs as i32, down_off, l.down_sh.dev_ty as i32, l.down_sh.dev, r.dsh.ptr);
             self.rl(down, ((ne / 32) as u32, (pairs + t) as u32, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8), cp(&mut b9), cp(&mut b10), cp(&mut b11)]);
+            if split_armed {
+                // QWEN4_PCIE_SPLIT=1, in stream order before the combine: the wait spins on what the bell thread wrote into pinned
+                // memory (as the combine spins on ack) and builds the staging table; the copy pulls those experts from RAM into
+                // the staging slots; then the layer's own expert kernels on them (routed pairs only: grid y = pairs), down rows
+                // into hout, the rows the combine reads for a missed pair.
+                let (b, sp) = (bell.unwrap(), bell.unwrap().shared.split.as_ref().unwrap());
+                let (mut w0, mut w1, mut w2, mut w3, mut w4, mut w5, mut w6) = (b.seq.ptr, sp.split_dev, sp.zc.ptr, b.dev, sp.stab.ptr, sp.stage, sp.slot_bytes as i64);
+                self.rl(r.f.split_wait, (1, 1, 1), 256, &mut [cp(&mut w0), cp(&mut w1), cp(&mut w2), cp(&mut w3), cp(&mut w4), cp(&mut w5), cp(&mut w6)]);
+                let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5) = (sp.zc.ptr, sp.stage, sp.slot_bytes as i64,
+                    (ff * l.gate_exps.rb) as i64, (ff * l.up_exps.rb) as i64, (ne * l.down_exps.rb) as i64);
+                self.rl(r.f.split_copy, (184, 1, 1), 256, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5)]);
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10) =
+                    (ty_gu, sp.stab.ptr, r.ids.ptr, r.mq8.ptr, r.ge.ptr, k as i32, ne as i32, (2 * ff) as i32, pairs as i32, l.cat_sh.dev_ty as i32, l.cat_sh.dev);
+                self.rl(r.f.moe_gu5, ((2 * ff / 16) as u32, pairs as u32, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10)]);
+                let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8, mut b9, mut b10, mut b11) =
+                    (ty_d, sp.stab.ptr, r.ids.ptr, r.ge.ptr, cm.dout, ff as i32, ne as i32, pairs as i32, down_off, l.down_sh.dev_ty as i32, l.down_sh.dev, r.dsh.ptr);
+                self.rl(r.f.moe_down5, ((ne / 32) as u32, pairs as u32, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8), cp(&mut b9), cp(&mut b10), cp(&mut b11)]);
+            }
         } else {
         self.rmv(&l.cat_sh, r.mixed.ptr, r.mq8.ptr, sh_gu, t);
         let ids4 = |ty: i32, x: u64, y: u64, every: usize, n_in: usize, n_out: usize, woff: i64| {
@@ -19220,6 +19676,80 @@ mod mtp_draft_tests {
         assert_eq!(mtp_pos_line(&[(5, 0)]), "0/5 (0%)");
         assert_eq!(mtp_pos_line(&[(5, 5), (0, 0), (9, 1)]), "5/5 (100%)", "a position that was never reached ends the line");
         assert_eq!(mtp_pos_line(&[]), "");
+    }
+
+    #[test]
+    fn a_draft_drawn_from_q_and_checked_with_p_over_q_gives_the_target_distribution() {
+        // issue 81: whatever q the selector draws from, the emitted token follows p. Six tokens, p from the logits at
+        // temperature 0.7 with top_p 0.9 (which drops the tail), q a different distribution that also covers a token
+        // p does not have. The acceptance rate must be sum min(p, q), above the point-mass rule's p(argmax q).
+        let logits = vec![2.0f32, 1.5, 1.0, 0.2, -0.5, -3.0];
+        let sp = Sampling { temp: 0.7, top_k: 20, top_p: 0.9, ..Default::default() };
+        let mut cnt = None;
+        let (idx, pr) = target_dist(&logits, &sp, &[], &mut cnt);
+        let mut p = [0.0f64; 6];
+        for (k, &i) in idx.iter().enumerate() { p[i] = pr[k] as f64; }
+        let q: Vec<(i32, f32)> = vec![(1, 0.45), (0, 0.25), (2, 0.15), (5, 0.10), (3, 0.05)];
+        let (mut rng, mut draw) = (Rng(0x1234_5678_9abc), Rng(0x0fed_cba9));
+        let n = 400_000usize;
+        let (mut hist, mut kept) = ([0usize; 6], 0usize);
+        for _ in 0..n {
+            let mut u = draw.next();
+            let mut d = q[q.len() - 1].0;
+            for &(t, v) in &q { if u < v { d = t; break; } u -= v; }
+            let (ok, y) = spec_accept_q(&logits, d, &q, &sp, &[], &mut cnt, &mut rng);
+            if ok { kept += 1; assert_eq!(y, d); }
+            hist[y as usize] += 1;
+        }
+        for t in 0..6 {
+            let f = hist[t] as f64 / n as f64;
+            assert!((f - p[t]).abs() < 4e-3, "token {t}: {f:.4} against p {:.4}", p[t]);
+        }
+        let qd = |t: usize| q.iter().find(|&&(id, _)| id as usize == t).map(|&(_, v)| v as f64).unwrap_or(0.0);
+        let want: f64 = (0..6).map(|t| p[t].min(qd(t))).sum();
+        let rate = kept as f64 / n as f64;
+        assert!((rate - want).abs() < 4e-3, "acceptance {rate:.4} against sum min(p, q) {want:.4}");
+        assert!(rate > p[1] + 0.05, "sampled acceptance {rate:.3} beats the point mass on q's argmax, p = {:.3}", p[1]);
+        // q == p: every draft stands
+        let qp: Vec<(i32, f32)> = idx.iter().zip(&pr).map(|(&i, &v)| (i as i32, v)).collect();
+        let mut stood = 0;
+        for _ in 0..20_000 {
+            let mut u = draw.next();
+            let mut d = qp[qp.len() - 1].0;
+            for &(t, v) in &qp { if u < v { d = t; break; } u -= v; }
+            if spec_accept_q(&logits, d, &qp, &sp, &[], &mut cnt, &mut rng).0 { stood += 1; }
+        }
+        assert!(stood >= 19_990, "q == p keeps {stood} of 20000");
+        // greedy is the old rule
+        let g = Sampling { temp: 0.0, ..Default::default() };
+        assert_eq!(spec_accept_q(&logits, 0, &q, &g, &[], &mut cnt, &mut rng), (true, 0));
+        assert_eq!(spec_accept_q(&logits, 1, &q, &g, &[], &mut cnt, &mut rng), (false, 0));
+    }
+}
+
+#[cfg(test)]
+mod pcie_split_tests {
+    use super::*;
+
+    #[test]
+    fn the_pcie_share_balances_the_cpu_and_the_copies() {
+        // default costs: cpu 75 us an expert, a copy 160 us, 40 us fixed. n = floor((75 D - 40) / 235)
+        let ex = |d: usize| -> Vec<(usize, usize)> { (0..d).map(|e| (e, 1)).collect() };
+        assert!(pcie_pick(&ex(1), 12, 75.0, 160.0, 40.0).is_empty(), "one expert stays on the CPU");
+        assert!(pcie_pick(&ex(3), 12, 75.0, 160.0, 40.0).is_empty(), "three: a copy would end later than the CPU");
+        assert_eq!(pcie_pick(&ex(4), 12, 75.0, 160.0, 40.0).len(), 1);
+        assert_eq!(pcie_pick(&ex(20), 12, 75.0, 160.0, 40.0).len(), 6, "an 8-row ring: about a third");
+        assert_eq!(pcie_pick(&ex(60), 12, 75.0, 160.0, 40.0).len(), 12, "never more than the staging slots");
+        for d in 1..64 {
+            let n = pcie_pick(&ex(d), 64, 75.0, 160.0, 40.0).len();
+            assert!(n < d, "the CPU always keeps one: {n} of {d}");
+            if n > 0 { assert!(40.0 + 160.0 * n as f64 <= 75.0 * (d - n) as f64 + 1e-9, "the copies end first at {n} of {d}"); }
+            assert!(40.0 + 160.0 * (n + 1) as f64 > 75.0 * (d - n - 1) as f64, "one more copy would end later at {n} of {d}");
+        }
+        // the experts with the most pairs go first, ties to the lower id
+        let mixed = [(9usize, 1usize), (3, 4), (7, 2), (1, 4), (5, 1), (2, 1), (4, 1), (6, 1)];
+        assert_eq!(pcie_pick(&mixed, 12, 75.0, 160.0, 40.0), vec![1, 3]);
+        assert!(pcie_pick(&[], 12, 75.0, 160.0, 40.0).is_empty());
     }
 }
 
