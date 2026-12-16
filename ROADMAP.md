@@ -1,4 +1,58 @@
 # Roadmap (machine-readable; the manager updates after every merge)
+## DFlash2 at width 7: sampled selector, multi-token CPU experts, confidence trim (16 December 2026, evening)
+
+Branch `wt/issue81-df2-specsample` (from `wt/issue81-gemini-prefill`), PC worktree `D:\strata8gb\win`, final binary
+`BE690DF7` (tip `15601a6`). Every window: 7 GB VRAM, 24 GB RAM, lean profile, Bell default, the Q4 DFlash2 pack, two
+requests a process (width 1, then width 7), top_p 0.95, top_k 20, seed 42, `strata8gb-q4/q_win_df2.ps1` inside the
+shared queue. Unit tests on the PC: 6 of 6 (bit-identity of the new CPU dot on AVX2, a pair-by-pair reference of
+`moe_engine`, and a 400,000-draw check that min(1, p/q) plus the residual gives exactly the target distribution);
+Studio registry test 13 of 13.
+
+**What changed**
+- The selector samples (`df2_select_q4_sample_kernel`): each draft is drawn from q = softmax(score / T) over the 16
+  candidates, cut to top_p, and the chain continues from the drawn token. The host gets q per position and
+  `spec_accept_q` keeps a draft with probability min(1, p/q), else draws from max(p - q, 0). `QWEN4_DF2_SAMPLE=0`
+  restores the argmax point mass; `QWEN4_DF2_QTEMP` scales q's temperature.
+- `dot_multi` (Q4_K, Q5_K, IQ4_XS, AVX2): a weight row shared by several tokens is unpacked once a block for up to 8
+  of them, bit-identical per token. The silu/quantize step between the two phases runs on the pool. The switches
+  of `moe_engine` are read once. `QWEN4_CPU_MULTI=0` turns the kernel off. `QWEN4_CPU_PIN`, `QWEN4_CPU_PF`: measured,
+  off by default.
+- `QWEN4_DF2_PMIN` defaults to 0.5 (exactly 0: every position is verified).
+
+**Measured, width 7 at temperature 0.55**
+
+| arm | prompt | verify a pass | accepted a pass | position 1 | tok/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| argmax point mass (old rule) | prose 4,041 | 103.6 ms | 0.63 | 40% | 14.1 |
+| sampled q | prose | 101.7 ms | 0.56 | 43% | 13.6 |
+| sampled q, `QWEN4_DF2_QTEMP=0.6` | prose | 103.0 ms | 0.66 | 48% | 14.3 |
+| sampled q, trim 0.5 (the default now) | prose | 55.4 to 59.5 ms | 0.58 to 0.63 | 44 to 46% | 22.7 to 23.4 |
+| sampled q | code 624 | 102.9 ms | 3.27 | 87% | 36.1 |
+| sampled q, `QWEN4_CPU_MULTI=0` | code | 107.0 ms | 2.56 | 76% | 29.6 |
+| sampled q, trim 0.5 (the default now) | code | 78.5 to 82.1 ms | 2.69 to 3.00 | 83% | 40.5 to 42.2 |
+| width 4, sampled q | code | 76.1 ms | 2.49 | 85% | 40.4 |
+| width 1 (same processes) | code / prose | 35 to 47 ms | 0.83 to 0.90 / 0.40 to 0.46 | | 39 to 44 / 29 to 30 |
+
+At temperature 1.0 on prose, width 7: sampled q 0.37 accepted a pass, verify 98.7 ms, 12.3 tok/s (old binary: 0.49
+and 120.3 ms, 11.3 tok/s).
+
+**What the numbers say**
+- The verification rule is not what holds prose back: position 1 keeps about 40% at 0.55 under every rule, and the
+  native MTP keeps more on the same prose. On code the same drafter keeps 80 to 93% at positions 1 to 4 (3.27
+  accepted a pass, 4.27 tokens), so the drafter and its taps work; prose is the hard workload for it.
+- CPU expert time follows the distinct missed experts, about 75 us each at 2 rows and at 8 rows (about 24 GB/s from
+  RAM): 825 distinct experts and 61.9 ms of a 103 ms pass at 8 rows (68.5 ms with `QWEN4_CPU_MULTI=0`). Prefetch 2 or 4
+  rows ahead: 61.3 and 63.2 ms. 12 pool threads: 29.8 tok/s and 16: 10.7, against 36.1 with 8. Pinning: no gain at 8
+  rows, 52.8 against 35.2 ms a pass at 2 rows.
+- The rest of an 8-row pass is about 41 ms (dense work, GPU experts, combines), against about 17 ms at 2 rows.
+
+**Next, in order**
+1. Split the misses of a verify pass between the CPU and the copy engine: the copy engine idles while the CPU reads
+   825 experts. About 1/3 of them over PCIe (about 13 GB/s) in parallel with the CPU (24 GB/s) would bring the CPU part
+   from about 62 to about 40 ms a pass at 8 rows.
+2. A GPU timeline of the 8-row pass (`q_win_df2.ps1` GpuTime on) for the 41 ms outside the CPU experts.
+3. MTP at one draft on the code prompt at 7 GB, the baseline the DFlash2 numbers above are to be compared against.
+
 ## At 7 GB VRAM (16 December 2026, 09:12; the owner: "lets run it at full 7gb vram use"; live binary `8C4383C3`)
 
 The live settings now say `vram_limit_gb` 7 and `ram_limit_gb` 24 (were 4 and 12), set through the proxy's settings API;
