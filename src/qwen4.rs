@@ -1201,7 +1201,7 @@ fn pcie_pick(experts: &[(usize, usize)], slots: usize, cpu_us: f64, dma_us: f64,
 
 /// Mirror of `struct Q4Split` of the kernel source: one 128-byte line, pinned and device-mapped.
 #[repr(C)]
-struct Q4Split { ring: u32, n: u32, e: [i32; 16], pad: [u32; 14] }
+struct Q4Split { ring: u32, n: u32, e: [i32; 16], gate: [u64; 16], up: [u64; 16], down: [u64; 16] }
 
 static PCIE_RINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PCIE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1220,8 +1220,9 @@ fn pcie_line() {
 
 struct PcieSplit {
     cfg: PcieCfg,
-    eligible: Vec<bool>,              // a layer whose three expert tensors are registered and device-mapped at their own addresses
-    bases: Vec<(u64, u64, u64)>,      // device addresses of the layer's gate, up and down expert tensors
+    eligible: Vec<bool>,              // a layer with at least one expert the card can read
+    // per layer, per expert: the device addresses of its gate, up and down slices (0: a slice is not inside one registration)
+    dev: Vec<Vec<[u64; 3]>>,
     split_host: usize,                // pinned Q4Split: what the bell thread chose for the last ring of an armed layer
     split_dev: u64,
     zc: GpuAlloc,                     // q4_split_wait -> the zero-copy kernels: [n, experts...]
@@ -1230,13 +1231,12 @@ struct PcieSplit {
 }
 
 impl PcieSplit {
-    fn new(g: &Gpu, cfg: PcieCfg, layers: &[Layer]) -> Result<Self, String> {
+    fn new(g: &Gpu, cfg: PcieCfg, layers: &[Layer], ne: usize, ff: usize) -> Result<Self, String> {
         let api = &g.cu.api;
         // register the expert tensors, layer by layer from the first, within the budget. Tensors share a page at their
         // ends: a range is clipped where it meets one already registered.
         let mut done: Vec<(usize, usize)> = Vec::new();
         let mut eligible = vec![false; layers.len()];
-        let mut bases = vec![(0u64, 0u64, 0u64); layers.len()];
         let budget = (cfg.reg_gb * 1e9) as usize;
         let mut total = 0usize;
         let t0 = Instant::now();
@@ -1259,32 +1259,58 @@ impl PcieSplit {
                 done.push((a, b));
                 total += b - a;
             }
-            // all three registered: the card reads them at their host addresses (unified addressing). A tensor that
-            // spans two registrations is read across the seam, which is sound only at the same addresses: checked here.
-            let mut dev = [0u64; 3];
-            let mut same = true;
-            for (i, m) in [&l.gate_exps, &l.up_exps, &l.down_exps].iter().enumerate() {
-                let mut d: crate::cu::CuDevPtr = 0;
-                let r = unsafe { (api.cu_mem_host_get_dev_ptr)(&mut d, m.data.as_ptr() as *mut c_void, 0) };
-                same &= r == 0 && d == m.data.as_ptr() as u64;
-                dev[i] = d;
+        }
+        // the driver's device address of every expert slice, from the registration that holds the whole slice (on this
+        // PC's driver a registered page's device address is not its host address, and two registrations are not
+        // contiguous on the device: a slice across a seam is left to the CPU)
+        let mut regs: Vec<(usize, usize, u64)> = Vec::new();
+        for &(a, b) in &done {
+            let mut d: crate::cu::CuDevPtr = 0;
+            let r = unsafe { (api.cu_mem_host_get_dev_ptr)(&mut d, a as *mut c_void, 0) };
+            if r == 0 && d != 0 { regs.push((a, b, d)); }
+        }
+        let at = |p: usize, n: usize| -> u64 {
+            regs.iter().find(|&&(a, b, _)| p >= a && p + n <= b).map(|&(a, _, d)| d + (p - a) as u64).unwrap_or(0)
+        };
+        let mut dev: Vec<Vec<[u64; 3]>> = Vec::with_capacity(layers.len());
+        let mut n_exp = 0usize;
+        for (il, l) in layers.iter().enumerate() {
+            let mut v = vec![[0u64; 3]; 256];
+            for e in 0..256 {
+                let (g, u, d) = (l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data);
+                let x = [at(g.as_ptr() as usize, g.len()), at(u.as_ptr() as usize, u.len()), at(d.as_ptr() as usize, d.len())];
+                if x.iter().all(|&a| a != 0) { v[e] = x; n_exp += 1; eligible[il] = true; }
             }
-            if !same {
-                eprintln!("[qwen4] PCIe split: layer {il}'s experts are not mapped at their own addresses; the CPU keeps that layer");
-                continue;
-            }
-            eligible[il] = true;
-            bases[il] = (dev[0], dev[1], dev[2]);
+            dev.push(v);
         }
         let n_ok = eligible.iter().filter(|&&e| e).count();
         if n_ok == 0 {
             return Err("no layer's experts could be registered and mapped".into());
         }
+        // read back, through the device addresses, the three slices of the first and the last readable expert of every
+        // layer on the split, and compare them with the host bytes: an address the card would read wrong ends the split
+        let mut checked = 0usize;
+        for (il, l) in layers.iter().enumerate() {
+            let rd: Vec<usize> = (0..256).filter(|&e| dev[il][e][0] != 0).collect();
+            for &e in [rd.first(), rd.last()].iter().flatten() {
+                let host = [l.gate_exps.expert(*e, ff).data, l.up_exps.expert(*e, ff).data, l.down_exps.expert(*e, ne).data];
+                for (i, h) in host.iter().enumerate() {
+                    let mut buf = vec![0u8; h.len()];
+                    let r = unsafe { (api.cu_memcpy_dtoh)(buf.as_mut_ptr() as *mut c_void, dev[il][*e][i], h.len()) };
+                    if r != 0 || buf.as_slice() != *h {
+                        return Err(format!("layer {il} expert {e} slice {i}: the device address reads other bytes (CUresult {r})"));
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        eprintln!("[qwen4] PCIe split: {checked} expert slices read back through their device addresses match the host bytes");
         let (sh, sd) = g.cu.alloc_pinned(std::mem::size_of::<Q4Split>())?; // zeroed: ring 0 never matches a real ring
-        let zc = GpuAlloc::zero(&g.cu, 17 * 4)?;
+        let zc = GpuAlloc::zero(&g.cu, 18 * 4 + 48 * 8)?;
         eprintln!("[qwen4] PCIe split on (QWEN4_PCIE_SPLIT=1, zero-copy): {:.2} GB of experts registered in {:.2} s, layers on the split {} of {}, at most {} experts a ring on the card; cost model cpu {:.0} us, bus {:.0} us an expert, fixed {:.0} us",
             total as f64 / 1e9, t0.elapsed().as_secs_f64(), n_ok, layers.len(), cfg.slots, cfg.cpu_us, cfg.dma_us, cfg.fixed_us);
-        Ok(Self { cfg, eligible, bases, split_host: sh as usize, split_dev: sd as u64, zc,
+        eprintln!("[qwen4] PCIe split: {} of {} experts readable by the card", n_exp, layers.len() * 256);
+        Ok(Self { cfg, eligible, dev, split_host: sh as usize, split_dev: sd as u64, zc,
             armed: (0..layers.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect() })
     }
 
@@ -1307,11 +1333,21 @@ impl PcieSplit {
         for &(e, _) in jobs {
             match cnt.iter_mut().find(|c| c.0 == e) { Some(c) => c.1 += 1, None => cnt.push((e, 1)) }
         }
-        let pick = pcie_pick(&cnt, self.cfg.slots, self.cfg.cpu_us, self.cfg.dma_us, self.cfg.fixed_us);
+        // only experts the card can read are candidates; the cost model sees all of the ring's experts as the CPU's work
+        let dev = &self.dev[il];
+        let readable: Vec<(usize, usize)> = cnt.iter().copied().filter(|&(e, _)| e < 256 && dev[e][0] != 0).collect();
+        let n_want = pcie_pick(&cnt, self.cfg.slots, self.cfg.cpu_us, self.cfg.dma_us, self.cfg.fixed_us).len();
+        // the n_want readable experts with the most pairs (ties: the lower id)
+        let mut rd = readable;
+        rd.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let pick: Vec<usize> = rd.into_iter().take(n_want).map(|x| x.0).collect();
         let sp = self.split_host as *mut Q4Split;
         unsafe {
             for (j, &e) in pick.iter().enumerate() {
                 std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).e[j]), e as i32);
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).gate[j]), dev[e][0]);
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).up[j]), dev[e][1]);
+                std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).down[j]), dev[e][2]);
             }
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*sp).n), pick.len() as u32);
             // the experts first, then the ring the card waits for
@@ -1583,7 +1619,7 @@ impl CpuMoe {
                 hx: hx as usize, hout: hout as usize, hids: hids as usize,
                 layers: layers.iter().map(BellLayer::of).collect(), ne, ff, k,
                 split: match pcie_cfg() {
-                    Some(cfg) => match PcieSplit::new(g, cfg, layers) {
+                    Some(cfg) => match PcieSplit::new(g, cfg, layers, ne, ff) {
                         Ok(sp) => Some(sp),
                         Err(e) => { eprintln!("[qwen4] PCIe split off: {e}"); None }
                     },
@@ -6728,12 +6764,13 @@ struct Q4Split {
     volatile uint32_t ring;
     volatile uint32_t n;
     volatile int32_t e[16];
-    uint32_t pad[14];
+    volatile unsigned long long gate[16], up[16], down[16]; // device addresses of expert e[j]'s three slices
 };
 
 // On the main stream after the layer's GPU experts: thread 0 waits until the bell thread answered this layer's ring in
 // `sp` (bounded as the combine's wait), then hands the experts to the two kernels below through device memory: zc[0] = n,
-// zc[1..] = the experts. No ring, or a wait that ended late or aborted: n = 0, and those kernels compute nothing.
+// zc[1..17) = the experts, then from int 18 on three u64 arrays of 16 (gate, up, down addresses). No ring, or a wait that
+// ended late or aborted: n = 0, and those kernels compute nothing.
 extern "C" __global__ void q4_split_wait(const uint32_t* seq, const Q4Split* sp, int32_t* zc, Q4Bell* bell) {
     if (threadIdx.x != 0) return;
     uint32_t s = seq[1];
@@ -6749,7 +6786,8 @@ extern "C" __global__ void q4_split_wait(const uint32_t* seq, const Q4Split* sp,
         if (sp->ring == s) {
             n = (int)sp->n;
             if (n < 0 || n > 16) n = 0;
-            for (int j = 0; j < n; ++j) zc[1 + j] = sp->e[j];
+            unsigned long long* zp = (unsigned long long*)(zc + 18);
+            for (int j = 0; j < n; ++j) { zc[1 + j] = sp->e[j]; zp[j] = sp->gate[j]; zp[16 + j] = sp->up[j]; zp[32 + j] = sp->down[j]; }
         }
     }
     zc[0] = n;
@@ -8010,20 +8048,20 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_down5(int ty, const uin
 }
 
 // QWEN4_PCIE_SPLIT (issue 81): gate|up of the experts q4_split_wait handed over, read straight from RAM over PCIe (the model
-// mapping is registered with CUDA, so its host addresses are device addresses: zero-copy). Block (x, j): 16 rows of expert
+// mapping is registered with CUDA; the addresses are the driver's device addresses of each expert's slices: zero-copy). Block (x, j): 16 rows of expert
 // zc[1 + j] for every pair that routed to it, so each weight row crosses the bus once a block and the pairs reuse it from
 // cache. Same row arithmetic and output layout as q4_moe_gu5 (row pr * 2ff + r of y).
 extern "C" __global__ void __launch_bounds__(128) q4_moe_gu_zc(int ty, const int32_t* __restrict__ zc, const int32_t* __restrict__ ids,
-        const Q81Block* __restrict__ x_q8, float* __restrict__ y, int k, int n_in, int ff, int npairs,
-        unsigned long long gate_base, unsigned long long up_base, long long ebytes) {
+        const Q81Block* __restrict__ x_q8, float* __restrict__ y, int k, int n_in, int ff, int npairs) {
     int j = blockIdx.y;
     if (j >= zc[0]) return;
     int e = zc[1 + j];
+    const unsigned long long* zp = (const unsigned long long*)(zc + 18);
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row0 = (blockIdx.x * 4 + warp) * 4;
     if (row0 >= 2 * ff) return;
     size_t rb = type_row_bytes_dev(ty, n_in);
-    const uint8_t* base = (const uint8_t*)(uintptr_t)(row0 < ff ? gate_base : up_base) + (size_t)e * (size_t)ebytes;
+    const uint8_t* base = (const uint8_t*)(uintptr_t)(row0 < ff ? zp[j] : zp[16 + j]);
     int rr0 = row0 < ff ? row0 : row0 - ff;
     for (int pr = 0; pr < npairs; ++pr) {
         if (ids[pr] != e) continue;
@@ -8039,12 +8077,12 @@ extern "C" __global__ void __launch_bounds__(128) q4_moe_gu_zc(int ty, const int
 // ... and their down rows, the same way: silu(gate) * up -> Q8_1 per pair as q4_moe_down5 does, unweighted rows into y
 // (hout: the rows the combine reads for a missed pair).
 extern "C" __global__ void __launch_bounds__(256) q4_moe_down_zc(int ty, const int32_t* __restrict__ zc, const int32_t* __restrict__ ids,
-        const float* __restrict__ gu, float* __restrict__ y, int ff, int n_out, int npairs, unsigned long long down_base, long long ebytes) {
+        const float* __restrict__ gu, float* __restrict__ y, int ff, int n_out, int npairs) {
     __shared__ Q81Block xq[32];
     int j = blockIdx.y;
     if (j >= zc[0]) return;
     int e = zc[1 + j];
-    const uint8_t* wp = (const uint8_t*)(uintptr_t)down_base + (size_t)e * (size_t)ebytes;
+    const uint8_t* wp = (const uint8_t*)(uintptr_t)((const unsigned long long*)(zc + 18))[32 + j];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int row0 = (blockIdx.x * 8 + warp) * 4;
     size_t rb = type_row_bytes_dev(ty, ff);
@@ -15901,15 +15939,14 @@ impl<'a> Model<'a> {
                 // QWEN4_PCIE_SPLIT=1: in stream order before the combine. The wait spins on what the bell thread writes into
                 // pinned memory (as the combine spins on ack); then the zero-copy kernels compute the experts it chose from RAM.
                 let (b, sp) = (bell.unwrap(), bell.unwrap().shared.split.as_ref().unwrap());
-                let (gb, ub, db) = sp.bases[il];
                 let (mut w0, mut w1, mut w2, mut w3) = (b.seq.ptr, sp.split_dev, sp.zc.ptr, b.dev);
                 self.rl(r.f.split_wait, (1, 1, 1), 32, &mut [cp(&mut w0), cp(&mut w1), cp(&mut w2), cp(&mut w3)]);
-                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8, mut a9, mut a10, mut a11) =
-                    (ty_gu, sp.zc.ptr, r.ids.ptr, r.mq8.ptr, r.ge.ptr, k as i32, ne as i32, ff as i32, pairs as i32, gb, ub, (ff * l.gate_exps.rb) as i64);
-                self.rl(r.f.moe_gu_zc, ((2 * ff / 16) as u32, sp.cfg.slots as u32, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8), cp(&mut a9), cp(&mut a10), cp(&mut a11)]);
-                let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8, mut b9) =
-                    (ty_d, sp.zc.ptr, r.ids.ptr, r.ge.ptr, cm.dout, ff as i32, ne as i32, pairs as i32, db, (ne * l.down_exps.rb) as i64);
-                self.rl(r.f.moe_down_zc, ((ne / 32) as u32, sp.cfg.slots as u32, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7), cp(&mut b8), cp(&mut b9)]);
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
+                    (ty_gu, sp.zc.ptr, r.ids.ptr, r.mq8.ptr, r.ge.ptr, k as i32, ne as i32, ff as i32, pairs as i32);
+                self.rl(r.f.moe_gu_zc, ((2 * ff / 16) as u32, sp.cfg.slots as u32, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+                let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7) =
+                    (ty_d, sp.zc.ptr, r.ids.ptr, r.ge.ptr, cm.dout, ff as i32, ne as i32, pairs as i32);
+                self.rl(r.f.moe_down_zc, ((ne / 32) as u32, sp.cfg.slots as u32, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3), cp(&mut b4), cp(&mut b5), cp(&mut b6), cp(&mut b7)]);
             }
         } else {
         self.rmv(&l.cat_sh, r.mixed.ptr, r.mq8.ptr, sh_gu, t);
