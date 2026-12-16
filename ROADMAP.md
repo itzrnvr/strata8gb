@@ -1,4 +1,57 @@
 # Roadmap (machine-readable; the manager updates after every merge)
+## The PCIe split of a verify pass's missed experts, measured (16 December 2026, night)
+
+Branch `wt/issue81-df2-specsample`, final binary `AD37A638`. `QWEN4_PCIE_SPLIT=1`, **off by default: no measured gain.**
+Same windows as below (7 GB, 24 GB RAM, 0.55, Q4 DFlash2 pack, width 1 then width 7).
+
+**Probes first** (`strata8gb-q4/regprobe/regprobe*.py`, ctypes, in the queue): CUDA registers the read-only model
+mapping (`cuMemHostRegister`, read-only and device-mapped) up to at least 14 GB (16 GB: out of memory); the copy engine
+reads it at 12.0 to 13.1 GB/s; 8 CPU threads read the file at 40.8 to 42.8 GB/s alone; both together 46.8 to 48.2 GB/s.
+
+**Three forms, in order:**
+1. The bell thread copies chosen experts into staging slots and launches the expert kernels on a side stream, then
+   waits: hung at ring 40 (the first ring big enough to split), and the engine failed itself after a second (the
+   combine's bound).
+2. The bell thread only copies (weights, table, then a flag); the wait and the kernels on the main stream: the same
+   hang at ring 40. Common to both: CUDA calls from the bell thread while the main stream spins on the host. Do not
+   make CUDA calls from the bell thread.
+3. No CUDA call on the bell thread: it writes its choice into pinned memory (as it writes `ack`); on the main stream
+   `q4_split_wait` reads it, `q4_split_copy` pulls the experts from RAM into staging slots (16-byte loads from 184
+   blocks), and the layer's own `q4_moe_gu5` / `q4_moe_down5` run on them into `hout`. Works: 162 expert slices read
+   back through their device addresses matched the host bytes at load; acceptance unchanged.
+   - On this driver a registered page's device address is not its host address, and two registrations are not
+     contiguous on the device: addresses are per expert slice, from the registration that holds the whole slice
+     (6,912 of 10,240 experts at a 12 GB budget).
+   - Reading the weights directly inside the expert kernels (no copy kernel) ran at about 2.4 GB/s and made width 1
+     45% slower (40.2 to 58.2 ms a pass): too few, too small reads in flight.
+
+**Measured with form 3** (code prompt, width 7, alternating arms; "idle" = split armed, nothing sent):
+
+| arm | verify a pass | CPU part a ring |
+| --- | ---: | ---: |
+| idle, run 1 / run 2 | 87.2 / 84.0 ms | |
+| split, run 1 / run 2 | 81.8 / 93.5 ms | 951 / 1,118 us (4.2 / 4.5 experts on the card, 11.1 / 11.7 on the CPU) |
+
+Prose at width 7: 71.0 ms with the split, 59.7 ms without (earlier window). Width 1 moves 41 to 54 ms in every arm.
+Registration and the idle launches cost nothing (idle width 1: 40.6 against 40.2 without). Why no gain: while the card
+pulls experts across the bus the CPU's own experts slow from 75 to 80 us to 86 to 96 us each (same RAM), and the
+card's share (about 4 x 165 us plus four launches) ends about when the CPU's does: a few ms a pass at best, inside a
+10 ms spread between identical runs.
+
+**Why prefetch did not help, measured** (`strata8gb --cpu-bench`, 40 experts = 72 MB, from RAM, 8 threads):
+reading an expert's bytes in the engine's own work split 36.3 us; the expert maths with 1 token 46.8 us, 2 tokens
+71.8 us, 8 tokens 154.8 us. With one token the path runs at 78% of the read rate; each further token on the same expert
+adds about 15 us of arithmetic. The rows arrive in time already (the hardware streams them), so a software prefetch
+has nothing to hide. 16 threads: 174.6 us with one token (SMT siblings fight over the same units).
+
+**`QWEN4_PRED` never runs on the decode path.** Its code sits in `r_moe` after the early return into `r_moe_tab`
+(taken whenever rows <= 8, the layer is a trunk layer and CPU experts are on, unless `QWEN4_TAB=0`). The live Studio
+settings carry `QWEN4_PRED=8`, `QWEN4_HOST_TIER=1` and a 1 GB pinned host tier since 16 Dec: they change nothing but the
+pinned RAM. Removing them is the owner's call.
+
+**Next**: the multi-token CPU kernel keeps its unpacked weights in arrays that spill to the stack and reloads them for
+each token; a j-outer, token-inner form with the 8 tokens' int32 sums in registers would cut the 15 us a token.
+
 ## DFlash2 at width 7: sampled selector, multi-token CPU experts, confidence trim (16 December 2026, evening)
 
 Branch `wt/issue81-df2-specsample` (from `wt/issue81-gemini-prefill`), PC worktree `D:\strata8gb\win`, final binary
