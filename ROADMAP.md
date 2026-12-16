@@ -1,4 +1,25 @@
 # Roadmap (machine-readable; the manager updates after every merge)
+## At 7 GB VRAM (16 December 2026, 09:12; the owner: "lets run it at full 7gb vram use"; live binary `8C4383C3`)
+
+The live settings now say `vram_limit_gb` 7 and `ram_limit_gb` 24 (were 4 and 12), set through the proxy's settings API;
+the engine was not running before or after. The plan the engine chose at 7 GB: `pk_host=false` (the indexer keys in VRAM),
+`tb=512` (dense passes of 512 tokens), `kvc=4096` (4,096 blocks a layer, 16,384 cells), `trunk_slots=1265` (2.40 GB; at
+4 GB: 359), 0.90 GB VRAM for K/V and indexer, pieces of up to 20,480 tokens (cap; pieces of 17,127 seen). At load the RAM
+budget of 24 GB locked 13.3 to 14.3 GB of routed experts.
+
+| Measure, live engine at 7 GB | At 4 GB | At 7 GB |
+| --- | ---: | ---: |
+| 4,041-token prompt, warm, no drafter | 3.65 s (1,108 tok/s), 32.4 tok/s | 3.35 s (1,207 tok/s), 33.5 tok/s |
+| the same with the model's drafter (one draft a step, temperature 1.0) | | prefill 2.54 s (1,594 tok/s); decode 36.2 and 36.9 tok/s (81/174, 94/162 accepted) |
+| 68,506 tokens read from the start | 91 to 93 s (753 tok/s), 13 pieces | **51.2 and 52.5 s (1,339 and 1,305 tok/s)**, 4 pieces of 17,127 |
+| 10,851 fresh tokens at a context of 259K | 31.5 s (345 tok/s) | **14.9 s (728 tok/s)** |
+| writing at 259K context, 256 tokens | 11 to 16 tok/s | **36.0 to 40.3 tok/s** |
+
+So at 7 GB the long-context wall of the 4 GB budget (indexer keys and context blocks over PCIe, small pieces) moves a
+long way; at 4K the gains are small, and reading (1,600 tok/s at best) and writing (37 tok/s with the drafter) stay
+short of 3,000 and 50. Reading at 4K is the resident copy of all 18.3 GB of experts per piece (about 1.3 s of CPU gather
+plus 1.1 s of bus time); writing at 4K is the 9.4 ms dense read a token and the CPU experts.
+
 ## Long context, measured in 3-minute steps (16 December 2026, 02:05 to 02:45; binary `043C08C2` at `992a988`)
 
 The owner set the goal: "sustained speed at long ctx upto a 1m", and every test run stays at 3 minutes at most. So the
