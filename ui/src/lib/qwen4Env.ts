@@ -422,6 +422,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "The expert prefetch guesses which experts the next layer will want by running the next layer's router early. On, that guess is computed inside the router step this layer already runs, so it costs almost nothing extra. Off, it runs as two separate GPU steps after the layer's experts, which is the older, slower way. Turn it off only to compare the two.",
   },
   {
+    key: "QWEN4_XPF_CE",
+    label: "Move prefetched experts with the copy engine",
+    kind: "toggle",
+    group: MEMORY,
+    defaultOn: false,
+    unsetBehavior: "Unset or anything but 1: off (the prefetch, when on, copies with a GPU kernel).",
+    explanation:
+      "An experiment. With the expert prefetch on, the guessed experts are normally copied by a small GPU program that borrows GPU cores from the real work. With this on, a separate CPU thread hands the copies to the GPU's copy engine instead, a part of the card that moves data without using its cores. It still uses the PCIe link and RAM, which the CPU experts need too. It needs the guess inside the router (on by default).",
+  },
+  {
     key: "QWEN4_PRED",
     label: "Next-layer expert prediction (count)",
     kind: "number",
