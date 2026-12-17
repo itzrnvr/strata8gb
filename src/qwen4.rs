@@ -99,6 +99,7 @@ pub static FEAT_PRED_PREFETCHED_EXPERTS: std::sync::atomic::AtomicU64 = std::syn
 pub static FEAT_PRED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FEAT_PRED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FEAT_PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // experts promoted to VRAM
+pub static FEAT_PROMOTE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // requests dropped: ring full
 
 // QWEN4_BELL_COPY_CHECK=1 (issue 145): one small copy a ring from the bell thread, which must land before the ack
 pub static BELL_COPY_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -167,8 +168,8 @@ fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
 pub fn feature_counters_line() -> String {
     use std::sync::atomic::Ordering as O;
     format!(
-        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; promoted={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
-        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed), FEAT_PROMOTED.load(O::Relaxed),
+        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; promoted={} promote_full={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
+        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed), FEAT_PROMOTED.load(O::Relaxed), FEAT_PROMOTE_FULL.load(O::Relaxed),
         FEAT_PRED_RUNS.load(O::Relaxed), FEAT_PRED_PREFETCHES.load(O::Relaxed),
         FEAT_PRED_PREFETCHED_EXPERTS.load(O::Relaxed),
         FEAT_PRED_HITS.load(O::Relaxed), FEAT_PRED_TOTAL.load(O::Relaxed),
@@ -1164,7 +1165,10 @@ pub struct Gpu {
     cpu: Option<CpuMoe>,       // hybrid decode MoE: VRAM-missed experts run on the CPU from RAM
 }
 
-const RING: usize = 8; // promotion ring slots (pinned)
+// promotion ring slots (pinned). With the bell an entry comes back about once a token (its DMA waits for the main stream to
+// pass where its slot was freed, and the engine thread polls only while it queues layers): the ring size is the promotions a
+// token. 8 starved the late layers (issue 150: 8.1 a token, late-layer misses 58% against 18% with the bell off).
+const RING: usize = 32;
 const TAB_N: usize = 64 * 256; // device slot table entries (layer * 256 + expert)
 
 #[derive(Clone, Copy)]
@@ -1790,7 +1794,10 @@ impl CpuMoe {
             return;
         }
         let mut st = self.st.lock().unwrap();
-        let Some(i) = (0..RING).find(|&i| st[i].st == RingSt::Free) else { return };
+        let Some(i) = (0..RING).find(|&i| st[i].st == RingSt::Free) else {
+            FEAT_PROMOTE_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // admitted again at its next miss
+            return;
+        };
         let bytes: usize = parts.iter().map(|p| p.len()).sum();
         let (slot, old) = c.reserve();
         if let Some(o) = old {
