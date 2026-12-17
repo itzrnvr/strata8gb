@@ -1009,6 +1009,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
 
   /* ---------------- Diagnostics and benchmarks ---------------- */
   {
+    key: "QWEN4_BELL_COPY_CHECK",
+    label: "Check that the bell thread's copies get through",
+    kind: "toggle",
+    group: DIAG,
+    defaultOn: false,
+    unsetBehavior: "Unset or 0: off.",
+    explanation:
+      "A test for engine developers. On every bell the CPU thread sends one small copy to the GPU and waits up to 20 ms for it before it answers. The counter line then shows how many copies were sent, how many did not arrive in time (stalls) and the longest wait. Stalls mean some other copy is queued behind a wait on the GPU, which is the freeze of issue 145. It slows decoding slightly; leave it off for normal use.",
+  },
+  {
     key: "QWEN4_TRACE",
     label: "Routing trace log file",
     kind: "path",

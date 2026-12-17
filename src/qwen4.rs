@@ -99,6 +99,20 @@ pub static FEAT_PRED_PREFETCHED_EXPERTS: std::sync::atomic::AtomicU64 = std::syn
 pub static FEAT_PRED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FEAT_PRED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// QWEN4_BELL_COPY_CHECK=1 (issue 145): one small copy a ring from the bell thread, which must land before the ack
+pub static BELL_COPY_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BELL_COPY_STALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BELL_COPY_SUM_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BELL_COPY_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long the bell thread waits for its check copy before it acks anyway (a stall is counted).
+const BELL_COPY_WAIT_US: u64 = 20_000;
+
+/// The check copy's part of the counter line; empty when no ring ran it.
+fn bell_copy_part(n: u64, stalls: u64, sum_us: u64, max_us: u64) -> String {
+    if n == 0 { return String::new(); }
+    format!("; BELL_COPY_CHECK copies={n} stalls={stalls} mean_us={:.0} max_us={max_us}", sum_us as f64 / n as f64)
+}
+
 /// Status of the prediction switch given the decode path and its value. Pure, so it is unit-tested.
 fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
     let n = value.trim().parse::<usize>().unwrap_or(0).min(16);
@@ -120,7 +134,7 @@ pub fn feature_counters_line() -> String {
         FEAT_PRED_PREFETCHED_EXPERTS.load(O::Relaxed),
         FEAT_PRED_HITS.load(O::Relaxed), FEAT_PRED_TOTAL.load(O::Relaxed),
         crate::qwen4_cpu::CPU_DOT_CALLS.load(O::Relaxed),
-    )
+    ) + &bell_copy_part(BELL_COPY_N.load(O::Relaxed), BELL_COPY_STALLS.load(O::Relaxed), BELL_COPY_SUM_US.load(O::Relaxed), BELL_COPY_MAX_US.load(O::Relaxed))
 }
 
 /// Rows a call may carry on the hybrid paths: `HYB_ROWS`, less with `QWEN4_HYB_ROWS` (2 is the engine before the
@@ -1177,7 +1191,59 @@ struct BellShared {
     hx: usize, hout: usize, hids: usize,
     layers: Vec<BellLayer>,
     ne: usize, ff: usize, k: usize,
+    copy_check: Option<BellCopyCheck>,
 }
+
+/// QWEN4_BELL_COPY_CHECK=1 (diagnostic, issue 145): the bell thread sends one 64 KB copy on its own stream as a ring comes in
+/// and needs it landed before the ack, the pattern of any design whose copies the card waits for. Bounded (BELL_COPY_WAIT_US):
+/// a copy still queued then is a stall, and the ack goes out anyway, so the check can never hang the engine.
+struct BellCopyCheck {
+    api: std::sync::Arc<crate::cu::CudaApi>,
+    ctx: usize,
+    stream: usize,
+    src: usize, // pinned
+    dst: GpuAlloc,
+}
+
+impl BellCopyCheck {
+    const BYTES: usize = 64 << 10;
+    fn new(g: &Gpu) -> Result<Self, String> {
+        let api = std::sync::Arc::clone(&g.cu.api);
+        let mut st: crate::cu::CuStream = std::ptr::null_mut();
+        unsafe { api.ck((api.cu_stream_create)(&mut st, 1), "bell check stream")? }; // non-blocking
+        let (src, _) = g.cu.alloc_pinned(Self::BYTES)?;
+        Ok(Self { api, ctx: g.cu.ctx as usize, stream: st as usize, src: src as usize, dst: GpuAlloc::zero(&g.cu, Self::BYTES)? })
+    }
+    fn bind(&self) {
+        unsafe { let _ = (self.api.cu_ctx_set_current)(self.ctx as crate::cu::CuContext); }
+    }
+    fn send(&self) -> Instant {
+        let st = self.stream as crate::cu::CuStream;
+        unsafe {
+            let _ = (self.api.cu_memcpy_htod_async)(self.dst.ptr, self.src as *const std::ffi::c_void, Self::BYTES, st);
+            let _ = (self.api.cu_stream_query)(st); // hand it to the driver now
+        }
+        Instant::now()
+    }
+    /// Wait (bounded) for the copy sent at `t0`; the counters take the wait.
+    fn wait(&self, t0: Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let st = self.stream as crate::cu::CuStream;
+        let done = loop {
+            if unsafe { (self.api.cu_stream_query)(st) } == 0 { break true; }
+            if t0.elapsed().as_micros() as u64 > BELL_COPY_WAIT_US { break false; }
+            std::hint::spin_loop();
+        };
+        let us = t0.elapsed().as_micros() as u64;
+        BELL_COPY_N.fetch_add(1, Relaxed);
+        BELL_COPY_SUM_US.fetch_add(us, Relaxed);
+        BELL_COPY_MAX_US.fetch_max(us, Relaxed);
+        if !done { BELL_COPY_STALLS.fetch_add(1, Relaxed); }
+    }
+}
+
+/// The diagnostic copy check is asked for: QWEN4_BELL_COPY_CHECK set and not 0.
+fn bell_copy_check_on() -> bool { envv("QWEN4_BELL_COPY_CHECK").map(|v| v != "0").unwrap_or(false) }
 
 /// The three expert tensors of a layer, for the bell thread: the slices the engine thread's own job reads, with the borrow of
 /// the GGUF mapping let go. Sound while the thread runs: `CpuMoe` joins it (its Drop), and the mapping outlives the model.
@@ -1420,6 +1486,7 @@ impl CpuMoe {
                 touched: Mutex::new(Vec::new()), fail: Mutex::new(None),
                 hx: hx as usize, hout: hout as usize, hids: hids as usize,
                 layers: layers.iter().map(BellLayer::of).collect(), ne, ff, k,
+                copy_check: if bell_copy_check_on() { Some(BellCopyCheck::new(g)?) } else { None },
             });
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread = bell_thread(h as usize, std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop));
@@ -1661,6 +1728,7 @@ impl BellShared {
     fn answer(&self, bell: *const Q4Bell, r: u32) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let t0 = Instant::now();
+        let check = self.copy_check.as_ref().map(|c| (c, c.send()));
         // il is read before the ack and kept: after the ack the card may be ringing the next layer into the same words
         let (b, mut ids, mut jobs, mut il) = (unsafe { &*bell }, Vec::new(), Vec::new(), 0usize);
         let failed = match bell_jobs(b, self.k, self.layers.len()) {
@@ -1687,6 +1755,7 @@ impl BellShared {
             Err(e) => Some(e),
         };
         prof_add(9, t0);
+        if let Some((c, ts)) = check { c.wait(ts); }
         // the card goes on as soon as this lands: the rows of `hout` are complete, or the ring was not one the host could answer
         std::sync::atomic::fence(Release);
         unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!((*bell.cast_mut()).ack), r) };
@@ -1727,6 +1796,7 @@ fn bell_thread(bell_addr: usize, sh: std::sync::Arc<BellShared>, stop: std::sync
     use std::sync::atomic::Ordering;
     std::thread::Builder::new().name("q4bell".into()).spawn(move || {
         let bell = bell_addr as *const Q4Bell;
+        if let Some(c) = &sh.copy_check { c.bind(); }
         let mut last = 0u32;
         let mut idle_spins = 0u32;
         while !stop.load(Ordering::Acquire) {
@@ -3426,6 +3496,11 @@ impl<'a> Model<'a> {
                     None => "INERT: empty or unknown value; engine kernel used".into(),
                 },
                 "QWEN4_BELL" => if bell_on() { "on".into() } else { "off".into() },
+                "QWEN4_BELL_COPY_CHECK" => match (bell_copy_check_on(), bell_on()) {
+                    (false, _) => "OFF".into(),
+                    (true, false) => "INERT: the bell is off (QWEN4_BELL=0), so no ring runs the check".into(),
+                    (true, true) => "ACTIVE (diagnostic: a 64 KB copy from the bell thread every ring, landed before the ack; BELL_COPY_CHECK counters)".into(),
+                },
                 _ => "set (no startup path check; confirm its feature counter is non-zero)".into(),
             };
             eprintln!("[qwen4] SWITCH AUDIT: {k}={v} -> {status}");
@@ -19436,6 +19511,13 @@ mod feature_audit_tests {
         assert!(inert.contains("INERT") && inert.contains("r_moe_tab") && inert.contains("QWEN4_TAB=0"), "{inert}");
         let active = pred_switch_status("8", false);
         assert!(active.contains("ACTIVE") && active.contains("8"), "{active}");
+    }
+
+    #[test]
+    fn bell_copy_part_is_empty_until_a_ring_ran_the_check() {
+        assert_eq!(bell_copy_part(0, 0, 0, 0), "");
+        let p = bell_copy_part(4, 1, 400, 250);
+        assert!(p.contains("copies=4") && p.contains("stalls=1") && p.contains("mean_us=100") && p.contains("max_us=250"), "{p}");
     }
 
     #[test]
