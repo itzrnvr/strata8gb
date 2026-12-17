@@ -156,12 +156,14 @@ fn promoted_by_layer_of(p: &[u64]) -> String {
 /// QWEN4_ROUTE_DUMP=<file> (diagnostic, issue 81 predictor study): for the first ROUTE_DUMP_STEPS decode steps, every trunk
 /// layer's attention input and MoE input (`r.mixed` after each hc mix, all rows of the step) and the drafter layer's MoE
 /// input, stored by copy kernels into mapped memory and written after the step's sync (no copy is queued, so the bell is
-/// untouched). `<file>.w` gets the 40 routers (F32, as in the GGUF). Records: `T pos0 t [layer][kind][row][ne]`,
+/// untouched). `<file>.w` gets the 40 routers (F32, as in the GGUF). Header `RDMP 2 ne nl` then nl bytes (1 = a recurrent,
+/// Gated DeltaNet layer). Records: `T pos0 t [layer][kind][row][ne]` with kind 0 the attention input, 1 the MoE input, 2 the
+/// layer's own MoE-side norm and mix applied to the residual before its attention (layers from 1; layer 0's is zeros);
 /// `M pos_target [ne]` (the position the drafter's next draft is for). Little-endian, f32.
 const ROUTE_DUMP_STEPS: usize = 300;
 struct RouteDump {
     out: Mutex<std::io::BufWriter<std::fs::File>>,
-    h: usize, // pinned + mapped: [layer][2][8 rows][ne], then the drafter's [ne]
+    h: usize, // pinned + mapped: [layer][3][8 rows][ne], then the drafter's [ne]
     d: u64,
     ne: usize, nl: usize,
     steps: std::sync::atomic::AtomicUsize,
@@ -170,8 +172,8 @@ struct RouteDump {
 static ROUTE_DUMP: OnceLock<Option<RouteDump>> = OnceLock::new();
 
 impl RouteDump {
-    fn slot(&self, il: usize, kind: usize) -> u64 { self.d + (((il * 2 + kind) * 8) * self.ne * 4) as u64 }
-    fn mtp_slot(&self) -> u64 { self.d + ((self.nl * 2 * 8) * self.ne * 4) as u64 }
+    fn slot(&self, il: usize, kind: usize) -> u64 { self.d + (((il * 3 + kind) * 8) * self.ne * 4) as u64 }
+    fn mtp_slot(&self) -> u64 { self.d + ((self.nl * 3 * 8) * self.ne * 4) as u64 }
     fn on(&self) -> bool { self.steps.load(std::sync::atomic::Ordering::Relaxed) < ROUTE_DUMP_STEPS }
     /// Write what the finished steps left in the buffer (the caller has synced, or syncs here first).
     fn flush(&self, g: &Gpu) {
@@ -187,14 +189,14 @@ impl RouteDump {
         };
         if let Some((pos0, t)) = p.0.take() {
             let _ = o.write_all(b"T"); let _ = o.write_all(&pos0.to_le_bytes()); let _ = o.write_all(&t.to_le_bytes());
-            for il in 0..self.nl { for kind in 0..2 { for row in 0..t as usize {
-                put(&mut o, f(((il * 2 + kind) * 8 + row) * self.ne));
+            for il in 0..self.nl { for kind in 0..3 { for row in 0..t as usize {
+                put(&mut o, f(((il * 3 + kind) * 8 + row) * self.ne));
             } } }
             self.steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(pt) = p.1.take() {
             let _ = o.write_all(b"M"); let _ = o.write_all(&pt.to_le_bytes());
-            put(&mut o, f(self.nl * 2 * 8 * self.ne));
+            put(&mut o, f(self.nl * 3 * 8 * self.ne));
         }
         let _ = o.flush();
     }
@@ -13513,11 +13515,14 @@ impl<'a> Model<'a> {
             let g = self.gpu.as_ref()?;
             let (ne, nl) = (self.hp.n_embd, self.hp.n_layer);
             let mk = || -> Result<RouteDump, String> {
-                let (h, d) = g.cu.alloc_pinned((nl * 2 * 8 + 1) * ne * 4)?;
+                let (h, d) = g.cu.alloc_pinned((nl * 3 * 8 + 1) * ne * 4)?;
+                unsafe { std::ptr::write_bytes(h as *mut u8, 0, (nl * 3 * 8 + 1) * ne * 4) };
                 let mut out = std::io::BufWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
                 use std::io::Write;
-                out.write_all(b"RDMP").and_then(|_| out.write_all(&1u32.to_le_bytes())).and_then(|_| out.write_all(&(ne as u32).to_le_bytes()))
+                out.write_all(b"RDMP").and_then(|_| out.write_all(&2u32.to_le_bytes())).and_then(|_| out.write_all(&(ne as u32).to_le_bytes()))
                     .and_then(|_| out.write_all(&(nl as u32).to_le_bytes())).map_err(|e| e.to_string())?;
+                let kinds: Vec<u8> = (0..nl).map(|il| self.hp.recr[il] as u8).collect();
+                out.write_all(&kinds).map_err(|e| e.to_string())?;
                 let mut w = std::io::BufWriter::new(std::fs::File::create(format!("{path}.w")).map_err(|e| e.to_string())?);
                 for l in &self.layers[..nl] {
                     if l.gate_inp.ty != GgmlType::F32 || l.gate_inp.data.len() != 256 * ne * 4 { return Err("a router is not 256 x n_embd F32".into()); }
@@ -18615,6 +18620,15 @@ impl<'a> Model<'a> {
                 normed = false;
             }
             self.gt_layer(il, GT_L0);
+            if let Some(d) = rd.filter(|_| il > 0) {
+                // the study's own-mix input: this layer's MoE-side norm and mix on the residual before its attention, as if
+                // the attention added nothing; then the attention side's norm is made again (the mix overwrote xn and the
+                // hc buffers, which the attention-side mix below fills anew)
+                self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_ffn_norm.ptr, t);
+                self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_ffn, t);
+                self.route_dump_store(r, d.slot(il, 2), r.mixed.ptr, t * ne);
+                normed = false;
+            }
             if !normed {
                 self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
             }
