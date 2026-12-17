@@ -98,6 +98,7 @@ pub static FEAT_PRED_PREFETCHES: std::sync::atomic::AtomicU64 = std::sync::atomi
 pub static FEAT_PRED_PREFETCHED_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FEAT_PRED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FEAT_PRED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FEAT_PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // experts promoted to VRAM
 
 // QWEN4_BELL_COPY_CHECK=1 (issue 145): one small copy a ring from the bell thread, which must land before the ack
 pub static BELL_COPY_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -128,8 +129,8 @@ fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
 pub fn feature_counters_line() -> String {
     use std::sync::atomic::Ordering as O;
     format!(
-        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
-        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed),
+        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; promoted={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
+        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed), FEAT_PROMOTED.load(O::Relaxed),
         FEAT_PRED_RUNS.load(O::Relaxed), FEAT_PRED_PREFETCHES.load(O::Relaxed),
         FEAT_PRED_PREFETCHED_EXPERTS.load(O::Relaxed),
         FEAT_PRED_HITS.load(O::Relaxed), FEAT_PRED_TOTAL.load(O::Relaxed),
@@ -1550,6 +1551,7 @@ impl CpuMoe {
             self.inflight.lock().unwrap().remove(&e.key);
             st[i].st = RingSt::Free;
             self.promoted.fetch_add(1, Ordering::Relaxed);
+            FEAT_PROMOTED.fetch_add(1, Ordering::Relaxed);
         }
         for i in 0..RING {
             let e = st[i];
@@ -12165,6 +12167,7 @@ pub struct Resident {
     h_slots: usize, // pinned u64 [3][n_expert]: gate, up, down device pointers of the resident experts
     d_slots: GpuAlloc,
     h_logits: SPtr,
+    d_logits: u64, // device address of the mapped h_logits: the head's rows are stored there by a kernel (issue 145)
     h_res: SPtr,
     d_res: u64,   // device address of the mapped h_res
     h_ple: SPtr,  // pinned + mapped: PLE rows of this step
@@ -12590,7 +12593,7 @@ impl<'a> Model<'a> {
         };
         let (hids, _) = cu.alloc_pinned(pairs * 8 + 8 * 16 * 4)?;
         let (hsl, _) = cu.alloc_pinned(3 * hp.n_expert * 8)?;
-        let (hlog, _) = cu.alloc_pinned(4 * self.output.n_out * 4)?;
+        let (hlog, dlog) = cu.alloc_pinned(4 * self.output.n_out * 4)?;
         let (hres, dres) = cu.alloc_pinned(t * hcd * 4)?;
         let (hple, dple) = cu.alloc_pinned(4 << 20)?;
         let mut r = Resident {
@@ -12630,7 +12633,7 @@ impl<'a> Model<'a> {
             dsh: z(t * ne * 4)?,
             ple,
             out_logits: z(4 * self.output.n_out * 4 + 4 * 128 * 32 * 8 + 4 * 64 * 4 + 1024)?,
-            h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32), d_res: dres as u64, h_ple: SPtr(hple as *mut f32), d_ple: dple as u64,
+            h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), d_logits: dlog as u64, h_res: SPtr(hres as *mut f32), d_res: dres as u64, h_ple: SPtr(hple as *mut f32), d_ple: dple as u64,
         };
         let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0", "nvfp4c"][f as usize];
         eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells, K {} / V {} ({:.2} GB VRAM for KV + indexer, {:.2} GB K/V page-locked in host RAM{})",
@@ -13051,6 +13054,15 @@ impl<'a> Model<'a> {
 
     /// Logits over the first `nv` vocabulary rows only (MTP drafts: the verify pass scores the full vocabulary, so a
     /// draft restricted to frequent ids changes the acceptance rate, never the output)
+    /// `n` floats from `src` into the mapped `h_logits`, stored by a kernel on the main stream (bit for bit: a load and a
+    /// store, no arithmetic). Not a device-to-host copy: the head is often queued right behind a decode step whose combines
+    /// spin until the bell thread's ack, and on this driver a copy queued behind a spinning kernel holds up every later copy
+    /// of every stream, among them any the bell thread needs for that ack (issue 145).
+    fn to_host_logits(&self, r: &Resident, src: u64, n: usize) {
+        let (mut a0, mut a1, mut a2) = (r.d_logits, src, n as i32);
+        self.rl(r.f.copy_f32, (((n + 255) / 256).min(256) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
+    }
+
     fn head_logits_n(&self, r: &Resident, nl: usize, nv: usize, argmax_only: bool) -> Result<Option<Vec<f32>>, String> {
         let g = self.gpu.as_ref().unwrap();
         let o = &self.output;
@@ -13073,7 +13085,7 @@ impl<'a> Model<'a> {
             let (mut b0, mut b1, mut b2, mut b3) = (pv, pi, (G * TOPK) as i32, po);
             self.rl(r.f.topk2, (nl as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3)]);
             self.gt_head_end();
-            g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, nl * 2 * TOPK * 4) }, po, g.cu.st_main)?;
+            self.to_host_logits(r, po, nl * 2 * TOPK);
             let tw = Instant::now();
             g.cu.sync()?;
             prof_add(2, tw);
@@ -13085,7 +13097,7 @@ impl<'a> Model<'a> {
             return Ok(Some(v));
         }
         self.gt_head_end();
-        g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, nl * n * 4) }, r.out_logits.ptr, g.cu.st_main)?;
+        self.to_host_logits(r, r.out_logits.ptr, nl * n);
         let tw = Instant::now();
         g.cu.sync()?;
         prof_add(2, tw);
@@ -18047,7 +18059,10 @@ impl<'a> Model<'a> {
         st.pos += t;
         if df2_host_capture && !snap { st.df2_taps.commit(df2_pos0, t, df2_pos0)?; }
         if self.mtp.is_some() {
-            g.cu.dtod_async(r.hm.ptr, r.res.ptr, t * hcd * 4, g.cu.st_main)?; // trunk residuals feed the MTP head
+            // trunk residuals feed the MTP head; by kernel, not a device-to-device copy, which would sit behind this step's
+            // spinning combines in the copy queue (issue 145)
+            let (mut a0, mut a1, mut a2) = (r.hm.ptr, r.res.ptr, (t * hcd) as i32);
+            self.rl(r.f.copy_f32, (((t * hcd + 255) / 256).min(64) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
         }
         if !want_logits {
             if df2_tap_stage.is_none() {
@@ -19535,7 +19550,7 @@ mod feature_audit_tests {
     fn feature_counters_line_lists_paths_and_prediction() {
         let line = feature_counters_line();
         assert!(line.contains("FEATURE COUNTERS"), "{line}");
-        assert!(line.contains("moe paths r_moe_tab=") && line.contains("r_moe="), "{line}");
+        assert!(line.contains("moe paths r_moe_tab=") && line.contains("r_moe=") && line.contains("promoted="), "{line}");
         assert!(line.contains("PRED runs=") && line.contains("coverage="), "{line}");
         assert!(line.contains("CPU_DOT calls="), "{line}");
     }
