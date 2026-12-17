@@ -192,6 +192,7 @@ fn xpf_counters_part() -> String {
     let c: Vec<u64> = (0..6).map(|i| unsafe { std::ptr::read_volatile((p as *const u64).add(i)) }).collect();
     format!("; XPF pairs={} guessed={} served={} fetched={} guesses={} layers={} skipped={} fused={}",
         c[0], c[1], c[2], c[3], c[4], c[5], XPF_SKIPPED.load(std::sync::atomic::Ordering::Relaxed), XPF_FUSED.load(std::sync::atomic::Ordering::Relaxed))
+        + &format!(" own={}", XPF_OWN.load(std::sync::atomic::Ordering::Relaxed))
         + &xpf_ce_part(XPF_CE_PLANS.load(std::sync::atomic::Ordering::Relaxed), XPF_CE_EXPERTS.load(std::sync::atomic::Ordering::Relaxed),
             XPF_CE_BUSY.load(std::sync::atomic::Ordering::Relaxed), XPF_CE_NS.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -1419,6 +1420,11 @@ fn xpf_pids(r: &Resident, l: usize) -> u64 { r.pids.ptr + ((l % 2) * 128 * 4) as
 /// QWEN4_XPF_CE=1 (issue 147): the guessed experts go by the copy engine from a host thread, not by a copy kernel on the
 /// card's cores. Needs the guess inside the router launch (the router hands it to the host).
 fn xpf_ce_on() -> bool { envv("QWEN4_XPF_CE").map(|v| v.trim() == "1").unwrap_or(false) }
+/// QWEN4_XPF_GUESS=own: the guess is the layer's own MoE-side mix of the residual before its attention, through its router,
+/// made at the layer's start (needs QWEN4_XPF_CE=1: the copy engine moves the experts during the attention). Anything else:
+/// the next-layer guess inside the router launch.
+fn xpf_guess_own() -> bool { envv("QWEN4_XPF_GUESS").map(|v| v.trim() == "own").unwrap_or(false) }
+static XPF_OWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // own-mix guesses made
 static XPF_CE_PLANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);   // plans sent
 static XPF_CE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // experts copied
 static XPF_CE_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);    // guesses dropped: the buffer's last copies still running
@@ -3981,8 +3987,13 @@ impl<'a> Model<'a> {
                     (false, _) => "OFF (only the exact value 1 turns it on)".into(),
                     (true, None) => "INERT: no prefetch (QWEN4_XPF unset, 0, or not set up)".into(),
                     (true, Some(x)) if x.ce.is_none() => "INERT: the copy thread was not set up (see the XPF lines at load)".into(),
-                    (true, Some(_)) if !xpf_fuse_on() => "INERT: needs the guess inside the router (QWEN4_XPF_FUSE=0 is set)".into(),
+                    (true, Some(_)) if !xpf_fuse_on() && !xpf_guess_own() => "INERT: needs the guess inside the router (QWEN4_XPF_FUSE=0 is set) or QWEN4_XPF_GUESS=own".into(),
                     (true, Some(_)) => "ACTIVE (copy engine from the q4xpf thread; check XPF CE plans > 0 and served)".into(),
+                },
+                "QWEN4_XPF_GUESS" => match (xpf_guess_own(), self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).and_then(|c| c.xpf.as_ref())) {
+                    (false, _) => "next (the next-layer guess inside the router launch); only the exact value own changes it".into(),
+                    (true, Some(x)) if x.ce.is_some() => "ACTIVE: own (the layer's own MoE-side mix before its attention; XPF own counts it)".into(),
+                    (true, _) => "INERT: own needs the prefetch with the copy engine (QWEN4_XPF=N and QWEN4_XPF_CE=1)".into(),
                 },
                 "QWEN4_XPF_FUSE" => match (xpf_fuse_on(), self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).and_then(|c| c.xpf.as_ref()).is_some()) {
                     (_, false) => "INERT: no prefetch (QWEN4_XPF unset, 0, or not set up)".into(),
@@ -8529,6 +8540,50 @@ extern "C" __global__ void q4_xpf_apply(const int32_t* mail, const unsigned* gse
     plan[0] = n; plan[33] = ng;
     __threadfence();
 }
+// QWEN4_XPF_GUESS=own (issue 81 predictor study: 84% / 73% top-8 overlap against 67% / 54% for the next-layer guess): the
+// layer's router logits on its own MoE-side mix of the residual before its attention (`lg`, t rows) -> the npred largest a row
+// (ties to the lower id) into pids, and the numbered record for the copy thread, as the router's guess block writes it.
+extern "C" __global__ void __launch_bounds__(128) q4_xpf_own_rec(const float* __restrict__ lg, int nx, int npred, int t,
+        int* __restrict__ pids, unsigned* __restrict__ hrec, unsigned* __restrict__ gseq, int glayer) {
+    __shared__ unsigned long long best[32];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
+    int per_t = (nx + blockDim.x - 1) / blockDim.x;
+    for (int c = 0; c < t; ++c) {
+        unsigned long long key[4];
+        for (int j = 0; j < per_t && j < 4; ++j) {
+            int e = tid + j * blockDim.x;
+            unsigned u = e < nx ? __float_as_uint(lg[c * nx + e]) : 0u;
+            u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+            key[j] = e < nx ? (((unsigned long long)u << 32) | (unsigned long long)(0xFFFFFFFFu - (unsigned)e)) : 0ull;
+        }
+        for (int r = 0; r < npred; ++r) {
+            unsigned long long kk = 0ull;
+            for (int j = 0; j < per_t && j < 4; ++j) kk = kk > key[j] ? kk : key[j];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) { unsigned long long ot = __shfl_xor_sync(0xffffffffu, kk, o); kk = kk > ot ? kk : ot; }
+            if (lane == 0) best[warp] = kk;
+            __syncthreads();
+            unsigned long long win = best[0];
+            for (int q = 1; q < nw; ++q) win = win > best[q] ? win : best[q];
+            int idx = (int)(0xFFFFFFFFu - (unsigned)(win & 0xFFFFFFFFull));
+            for (int j = 0; j < per_t && j < 4; ++j) if (tid + j * (int)blockDim.x == idx) key[j] = 0ull;
+            if (tid == 0) pids[c * npred + r] = idx;
+            __syncthreads();
+        }
+    }
+    if (tid == 0) {
+        unsigned sq = gseq[0] + 1u;
+        gseq[0] = sq;
+        volatile unsigned* h = hrec;
+        h[0] = 2u * sq - 1u;
+        __threadfence_system();
+        h[1] = (unsigned)glayer; h[2] = (unsigned)t; h[3] = (unsigned)npred;
+        for (int i = 0; i < t * npred && i < XPF_G; ++i) h[4 + i] = (unsigned)pids[i];
+        __threadfence_system();
+        h[0] = 2u * sq;
+        __threadfence_system();
+    }
+}
 // QWEN4_XPF_CE: main stream, after the layer's expert kernels: the count, then the restore (one launch).
 extern "C" __global__ void q4_xpf_end(int32_t* plan, unsigned long long* tab, unsigned long long slot0, long long slot,
         int slots, const int32_t* __restrict__ ids, int pairs, unsigned long long* ctr) {
@@ -12725,7 +12780,7 @@ struct Fns {
     attn_prep: usize, attn: usize, attn2p: usize, idx_prep: usize, idx_pool: usize, idx_score: usize, idx_select: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, xpf_plan: usize, xpf_copy: usize, xpf_patch: usize, xpf_restore: usize, xpf_count: usize, xpf_apply: usize, xpf_end: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, xpf_plan: usize, xpf_copy: usize, xpf_patch: usize, xpf_restore: usize, xpf_count: usize, xpf_apply: usize, xpf_end: usize, xpf_own_rec: usize,
 }
 
 impl Fns {
@@ -13149,7 +13204,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, xpf_plan: get("q4_xpf_plan")?, xpf_copy: get("q4_xpf_copy")?, xpf_patch: get("q4_xpf_patch")?, xpf_restore: get("q4_xpf_restore")?, xpf_count: get("q4_xpf_count")?, xpf_apply: get("q4_xpf_apply")?, xpf_end: get("q4_xpf_end")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, xpf_plan: get("q4_xpf_plan")?, xpf_copy: get("q4_xpf_copy")?, xpf_patch: get("q4_xpf_patch")?, xpf_restore: get("q4_xpf_restore")?, xpf_count: get("q4_xpf_count")?, xpf_apply: get("q4_xpf_apply")?, xpf_end: get("q4_xpf_end")?, xpf_own_rec: get("q4_xpf_own_rec")?,
         };
         // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
         // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
@@ -16006,7 +16061,7 @@ impl<'a> Model<'a> {
         unsafe { std::ptr::copy_nonoverlapping((cm.htab as *const u64).add(il * 256), snap.as_mut_ptr(), 256) };
         let fuse2 = envv("QWEN4_NO_FUSE2").is_none() && l.gate_inp.dev_ty == GgmlType::F32 && ne % 4 == 0 && nx <= 512 && ff <= 1024 && ff % 32 == 0;
         // the prefetch's guess for the next layer inside the router launch: the same conditions xpf_after_experts plans under
-        let guess = xpf.filter(|x| fuse2 && xpf_fuse_on() && il + 1 < hp.n_layer && x.readable[il + 1] && t * x.npred <= 128
+        let guess = xpf.filter(|x| fuse2 && xpf_fuse_on() && !(xpf_guess_own() && x.ce.is_some()) && il + 1 < hp.n_layer && x.readable[il + 1] && t * x.npred <= 128
             && self.layers[il + 1].gate_inp.dev_ty == GgmlType::F32);
         let hid = cm.hids as *mut u8;
         if fuse2 {
@@ -18852,6 +18907,8 @@ impl<'a> Model<'a> {
             Some(sc.spawn(|| self.ple_gather(ple_toks, t)))
         } else { None };
         let mut normed = false; // r.xn holds this layer's attention-side norm
+        // QWEN4_XPF_GUESS=own with the copy engine, on hybrid decode steps (the bell's path)
+        let own = if t <= hyb_rows() && xpf_guess_own() { g.cpu.as_ref().filter(|c| c.bell.is_some()).and_then(|c| c.xpf.as_ref()).filter(|x| x.ce.is_some()) } else { None };
         for il in 0..hp.n_layer {
             let l = &self.layers[il];
             let gl = &r.layers[il];
@@ -18877,6 +18934,20 @@ impl<'a> Model<'a> {
                 normed = false;
             }
             self.gt_layer(il, GT_L0);
+            if let Some(x) = own.filter(|x| il > 0 && x.readable[il] && t * x.npred <= 128 && l.gate_inp.dev_ty == GgmlType::F32) {
+                // QWEN4_XPF_GUESS=own: this layer's MoE-side norm and mix on the residual before its attention, its router, the top
+                // npred: the copy thread moves the missing ones during the attention, the apply before the router takes them if
+                // they landed. The attention side's norm and mix are made again below (the mix overwrote xn and the hc buffers).
+                let ce = x.ce.as_ref().unwrap();
+                self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_ffn_norm.ptr, t);
+                self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_ffn, t);
+                self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.plog.ptr, t);
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
+                    (r.plog.ptr, hp.n_expert as i32, x.npred as i32, t as i32, xpf_pids(r, il), ce.hrec_dev, ce.gseq.ptr, il as i32);
+                self.rl(r.f.xpf_own_rec, (1, 1, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+                XPF_OWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                normed = false;
+            }
             if !normed {
                 self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
             }

@@ -442,6 +442,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "An experiment. With the expert prefetch on, the guessed experts are normally copied by a small GPU program that borrows GPU cores from the real work. With this on, a separate CPU thread hands the copies to the GPU's copy engine instead, a part of the card that moves data without using its cores. It still uses the PCIe link and RAM, which the CPU experts need too. It needs the guess inside the router (on by default).",
   },
   {
+    key: "QWEN4_XPF_GUESS",
+    label: "How the expert prefetch guesses",
+    kind: "text",
+    group: MEMORY,
+    placeholder: "next",
+    unsetBehavior: "Unset: next (the next layer's router on this layer's input). Only the exact value own changes it.",
+    explanation:
+      "An experiment for the expert prefetch (needs QWEN4_XPF and QWEN4_XPF_CE=1). With own, each layer guesses its own experts at its start, from the state just before its attention mixed the way its router reads it; the copy engine brings the missing ones while the attention runs. In an offline study this guessed far better (84% of the real experts on prose against 67%), but it costs a few extra GPU steps a layer.",
+  },
+  {
     key: "QWEN4_PRED",
     label: "Next-layer expert prediction (count)",
     kind: "number",
