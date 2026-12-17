@@ -1123,6 +1123,9 @@ struct RingEnt {
     key: (u16, u16),
     slot: usize,  // cache slot index (reserved)
     ev: usize,    // CUDA event after the DMA
+    // CUDA event recorded on the main stream when the slot was reserved, after its victim's table entry was cleared (and after
+    // every earlier eviction): the DMA is queued only once it has completed (issue 145), never as a GPU-side wait
+    free_ev: usize,
     bytes: usize,
     seq: u64,     // DMA issue order (one stream: completion is in this order)
 }
@@ -1290,7 +1293,6 @@ pub struct CpuMoe {
     htab: usize,
     dirty: std::sync::atomic::AtomicBool, // the cache changed outside the hybrid path: rebuild the table
     ev_ids: usize,   // after the routing ids/activations download
-    ev_evict: usize, // after the last table update that evicted a slot: promotion DMAs wait for it
     pending: std::sync::Arc<Mutex<Vec<(usize, usize)>>>, // (layer, expert) misses queued for promotion
     mask: std::sync::atomic::AtomicU64,   // CPU-computed pairs of the current layer, for the fused combine: a bit a pair
     warm: Mutex<Option<Warm>>,            // asynchronous warm start after a prefill
@@ -1467,7 +1469,7 @@ impl CpuMoe {
             unsafe { g.cu.api.ck((g.cu.api.cu_event_create)(&mut ev, 2), "event")? };
             Ok(ev as usize)
         };
-        let (ev_ids, ev_evict) = (mk_ev()?, mk_ev()?);
+        let ev_ids = mk_ev()?;
         // behind an Arc where the bell thread shares them (QWEN4_BELL=1)
         let pool = std::sync::Arc::new(crate::qwen4_cpu::SpinPool::new(nt));
         let scratch = std::sync::Arc::new(Mutex::new(crate::qwen4_cpu::Scratch::new()));
@@ -1495,8 +1497,10 @@ impl CpuMoe {
         let mut ents = Vec::new();
         for _ in 0..RING {
             let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
+            let mut free_ev: crate::cu::CuEvent = std::ptr::null_mut();
             unsafe { g.cu.api.ck((g.cu.api.cu_event_create)(&mut ev, 2), "ring event")? }; // 2 = no timing
-            ents.push(RingEnt { st: RingSt::Free, key: (0, 0), slot: 0, ev: ev as usize, bytes: 0, seq: 0 });
+            unsafe { g.cu.api.ck((g.cu.api.cu_event_create)(&mut free_ev, 2), "ring free event")? };
+            ents.push(RingEnt { st: RingSt::Free, key: (0, 0), slot: 0, ev: ev as usize, free_ev: free_ev as usize, bytes: 0, seq: 0 });
         }
         let ready: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..RING).map(|_| AtomicBool::new(false)).collect());
         let (tx, rx) = mpsc::channel::<(usize, Vec<(usize, usize)>)>();
@@ -1524,7 +1528,7 @@ impl CpuMoe {
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
             cpu_experts, cpu_distinct, promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
             miss_cnt,
-            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending, mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
+            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, pending, mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
             bell,
         })
     }
@@ -1550,10 +1554,15 @@ impl CpuMoe {
         for i in 0..RING {
             let e = st[i];
             if e.st == RingSt::Copying && self.ready[i].load(Ordering::Acquire) {
+                // kernels queued before the victim's table entry was cleared may still read the slot: the DMA goes out once
+                // they are done, checked here and not waited for on the card. A copy waiting on the card would hold up every
+                // later copy of every stream (one in-order copy queue on this driver), so a copy the bell thread needs for a
+                // ring would wait for the combine that waits for that ring's ack: the deadlock of issue 145
+                if unsafe { (g.cu.api.cu_event_query)(e.free_ev as crate::cu::CuEvent) } != 0 {
+                    continue; // a later poll sends it
+                }
                 self.ready[i].store(false, Ordering::Relaxed);
                 let src = unsafe { std::slice::from_raw_parts((self.ring + i * self.slot_bytes) as *const u8, e.bytes) };
-                // kernels queued before the victim's table entry was cleared may still read the slot
-                unsafe { g.cu.api.ck((g.cu.api.cu_stream_wait_event)(g.cu.st_swap, self.ev_evict as crate::cu::CuEvent, 0), "evict wait").unwrap() };
                 g.cu.htod_async(c.base + (e.slot * c.slot_bytes) as u64, src, g.cu.st_swap).unwrap();
                 unsafe { g.cu.api.ck((g.cu.api.cu_event_record)(e.ev as crate::cu::CuEvent, g.cu.st_swap), "ring rec").unwrap() };
                 st[i].st = RingSt::Dma;
@@ -1577,9 +1586,11 @@ impl CpuMoe {
         let (slot, old) = c.reserve();
         if let Some(o) = old {
             self.tab_set(g, o, 0);
-            unsafe { g.cu.api.ck((g.cu.api.cu_event_record)(self.ev_evict as crate::cu::CuEvent, g.cu.st_main), "evict rec").unwrap() };
         }
-        st[i] = RingEnt { st: RingSt::Copying, key, slot, ev: st[i].ev, bytes, seq: 0 };
+        // after the victim's table entry is cleared, and recorded for every slot: a slot freed earlier without a DMA (a released
+        // reservation) may still be read by kernels queued before its own eviction, which this record comes after
+        unsafe { g.cu.api.ck((g.cu.api.cu_event_record)(st[i].free_ev as crate::cu::CuEvent, g.cu.st_main), "slot free rec").unwrap() };
+        st[i] = RingEnt { st: RingSt::Copying, key, slot, ev: st[i].ev, free_ev: st[i].free_ev, bytes, seq: 0 };
         inf.insert(key);
         let pieces: Vec<(usize, usize)> = parts.iter().map(|p| (p.as_ptr() as usize, p.len())).collect();
         self.tx.lock().unwrap().send((i, pieces)).unwrap();
