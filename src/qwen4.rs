@@ -145,8 +145,8 @@ fn xpf_counters_part() -> String {
     let p = XPF_CTR.load(std::sync::atomic::Ordering::Relaxed);
     if p == 0 { return String::new(); }
     let c: Vec<u64> = (0..6).map(|i| unsafe { std::ptr::read_volatile((p as *const u64).add(i)) }).collect();
-    format!("; XPF pairs={} guessed={} served={} fetched={} guesses={} layers={} skipped={}",
-        c[0], c[1], c[2], c[3], c[4], c[5], XPF_SKIPPED.load(std::sync::atomic::Ordering::Relaxed))
+    format!("; XPF pairs={} guessed={} served={} fetched={} guesses={} layers={} skipped={} fused={}",
+        c[0], c[1], c[2], c[3], c[4], c[5], XPF_SKIPPED.load(std::sync::atomic::Ordering::Relaxed), XPF_FUSED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Rows a call may carry on the hybrid paths: `HYB_ROWS`, less with `QWEN4_HYB_ROWS` (2 is the engine before the
@@ -1343,6 +1343,12 @@ struct Xpf {
 static XPF_CTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Plans not queued because their buffer was still owned by an unconsumed plan.
 static XPF_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Guesses made inside the router launch (issue 147); the rest went through the separate GEMV + route2.
+static XPF_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// QWEN4_XPF_FUSE: the guess inside the fused router launch (default); exactly 0 makes it the separate GEMV + route2.
+fn xpf_fuse_on() -> bool { on_unless_zero(envv("QWEN4_XPF_FUSE")) }
+/// The guess buffer of layer `l` (one per layer parity: the next layer's router writes the other one).
+fn xpf_pids(r: &Resident, l: usize) -> u64 { r.pids.ptr + ((l % 2) * 128 * 4) as u64 }
 /// Registration budget for the expert tensors (bytes): 14 GB registered on the PC, 16 GB did not.
 const XPF_REG_BYTES: usize = 13_000_000_000;
 const XPF_PLAN_INTS: usize = 256;
@@ -3671,14 +3677,20 @@ impl<'a> Model<'a> {
                     None => "INERT: empty or unknown value; engine kernel used".into(),
                 },
                 "QWEN4_BELL" => if bell_on() { "on".into() } else { "off".into() },
+                "QWEN4_XPF_FUSE" => match (xpf_fuse_on(), self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).and_then(|c| c.xpf.as_ref()).is_some()) {
+                    (_, false) => "INERT: no prefetch (QWEN4_XPF unset, 0, or not set up)".into(),
+                    (true, true) => "on: the guess inside the router launch (XPF fused counts it)".into(),
+                    (false, true) => "OFF: the guess by a separate GEMV + route2".into(),
+                },
                 "QWEN4_BELL_COPY_CHECK" => match (bell_copy_check_on(), bell_on()) {
                     (false, _) => "OFF".into(),
                     (true, false) => "INERT: the bell is off (QWEN4_BELL=0), so no ring runs the check".into(),
                     (true, true) => "ACTIVE (diagnostic: a 64 KB copy from the bell thread every ring, landed before the ack; BELL_COPY_CHECK counters)".into(),
                 },
                 "QWEN4_XPF" => match self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).and_then(|c| c.xpf.as_ref()) {
-                    Some(x) if tab_path => format!("ACTIVE ({} guesses a row, 2 x {} prefetch slots, {} of {} layers readable; check XPF served > 0)",
-                        x.npred, x.slots, x.readable.iter().filter(|&&r| r).count(), x.readable.len()),
+                    Some(x) if tab_path => format!("ACTIVE ({} guesses a row, 2 x {} prefetch slots, {} of {} layers readable, guess {}; check XPF served > 0)",
+                        x.npred, x.slots, x.readable.iter().filter(|&&r| r).count(), x.readable.len(),
+                        if xpf_fuse_on() { "inside the router launch (XPF fused counts it)" } else { "by a separate GEMV + route2 (QWEN4_XPF_FUSE=0)" }),
                     Some(_) => "INERT: decode does not take r_moe_tab, the only path with the prefetch".into(),
                     None if xpf_guesses_of(Some(v)) == 0 => "OFF (0 or not a number)".into(),
                     None => "INERT: not set up (the bell is off, or registration failed: see the XPF line at load)".into(),
@@ -7848,15 +7860,21 @@ extern "C" __global__ void q4_kvc_fill(const int* __restrict__ mlist, const int*
 // Every block also exports its slice of x, and the last block the ids, to host-mapped memory (hybrid MoE).
 extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* __restrict__ W, const float* __restrict__ x, int ne, int nx, int k, int t,
         float* __restrict__ logits, unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ wts,
-        const float* __restrict__ gsh, float* __restrict__ sg, int* __restrict__ hid, float* __restrict__ hx) {
+        const float* __restrict__ gsh, float* __restrict__ sg, int* __restrict__ hid, float* __restrict__ hx,
+        const float* __restrict__ W2, float* __restrict__ logits2, int* __restrict__ pids, int npred) {
     __shared__ float part[32];
     __shared__ unsigned long long best[32];
     __shared__ int is_last;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
-    int row = blockIdx.x * nw + warp;
+    // blocks past nb1 (QWEN4_XPF, issue 147): the next layer's router rows on the same input, into logits2 (the guess)
+    int nb1 = (nx + nw - 1) / nw;
+    bool g2 = blockIdx.x >= nb1;
+    const float* Wm = g2 ? W2 : W;
+    float* lgo = g2 ? logits2 : logits;
+    int row = (g2 ? blockIdx.x - nb1 : blockIdx.x) * nw + warp;
     if (row < nx && t == 2) {
         // both verify tokens in one pass over the weight row (each token's sum in the same order as below)
-        const float4* w4 = (const float4*)(W + (size_t)row * ne);
+        const float4* w4 = (const float4*)(Wm + (size_t)row * ne);
         const float4* x0 = (const float4*)x;
         const float4* x1 = (const float4*)(x + (size_t)ne);
         float a = 0.0f, b = 0.0f;
@@ -7868,28 +7886,58 @@ extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* _
         }
         a = warp_sum(a);
         b = warp_sum(b);
-        if (lane == 0) { logits[row] = a; logits[nx + row] = b; }
+        if (lane == 0) { lgo[row] = a; lgo[nx + row] = b; }
     } else if (row < nx) {
-        const float4* w4 = (const float4*)(W + (size_t)row * ne);
+        const float4* w4 = (const float4*)(Wm + (size_t)row * ne);
         for (int c = 0; c < t; ++c) {
             const float4* x4 = (const float4*)(x + (size_t)c * ne);
             float a = 0.0f;
             for (int i = lane; i < (ne >> 2); i += 32) { float4 wv = w4[i], xv = x4[i]; a += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w; }
             a = warp_sum(a);
-            if (lane == 0) logits[c * nx + row] = a;
+            if (lane == 0) lgo[c * nx + row] = a;
         }
     }
-    {   // this block's slice of x to the host
-        int tot = t * ne, per = (tot + gridDim.x - 1) / gridDim.x, b0 = blockIdx.x * per, b1 = min(tot, b0 + per);
+    if (!g2) {   // this block's slice of x to the host
+        int tot = t * ne, per = (tot + nb1 - 1) / nb1, b0 = blockIdx.x * per, b1 = min(tot, b0 + per);
         for (int i = b0 + tid; i < b1; i += blockDim.x) hx[i] = x[i];
     }
     __threadfence();
     __syncthreads();
-    if (tid == 0) is_last = atomicAdd(counter, 1u) == gridDim.x - 1;
+    // two tickets: the routing's last block never waits for the guess blocks (the bell's path), and the reverse
+    if (tid == 0) is_last = atomicAdd(counter + (g2 ? 1 : 0), 1u) == (unsigned)((g2 ? (int)gridDim.x - nb1 : nb1) - 1);
     __syncthreads();
     if (!is_last) return;
-    if (tid == 0) *counter = 0u;
+    if (tid == 0) counter[g2 ? 1 : 0] = 0u;
     __threadfence();
+    if (g2) {
+        // the guess: the npred largest logits a row (ties to the lower id), the order of route2's top-k over the softmax
+        const volatile float* l2 = logits2;
+        int per_t = (nx + blockDim.x - 1) / blockDim.x;
+        for (int c = 0; c < t; ++c) {
+            unsigned long long key[4];
+            for (int j = 0; j < per_t; ++j) {
+                int e = tid + j * blockDim.x;
+                unsigned u = e < nx ? __float_as_uint(l2[c * nx + e]) : 0u;
+                u = (u & 0x80000000u) ? ~u : (u | 0x80000000u); // order-preserving: a larger float is a larger key
+                key[j] = e < nx ? (((unsigned long long)u << 32) | (unsigned long long)(0xFFFFFFFFu - (unsigned)e)) : 0ull;
+            }
+            for (int r = 0; r < npred; ++r) {
+                unsigned long long kk = 0ull;
+                for (int j = 0; j < per_t; ++j) kk = kk > key[j] ? kk : key[j];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) { unsigned long long ot = __shfl_xor_sync(0xffffffffu, kk, o); kk = kk > ot ? kk : ot; }
+                if (lane == 0) best[warp] = kk;
+                __syncthreads();
+                unsigned long long win = best[0];
+                for (int q = 1; q < nw; ++q) win = win > best[q] ? win : best[q];
+                int idx = (int)(0xFFFFFFFFu - (unsigned)(win & 0xFFFFFFFFull));
+                for (int j = 0; j < per_t; ++j) if (tid + j * (int)blockDim.x == idx) key[j] = 0ull;
+                if (tid == 0) pids[c * npred + r] = idx;
+                __syncthreads();
+            }
+        }
+        return;
+    }
     const volatile float* lg = logits;
     for (int c = 0; c < t; ++c) {
         // experts e = tid + j * blockDim.x
@@ -12908,7 +12956,7 @@ impl<'a> Model<'a> {
                 ev as usize
             },
             pre_pending: Mutex::new(None),
-            plog: z(8 * hp.n_expert * 4)?, pids: z(8 * 16 * 4)?, pwts: z(8 * 16 * 4)?, psg: z(8 * 4)?,
+            plog: z(8 * hp.n_expert * 4)?, pids: z(2 * 128 * 4)?, pwts: z(8 * 16 * 4)?, psg: z(8 * 4)?,
             pred: Mutex::new(None),
             ev_t0: { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (cu.api.cu_event_create)(&mut e, 0) }; e as usize },
             ev_t1: { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (cu.api.cu_event_create)(&mut e, 0) }; e as usize }, pred_hit: std::sync::atomic::AtomicU64::new(0), pred_tot: std::sync::atomic::AtomicU64::new(0),
@@ -15458,7 +15506,7 @@ impl<'a> Model<'a> {
     /// QWEN4_XPF after layer `il`'s expert kernels (main stream): take back this layer's patch and count (when a plan was
     /// consumed), then guess layer il + 1's experts with its router on this layer's MoE input and queue, on the side
     /// stream after that guess, the plan, the copy into the prefetch slots of buffer (il + 1) % 2 and the table patch.
-    fn xpf_after_experts(&self, r: &Resident, x: &Xpf, il: usize, t: usize, pairs: usize, restore: bool) {
+    fn xpf_after_experts(&self, r: &Resident, x: &Xpf, il: usize, t: usize, pairs: usize, restore: bool, guessed: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let g = self.gpu.as_ref().unwrap();
         let cm = g.cpu.as_ref().unwrap();
@@ -15489,13 +15537,17 @@ impl<'a> Model<'a> {
             XPF_SKIPPED.fetch_add(1, Relaxed);
             return;
         }
-        // the guess: layer il + 1's router on this layer's MoE input, top npred a row (the old QWEN4_PRED guess)
+        // the guess: layer il + 1's router on this layer's MoE input, top npred a row (the old QWEN4_PRED guess); made by
+        // the router launch already when `guessed` (issue 147), here otherwise
         let nl = &self.layers[nl_idx];
-        let ngl = &r.layers[nl_idx];
-        self.rmv(&nl.gate_inp, r.mixed.ptr, r.mq8.ptr, r.plog.ptr, t);
-        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
-            (r.plog.ptr, nx as i32, x.npred as i32, r.pids.ptr, r.pwts.ptr, ngl.gsh.ptr, r.mixed.ptr, ne as i32, r.psg.ptr);
-        self.rl(r.f.route2, (t as u32, 1, 1), nx as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+        let pids = xpf_pids(r, nl_idx);
+        if !guessed {
+            let ngl = &r.layers[nl_idx];
+            self.rmv(&nl.gate_inp, r.mixed.ptr, r.mq8.ptr, r.plog.ptr, t);
+            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
+                (r.plog.ptr, nx as i32, x.npred as i32, pids, r.pwts.ptr, ngl.gsh.ptr, r.mixed.ptr, ne as i32, r.psg.ptr);
+            self.rl(r.f.route2, (t as u32, 1, 1), nx as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+        }
         unsafe {
             api.ck((api.cu_event_record)(x.ev_guess as crate::cu::CuEvent, g.cu.st_main), "XPF guess rec").unwrap();
             api.ck((api.cu_stream_wait_event)(st, x.ev_guess as crate::cu::CuEvent, 0), "XPF guess wait").unwrap();
@@ -15505,7 +15557,7 @@ impl<'a> Model<'a> {
             g.k.launch(&g.cu, f as crate::cu::CuFunction, (grid, 1, 1), (block, 1, 1), 0, st, args).unwrap();
         };
         let (mut p0, mut p1, mut p2, mut p3, mut p4, mut p5, mut p6) =
-            (r.pids.ptr, t as i32, x.npred as i32, tab(nl_idx), srcs, x.slots as i32, x.plan_ptr(nl_idx));
+            (pids, t as i32, x.npred as i32, tab(nl_idx), srcs, x.slots as i32, x.plan_ptr(nl_idx));
         launch(r.f.xpf_plan, 1, 32, &mut [cp(&mut p0), cp(&mut p1), cp(&mut p2), cp(&mut p3), cp(&mut p4), cp(&mut p5), cp(&mut p6)]);
         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (x.plan_ptr(nl_idx), srcs, x.slot0(nl_idx), x.slot_bytes as i64,
             (ff * nl.gate_exps.rb) as i64, (ff * nl.up_exps.rb) as i64, (ne * nl.down_exps.rb) as i64);
@@ -15544,14 +15596,24 @@ impl<'a> Model<'a> {
         let mut snap = [0u64; 256];
         unsafe { std::ptr::copy_nonoverlapping((cm.htab as *const u64).add(il * 256), snap.as_mut_ptr(), 256) };
         let fuse2 = envv("QWEN4_NO_FUSE2").is_none() && l.gate_inp.dev_ty == GgmlType::F32 && ne % 4 == 0 && nx <= 512 && ff <= 1024 && ff % 32 == 0;
+        // the prefetch's guess for the next layer inside the router launch: the same conditions xpf_after_experts plans under
+        let guess = xpf.filter(|x| fuse2 && xpf_fuse_on() && il + 1 < hp.n_layer && x.readable[il + 1] && t * x.npred <= 128
+            && self.layers[il + 1].gate_inp.dev_ty == GgmlType::F32);
         let hid = cm.hids as *mut u8;
         if fuse2 {
             // router GEMV + softmax/top-k + shared gate + export in one launch (last-block-done)
             let cnt = r.logits.ptr + (r.logits.bytes - 256) as u64; // ticket counter past the logits rows (zeroed, reset by its last block)
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (l.gate_inp.dev, r.mixed.ptr, ne as i32, nx as i32, k as i32, t as i32, r.logits.ptr, cnt);
             let (mut a8, mut a9, mut a10, mut a11, mut a12, mut a13) = (r.ids.ptr, r.wts.ptr, gl.gsh.ptr, r.sg.ptr, cm.dids, cm.dx);
-            self.rl(r.f.router_fused, (((nx + 3) / 4) as u32, 1, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
-                cp(&mut a8), cp(&mut a9), cp(&mut a10), cp(&mut a11), cp(&mut a12), cp(&mut a13)]);
+            // QWEN4_XPF (issue 147): the next layer's guess in the same launch, its router rows by blocks of their own
+            let nb1 = (nx + 3) / 4;
+            let (mut a14, mut a15, mut a16, mut a17) = match guess {
+                Some(x) => (self.layers[il + 1].gate_inp.dev, r.plog.ptr, xpf_pids(r, il + 1), x.npred as i32),
+                None => (0u64, 0u64, 0u64, 0i32),
+            };
+            self.rl(r.f.router_fused, ((if guess.is_some() { 2 * nb1 } else { nb1 }) as u32, 1, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
+                cp(&mut a8), cp(&mut a9), cp(&mut a10), cp(&mut a11), cp(&mut a12), cp(&mut a13), cp(&mut a14), cp(&mut a15), cp(&mut a16), cp(&mut a17)]);
+            if guess.is_some() { XPF_FUSED.fetch_add(1, Relaxed); }
         } else {
         self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, t);
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
@@ -15613,7 +15675,7 @@ impl<'a> Model<'a> {
         self.rmv(&l.down_sh, 0, r.eq8.ptr + (pairs * q8b(ff)) as u64, r.dsh.ptr, t);
         }
         if let Some(x) = xpf {
-            self.xpf_after_experts(r, x, il, t, pairs, xpf_restore);
+            self.xpf_after_experts(r, x, il, t, pairs, xpf_restore, guess.is_some());
         }
         self.gt_layer(il, GT_LX);
         // promotion bookkeeping while the GPU works: finished DMAs become table entries, queued misses get slots
