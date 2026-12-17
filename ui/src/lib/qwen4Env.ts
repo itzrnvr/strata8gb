@@ -377,8 +377,8 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
     label: "Experts moved into GPU memory per step (promotion queue)",
     kind: "number",
     group: MEMORY,
-    placeholder: "32",
-    unsetBehavior: "Unset: 32. Allowed 4 to 64.",
+    placeholder: "16",
+    unsetBehavior: "Unset: 16. Allowed 4 to 64.",
     explanation:
       "An expert that keeps missing the GPU cache is copied into it (promoted). This is how many such copies can be in flight; with the bell on it is about how many experts can be promoted per generated token. 8 was too few: the last layers starved and missed three times as often. More copies help text whose experts repeat (prose) but cost RAM bandwidth when they do not (code).",
   },

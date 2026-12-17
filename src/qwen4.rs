@@ -1168,12 +1168,13 @@ pub struct Gpu {
 // promotion ring slots (pinned). With the bell an entry comes back about once a token (its DMA waits for the main stream to
 // pass where its slot was freed, and the engine thread polls only while it queues layers): the ring size is the promotions a
 // token. 8 starved the late layers (issue 150: 8.1 a token, late-layer misses 58% against 18% with the bell off).
-// QWEN4_PROMOTE_RING sets it (4 to 64; default 32, the issue's first measurement: prose +12% decode, code -4%).
+// QWEN4_PROMOTE_RING sets it (4 to 64). Default 16 (issue 150, ms a decode step against 8: prose 35.5 vs 37.9, code 40.3 vs
+// 40.2; 32: prose 35.2, code 41.9, the extra copies cost code more than they save).
 fn promote_ring() -> usize {
     static R: OnceLock<usize> = OnceLock::new();
     *R.get_or_init(|| promote_ring_of(envv("QWEN4_PROMOTE_RING")))
 }
-fn promote_ring_of(v: Option<&str>) -> usize { v.and_then(|v| v.trim().parse().ok()).unwrap_or(32usize).clamp(4, 64) }
+fn promote_ring_of(v: Option<&str>) -> usize { v.and_then(|v| v.trim().parse().ok()).unwrap_or(16usize).clamp(4, 64) }
 const TAB_N: usize = 64 * 256; // device slot table entries (layer * 256 + expert)
 
 #[derive(Clone, Copy)]
@@ -20046,11 +20047,11 @@ mod feature_audit_tests {
 
     #[test]
     fn the_promotion_ring_setting_is_bounded() {
-        assert_eq!(promote_ring_of(None), 32);
+        assert_eq!(promote_ring_of(None), 16);
         assert_eq!(promote_ring_of(Some("16")), 16);
         assert_eq!(promote_ring_of(Some("1")), 4);
         assert_eq!(promote_ring_of(Some("500")), 64);
-        assert_eq!(promote_ring_of(Some("x")), 32);
+        assert_eq!(promote_ring_of(Some("x")), 16);
     }
 
     #[test]
