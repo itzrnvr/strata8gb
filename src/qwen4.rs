@@ -135,7 +135,18 @@ pub fn feature_counters_line() -> String {
         FEAT_PRED_PREFETCHED_EXPERTS.load(O::Relaxed),
         FEAT_PRED_HITS.load(O::Relaxed), FEAT_PRED_TOTAL.load(O::Relaxed),
         crate::qwen4_cpu::CPU_DOT_CALLS.load(O::Relaxed),
-    ) + &bell_copy_part(BELL_COPY_N.load(O::Relaxed), BELL_COPY_STALLS.load(O::Relaxed), BELL_COPY_SUM_US.load(O::Relaxed), BELL_COPY_MAX_US.load(O::Relaxed))
+    ) + &bell_copy_part(BELL_COPY_N.load(O::Relaxed), BELL_COPY_STALLS.load(O::Relaxed), BELL_COPY_SUM_US.load(O::Relaxed), BELL_COPY_MAX_US.load(O::Relaxed)) + &xpf_counters_part()
+}
+
+/// `; XPF ...` for the counter line when the prefetch runs in this process: routed pairs, how many of them were among the
+/// guesses, how many were served from a prefetch slot (the CPU did not compute them), experts copied, guesses, layers
+/// planned, plans skipped. Empty when there is no prefetch.
+fn xpf_counters_part() -> String {
+    let p = XPF_CTR.load(std::sync::atomic::Ordering::Relaxed);
+    if p == 0 { return String::new(); }
+    let c: Vec<u64> = (0..6).map(|i| unsafe { std::ptr::read_volatile((p as *const u64).add(i)) }).collect();
+    format!("; XPF pairs={} guessed={} served={} fetched={} guesses={} layers={} skipped={} fused={}",
+        c[0], c[1], c[2], c[3], c[4], c[5], XPF_SKIPPED.load(std::sync::atomic::Ordering::Relaxed), XPF_FUSED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Rows a call may carry on the hybrid paths: `HYB_ROWS`, less with `QWEN4_HYB_ROWS` (2 is the engine before the
@@ -1298,7 +1309,155 @@ pub struct CpuMoe {
     mask: std::sync::atomic::AtomicU64,   // CPU-computed pairs of the current layer, for the fused combine: a bit a pair
     warm: Mutex<Option<Warm>>,            // asynchronous warm start after a prefill
     bell: Option<Bell>,                   // QWEN4_BELL=1: the card rings the misses, a host thread computes them
+    xpf: Option<Xpf>,                     // QWEN4_XPF=N: next-layer expert prefetch (needs the bell)
 }
+
+/// QWEN4_XPF=N (issue 81, 17 Dec 2026; off by default until it is measured): expert prefetch for the next layer on the
+/// decode path (`r_moe_tab`, with the bell). At layer L the card runs layer L+1's router on layer L's MoE input (top N a
+/// row: the guess), then on a side stream plans the guessed experts the VRAM table lacks, copies them from RAM into
+/// prefetch slots (the model mapping registered with CUDA, read through the driver's device addresses: no CPU copy) and
+/// patches them into layer L+1's table. The main stream never waits for that stream: an expert patched in before layer
+/// L+1's bell reads the table is a hit (the card computes it, the CPU does not); a late one is a miss as without the
+/// prefetch. After layer L+1's expert kernels the side stream takes the patch back (an event orders it).
+/// 17 Dec, first form: layer L+1 waited for the copy; decode fell from 41.1 to 38.9 (2 guesses), 35.6 (4), 24.6 (8) tok/s.
+/// A table entry of 0 always means "the CPU computes it": a patch that is lost costs speed, never a wrong result.
+/// No CUDA call is made from the bell thread (two forms of a PCIe split that did so hung on WDDM, 16 Dec).
+struct Xpf {
+    npred: usize,                              // guesses a row
+    slots: usize,                              // prefetch slots a buffer; two buffers by layer parity
+    stage: u64,                                // first prefetch slot: the end of the expert cache memory
+    slot_bytes: usize,
+    srcs: GpuAlloc,                            // [layer][expert][3] device addresses of the slices in RAM, 0 = not readable
+    readable: Vec<bool>,                       // a layer with at least one readable expert
+    plan: GpuAlloc,                            // two plans of 256 ints
+    stream: usize,
+    ev_guess: usize,
+    ev_done: usize,                            // main stream, after a layer's expert kernels: the side stream's restore waits for it
+    // the layer + 1 whose plan a buffer holds until that layer consumes it (0: free). A buffer is never planned again
+    // while its last plan is unconsumed, so a patch can never point at slots that were overwritten
+    owner: [std::sync::atomic::AtomicUsize; 2],
+    ctr_dev: u64,                              // pinned counters, written by q4_xpf_restore
+}
+
+/// Host address of the pinned XPF counters (0: no prefetch in this process), for the per-request counter line.
+static XPF_CTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Plans not queued because their buffer was still owned by an unconsumed plan.
+static XPF_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Guesses made inside the router launch (issue 147); the rest went through the separate GEMV + route2.
+static XPF_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// QWEN4_XPF_FUSE: the guess inside the fused router launch (default); exactly 0 makes it the separate GEMV + route2.
+fn xpf_fuse_on() -> bool { on_unless_zero(envv("QWEN4_XPF_FUSE")) }
+/// The guess buffer of layer `l` (one per layer parity: the next layer's router writes the other one).
+fn xpf_pids(r: &Resident, l: usize) -> u64 { r.pids.ptr + ((l % 2) * 128 * 4) as u64 }
+/// Registration budget for the expert tensors (bytes): 14 GB registered on the PC, 16 GB did not.
+const XPF_REG_BYTES: usize = 13_000_000_000;
+const XPF_PLAN_INTS: usize = 256;
+
+impl Xpf {
+    fn new(g: &Gpu, npred: usize, layers: &[Layer], ne: usize, ff: usize, slot_bytes: usize) -> Result<Self, String> {
+        let api = &g.cu.api;
+        let t0 = Instant::now();
+        // register the expert tensors layer by layer from the first, within the budget; ranges are clipped where they
+        // meet one already registered (tensors share a page at their ends)
+        let mut done: Vec<(usize, usize)> = Vec::new();
+        let mut total = 0usize;
+        'layers: for (il, l) in layers.iter().enumerate() {
+            for m in [&l.gate_exps, &l.up_exps, &l.down_exps] {
+                let (mut a, mut b) = (m.data.as_ptr() as usize & !4095, (m.data.as_ptr() as usize + m.data.len() + 4095) & !4095);
+                for &(x, y) in &done {
+                    if a >= x && a < y { a = y; }
+                    if b > x && b <= y { b = x; }
+                }
+                if a >= b { continue; }
+                if total + (b - a) > XPF_REG_BYTES { break 'layers; }
+                let r = unsafe { (api.cu_mem_host_register)(a as *mut c_void, b - a, 0x08 | 0x02) };
+                if r != 0 {
+                    eprintln!("[qwen4] XPF: registering layer {il}'s experts stopped (CUresult {r}) after {:.2} GB", total as f64 / 1e9);
+                    break 'layers;
+                }
+                done.push((a, b));
+                total += b - a;
+            }
+        }
+        // the driver's device address of each expert slice, from the registration that holds the whole slice (on this
+        // PC a registered page's device address is not its host address, and two registrations are not contiguous on
+        // the device); the copy moves 16-byte words, so addresses and lengths must be multiples of 16
+        let mut regs: Vec<(usize, usize, u64)> = Vec::new();
+        for &(a, b) in &done {
+            let mut d: crate::cu::CuDevPtr = 0;
+            if unsafe { (api.cu_mem_host_get_dev_ptr)(&mut d, a as *mut c_void, 0) } == 0 && d != 0 { regs.push((a, b, d)); }
+        }
+        let at = |p: usize, n: usize| -> u64 {
+            regs.iter().find(|&&(a, b, _)| p >= a && p + n <= b).map(|&(a, _, d)| d + (p - a) as u64).unwrap_or(0)
+        };
+        let mut host = vec![0u64; layers.len() * 256 * 3];
+        let mut readable = vec![false; layers.len()];
+        let mut n_exp = 0usize;
+        for (il, l) in layers.iter().enumerate() {
+            for e in 0..256 {
+                let sl = [l.gate_exps.expert(e, ff).data, l.up_exps.expert(e, ff).data, l.down_exps.expert(e, ne).data];
+                if sl.iter().map(|x| x.len()).sum::<usize>() > slot_bytes || sl.iter().any(|x| x.len() % 16 != 0) { continue; }
+                let d = [at(sl[0].as_ptr() as usize, sl[0].len()), at(sl[1].as_ptr() as usize, sl[1].len()), at(sl[2].as_ptr() as usize, sl[2].len())];
+                if d.iter().all(|&a| a != 0 && a % 16 == 0) {
+                    host[(il * 256 + e) * 3..(il * 256 + e) * 3 + 3].copy_from_slice(&d);
+                    readable[il] = true;
+                    n_exp += 1;
+                }
+            }
+        }
+        if n_exp == 0 { return Err("no expert could be registered and mapped".into()); }
+        // read back the first and the last readable expert of every readable layer through the device addresses
+        let mut checked = 0usize;
+        for (il, l) in layers.iter().enumerate() {
+            let rd: Vec<usize> = (0..256).filter(|&e| host[(il * 256 + e) * 3] != 0).collect();
+            for &e in [rd.first(), rd.last()].iter().flatten() {
+                let sl = [l.gate_exps.expert(*e, ff).data, l.up_exps.expert(*e, ff).data, l.down_exps.expert(*e, ne).data];
+                for (i, h) in sl.iter().enumerate() {
+                    let mut buf = vec![0u8; h.len()];
+                    let r = g.cu.dtoh(&mut buf, host[(il * 256 + *e) * 3 + i]);
+                    if r.is_err() || buf.as_slice() != *h {
+                        return Err(format!("layer {il} expert {e} slice {i}: the device address reads other bytes ({r:?})"));
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        let srcs = GpuAlloc::from_bytes(&g.cu, unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, host.len() * 8) })?;
+        // prefetch slots: the last 2 x slots slots of the cache leave it for good (every cache loop, the warm start and the
+        // prefill's carve run over 0..n_slots; reserve() would not survive a cache reset)
+        let slots = 8usize;
+        let stage = {
+            let mut c = g.experts.as_ref().ok_or("no expert cache")?.lock().unwrap();
+            if c.slot_bytes != slot_bytes || c.n_slots < 2 * slots + 128 {
+                return Err(format!("expert cache of {} slots is too small for {} prefetch slots", c.n_slots, 2 * slots));
+            }
+            c.n_slots -= 2 * slots;
+            c.base + (c.n_slots * c.slot_bytes) as u64
+        };
+        let plan = GpuAlloc::zero(&g.cu, 2 * XPF_PLAN_INTS * 4)?;
+        let mut st: crate::cu::CuStream = std::ptr::null_mut();
+        // non-blocking: the side stream never waits for the legacy stream
+        unsafe { api.ck((api.cu_stream_create)(&mut st, 1), "XPF stream")? };
+        let mk_ev = || -> Result<usize, String> {
+            let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
+            unsafe { api.ck((api.cu_event_create)(&mut ev, 2), "XPF event")? }; // 2 = no timing
+            Ok(ev as usize)
+        };
+        let (ev_guess, ev_done) = (mk_ev()?, mk_ev()?);
+        let (ch, cd) = g.cu.alloc_pinned(8 * 8)?; // zeroed
+        XPF_CTR.store(ch as usize, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[qwen4] XPF on (QWEN4_XPF={npred}): next-layer expert prefetch, {npred} guesses a row, 2 x {slots} prefetch slots off the cache; {:.2} GB of experts registered in {:.2} s, {n_exp} of {} experts readable by the card in {} of {} layers; {checked} slices read back and matched",
+            total as f64 / 1e9, t0.elapsed().as_secs_f64(), layers.len() * 256, readable.iter().filter(|&&r| r).count(), layers.len());
+        Ok(Self { npred, slots, stage, slot_bytes, srcs, readable, plan, stream: st as usize, ev_guess, ev_done,
+            owner: [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)], ctr_dev: cd as u64 })
+    }
+
+    fn plan_ptr(&self, il: usize) -> u64 { self.plan.ptr + ((il % 2) * XPF_PLAN_INTS * 4) as u64 }
+    fn slot0(&self, il: usize) -> u64 { self.stage + ((il % 2) * self.slots * self.slot_bytes) as u64 }
+}
+
+/// `QWEN4_XPF`: guesses a row, 0 (unset, empty, not a number) is off, at most 16.
+fn xpf_guesses_of(v: Option<&str>) -> usize { v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(16) }
 
 /// Warm start in the background: a CPU thread stages one layer's hot experts at a time in a pinned half; the decode
 /// thread (poll) DMAs a staged layer and publishes its slots once the copy has landed.
@@ -1521,6 +1680,14 @@ impl CpuMoe {
         // one line either way: a window's proof counts them (bell on ... / bell off ...)
         if bell.is_some() { eprintln!("[qwen4] bell on (on by default; QWEN4_BELL=0 turns it off): the card rings the misses of a layer, a host thread computes them, the engine thread does not wait"); }
         else { eprintln!("[qwen4] bell off (QWEN4_BELL=0): the engine thread waits for the routing and computes the missed experts itself"); }
+        let xpf = match (xpf_guesses_of(envv("QWEN4_XPF")), bell.is_some()) {
+            (0, _) => None,
+            (_, false) => { eprintln!("[qwen4] XPF off: it needs the bell (QWEN4_BELL=0 is set)"); None }
+            (n, true) => match Xpf::new(g, n, layers, ne, ff, slot_bytes) {
+                Ok(x) => Some(x),
+                Err(e) => { eprintln!("[qwen4] XPF off: {e}"); None }
+            },
+        };
         Ok(Self {
             pool,
             scratch,
@@ -1531,6 +1698,7 @@ impl CpuMoe {
             miss_cnt,
             dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, pending, mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
             bell,
+            xpf,
         })
     }
 
@@ -3509,10 +3677,23 @@ impl<'a> Model<'a> {
                     None => "INERT: empty or unknown value; engine kernel used".into(),
                 },
                 "QWEN4_BELL" => if bell_on() { "on".into() } else { "off".into() },
+                "QWEN4_XPF_FUSE" => match (xpf_fuse_on(), self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).and_then(|c| c.xpf.as_ref()).is_some()) {
+                    (_, false) => "INERT: no prefetch (QWEN4_XPF unset, 0, or not set up)".into(),
+                    (true, true) => "on: the guess inside the router launch (XPF fused counts it)".into(),
+                    (false, true) => "OFF: the guess by a separate GEMV + route2".into(),
+                },
                 "QWEN4_BELL_COPY_CHECK" => match (bell_copy_check_on(), bell_on()) {
                     (false, _) => "OFF".into(),
                     (true, false) => "INERT: the bell is off (QWEN4_BELL=0), so no ring runs the check".into(),
                     (true, true) => "ACTIVE (diagnostic: a 64 KB copy from the bell thread every ring, landed before the ack; BELL_COPY_CHECK counters)".into(),
+                },
+                "QWEN4_XPF" => match self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).and_then(|c| c.xpf.as_ref()) {
+                    Some(x) if tab_path => format!("ACTIVE ({} guesses a row, 2 x {} prefetch slots, {} of {} layers readable, guess {}; check XPF served > 0)",
+                        x.npred, x.slots, x.readable.iter().filter(|&&r| r).count(), x.readable.len(),
+                        if xpf_fuse_on() { "inside the router launch (XPF fused counts it)" } else { "by a separate GEMV + route2 (QWEN4_XPF_FUSE=0)" }),
+                    Some(_) => "INERT: decode does not take r_moe_tab, the only path with the prefetch".into(),
+                    None if xpf_guesses_of(Some(v)) == 0 => "OFF (0 or not a number)".into(),
+                    None => "INERT: not set up (the bell is off, or registration failed: see the XPF line at load)".into(),
                 },
                 _ => "set (no startup path check; confirm its feature counter is non-zero)".into(),
             };
@@ -7679,15 +7860,21 @@ extern "C" __global__ void q4_kvc_fill(const int* __restrict__ mlist, const int*
 // Every block also exports its slice of x, and the last block the ids, to host-mapped memory (hybrid MoE).
 extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* __restrict__ W, const float* __restrict__ x, int ne, int nx, int k, int t,
         float* __restrict__ logits, unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ wts,
-        const float* __restrict__ gsh, float* __restrict__ sg, int* __restrict__ hid, float* __restrict__ hx) {
+        const float* __restrict__ gsh, float* __restrict__ sg, int* __restrict__ hid, float* __restrict__ hx,
+        const float* __restrict__ W2, float* __restrict__ logits2, int* __restrict__ pids, int npred) {
     __shared__ float part[32];
     __shared__ unsigned long long best[32];
     __shared__ int is_last;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
-    int row = blockIdx.x * nw + warp;
+    // blocks past nb1 (QWEN4_XPF, issue 147): the next layer's router rows on the same input, into logits2 (the guess)
+    int nb1 = (nx + nw - 1) / nw;
+    bool g2 = blockIdx.x >= nb1;
+    const float* Wm = g2 ? W2 : W;
+    float* lgo = g2 ? logits2 : logits;
+    int row = (g2 ? blockIdx.x - nb1 : blockIdx.x) * nw + warp;
     if (row < nx && t == 2) {
         // both verify tokens in one pass over the weight row (each token's sum in the same order as below)
-        const float4* w4 = (const float4*)(W + (size_t)row * ne);
+        const float4* w4 = (const float4*)(Wm + (size_t)row * ne);
         const float4* x0 = (const float4*)x;
         const float4* x1 = (const float4*)(x + (size_t)ne);
         float a = 0.0f, b = 0.0f;
@@ -7699,28 +7886,58 @@ extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* _
         }
         a = warp_sum(a);
         b = warp_sum(b);
-        if (lane == 0) { logits[row] = a; logits[nx + row] = b; }
+        if (lane == 0) { lgo[row] = a; lgo[nx + row] = b; }
     } else if (row < nx) {
-        const float4* w4 = (const float4*)(W + (size_t)row * ne);
+        const float4* w4 = (const float4*)(Wm + (size_t)row * ne);
         for (int c = 0; c < t; ++c) {
             const float4* x4 = (const float4*)(x + (size_t)c * ne);
             float a = 0.0f;
             for (int i = lane; i < (ne >> 2); i += 32) { float4 wv = w4[i], xv = x4[i]; a += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w; }
             a = warp_sum(a);
-            if (lane == 0) logits[c * nx + row] = a;
+            if (lane == 0) lgo[c * nx + row] = a;
         }
     }
-    {   // this block's slice of x to the host
-        int tot = t * ne, per = (tot + gridDim.x - 1) / gridDim.x, b0 = blockIdx.x * per, b1 = min(tot, b0 + per);
+    if (!g2) {   // this block's slice of x to the host
+        int tot = t * ne, per = (tot + nb1 - 1) / nb1, b0 = blockIdx.x * per, b1 = min(tot, b0 + per);
         for (int i = b0 + tid; i < b1; i += blockDim.x) hx[i] = x[i];
     }
     __threadfence();
     __syncthreads();
-    if (tid == 0) is_last = atomicAdd(counter, 1u) == gridDim.x - 1;
+    // two tickets: the routing's last block never waits for the guess blocks (the bell's path), and the reverse
+    if (tid == 0) is_last = atomicAdd(counter + (g2 ? 1 : 0), 1u) == (unsigned)((g2 ? (int)gridDim.x - nb1 : nb1) - 1);
     __syncthreads();
     if (!is_last) return;
-    if (tid == 0) *counter = 0u;
+    if (tid == 0) counter[g2 ? 1 : 0] = 0u;
     __threadfence();
+    if (g2) {
+        // the guess: the npred largest logits a row (ties to the lower id), the order of route2's top-k over the softmax
+        const volatile float* l2 = logits2;
+        int per_t = (nx + blockDim.x - 1) / blockDim.x;
+        for (int c = 0; c < t; ++c) {
+            unsigned long long key[4];
+            for (int j = 0; j < per_t; ++j) {
+                int e = tid + j * blockDim.x;
+                unsigned u = e < nx ? __float_as_uint(l2[c * nx + e]) : 0u;
+                u = (u & 0x80000000u) ? ~u : (u | 0x80000000u); // order-preserving: a larger float is a larger key
+                key[j] = e < nx ? (((unsigned long long)u << 32) | (unsigned long long)(0xFFFFFFFFu - (unsigned)e)) : 0ull;
+            }
+            for (int r = 0; r < npred; ++r) {
+                unsigned long long kk = 0ull;
+                for (int j = 0; j < per_t; ++j) kk = kk > key[j] ? kk : key[j];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) { unsigned long long ot = __shfl_xor_sync(0xffffffffu, kk, o); kk = kk > ot ? kk : ot; }
+                if (lane == 0) best[warp] = kk;
+                __syncthreads();
+                unsigned long long win = best[0];
+                for (int q = 1; q < nw; ++q) win = win > best[q] ? win : best[q];
+                int idx = (int)(0xFFFFFFFFu - (unsigned)(win & 0xFFFFFFFFull));
+                for (int j = 0; j < per_t; ++j) if (tid + j * (int)blockDim.x == idx) key[j] = 0ull;
+                if (tid == 0) pids[c * npred + r] = idx;
+                __syncthreads();
+            }
+        }
+        return;
+    }
     const volatile float* lg = logits;
     for (int c = 0; c < t; ++c) {
         // experts e = tid + j * blockDim.x
@@ -7817,6 +8034,121 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_down5(int ty, const uin
     float* yo = pr < npairs ? y + (size_t)pr * n_out : ysh + (size_t)(pr - npairs) * n_out;
 #pragma unroll
     for (int r = 0; r < 4; ++r) { float sm = warp_sum(acc[r]); if (lane == 0) yo[row0 + r] = sm; }
+}
+
+// QWEN4_XPF (issue 81): expert prefetch for the next layer. Layer L's MoE input went through layer L+1's router (route2,
+// top N a row) into `pids`; these kernels bring the guessed experts the VRAM table lacks into prefetch slots while layer L
+// finishes and layer L+1's attention runs, so layer L+1 finds them as hits and the CPU computes fewer experts.
+// plan layout (ints): [0] n fetched, [1..17) fetched experts, [17..33) patched flags, [33] guesses, [34..34+128) guesses.
+#define XPF_P 16
+#define XPF_G 128
+// One thread. The guesses rank by position first (every row's best guess, then every row's second, ...), each expert
+// once; an expert goes into the plan when the table lacks it, the card can read it (srcs), and a slot is free.
+extern "C" __global__ void q4_xpf_plan(const int32_t* __restrict__ pids, int rows, int npred, const unsigned long long* tab,
+        const unsigned long long* __restrict__ srcs, int slots, int32_t* plan) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int n = 0, ng = 0;
+    for (int j = 0; j < npred; ++j) {
+        for (int r = 0; r < rows; ++r) {
+            int e = pids[r * npred + j];
+            if (e < 0 || e >= 256) continue;
+            bool seen = false;
+            for (int q = 0; q < ng; ++q) if (plan[34 + q] == e) { seen = true; break; }
+            if (seen) continue;
+            if (ng < XPF_G) { plan[34 + ng] = e; ++ng; }
+            if (n < slots && n < XPF_P && ((volatile const unsigned long long*)tab)[e] == 0ull && srcs[e * 3] != 0ull) {
+                plan[1 + n] = e; plan[17 + n] = 0; ++n;
+            }
+        }
+    }
+    plan[33] = ng;
+    plan[0] = n;
+}
+
+// Copy the planned experts from RAM (the registered model mapping, read through the driver's device addresses) into
+// prefetch slot j: gate at 0, up at glen, down at glen + ulen (a cache slot's layout). Wide loads from every block.
+extern "C" __global__ void __launch_bounds__(256) q4_xpf_copy(const int32_t* __restrict__ plan, const unsigned long long* __restrict__ srcs,
+        unsigned long long slot0, long long slot, long long glen, long long ulen, long long dlen) {
+    int n = plan[0];
+    if (n <= 0) return;
+    long long per = (glen + ulen + dlen) >> 4;
+    long long total = per * n;
+    long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long c0 = (long long)blockIdx.x * blockDim.x + threadIdx.x; c0 < total; c0 += 4 * stride) {
+        uint4 v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            long long c = c0 + u * stride;
+            if (c < total) {
+                int j = (int)(c / per);
+                long long o = (c - (long long)j * per) << 4;
+                const unsigned long long* s = srcs + (size_t)plan[1 + j] * 3;
+                const uint8_t* src = o < glen ? (const uint8_t*)(uintptr_t)s[0] + o
+                                   : o < glen + ulen ? (const uint8_t*)(uintptr_t)s[1] + (o - glen)
+                                   : (const uint8_t*)(uintptr_t)s[2] + (o - glen - ulen);
+                v[u] = *(const uint4*)src;
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            long long c = c0 + u * stride;
+            if (c < total) {
+                int j = (int)(c / per);
+                long long o = (c - (long long)j * per) << 4;
+                *(uint4*)(uintptr_t)(slot0 + (unsigned long long)j * (unsigned long long)slot + (unsigned long long)o) = v[u];
+            }
+        }
+    }
+}
+
+// After the copy, on the same stream: each planned expert into the table, only where it is still 0 (a promotion that
+// landed meanwhile wins). The flag says whether this kernel put it there, so the restore takes back only its own.
+extern "C" __global__ void q4_xpf_patch(int32_t* plan, unsigned long long* tab, unsigned long long slot0, long long slot) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int n = plan[0];
+    for (int j = 0; j < n; ++j) {
+        unsigned long long want = slot0 + (unsigned long long)j * (unsigned long long)slot;
+        unsigned long long old = atomicCAS(tab + plan[1 + j], 0ull, want);
+        plan[17 + j] = (old == 0ull) ? 1 : 0;
+    }
+    __threadfence();
+}
+
+// Main stream, after the layer's expert kernels: what this layer's prefetch did, from the table as the expert kernels
+// read it (an entry inside this buffer's prefetch slots = the card computed that pair from a prefetch; the CPU did not).
+// Counters live in pinned host memory with this one writer. ctr: [0] routed pairs, [1] pairs whose expert was guessed,
+// [2] pairs served from a prefetch slot, [3] experts fetched, [4] guesses, [5] layers planned. The plan is read as the
+// side stream left it (the main stream never waits for that stream), so [1], [3], [4] can lag by a layer.
+extern "C" __global__ void q4_xpf_count(const int32_t* plan, const unsigned long long* tab, unsigned long long slot0, long long slot,
+        int slots, const int32_t* __restrict__ ids, int pairs, unsigned long long* ctr) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int n = ((volatile const int32_t*)plan)[0], ng = ((volatile const int32_t*)plan)[33];
+    int guessed = 0, served = 0;
+    unsigned long long hi = slot0 + (unsigned long long)slots * (unsigned long long)slot;
+    for (int p = 0; p < pairs; ++p) {
+        int e = ids[p];
+        for (int q = 0; q < ng && q < XPF_G; ++q) if (plan[34 + q] == e) { ++guessed; break; }
+        unsigned long long v = ((volatile const unsigned long long*)tab)[e];
+        if (v >= slot0 && v < hi) ++served;
+    }
+    volatile unsigned long long* c = ctr;
+    c[0] += pairs; c[1] += guessed; c[2] += served; c[3] += n; c[4] += ng; c[5] += 1;
+    __threadfence_system();
+}
+
+// Side stream, after the main stream's event at the end of the layer and after this plan's own patch (stream order):
+// the entries this prefetch put there go back to 0 (only those still pointing at its slots), and the plan is consumed.
+// The next plan of the same buffer follows on this stream, so it can never overwrite slots a patch still points at.
+extern "C" __global__ void q4_xpf_restore(int32_t* plan, unsigned long long* tab, unsigned long long slot0, long long slot) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int n = plan[0];
+    for (int j = 0; j < n; ++j) {
+        if (!plan[17 + j]) continue;
+        unsigned long long want = slot0 + (unsigned long long)j * (unsigned long long)slot;
+        atomicCAS(tab + plan[1 + j], want, 0ull);
+    }
+    __threadfence();
+    plan[0] = 0; plan[33] = 0;
 }
 
 // In two-token verification the same routed expert can occur in both
@@ -12007,7 +12339,7 @@ struct Fns {
     attn_prep: usize, attn: usize, attn2p: usize, idx_prep: usize, idx_pool: usize, idx_score: usize, idx_select: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, xpf_plan: usize, xpf_copy: usize, xpf_patch: usize, xpf_restore: usize, xpf_count: usize,
 }
 
 impl Fns {
@@ -12431,7 +12763,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, xpf_plan: get("q4_xpf_plan")?, xpf_copy: get("q4_xpf_copy")?, xpf_patch: get("q4_xpf_patch")?, xpf_restore: get("q4_xpf_restore")?, xpf_count: get("q4_xpf_count")?,
         };
         // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
         // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
@@ -12624,7 +12956,7 @@ impl<'a> Model<'a> {
                 ev as usize
             },
             pre_pending: Mutex::new(None),
-            plog: z(8 * hp.n_expert * 4)?, pids: z(8 * 16 * 4)?, pwts: z(8 * 16 * 4)?, psg: z(8 * 4)?,
+            plog: z(8 * hp.n_expert * 4)?, pids: z(2 * 128 * 4)?, pwts: z(8 * 16 * 4)?, psg: z(8 * 4)?,
             pred: Mutex::new(None),
             ev_t0: { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (cu.api.cu_event_create)(&mut e, 0) }; e as usize },
             ev_t1: { let mut e: crate::cu::CuEvent = std::ptr::null_mut(); unsafe { (cu.api.cu_event_create)(&mut e, 0) }; e as usize }, pred_hit: std::sync::atomic::AtomicU64::new(0), pred_tot: std::sync::atomic::AtomicU64::new(0),
@@ -15171,6 +15503,71 @@ impl<'a> Model<'a> {
     /// device slot table right after routing; the host learns the ids from an async copy, computes the
     /// uncached experts on the CPU while the GPU runs the cached ones, and uploads their rows before the combine.
     /// `pos` is the pass's `State.pos`: where a routing-trace line says the pass was (`QWEN4_TRACE`).
+    /// QWEN4_XPF after layer `il`'s expert kernels (main stream): take back this layer's patch and count (when a plan was
+    /// consumed), then guess layer il + 1's experts with its router on this layer's MoE input and queue, on the side
+    /// stream after that guess, the plan, the copy into the prefetch slots of buffer (il + 1) % 2 and the table patch.
+    fn xpf_after_experts(&self, r: &Resident, x: &Xpf, il: usize, t: usize, pairs: usize, restore: bool, guessed: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let g = self.gpu.as_ref().unwrap();
+        let cm = g.cpu.as_ref().unwrap();
+        let api = &g.cu.api;
+        let hp = &self.hp;
+        let (ne, ff, nx) = (hp.n_embd, hp.n_ff_exp, hp.n_expert);
+        let tab = |l: usize| cm.dtab.ptr + (l * 256 * 8) as u64;
+        let st = x.stream as crate::cu::CuStream;
+        if restore {
+            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
+                (x.plan_ptr(il), tab(il), x.slot0(il), x.slot_bytes as i64, x.slots as i32, r.ids.ptr, pairs as i32, x.ctr_dev);
+            self.rl(r.f.xpf_count, (1, 1, 1), 32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+            // the restore on the side stream, after this layer's expert kernels (event) and after the plan's own patch
+            unsafe {
+                api.ck((api.cu_event_record)(x.ev_done as crate::cu::CuEvent, g.cu.st_main), "XPF done rec").unwrap();
+                api.ck((api.cu_stream_wait_event)(st, x.ev_done as crate::cu::CuEvent, 0), "XPF done wait").unwrap();
+            }
+            let (mut b0, mut b1, mut b2, mut b3) = (x.plan_ptr(il), tab(il), x.slot0(il), x.slot_bytes as i64);
+            g.k.launch(&g.cu, r.f.xpf_restore as crate::cu::CuFunction, (1, 1, 1), (32, 1, 1), 0, st, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3)]).unwrap();
+        }
+        let nl_idx = il + 1;
+        if nl_idx >= hp.n_layer || !x.readable[nl_idx] || t * x.npred > 128 {
+            return;
+        }
+        // the buffer must be free: its last plan consumed and restored (a pass that stopped part way leaves it owned until
+        // that layer runs again, and nothing may overwrite the slots its patch points at meanwhile)
+        if x.owner[nl_idx % 2].load(Relaxed) != 0 {
+            XPF_SKIPPED.fetch_add(1, Relaxed);
+            return;
+        }
+        // the guess: layer il + 1's router on this layer's MoE input, top npred a row (the old QWEN4_PRED guess); made by
+        // the router launch already when `guessed` (issue 147), here otherwise
+        let nl = &self.layers[nl_idx];
+        let pids = xpf_pids(r, nl_idx);
+        if !guessed {
+            let ngl = &r.layers[nl_idx];
+            self.rmv(&nl.gate_inp, r.mixed.ptr, r.mq8.ptr, r.plog.ptr, t);
+            let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
+                (r.plog.ptr, nx as i32, x.npred as i32, pids, r.pwts.ptr, ngl.gsh.ptr, r.mixed.ptr, ne as i32, r.psg.ptr);
+            self.rl(r.f.route2, (t as u32, 1, 1), nx as u32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7), cp(&mut a8)]);
+        }
+        unsafe {
+            api.ck((api.cu_event_record)(x.ev_guess as crate::cu::CuEvent, g.cu.st_main), "XPF guess rec").unwrap();
+            api.ck((api.cu_stream_wait_event)(st, x.ev_guess as crate::cu::CuEvent, 0), "XPF guess wait").unwrap();
+        }
+        let srcs = x.srcs.ptr + (nl_idx * 256 * 3 * 8) as u64;
+        let launch = |f: usize, grid: u32, block: u32, args: &mut [*mut c_void]| {
+            g.k.launch(&g.cu, f as crate::cu::CuFunction, (grid, 1, 1), (block, 1, 1), 0, st, args).unwrap();
+        };
+        let (mut p0, mut p1, mut p2, mut p3, mut p4, mut p5, mut p6) =
+            (pids, t as i32, x.npred as i32, tab(nl_idx), srcs, x.slots as i32, x.plan_ptr(nl_idx));
+        launch(r.f.xpf_plan, 1, 32, &mut [cp(&mut p0), cp(&mut p1), cp(&mut p2), cp(&mut p3), cp(&mut p4), cp(&mut p5), cp(&mut p6)]);
+        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6) = (x.plan_ptr(nl_idx), srcs, x.slot0(nl_idx), x.slot_bytes as i64,
+            (ff * nl.gate_exps.rb) as i64, (ff * nl.up_exps.rb) as i64, (ne * nl.down_exps.rb) as i64);
+        launch(r.f.xpf_copy, 184, 256, &mut [cp(&mut c0), cp(&mut c1), cp(&mut c2), cp(&mut c3), cp(&mut c4), cp(&mut c5), cp(&mut c6)]);
+        let (mut q0, mut q1, mut q2, mut q3) = (x.plan_ptr(nl_idx), tab(nl_idx), x.slot0(nl_idx), x.slot_bytes as i64);
+        launch(r.f.xpf_patch, 1, 32, &mut [cp(&mut q0), cp(&mut q1), cp(&mut q2), cp(&mut q3)]);
+        unsafe { let _ = (api.cu_stream_query)(st); } // hand the side stream's work to WDDM now
+        x.owner[nl_idx % 2].store(nl_idx + 1, Relaxed);
+    }
+
     fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, pos: usize) {
         FEAT_MOE_TAB_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         use std::sync::atomic::Ordering::Relaxed;
@@ -15187,18 +15584,36 @@ impl<'a> Model<'a> {
             cm.drain(g, &mut c);
             cm.tab_rebuild(g, &c);
         }
+        // QWEN4_XPF: a prefetch planned for this layer during the last one (its copy and table patch run on the side stream)
+        let xpf = cm.xpf.as_ref().filter(|_| cm.bell.is_some());
+        let xpf_restore = match xpf {
+            // the main stream never waits for the copy: a prefetch that lands in time is a hit, a late one is computed by
+            // the CPU as without the prefetch (the combine reads whichever result the bell decided on)
+            Some(x) if x.owner[il % 2].compare_exchange(il + 1, 0, Relaxed, Relaxed).is_ok() => true,
+            _ => false,
+        };
         // the table as this layer's kernels will see it (bookkeeping below may change the mirror meanwhile)
         let mut snap = [0u64; 256];
         unsafe { std::ptr::copy_nonoverlapping((cm.htab as *const u64).add(il * 256), snap.as_mut_ptr(), 256) };
         let fuse2 = envv("QWEN4_NO_FUSE2").is_none() && l.gate_inp.dev_ty == GgmlType::F32 && ne % 4 == 0 && nx <= 512 && ff <= 1024 && ff % 32 == 0;
+        // the prefetch's guess for the next layer inside the router launch: the same conditions xpf_after_experts plans under
+        let guess = xpf.filter(|x| fuse2 && xpf_fuse_on() && il + 1 < hp.n_layer && x.readable[il + 1] && t * x.npred <= 128
+            && self.layers[il + 1].gate_inp.dev_ty == GgmlType::F32);
         let hid = cm.hids as *mut u8;
         if fuse2 {
             // router GEMV + softmax/top-k + shared gate + export in one launch (last-block-done)
             let cnt = r.logits.ptr + (r.logits.bytes - 256) as u64; // ticket counter past the logits rows (zeroed, reset by its last block)
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = (l.gate_inp.dev, r.mixed.ptr, ne as i32, nx as i32, k as i32, t as i32, r.logits.ptr, cnt);
             let (mut a8, mut a9, mut a10, mut a11, mut a12, mut a13) = (r.ids.ptr, r.wts.ptr, gl.gsh.ptr, r.sg.ptr, cm.dids, cm.dx);
-            self.rl(r.f.router_fused, (((nx + 3) / 4) as u32, 1, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
-                cp(&mut a8), cp(&mut a9), cp(&mut a10), cp(&mut a11), cp(&mut a12), cp(&mut a13)]);
+            // QWEN4_XPF (issue 147): the next layer's guess in the same launch, its router rows by blocks of their own
+            let nb1 = (nx + 3) / 4;
+            let (mut a14, mut a15, mut a16, mut a17) = match guess {
+                Some(x) => (self.layers[il + 1].gate_inp.dev, r.plog.ptr, xpf_pids(r, il + 1), x.npred as i32),
+                None => (0u64, 0u64, 0u64, 0i32),
+            };
+            self.rl(r.f.router_fused, ((if guess.is_some() { 2 * nb1 } else { nb1 }) as u32, 1, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
+                cp(&mut a8), cp(&mut a9), cp(&mut a10), cp(&mut a11), cp(&mut a12), cp(&mut a13), cp(&mut a14), cp(&mut a15), cp(&mut a16), cp(&mut a17)]);
+            if guess.is_some() { XPF_FUSED.fetch_add(1, Relaxed); }
         } else {
         self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, t);
         let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, mut a8) =
@@ -15258,6 +15673,9 @@ impl<'a> Model<'a> {
         self.rl(r.f.silu_q8, ((ff / 256) as u32, (pairs + t) as u32, 1), 256, &mut [cp(&mut g0), cp(&mut g1), cp(&mut g2)]);
         ids4(ty_d, r.eq8.ptr, r.ed.ptr, 1, ff, ne, down_off);
         self.rmv(&l.down_sh, 0, r.eq8.ptr + (pairs * q8b(ff)) as u64, r.dsh.ptr, t);
+        }
+        if let Some(x) = xpf {
+            self.xpf_after_experts(r, x, il, t, pairs, xpf_restore, guess.is_some());
         }
         self.gt_layer(il, GT_LX);
         // promotion bookkeeping while the GPU works: finished DMAs become table entries, queued misses get slots
@@ -18522,6 +18940,22 @@ mod mtp_draft_tests {
         assert_eq!(mtp_pos_line(&[(5, 0)]), "0/5 (0%)");
         assert_eq!(mtp_pos_line(&[(5, 5), (0, 0), (9, 1)]), "5/5 (100%)", "a position that was never reached ends the line");
         assert_eq!(mtp_pos_line(&[]), "");
+    }
+}
+
+#[cfg(test)]
+mod xpf_tests {
+    use super::*;
+
+    #[test]
+    fn the_prefetch_switch_reads_its_guess_count() {
+        assert_eq!(xpf_guesses_of(None), 0);
+        assert_eq!(xpf_guesses_of(Some("")), 0);
+        assert_eq!(xpf_guesses_of(Some("x")), 0);
+        assert_eq!(xpf_guesses_of(Some("0")), 0);
+        assert_eq!(xpf_guesses_of(Some(" 8 ")), 8);
+        assert_eq!(xpf_guesses_of(Some("99")), 16, "capped at 16");
+        assert_eq!(xpf_counters_part(), "", "no prefetch in a test process");
     }
 }
 

@@ -37,12 +37,19 @@ the brief wins for that task's scope; this file wins for process.
    (only weights outside that list may be quantized lower). No sparkle icon anywhere in UI/mockups/assets
    (not lucide `Sparkles`/`Sparkle`, not ✨, not four-point stars); show the model name as plain text.
 
-   **Copies on the owner's PC (WDDM driver, issue #145, `scripts/bellprobe.py`):** every copy of the context goes
-   through one in-order queue, so a copy queued behind a kernel that spins (the combine waiting for the bell's ack)
-   holds up every later copy of every stream; a kernel on another stream never runs while one spins. On the bell
-   decode path queue no copy (no `htod/dtoh/dtod_async`, no copy behind `cuStreamWaitEvent`) after a combine: use a
-   kernel on mapped pinned memory, or wait on the host for the event first. Check with `QWEN4_BELL_COPY_CHECK=1`
-   (stalls must be 0).
+   **The bell (Qwen4 hybrid decode; read before touching streams, copies or the bell thread).** Each layer the card
+   finds which routed experts are not in VRAM, writes them to pinned memory and "rings" (a counter). The bell thread
+   (`q4bell`, `bell_thread`/`BellShared::answer`) computes them on the CPU and writes `ack`; meanwhile the card runs
+   the experts it has, then the combine (`q4_moe_post_norm_hb`) **spins on the card until the ack**, bounded at 1 s
+   (then `late`, and the engine fails "the host did not answer"). The engine thread queues layers ahead of the card.
+   Rules, all measured on the owner's PC (WDDM driver; issue #145, `scripts/bellprobe.py`):
+   - Every copy of the context goes through **one in-order queue**: a copy queued behind a spinning kernel (in stream
+     order, or behind `cuStreamWaitEvent`) holds up every later copy of every stream, both directions. On the bell
+     decode path queue no copy after a combine (no `htod/dtoh/dtod_async`, no copy behind an event wait): use a kernel
+     on mapped pinned memory, or wait on the host for the event first (promotion does: `free_ev`).
+   - A kernel on another stream **never runs while a kernel spins**. Nothing the ack depends on may be a kernel on another stream.
+   - The ack is the critical path: work added before it slows every layer; do it after the ack or on another thread.
+   - Any change near this: run `QWEN4_BELL_COPY_CHECK=1` (FEATURE COUNTERS `stalls` must be 0).
 
 5. **Never declare a target impossible, unreachable, or blocked.** A diagnosis must end with the measured
    number, the gap, what could close it, and the next experiment that runs on the current PC.

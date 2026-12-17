@@ -402,6 +402,26 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "The engine keeps a small table of which experts are already in GPU memory, so it can look ahead while routing. Turning this switch on (value 0) turns that table off.",
   },
   {
+    key: "QWEN4_XPF",
+    label: "Prefetch the next layer's experts (experiment)",
+    kind: "number",
+    group: MEMORY,
+    placeholder: "0",
+    unsetBehavior: "Unset or 0: off. A number is the guesses a token for the next layer, at most 16. Needs the bell.",
+    explanation:
+      "During each layer the card guesses which experts the next layer will want (the next layer's router on this layer's input) and copies the ones missing from GPU memory straight from RAM, so the CPU has fewer experts to compute. The engine prints XPF counters after every request: served is how many experts came from the prefetch.",
+  },
+  {
+    key: "QWEN4_XPF_FUSE",
+    label: "Make the prefetch guess inside the router",
+    kind: "toggle",
+    group: MEMORY,
+    defaultOn: true,
+    unsetBehavior: "Unset: on. Only the exact value 0 turns it off. Does nothing unless the expert prefetch (QWEN4_XPF) is on.",
+    explanation:
+      "The expert prefetch guesses which experts the next layer will want by running the next layer's router early. On, that guess is computed inside the router step this layer already runs, so it costs almost nothing extra. Off, it runs as two separate GPU steps after the layer's experts, which is the older, slower way. Turn it off only to compare the two.",
+  },
+  {
     key: "QWEN4_PRED",
     label: "Next-layer expert prediction (count)",
     kind: "number",
