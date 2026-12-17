@@ -37,6 +37,13 @@ the brief wins for that task's scope; this file wins for process.
    (only weights outside that list may be quantized lower). No sparkle icon anywhere in UI/mockups/assets
    (not lucide `Sparkles`/`Sparkle`, not ✨, not four-point stars); show the model name as plain text.
 
+   **Copies on the owner's PC (WDDM driver, issue #145, `scripts/bellprobe.py`):** every copy of the context goes
+   through one in-order queue, so a copy queued behind a kernel that spins (the combine waiting for the bell's ack)
+   holds up every later copy of every stream; a kernel on another stream never runs while one spins. On the bell
+   decode path queue no copy (no `htod/dtoh/dtod_async`, no copy behind `cuStreamWaitEvent`) after a combine: use a
+   kernel on mapped pinned memory, or wait on the host for the event first. Check with `QWEN4_BELL_COPY_CHECK=1`
+   (stalls must be 0).
+
 5. **Never declare a target impossible, unreachable, or blocked.** A diagnosis must end with the measured
    number, the gap, what could close it, and the next experiment that runs on the current PC.
 
