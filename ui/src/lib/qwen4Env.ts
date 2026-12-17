@@ -373,6 +373,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
       "Experts are small parts of the model that live in RAM when they do not fit on the GPU. The GPU works out which of them a layer is missing and rings a bell in shared memory; a separate CPU thread then computes them while the GPU carries on with the rest of the layer. Off, the engine thread waits and computes them itself, which is slower. Turn it off only to compare the two ways.",
   },
   {
+    key: "QWEN4_PROMOTE_RING",
+    label: "Experts moved into GPU memory per step (promotion queue)",
+    kind: "number",
+    group: MEMORY,
+    placeholder: "32",
+    unsetBehavior: "Unset: 32. Allowed 4 to 64.",
+    explanation:
+      "An expert that keeps missing the GPU cache is copied into it (promoted). This is how many such copies can be in flight; with the bell on it is about how many experts can be promoted per generated token. 8 was too few: the last layers starved and missed three times as often. More copies help text whose experts repeat (prose) but cost RAM bandwidth when they do not (code).",
+  },
+  {
     key: "QWEN4_HYB_ROWS",
     label: "Rows per hybrid step (1 to 8)",
     kind: "number",
