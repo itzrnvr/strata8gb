@@ -192,6 +192,14 @@ fn xpf_counters_part() -> String {
     let c: Vec<u64> = (0..6).map(|i| unsafe { std::ptr::read_volatile((p as *const u64).add(i)) }).collect();
     format!("; XPF pairs={} guessed={} served={} fetched={} guesses={} layers={} skipped={} fused={}",
         c[0], c[1], c[2], c[3], c[4], c[5], XPF_SKIPPED.load(std::sync::atomic::Ordering::Relaxed), XPF_FUSED.load(std::sync::atomic::Ordering::Relaxed))
+        + &xpf_ce_part(XPF_CE_PLANS.load(std::sync::atomic::Ordering::Relaxed), XPF_CE_EXPERTS.load(std::sync::atomic::Ordering::Relaxed),
+            XPF_CE_BUSY.load(std::sync::atomic::Ordering::Relaxed), XPF_CE_NS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The copy thread's part of the XPF counters; empty while it sent no plan.
+fn xpf_ce_part(plans: u64, experts: u64, busy: u64, ns: u64) -> String {
+    if plans == 0 && busy == 0 { return String::new(); }
+    format!(" CE plans={plans} copied={experts} busy={busy} us_a_plan={:.0}", ns as f64 / 1e3 / plans.max(1) as f64)
 }
 
 /// Rows a call may carry on the hybrid paths: `HYB_ROWS`, less with `QWEN4_HYB_ROWS` (2 is the engine before the
@@ -1395,6 +1403,7 @@ struct Xpf {
     // while its last plan is unconsumed, so a patch can never point at slots that were overwritten
     owner: [std::sync::atomic::AtomicUsize; 2],
     ctr_dev: u64,                              // pinned counters, written by q4_xpf_restore
+    ce: Option<XpfCe>,                         // QWEN4_XPF_CE=1: the copy engine moves the experts (issue 147)
 }
 
 /// Host address of the pinned XPF counters (0: no prefetch in this process), for the per-request counter line.
@@ -1407,12 +1416,189 @@ static XPF_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 fn xpf_fuse_on() -> bool { on_unless_zero(envv("QWEN4_XPF_FUSE")) }
 /// The guess buffer of layer `l` (one per layer parity: the next layer's router writes the other one).
 fn xpf_pids(r: &Resident, l: usize) -> u64 { r.pids.ptr + ((l % 2) * 128 * 4) as u64 }
+/// QWEN4_XPF_CE=1 (issue 147): the guessed experts go by the copy engine from a host thread, not by a copy kernel on the
+/// card's cores. Needs the guess inside the router launch (the router hands it to the host).
+fn xpf_ce_on() -> bool { envv("QWEN4_XPF_CE").map(|v| v.trim() == "1").unwrap_or(false) }
+static XPF_CE_PLANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);   // plans sent
+static XPF_CE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // experts copied
+static XPF_CE_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);    // guesses dropped: the buffer's last copies still running
+static XPF_CE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);      // the thread's time in driver calls for the plans
+/// Bytes of one parity's mail (device) and staging (pinned host): the plan's 256 ints, then the tag at 1024.
+const XPF_CE_MAIL: usize = 2048;
+
+/// The copy thread's plan from a guess record, the order of q4_xpf_plan: every row's best guess, then every row's second,
+/// ...; each expert once among the guesses (at most 128), and fetched when `missing` (not in VRAM, its slices registered)
+/// while a slot is free (at most `slots`, at most 16). Returns (fetched, guesses).
+fn xpf_ce_plan(ids: &[u32], rows: usize, npred: usize, slots: usize, missing: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<usize>) {
+    let (mut fetch, mut guesses) = (Vec::new(), Vec::new());
+    for j in 0..npred {
+        for r in 0..rows {
+            let Some(&e) = ids.get(r * npred + j) else { continue };
+            let e = e as usize;
+            if e >= 256 || guesses.contains(&e) { continue; }
+            if guesses.len() < 128 { guesses.push(e); }
+            if fetch.len() < slots.min(16) && missing(e) { fetch.push(e); }
+        }
+    }
+    (fetch, guesses)
+}
+
+/// What the copy thread (`q4xpf`) reads: never written after it starts.
+struct XpfCeShared {
+    api: std::sync::Arc<crate::cu::CudaApi>,
+    ctx: usize,
+    stream: usize, // non-blocking; copies only
+    hrec: usize,   // pinned + mapped: the router's guess record [seq, layer, rows, npred, ids x 128]
+    stage: usize,  // pinned: 2 x XPF_CE_MAIL, what the copies of a plan read (kept until its event)
+    mail: u64,     // device: 2 x XPF_CE_MAIL
+    ev: [usize; 2], // after a parity's last copy (the tag): its staging and slots are free again
+    slot0: [u64; 2],
+    slot_bytes: usize,
+    slots: usize,
+    htab: usize,     // the engine thread's mirror of the VRAM table (0 = not in VRAM)
+    ok: Vec<bool>,   // layer * 256 + expert: its three slices are registered, so the copy engine reads them straight
+    layers: Vec<BellLayer>,
+    ne: usize, ff: usize,
+}
+
+/// QWEN4_XPF_CE: the thread, its record and mail. Drop stops the thread and joins it (it reads the model mapping).
+struct XpfCe {
+    sh: std::sync::Arc<XpfCeShared>,
+    hrec_dev: u64,
+    gseq: GpuAlloc, // the guess number, written by the router's guess block
+    _mail: GpuAlloc,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for XpfCe {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(t) = self.thread.take() { let _ = t.join(); }
+    }
+}
+
+impl XpfCe {
+    #[allow(clippy::too_many_arguments)]
+    fn new(g: &Gpu, layers: &[Layer], ne: usize, ff: usize, ok: Vec<bool>, stage_dev: u64, slots: usize, slot_bytes: usize, htab: usize) -> Result<Self, String> {
+        let api = std::sync::Arc::clone(&g.cu.api);
+        let mut st: crate::cu::CuStream = std::ptr::null_mut();
+        unsafe { api.ck((api.cu_stream_create)(&mut st, 1), "XPF CE stream")? }; // non-blocking
+        let mk_ev = || -> Result<usize, String> {
+            let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
+            unsafe { api.ck((api.cu_event_create)(&mut ev, 2), "XPF CE event")? };
+            Ok(ev as usize)
+        };
+        let (hrec, hrec_dev) = g.cu.alloc_pinned(4 * (4 + 128))?; // zeroed: seq 0, nothing to read
+        let (stage, _) = g.cu.alloc_pinned(2 * XPF_CE_MAIL)?;
+        let mail = GpuAlloc::zero(&g.cu, 2 * XPF_CE_MAIL)?; // tag 0 never matches (a guess number starts at 1)
+        let gseq = GpuAlloc::zero(&g.cu, 16)?;
+        let ev = [mk_ev()?, mk_ev()?];
+        let sh = std::sync::Arc::new(XpfCeShared {
+            api, ctx: g.cu.ctx as usize, stream: st as usize, hrec: hrec as usize, stage: stage as usize, mail: mail.ptr,
+            ev, slot0: [stage_dev, stage_dev + (slots * slot_bytes) as u64], slot_bytes, slots, htab, ok,
+            layers: layers.iter().map(BellLayer::of).collect(), ne, ff,
+        });
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = xpf_ce_thread(std::sync::Arc::clone(&sh), std::sync::Arc::clone(&stop));
+        Ok(Self { sh, hrec_dev: hrec_dev as u64, gseq, _mail: mail, stop, thread: Some(thread) })
+    }
+}
+
+impl XpfCeShared {
+    /// One guess record: plan, copies of the missing guessed experts into the parity's slots, the plan, the tag (in that
+    /// order on one stream). Nothing when the parity's last copies are still running (its staging and slots are in use).
+    fn send(&self, gs: u32, target: usize, rows: usize, npred: usize, ids: &[u32]) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if target >= self.layers.len() || rows * npred > 128 { return Ok(()); }
+        let p = target % 2;
+        let api = &self.api;
+        let st = self.stream as crate::cu::CuStream;
+        if unsafe { (api.cu_event_query)(self.ev[p] as crate::cu::CuEvent) } != 0 {
+            XPF_CE_BUSY.fetch_add(1, Relaxed);
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let htab = self.htab as *const u64;
+        let (fetch, guesses) = xpf_ce_plan(ids, rows, npred, self.slots, |e| {
+            self.ok[target * 256 + e] && unsafe { std::ptr::read_volatile(htab.add(target * 256 + e)) } == 0
+        });
+        let body = (self.stage + p * XPF_CE_MAIL) as *mut i32;
+        unsafe {
+            std::ptr::write_bytes(body, 0, 256);
+            *body = fetch.len() as i32;
+            for (j, &e) in fetch.iter().enumerate() { *body.add(1 + j) = e as i32; }
+            *body.add(33) = guesses.len() as i32;
+            for (q, &e) in guesses.iter().enumerate() { *body.add(34 + q) = e as i32; }
+            *((self.stage + p * XPF_CE_MAIL + 1024) as *mut u64) = ((gs as u64) << 32) | target as u64;
+        }
+        let l = &self.layers[target];
+        let cpy = |dst: u64, src: *const u8, n: usize, what: &str| -> Result<(), String> {
+            unsafe { api.ck((api.cu_memcpy_htod_async)(dst, src as *const c_void, n, st), what) }
+        };
+        for (j, &e) in fetch.iter().enumerate() {
+            let dst = self.slot0[p] + (j * self.slot_bytes) as u64;
+            let mut o = 0usize;
+            for piece in [l.gate.expert(e, self.ff).data, l.up.expert(e, self.ff).data, l.down.expert(e, self.ne).data] {
+                cpy(dst + o as u64, piece.as_ptr(), piece.len(), "XPF CE expert")?;
+                o += piece.len();
+            }
+        }
+        let mail = self.mail + (p * XPF_CE_MAIL) as u64;
+        cpy(mail, body as *const u8, 1024, "XPF CE plan")?;
+        cpy(mail + 1024, (self.stage + p * XPF_CE_MAIL + 1024) as *const u8, 8, "XPF CE tag")?;
+        unsafe {
+            api.ck((api.cu_event_record)(self.ev[p] as crate::cu::CuEvent, st), "XPF CE rec")?;
+            let _ = (api.cu_stream_query)(st); // hand the copies to the driver now
+        }
+        XPF_CE_PLANS.fetch_add(1, Relaxed);
+        XPF_CE_EXPERTS.fetch_add(fetch.len() as u64, Relaxed);
+        XPF_CE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        Ok(())
+    }
+}
+
+/// The copy thread (`q4xpf`): reads each new guess record (seqlock: an odd number is being written, a changed number
+/// after the read means read again) and sends its plan. The bell thread's idle ladder (spin, yield, sleep 500 us).
+/// Copies only, on its own stream: since issue 145 no copy waits behind a spinning combine, so they never wait for it.
+fn xpf_ce_thread(sh: std::sync::Arc<XpfCeShared>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering;
+    std::thread::Builder::new().name("q4xpf".into()).spawn(move || {
+        unsafe { let _ = (sh.api.cu_ctx_set_current)(sh.ctx as crate::cu::CuContext); }
+        let h = sh.hrec as *const u32;
+        let rd = |i: usize| unsafe { std::ptr::read_volatile(h.add(i)) };
+        let (mut last, mut idle, mut failed) = (0u32, 0u32, false);
+        while !stop.load(Ordering::Acquire) {
+            let s0 = rd(0);
+            if s0 == last || s0 & 1 == 1 || failed {
+                idle += 1;
+                if idle < 250_000 { std::hint::spin_loop(); }
+                else if idle < 4_000_000 { std::thread::yield_now(); }
+                else { std::thread::sleep(std::time::Duration::from_micros(500)); }
+                continue;
+            }
+            idle = 0;
+            std::sync::atomic::fence(Ordering::Acquire);
+            let (target, rows, npred) = (rd(1) as usize, rd(2) as usize, rd(3) as usize);
+            let n = (rows * npred).min(128);
+            let ids: Vec<u32> = (0..n).map(|i| rd(4 + i)).collect();
+            std::sync::atomic::fence(Ordering::Acquire);
+            if rd(0) != s0 { continue; } // rewritten meanwhile: the newer record next turn
+            last = s0;
+            if let Err(e) = sh.send(s0 / 2, target, rows, npred, &ids) {
+                eprintln!("[qwen4] XPF CE stopped: {e} (the prefetch makes no more plans; decode goes on as without it)");
+                failed = true;
+            }
+        }
+    }).expect("spawn the XPF copy thread")
+}
+
 /// Registration budget for the expert tensors (bytes): 14 GB registered on the PC, 16 GB did not.
 const XPF_REG_BYTES: usize = 13_000_000_000;
 const XPF_PLAN_INTS: usize = 256;
 
 impl Xpf {
-    fn new(g: &Gpu, npred: usize, layers: &[Layer], ne: usize, ff: usize, slot_bytes: usize) -> Result<Self, String> {
+    fn new(g: &Gpu, npred: usize, layers: &[Layer], ne: usize, ff: usize, slot_bytes: usize, htab: usize) -> Result<Self, String> {
         let api = &g.cu.api;
         let t0 = Instant::now();
         // register the expert tensors layer by layer from the first, within the budget; ranges are clipped where they
@@ -1504,10 +1690,16 @@ impl Xpf {
         let (ev_guess, ev_done) = (mk_ev()?, mk_ev()?);
         let (ch, cd) = g.cu.alloc_pinned(8 * 8)?; // zeroed
         XPF_CTR.store(ch as usize, std::sync::atomic::Ordering::Relaxed);
+        let ce = if xpf_ce_on() {
+            let ok: Vec<bool> = (0..layers.len() * 256).map(|i| host[i * 3] != 0).collect();
+            let c = XpfCe::new(g, layers, ne, ff, ok, stage, slots, slot_bytes, htab)?;
+            eprintln!("[qwen4] XPF CE on (QWEN4_XPF_CE=1): a host thread (q4xpf) moves the guessed experts by the copy engine; the card applies a plan only when its tag has landed");
+            Some(c)
+        } else { None };
         eprintln!("[qwen4] XPF on (QWEN4_XPF={npred}): next-layer expert prefetch, {npred} guesses a row, 2 x {slots} prefetch slots off the cache; {:.2} GB of experts registered in {:.2} s, {n_exp} of {} experts readable by the card in {} of {} layers; {checked} slices read back and matched",
             total as f64 / 1e9, t0.elapsed().as_secs_f64(), layers.len() * 256, readable.iter().filter(|&&r| r).count(), layers.len());
         Ok(Self { npred, slots, stage, slot_bytes, srcs, readable, plan, stream: st as usize, ev_guess, ev_done,
-            owner: [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)], ctr_dev: cd as u64 })
+            owner: [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)], ctr_dev: cd as u64, ce })
     }
 
     fn plan_ptr(&self, il: usize) -> u64 { self.plan.ptr + ((il % 2) * XPF_PLAN_INTS * 4) as u64 }
@@ -1743,7 +1935,7 @@ impl CpuMoe {
         let xpf = match (xpf_guesses_of(envv("QWEN4_XPF")), bell.is_some()) {
             (0, _) => None,
             (_, false) => { eprintln!("[qwen4] XPF off: it needs the bell (QWEN4_BELL=0 is set)"); None }
-            (n, true) => match Xpf::new(g, n, layers, ne, ff, slot_bytes) {
+            (n, true) => match Xpf::new(g, n, layers, ne, ff, slot_bytes, htab as usize) {
                 Ok(x) => Some(x),
                 Err(e) => { eprintln!("[qwen4] XPF off: {e}"); None }
             },
@@ -3785,6 +3977,13 @@ impl<'a> Model<'a> {
                 "QWEN4_TRACE" => if bell_on() {
                     "PARTIAL: with the bell on (the default) decode steps are not traced (the hook in r_moe_tab sits after the bell's return); prompt chunks only. MISS BY LAYER (every request) has the decode misses".into()
                 } else { "set (decode and prompt chunks)".into() },
+                "QWEN4_XPF_CE" => match (xpf_ce_on(), self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).and_then(|c| c.xpf.as_ref())) {
+                    (false, _) => "OFF (only the exact value 1 turns it on)".into(),
+                    (true, None) => "INERT: no prefetch (QWEN4_XPF unset, 0, or not set up)".into(),
+                    (true, Some(x)) if x.ce.is_none() => "INERT: the copy thread was not set up (see the XPF lines at load)".into(),
+                    (true, Some(_)) if !xpf_fuse_on() => "INERT: needs the guess inside the router (QWEN4_XPF_FUSE=0 is set)".into(),
+                    (true, Some(_)) => "ACTIVE (copy engine from the q4xpf thread; check XPF CE plans > 0 and served)".into(),
+                },
                 "QWEN4_XPF_FUSE" => match (xpf_fuse_on(), self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).and_then(|c| c.xpf.as_ref()).is_some()) {
                     (_, false) => "INERT: no prefetch (QWEN4_XPF unset, 0, or not set up)".into(),
                     (true, true) => "on: the guess inside the router launch (XPF fused counts it)".into(),
@@ -7968,11 +8167,15 @@ extern "C" __global__ void q4_kvc_fill(const int* __restrict__ mlist, const int*
 // Every block also exports its slice of x, and the last block the ids, to host-mapped memory (hybrid MoE).
 #define Q4_RH_N 64
 #define Q4_RH_W 68
+#ifndef XPF_G
+#define XPF_G 128
+#endif
 extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* __restrict__ W, const float* __restrict__ x, int ne, int nx, int k, int t,
         float* __restrict__ logits, unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ wts,
         const float* __restrict__ gsh, float* __restrict__ sg, int* __restrict__ hid, float* __restrict__ hx,
         const float* __restrict__ W2, float* __restrict__ logits2, int* __restrict__ pids, int npred,
-        int layer, unsigned* __restrict__ rhist, unsigned* __restrict__ rseq) {
+        int layer, unsigned* __restrict__ rhist, unsigned* __restrict__ rseq,
+        unsigned* __restrict__ hrec, unsigned* __restrict__ gseq, int glayer) {
     __shared__ float part[32];
     __shared__ unsigned long long best[32];
     __shared__ int is_last;
@@ -8046,6 +8249,20 @@ extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* _
                 if (tid == 0) pids[c * npred + r] = idx;
                 __syncthreads();
             }
+        }
+        if (hrec != nullptr && tid == 0) {
+            // QWEN4_XPF_CE: the guess for the host's copy thread, numbered (odd while it is written: a seqlock); gseq is the
+            // number q4_xpf_apply of layer glayer expects on the plan the copy thread sends back
+            unsigned sq = gseq[0] + 1u;
+            gseq[0] = sq;
+            volatile unsigned* h = hrec;
+            h[0] = 2u * sq - 1u;
+            __threadfence_system();
+            h[1] = (unsigned)glayer; h[2] = (unsigned)t; h[3] = (unsigned)npred;
+            for (int i = 0; i < t * npred && i < XPF_G; ++i) h[4 + i] = (unsigned)pids[i];
+            __threadfence_system();
+            h[0] = 2u * sq;
+            __threadfence_system();
         }
         return;
     }
@@ -8166,7 +8383,9 @@ extern "C" __global__ void __launch_bounds__(256) q4_moe_down5(int ty, const uin
 // finishes and layer L+1's attention runs, so layer L+1 finds them as hits and the CPU computes fewer experts.
 // plan layout (ints): [0] n fetched, [1..17) fetched experts, [17..33) patched flags, [33] guesses, [34..34+128) guesses.
 #define XPF_P 16
+#ifndef XPF_G
 #define XPF_G 128
+#endif
 // One thread. The guesses rank by position first (every row's best guess, then every row's second, ...), each expert
 // once; an expert goes into the plan when the table lacks it, the card can read it (srcs), and a slot is free.
 extern "C" __global__ void q4_xpf_plan(const int32_t* __restrict__ pids, int rows, int npred, const unsigned long long* tab,
@@ -8244,9 +8463,8 @@ extern "C" __global__ void q4_xpf_patch(int32_t* plan, unsigned long long* tab, 
 // Counters live in pinned host memory with this one writer. ctr: [0] routed pairs, [1] pairs whose expert was guessed,
 // [2] pairs served from a prefetch slot, [3] experts fetched, [4] guesses, [5] layers planned. The plan is read as the
 // side stream left it (the main stream never waits for that stream), so [1], [3], [4] can lag by a layer.
-extern "C" __global__ void q4_xpf_count(const int32_t* plan, const unsigned long long* tab, unsigned long long slot0, long long slot,
+__device__ void q4_xpf_count_body(const int32_t* plan, const unsigned long long* tab, unsigned long long slot0, long long slot,
         int slots, const int32_t* __restrict__ ids, int pairs, unsigned long long* ctr) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
     int n = ((volatile const int32_t*)plan)[0], ng = ((volatile const int32_t*)plan)[33];
     int guessed = 0, served = 0;
     unsigned long long hi = slot0 + (unsigned long long)slots * (unsigned long long)slot;
@@ -8260,12 +8478,16 @@ extern "C" __global__ void q4_xpf_count(const int32_t* plan, const unsigned long
     c[0] += pairs; c[1] += guessed; c[2] += served; c[3] += n; c[4] += ng; c[5] += 1;
     __threadfence_system();
 }
+extern "C" __global__ void q4_xpf_count(const int32_t* plan, const unsigned long long* tab, unsigned long long slot0, long long slot,
+        int slots, const int32_t* __restrict__ ids, int pairs, unsigned long long* ctr) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    q4_xpf_count_body(plan, tab, slot0, slot, slots, ids, pairs, ctr);
+}
 
 // Side stream, after the main stream's event at the end of the layer and after this plan's own patch (stream order):
 // the entries this prefetch put there go back to 0 (only those still pointing at its slots), and the plan is consumed.
 // The next plan of the same buffer follows on this stream, so it can never overwrite slots a patch still points at.
-extern "C" __global__ void q4_xpf_restore(int32_t* plan, unsigned long long* tab, unsigned long long slot0, long long slot) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+__device__ void q4_xpf_restore_body(int32_t* plan, unsigned long long* tab, unsigned long long slot0, long long slot) {
     int n = plan[0];
     for (int j = 0; j < n; ++j) {
         if (!plan[17 + j]) continue;
@@ -8274,6 +8496,45 @@ extern "C" __global__ void q4_xpf_restore(int32_t* plan, unsigned long long* tab
     }
     __threadfence();
     plan[0] = 0; plan[33] = 0;
+}
+extern "C" __global__ void q4_xpf_restore(int32_t* plan, unsigned long long* tab, unsigned long long slot0, long long slot) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    q4_xpf_restore_body(plan, tab, slot0, slot);
+}
+
+// QWEN4_XPF_CE (issue 147): the host's copy thread moved the guessed experts into the slots by the copy engine and sent
+// the plan (the q4_xpf_plan layout) to `mail`, then its tag (guess number << 32 | layer) last, all on one stream: a
+// matching tag means the data and the plan have landed. Main stream, before this layer's router: a plan whose tag is the
+// one this layer's guess got (gseq, written by the last router) goes into `plan` and the table (only where an entry is 0,
+// a promotion wins; flags as q4_xpf_patch); any other mail (late, or for another layer) is ignored: the plan is empty.
+extern "C" __global__ void q4_xpf_apply(const int32_t* mail, const unsigned* gseq, int layer, int32_t* plan,
+        unsigned long long* tab, unsigned long long slot0, long long slot) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    unsigned long long want = ((unsigned long long)(*(volatile const unsigned*)gseq) << 32) | (unsigned long long)(unsigned)layer;
+    unsigned long long tag = *(volatile const unsigned long long*)(mail + 256);
+    int n = 0, ng = 0;
+    if (tag == want) {
+        const volatile int32_t* m = mail;
+        n = min(max(m[0], 0), XPF_P);
+        ng = min(max(m[33], 0), XPF_G);
+        for (int q = 0; q < ng; ++q) plan[34 + q] = m[34 + q];
+        for (int j = 0; j < n; ++j) {
+            int e = m[1 + j];
+            plan[1 + j] = e;
+            int ok = 0;
+            if (e >= 0 && e < 256) ok = atomicCAS(tab + e, 0ull, slot0 + (unsigned long long)j * (unsigned long long)slot) == 0ull;
+            plan[17 + j] = ok;
+        }
+    }
+    plan[0] = n; plan[33] = ng;
+    __threadfence();
+}
+// QWEN4_XPF_CE: main stream, after the layer's expert kernels: the count, then the restore (one launch).
+extern "C" __global__ void q4_xpf_end(int32_t* plan, unsigned long long* tab, unsigned long long slot0, long long slot,
+        int slots, const int32_t* __restrict__ ids, int pairs, unsigned long long* ctr) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    q4_xpf_count_body(plan, tab, slot0, slot, slots, ids, pairs, ctr);
+    q4_xpf_restore_body(plan, tab, slot0, slot);
 }
 
 // In two-token verification the same routed expert can occur in both
@@ -12464,7 +12725,7 @@ struct Fns {
     attn_prep: usize, attn: usize, attn2p: usize, idx_prep: usize, idx_pool: usize, idx_score: usize, idx_select: usize,
     ple_gate: usize, ple_apply: usize,
     post_norm: usize, moe_post_norm: usize, hc_up_mix: usize, route2: usize, silu_q8: usize, gdn_conv_l2: usize,
-    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, xpf_plan: usize, xpf_copy: usize, xpf_patch: usize, xpf_restore: usize, xpf_count: usize,
+    hc_up_mix2: usize, moe_combine2: usize, gdn_rec2: usize, gdn_conv_rec: usize, moe_ids4: usize, attn_g: usize, attn_merge: usize, mtp_in: usize, moe_grpc: usize, gather_q8: usize, combine_perm: usize, gemm_q8: usize, gemm_f16: usize, gemm_f16_sk: usize, sum_parts: usize, moe_mma: usize, export: usize, import_rows: usize, tab_set: usize, copy_f32: usize, df2_tap_mean: usize, mv_q8r: usize, hc_up_mix2q: usize, moe_post_norm_h: usize, gdn_conv_par: usize, gdn_conv_state: usize, gemm_fp: usize, gemm_q8r_i8: usize, mv_q8r_q8: usize, attn_tc: usize, gemm_q8r: usize, gemm_q8r_sk: usize, moe_mma2: usize, gemm_q8r_h: usize, gemm_q8r_i8v2: usize, gemm_q8r_i8v2_ldm: usize, attn_tc2: usize, moe_mma3: usize, moe_mma3_ldm: usize, moe_x2: usize, moe_x3: usize, moe_x4: usize, moe_mma6: usize, moe_mma6s: usize, moe_mma7: usize, moe_x5: usize, gemm_q8r_hmix: usize, gdn_ck1: usize, gdn_ck1_tc: usize, gdn_ck2: usize, gdn_ck2_tc: usize, gemm_fp2: usize, gdn_rec6: usize, gemm_fptc: usize, gemm_fp3: usize, combine_res: usize, embed_iq4nl: usize, isel_local: usize, isel_merge: usize, moe_mma5: usize, moe_mma3s: usize, moe_mma3s_ldm: usize, moe_mma3s_iq4xs: usize, moe_mma3s_direct: usize, exp_unpack: usize, moe_gemm8: usize, gdn_rec4: usize, gdn_rec5: usize, gdn_onorm: usize, topk1: usize, topk2: usize, router_fused: usize, moe_gu5: usize, moe_down5: usize, moe_gu5_verify: usize, moe_down5_verify: usize, fill_i32: usize, sort_hist: usize, sort_scan: usize, sort_scatter: usize, hot_count: usize, tiles_window: usize, expand_hc: usize, copy_u4: usize, idx_score_tc: usize, kvc_need: usize, kvc_alloc: usize, kvc_need_alloc: usize, kvc_fill: usize, moe_post_norm_hb: usize, tab_bell: usize, import_rows_bell: usize, xpf_plan: usize, xpf_copy: usize, xpf_patch: usize, xpf_restore: usize, xpf_count: usize, xpf_apply: usize, xpf_end: usize,
 }
 
 impl Fns {
@@ -12888,7 +13149,7 @@ impl<'a> Model<'a> {
             ple_gate: get("q4_ple_gate")?, ple_apply: get("q4_ple_apply")?,
             post_norm: get("q4_post_norm")?, moe_post_norm: get("q4_moe_post_norm")?, hc_up_mix: get("q4_hc_up_mix")?,
             route2: get("q4_route2")?, silu_q8: get("q4_silu_q8")?, gdn_conv_l2: get("q4_gdn_conv_l2")?,
-            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, xpf_plan: get("q4_xpf_plan")?, xpf_copy: get("q4_xpf_copy")?, xpf_patch: get("q4_xpf_patch")?, xpf_restore: get("q4_xpf_restore")?, xpf_count: get("q4_xpf_count")?,
+            hc_up_mix2: get("q4_hc_up_mix2")?, moe_mma8s23: get("q4_moe_mma8s23")?, moe_mma8s12: get("q4_moe_mma8s12")?, moe_mma8s13: get("q4_moe_mma8s13")?, moe_mma8sd23: get("q4_moe_mma8sd23")?, moe_mma8sd12: get("q4_moe_mma8sd12")?, moe_mma8sd13: get("q4_moe_mma8sd13")?, moe_mma8p23: get("q4_moe_mma8p23")?, moe_mma8p12: get("q4_moe_mma8p12")?, moe_mma8p13: get("q4_moe_mma8p13")?, moe_combine2: get("q4_moe_combine2")?, gdn_rec2: get("q4_gdn_rec2")?, gdn_conv_rec: get("q4_gdn_conv_rec")?, moe_ids4: get("q4_moe_ids4")?, attn_g: get("q4_attn_g")?, attn_merge: get("q4_attn_merge")?, mtp_in: get("q4_mtp_in")?, moe_grpc: get("q4_moe_grpc")?, gather_q8: get("q4_gather_q8")?, combine_perm: get("q4_moe_combine_perm")?, gemm_q8: get("q4_gemm_q8")?, gemm_f16: get("q4_gemm_f16")?, gemm_f16_sk: get("q4_gemm_f16_sk")?, sum_parts: get("q4_sum_parts")?, moe_mma: get("q4_moe_mma")?, export: get("q4_export")?, import_rows: get("q4_import_rows")?, tab_set: get("q4_tab_set")?, copy_f32: get("q4_copy_f32")?, df2_tap_mean: get("q4_df2_tap_mean")?, mv_q8r: get("q4_mv_q8r")?, hc_up_mix2q: get("q4_hc_up_mix2q")?, moe_post_norm_h: get("q4_moe_post_norm_h")?, gdn_conv_par: get("q4_gdn_conv_l2_par")?, gdn_conv_state: get("q4_gdn_conv_state")?, gemm_fp: get("q4_gemm_fp")?, gemm_q8r_i8: get("q4_gemm_q8r_i8")?, mv_q8r_q8: get("q4_mv_q8r_q8")?, attn_tc: get("q4_attn_tc")?, gemm_q8r: get("q4_gemm_q8r")?, gemm_q8r_sk: get("q4_gemm_q8r_sk")?, moe_mma2: get("q4_moe_mma2")?, gemm_q8r_h: get("q4_gemm_q8r_h")?, gemm_q8r_i8v2: get("q4_gemm_q8r_i8v2")?, gemm_q8r_i8v2_ldm: get("q4_gemm_q8r_i8v2_ldm")?, attn_tc2: get("q4_attn_tc2")?, moe_mma3: get("q4_moe_mma3")?, moe_mma3_ldm: get("q4_moe_mma3_ldm")?, moe_x2: get("q4_moe_x2")?, moe_x3: get("q4_moe_x3")?, moe_x4: get("q4_moe_x4")?, moe_mma6: get("q4_moe_mma6")?, moe_mma6s: get("q4_moe_mma6s")?, moe_mma7: get("q4_moe_mma7")?, moe_x5: get("q4_moe_x5")?, gemm_q8r_hmix: get("q4_gemm_q8r_hmix")?, gdn_ck1: get("q4_gdn_ck1")?, gdn_ck1_tc: get("q4_gdn_ck1_tc")?, gdn_ck2: get("q4_gdn_ck2")?, gdn_ck2_tc: get("q4_gdn_ck2_tc")?, gemm_fp2: get("q4_gemm_fp2")?, gdn_rec6: get("q4_gdn_rec6")?, gemm_fptc: get("q4_gemm_fptc")?, gemm_fp3: get("q4_gemm_fp3")?, combine_res: get("q4_moe_combine_res")?, embed_iq4nl: get("q4_embed_iq4nl_hc")?, isel_local: get("q4_isel_local")?, isel_merge: get("q4_isel_merge")?, moe_mma5: get("q4_moe_mma5")?, moe_mma3s: get("q4_moe_mma3s")?, moe_mma3s_ldm: get("q4_moe_mma3s_ldm")?, moe_mma3s_iq4xs: get("q4_moe_mma3s_iq4xs")?, moe_mma3s_direct: get("q4_moe_mma3s_direct")?, exp_unpack: get("q4_exp_unpack")?, moe_gemm8: get("q4_moe_gemm8")?, gdn_rec4: get("q4_gdn_rec4")?, gdn_rec5: get("q4_gdn_rec5")?, gdn_onorm: get("q4_gdn_onorm")?, topk1: get("q4_topk1")?, topk2: get("q4_topk2")?, router_fused: get("q4_router_fused")?, moe_gu5: get("q4_moe_gu5")?, moe_down5: get("q4_moe_down5")?, moe_gu5_verify: get("q4_moe_gu5_verify")?, moe_down5_verify: get("q4_moe_down5_verify")?, fill_i32: get("q4_fill_i32")?, sort_hist: get("q4_sort_hist")?, sort_scan: get("q4_sort_scan")?, sort_scatter: get("q4_sort_scatter")?, hot_count: get("q4_hot_count")?, tiles_window: get("q4_tiles_window")?, expand_hc: get("q4_expand_hc")?, copy_u4: get("q4_copy_u4")?, idx_score_tc: get("q4_idx_score_tc")?, kvc_need: get("q4_kvc_need")?, kvc_alloc: get("q4_kvc_alloc")?, kvc_need_alloc: get("q4_kvc_need_alloc")?, kvc_fill: get("q4_kvc_fill")?, moe_post_norm_hb: get("q4_moe_post_norm_hb")?, tab_bell: get("q4_tab_bell")?, import_rows_bell: get("q4_import_rows_bell")?, xpf_plan: get("q4_xpf_plan")?, xpf_copy: get("q4_xpf_copy")?, xpf_patch: get("q4_xpf_patch")?, xpf_restore: get("q4_xpf_restore")?, xpf_count: get("q4_xpf_count")?, xpf_apply: get("q4_xpf_apply")?, xpf_end: get("q4_xpf_end")?,
         };
         // v8 expert GEMMs hold up to 47.6 KB of static shared memory per block: ask for the whole shared-memory carveout
         // so two blocks fit on an SM. QWEN4_NO_CARVEOUT leaves the driver default (bench switch).
@@ -15640,6 +15901,16 @@ impl<'a> Model<'a> {
         let (ne, ff, nx) = (hp.n_embd, hp.n_ff_exp, hp.n_expert);
         let tab = |l: usize| cm.dtab.ptr + (l * 256 * 8) as u64;
         let st = x.stream as crate::cu::CuStream;
+        if x.ce.is_some() {
+            // QWEN4_XPF_CE: the count and the restore of what this layer's apply put in, on the main stream (the next plan
+            // for these slots is sent only after the card is past this point: its guess comes from a later router)
+            if il > 0 && x.readable[il] {
+                let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
+                    (x.plan_ptr(il), tab(il), x.slot0(il), x.slot_bytes as i64, x.slots as i32, r.ids.ptr, pairs as i32, x.ctr_dev);
+                self.rl(r.f.xpf_end, (1, 1, 1), 32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7)]);
+            }
+            return;
+        }
         if restore {
             let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) =
                 (x.plan_ptr(il), tab(il), x.slot0(il), x.slot_bytes as i64, x.slots as i32, r.ids.ptr, pairs as i32, x.ctr_dev);
@@ -15716,6 +15987,15 @@ impl<'a> Model<'a> {
         // QWEN4_XPF: a prefetch planned for this layer during the last one (its copy and table patch run on the side stream)
         let xpf = cm.xpf.as_ref().filter(|_| cm.bell.is_some());
         let xpf_restore = match xpf {
+            // QWEN4_XPF_CE: the copy thread's plan for this layer goes in now if its tag has landed (the card checks)
+            Some(x) if x.ce.is_some() => {
+                if let Some(ce) = x.ce.as_ref().filter(|_| il > 0 && x.readable[il]) {
+                    let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6) = (ce.sh.mail + ((il % 2) * XPF_CE_MAIL) as u64, ce.gseq.ptr,
+                        il as i32, x.plan_ptr(il), cm.dtab.ptr + (il * 256 * 8) as u64, x.slot0(il), x.slot_bytes as i64);
+                    self.rl(r.f.xpf_apply, (1, 1, 1), 32, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6)]);
+                }
+                false
+            }
             // the main stream never waits for the copy: a prefetch that lands in time is a hit, a late one is computed by
             // the CPU as without the prefetch (the combine reads whichever result the bell decided on)
             Some(x) if x.owner[il % 2].compare_exchange(il + 1, 0, Relaxed, Relaxed).is_ok() => true,
@@ -15745,9 +16025,14 @@ impl<'a> Model<'a> {
                 Some(b) => { b.shared.hist_on.store(true, Relaxed); (il as i32, b.rhist_dev, b.rseq.ptr) }
                 None => (il as i32, 0u64, 0u64),
             };
+            // QWEN4_XPF_CE: the guess also goes to the host's copy thread, numbered for the next layer's apply
+            let (mut a21, mut a22, mut a23) = match guess.and_then(|x| x.ce.as_ref()) {
+                Some(ce) => (ce.hrec_dev, ce.gseq.ptr, (il + 1) as i32),
+                None => (0u64, 0u64, 0i32),
+            };
             self.rl(r.f.router_fused, ((if guess.is_some() { 2 * nb1 } else { nb1 }) as u32, 1, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
                 cp(&mut a8), cp(&mut a9), cp(&mut a10), cp(&mut a11), cp(&mut a12), cp(&mut a13), cp(&mut a14), cp(&mut a15), cp(&mut a16), cp(&mut a17),
-                cp(&mut a18), cp(&mut a19), cp(&mut a20)]);
+                cp(&mut a18), cp(&mut a19), cp(&mut a20), cp(&mut a21), cp(&mut a22), cp(&mut a23)]);
             if guess.is_some() { XPF_FUSED.fetch_add(1, Relaxed); }
         } else {
         self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, t);
@@ -19086,6 +19371,22 @@ mod mtp_draft_tests {
 #[cfg(test)]
 mod xpf_tests {
     use super::*;
+
+    #[test]
+    fn the_copy_thread_plans_as_the_card_did() {
+        // rows 2, npred 2: [r0 g0, r0 g1, r1 g0, r1 g1]; order: r0 g0, r1 g0, r0 g1, r1 g1; each expert once
+        let ids = [7u32, 9, 7, 3];
+        let (f, g) = xpf_ce_plan(&ids, 2, 2, 8, |e| e != 9);
+        assert_eq!(g, vec![7, 9, 3]);
+        assert_eq!(f, vec![7, 3]); // 9 is in VRAM
+        let (f, _) = xpf_ce_plan(&ids, 2, 2, 1, |_| true);
+        assert_eq!(f, vec![7]); // one slot
+        let (f, g) = xpf_ce_plan(&[300, 5], 1, 2, 8, |_| true);
+        assert_eq!((f, g), (vec![5], vec![5])); // an id past 256 is skipped
+        assert_eq!(xpf_ce_part(0, 0, 0, 0), "");
+        let p = xpf_ce_part(4, 6, 1, 400_000);
+        assert!(p.contains("plans=4") && p.contains("copied=6") && p.contains("busy=1") && p.contains("us_a_plan=100"), "{p}");
+    }
 
     #[test]
     fn the_prefetch_switch_reads_its_guess_count() {
