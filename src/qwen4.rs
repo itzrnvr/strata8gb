@@ -122,6 +122,7 @@ pub static LAYER_PAIRS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
 pub static LAYER_MISS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
 pub static LAYER_MISS_EXPERTS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
 pub static LAYER_CALLS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
+pub static LAYER_PROMOTED: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64]; // experts promoted into VRAM, by layer
 
 /// `MISS BY LAYER ...`: per layer `layer:miss%/cpu experts a call` (miss% = CPU-computed pairs / routed pairs), then the
 /// whole. Empty when no hybrid decode layer ran.
@@ -136,11 +137,19 @@ fn miss_by_layer_of(pairs: &[u64], miss: &[u64], experts: &[u64], calls: &[u64])
     out
 }
 
-/// The miss-by-layer line of this process (one per server request).
+/// The miss-by-layer line of this process (one per server request), then the promotions by layer.
 pub fn miss_by_layer_line() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let ld = |a: &[std::sync::atomic::AtomicU64; 64]| -> Vec<u64> { a.iter().map(|x| x.load(Relaxed)).collect() };
-    miss_by_layer_of(&ld(&LAYER_PAIRS), &ld(&LAYER_MISS), &ld(&LAYER_MISS_EXPERTS), &ld(&LAYER_CALLS))
+    miss_by_layer_of(&ld(&LAYER_PAIRS), &ld(&LAYER_MISS), &ld(&LAYER_MISS_EXPERTS), &ld(&LAYER_CALLS)) + &promoted_by_layer_of(&ld(&LAYER_PROMOTED))
+}
+
+/// `; PROMOTED BY LAYER l:n ...` (layers with any), empty when nothing was promoted.
+fn promoted_by_layer_of(p: &[u64]) -> String {
+    if p.iter().all(|&x| x == 0) { return String::new(); }
+    let mut out = String::from("; PROMOTED BY LAYER");
+    for (l, &n) in p.iter().enumerate() { if n > 0 { out += &format!(" {l}:{n}"); } }
+    out
 }
 
 /// Status of the prediction switch given the decode path and its value. Pure, so it is unit-tested.
@@ -1749,6 +1758,7 @@ impl CpuMoe {
             st[i].st = RingSt::Free;
             self.promoted.fetch_add(1, Ordering::Relaxed);
             FEAT_PROMOTED.fetch_add(1, Ordering::Relaxed);
+            if (e.key.0 as usize) < 64 { LAYER_PROMOTED[e.key.0 as usize].fetch_add(1, Ordering::Relaxed); }
         }
         for i in 0..RING {
             let e = st[i];
@@ -20021,6 +20031,8 @@ mod feature_audit_tests {
         assert_eq!(miss_by_layer_of(&[0, 0], &[0, 0], &[0, 0], &[0, 0]), "");
         let l = miss_by_layer_of(&[80, 0, 40], &[20, 0, 0], &[15, 0, 0], &[10, 0, 5]);
         assert!(l.contains("all 16.7%") && l.contains(" 0:25.0%/1.50") && l.contains(" 2:0.0%/0.00") && !l.contains(" 1:"), "{l}");
+        assert_eq!(promoted_by_layer_of(&[0, 0]), "");
+        assert_eq!(promoted_by_layer_of(&[3, 0, 5]), "; PROMOTED BY LAYER 0:3 2:5");
     }
 
     #[test]
