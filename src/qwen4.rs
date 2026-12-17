@@ -114,6 +114,35 @@ fn bell_copy_part(n: u64, stalls: u64, sum_us: u64, max_us: u64) -> String {
     format!("; BELL_COPY_CHECK copies={n} stalls={stalls} mean_us={:.0} max_us={max_us}", sum_us as f64 / n as f64)
 }
 
+// Hybrid decode misses by layer (bell path): the routed pairs of every r_moe_tab call (engine thread) and the pairs the CPU
+// computed (bell thread, from each ring's jobs) and their distinct experts. Cumulative for the process.
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO_U64: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAYER_PAIRS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
+pub static LAYER_MISS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
+pub static LAYER_MISS_EXPERTS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
+pub static LAYER_CALLS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
+
+/// `MISS BY LAYER ...`: per layer `layer:miss%/cpu experts a call` (miss% = CPU-computed pairs / routed pairs), then the
+/// whole. Empty when no hybrid decode layer ran.
+fn miss_by_layer_of(pairs: &[u64], miss: &[u64], experts: &[u64], calls: &[u64]) -> String {
+    let (tp, tm): (u64, u64) = (pairs.iter().sum(), miss.iter().sum());
+    if tp == 0 { return String::new(); }
+    let mut out = format!("MISS BY LAYER (CPU pairs / routed pairs; CPU experts a call): all {:.1}%", 100.0 * tm as f64 / tp as f64);
+    for l in 0..pairs.len() {
+        if pairs[l] == 0 { continue; }
+        out += &format!(" {l}:{:.1}%/{:.2}", 100.0 * miss[l] as f64 / pairs[l] as f64, experts[l] as f64 / calls[l].max(1) as f64);
+    }
+    out
+}
+
+/// The miss-by-layer line of this process (one per server request).
+pub fn miss_by_layer_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ld = |a: &[std::sync::atomic::AtomicU64; 64]| -> Vec<u64> { a.iter().map(|x| x.load(Relaxed)).collect() };
+    miss_by_layer_of(&ld(&LAYER_PAIRS), &ld(&LAYER_MISS), &ld(&LAYER_MISS_EXPERTS), &ld(&LAYER_CALLS))
+}
+
 /// Status of the prediction switch given the decode path and its value. Pure, so it is unit-tested.
 fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
     let n = value.trim().parse::<usize>().unwrap_or(0).min(16);
@@ -1926,6 +1955,13 @@ impl BellShared {
                 // panic, so there the process ends at once (the card's own bound of a second ends each of its waits)
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &list)));
                 let m = list.len().min(HYB_PAIRS);
+                if il < 64 {
+                    LAYER_MISS[il].fetch_add(jobs.len() as u64, Relaxed);
+                    let mut d: Vec<usize> = jobs.iter().map(|&(e, _)| e).collect();
+                    d.sort_unstable();
+                    d.dedup();
+                    LAYER_MISS_EXPERTS[il].fetch_add(d.len() as u64, Relaxed);
+                }
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 CPU_HISTN[m].fetch_add(1, Relaxed);
                 self.cpu_experts.fetch_add(list.len() as u64, Relaxed);
@@ -3677,6 +3713,9 @@ impl<'a> Model<'a> {
                     None => "INERT: empty or unknown value; engine kernel used".into(),
                 },
                 "QWEN4_BELL" => if bell_on() { "on".into() } else { "off".into() },
+                "QWEN4_TRACE" => if bell_on() {
+                    "PARTIAL: with the bell on (the default) decode steps are not traced (the hook in r_moe_tab sits after the bell's return); prompt chunks only. MISS BY LAYER (every request) has the decode misses".into()
+                } else { "set (decode and prompt chunks)".into() },
                 "QWEN4_XPF_FUSE" => match (xpf_fuse_on(), self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).and_then(|c| c.xpf.as_ref()).is_some()) {
                     (_, false) => "INERT: no prefetch (QWEN4_XPF unset, 0, or not set up)".into(),
                     (true, true) => "on: the guess inside the router launch (XPF fused counts it)".into(),
@@ -15570,6 +15609,10 @@ impl<'a> Model<'a> {
 
     fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, pos: usize) {
         FEAT_MOE_TAB_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if il < 64 {
+            LAYER_PAIRS[il].fetch_add((t * self.hp.n_used) as u64, std::sync::atomic::Ordering::Relaxed);
+            LAYER_CALLS[il].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         use std::sync::atomic::Ordering::Relaxed;
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
@@ -19971,6 +20014,13 @@ mod feature_audit_tests {
         assert!(inert.contains("INERT") && inert.contains("r_moe_tab") && inert.contains("QWEN4_TAB=0"), "{inert}");
         let active = pred_switch_status("8", false);
         assert!(active.contains("ACTIVE") && active.contains("8"), "{active}");
+    }
+
+    #[test]
+    fn miss_by_layer_reads_rates_and_cpu_experts() {
+        assert_eq!(miss_by_layer_of(&[0, 0], &[0, 0], &[0, 0], &[0, 0]), "");
+        let l = miss_by_layer_of(&[80, 0, 40], &[20, 0, 0], &[15, 0, 0], &[10, 0, 5]);
+        assert!(l.contains("all 16.7%") && l.contains(" 0:25.0%/1.50") && l.contains(" 2:0.0%/0.00") && !l.contains(" 1:"), "{l}");
     }
 
     #[test]
