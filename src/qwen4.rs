@@ -99,6 +99,7 @@ pub static FEAT_PRED_PREFETCHED_EXPERTS: std::sync::atomic::AtomicU64 = std::syn
 pub static FEAT_PRED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FEAT_PRED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FEAT_PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // experts promoted to VRAM
+pub static FEAT_PROMOTE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // requests dropped: ring full
 
 // QWEN4_BELL_COPY_CHECK=1 (issue 145): one small copy a ring from the bell thread, which must land before the ack
 pub static BELL_COPY_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -112,6 +113,44 @@ const BELL_COPY_WAIT_US: u64 = 20_000;
 fn bell_copy_part(n: u64, stalls: u64, sum_us: u64, max_us: u64) -> String {
     if n == 0 { return String::new(); }
     format!("; BELL_COPY_CHECK copies={n} stalls={stalls} mean_us={:.0} max_us={max_us}", sum_us as f64 / n as f64)
+}
+
+// Hybrid decode misses by layer (bell path): the routed pairs of every r_moe_tab call (engine thread) and the pairs the CPU
+// computed (bell thread, from each ring's jobs) and their distinct experts. Cumulative for the process.
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO_U64: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAYER_PAIRS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
+pub static LAYER_MISS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
+pub static LAYER_MISS_EXPERTS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
+pub static LAYER_CALLS: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64];
+pub static LAYER_PROMOTED: [std::sync::atomic::AtomicU64; 64] = [ZERO_U64; 64]; // experts promoted into VRAM, by layer
+
+/// `MISS BY LAYER ...`: per layer `layer:miss%/cpu experts a call` (miss% = CPU-computed pairs / routed pairs), then the
+/// whole. Empty when no hybrid decode layer ran.
+fn miss_by_layer_of(pairs: &[u64], miss: &[u64], experts: &[u64], calls: &[u64]) -> String {
+    let (tp, tm): (u64, u64) = (pairs.iter().sum(), miss.iter().sum());
+    if tp == 0 { return String::new(); }
+    let mut out = format!("MISS BY LAYER (CPU pairs / routed pairs; CPU experts a call): all {:.1}%", 100.0 * tm as f64 / tp as f64);
+    for l in 0..pairs.len() {
+        if pairs[l] == 0 { continue; }
+        out += &format!(" {l}:{:.1}%/{:.2}", 100.0 * miss[l] as f64 / pairs[l] as f64, experts[l] as f64 / calls[l].max(1) as f64);
+    }
+    out
+}
+
+/// The miss-by-layer line of this process (one per server request), then the promotions by layer.
+pub fn miss_by_layer_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ld = |a: &[std::sync::atomic::AtomicU64; 64]| -> Vec<u64> { a.iter().map(|x| x.load(Relaxed)).collect() };
+    miss_by_layer_of(&ld(&LAYER_PAIRS), &ld(&LAYER_MISS), &ld(&LAYER_MISS_EXPERTS), &ld(&LAYER_CALLS)) + &promoted_by_layer_of(&ld(&LAYER_PROMOTED))
+}
+
+/// `; PROMOTED BY LAYER l:n ...` (layers with any), empty when nothing was promoted.
+fn promoted_by_layer_of(p: &[u64]) -> String {
+    if p.iter().all(|&x| x == 0) { return String::new(); }
+    let mut out = String::from("; PROMOTED BY LAYER");
+    for (l, &n) in p.iter().enumerate() { if n > 0 { out += &format!(" {l}:{n}"); } }
+    out
 }
 
 /// Status of the prediction switch given the decode path and its value. Pure, so it is unit-tested.
@@ -129,8 +168,8 @@ fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
 pub fn feature_counters_line() -> String {
     use std::sync::atomic::Ordering as O;
     format!(
-        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; promoted={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
-        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed), FEAT_PROMOTED.load(O::Relaxed),
+        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; promoted={} promote_full={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
+        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed), FEAT_PROMOTED.load(O::Relaxed), FEAT_PROMOTE_FULL.load(O::Relaxed),
         FEAT_PRED_RUNS.load(O::Relaxed), FEAT_PRED_PREFETCHES.load(O::Relaxed),
         FEAT_PRED_PREFETCHED_EXPERTS.load(O::Relaxed),
         FEAT_PRED_HITS.load(O::Relaxed), FEAT_PRED_TOTAL.load(O::Relaxed),
@@ -1126,7 +1165,16 @@ pub struct Gpu {
     cpu: Option<CpuMoe>,       // hybrid decode MoE: VRAM-missed experts run on the CPU from RAM
 }
 
-const RING: usize = 8; // promotion ring slots (pinned)
+// promotion ring slots (pinned). With the bell an entry comes back about once a token (its DMA waits for the main stream to
+// pass where its slot was freed, and the engine thread polls only while it queues layers): the ring size is the promotions a
+// token. 8 starved the late layers (issue 150: 8.1 a token, late-layer misses 58% against 18% with the bell off).
+// QWEN4_PROMOTE_RING sets it (4 to 64). Default 16 (issue 150, ms a decode step against 8: prose 35.5 vs 37.9, code 40.3 vs
+// 40.2; 32: prose 35.2, code 41.9, the extra copies cost code more than they save).
+fn promote_ring() -> usize {
+    static R: OnceLock<usize> = OnceLock::new();
+    *R.get_or_init(|| promote_ring_of(envv("QWEN4_PROMOTE_RING")))
+}
+fn promote_ring_of(v: Option<&str>) -> usize { v.and_then(|v| v.trim().parse().ok()).unwrap_or(16usize).clamp(4, 64) }
 const TAB_N: usize = 64 * 256; // device slot table entries (layer * 256 + expert)
 
 #[derive(Clone, Copy)]
@@ -1285,7 +1333,7 @@ pub struct CpuMoe {
     hids: usize, // pinned: routing ids of up to HYB_PAIRS pairs
     dx: u64, dout: u64, dids: u64, // device addresses of the three mapped buffers
     tabk: std::sync::atomic::AtomicUsize, // q4_tab_set kernel (0 until the resident path set it)
-    ring: usize, // pinned: RING expert slots
+    ring: usize, // pinned: promote_ring() expert slots
     slot_bytes: usize,
     st: Mutex<Vec<RingEnt>>,
     ready: std::sync::Arc<Vec<std::sync::atomic::AtomicBool>>,
@@ -1620,7 +1668,7 @@ impl CpuMoe {
         let (hx, dx) = g.cu.alloc_pinned(HYB_ROWS * ne * 4)?;
         let (hout, dout) = g.cu.alloc_pinned(HYB_PAIRS * ne * 4)?;
         let (hids, dids) = g.cu.alloc_pinned(HYB_PAIRS * 4)?;
-        let (ring, _) = g.cu.alloc_pinned(RING * slot_bytes)?;
+        let (ring, _) = g.cu.alloc_pinned(promote_ring() * slot_bytes)?;
         let dtab = GpuAlloc::zero(&g.cu, TAB_N * 8)?;
         let (htab, _) = g.cu.alloc_pinned(TAB_N * 8)?;
         unsafe { std::ptr::write_bytes(htab as *mut u8, 0, TAB_N * 8) };
@@ -1655,14 +1703,14 @@ impl CpuMoe {
             Some(Bell { host: h as usize, dev: d, seq: GpuAlloc::zero(&g.cu, 16)?, mask: GpuAlloc::zero(&g.cu, 8)?, combine: AtomicBool::new(false), stop, thread: Some(thread), shared })
         } else { None };
         let mut ents = Vec::new();
-        for _ in 0..RING {
+        for _ in 0..promote_ring() {
             let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
             let mut free_ev: crate::cu::CuEvent = std::ptr::null_mut();
             unsafe { g.cu.api.ck((g.cu.api.cu_event_create)(&mut ev, 2), "ring event")? }; // 2 = no timing
             unsafe { g.cu.api.ck((g.cu.api.cu_event_create)(&mut free_ev, 2), "ring free event")? };
             ents.push(RingEnt { st: RingSt::Free, key: (0, 0), slot: 0, ev: ev as usize, free_ev: free_ev as usize, bytes: 0, seq: 0 });
         }
-        let ready: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..RING).map(|_| AtomicBool::new(false)).collect());
+        let ready: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..promote_ring()).map(|_| AtomicBool::new(false)).collect());
         let (tx, rx) = mpsc::channel::<(usize, Vec<(usize, usize)>)>();
         let rd = ready.clone();
         let ring_addr = ring as usize;
@@ -1676,7 +1724,7 @@ impl CpuMoe {
                 rd[idx].store(true, Ordering::Release);
             }
         }).map_err(|e| e.to_string())?;
-        eprintln!("[qwen4] hybrid MoE: VRAM-missed experts on {} CPU threads (AVX2), async promotion ring {} x {:.2} MB", nt, RING, slot_bytes as f64 / 1e6);
+        eprintln!("[qwen4] hybrid MoE: VRAM-missed experts on {} CPU threads (AVX2), async promotion ring {} x {:.2} MB", nt, promote_ring(), slot_bytes as f64 / 1e6);
         // one line either way: a window's proof counts them (bell on ... / bell off ...)
         if bell.is_some() { eprintln!("[qwen4] bell on (on by default; QWEN4_BELL=0 turns it off): the card rings the misses of a layer, a host thread computes them, the engine thread does not wait"); }
         else { eprintln!("[qwen4] bell off (QWEN4_BELL=0): the engine thread waits for the routing and computes the missed experts itself"); }
@@ -1709,7 +1757,7 @@ impl CpuMoe {
         let mut st = self.st.lock().unwrap();
         // finished DMAs, oldest first; stop at the first one still running
         loop {
-            let Some(i) = (0..RING).filter(|&i| st[i].st == RingSt::Dma).min_by_key(|&i| st[i].seq) else { break };
+            let Some(i) = (0..promote_ring()).filter(|&i| st[i].st == RingSt::Dma).min_by_key(|&i| st[i].seq) else { break };
             let e = st[i];
             if unsafe { (g.cu.api.cu_event_query)(e.ev as crate::cu::CuEvent) } != 0 {
                 break;
@@ -1720,8 +1768,9 @@ impl CpuMoe {
             st[i].st = RingSt::Free;
             self.promoted.fetch_add(1, Ordering::Relaxed);
             FEAT_PROMOTED.fetch_add(1, Ordering::Relaxed);
+            if (e.key.0 as usize) < 64 { LAYER_PROMOTED[e.key.0 as usize].fetch_add(1, Ordering::Relaxed); }
         }
-        for i in 0..RING {
+        for i in 0..promote_ring() {
             let e = st[i];
             if e.st == RingSt::Copying && self.ready[i].load(Ordering::Acquire) {
                 // kernels queued before the victim's table entry was cleared may still read the slot: the DMA goes out once
@@ -1751,7 +1800,10 @@ impl CpuMoe {
             return;
         }
         let mut st = self.st.lock().unwrap();
-        let Some(i) = (0..RING).find(|&i| st[i].st == RingSt::Free) else { return };
+        let Some(i) = (0..promote_ring()).find(|&i| st[i].st == RingSt::Free) else {
+            FEAT_PROMOTE_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // admitted again at its next miss
+            return;
+        };
         let bytes: usize = parts.iter().map(|p| p.len()).sum();
         let (slot, old) = c.reserve();
         if let Some(o) = old {
@@ -1926,6 +1978,13 @@ impl BellShared {
                 // panic, so there the process ends at once (the card's own bound of a second ends each of its waits)
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::qwen4_cpu::moe(&self.pool, &mut sc, x, self.ne, self.ff, &list)));
                 let m = list.len().min(HYB_PAIRS);
+                if il < 64 {
+                    LAYER_MISS[il].fetch_add(jobs.len() as u64, Relaxed);
+                    let mut d: Vec<usize> = jobs.iter().map(|&(e, _)| e).collect();
+                    d.sort_unstable();
+                    d.dedup();
+                    LAYER_MISS_EXPERTS[il].fetch_add(d.len() as u64, Relaxed);
+                }
                 CPU_HIST[m].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 CPU_HISTN[m].fetch_add(1, Relaxed);
                 self.cpu_experts.fetch_add(list.len() as u64, Relaxed);
@@ -3677,6 +3736,10 @@ impl<'a> Model<'a> {
                     None => "INERT: empty or unknown value; engine kernel used".into(),
                 },
                 "QWEN4_BELL" => if bell_on() { "on".into() } else { "off".into() },
+                "QWEN4_PROMOTE_RING" => format!("ACTIVE: {} promotion entries (4 to 64; promoted and promote_full in FEATURE COUNTERS)", promote_ring()),
+                "QWEN4_TRACE" => if bell_on() {
+                    "PARTIAL: with the bell on (the default) decode steps are not traced (the hook in r_moe_tab sits after the bell's return); prompt chunks only. MISS BY LAYER (every request) has the decode misses".into()
+                } else { "set (decode and prompt chunks)".into() },
                 "QWEN4_XPF_FUSE" => match (xpf_fuse_on(), self.gpu.as_ref().and_then(|g| g.cpu.as_ref()).and_then(|c| c.xpf.as_ref()).is_some()) {
                     (_, false) => "INERT: no prefetch (QWEN4_XPF unset, 0, or not set up)".into(),
                     (true, true) => "on: the guess inside the router launch (XPF fused counts it)".into(),
@@ -12982,7 +13045,7 @@ impl<'a> Model<'a> {
         let gpu_pinned = GPU_X_FLOATS * 4 + GPU_Y_FLOATS * 4 + STAGE_BYTES;
         let cpu_pinned = if g.cpu.is_some() {
             let slot_b = g.experts.as_ref().map(|c| c.lock().unwrap().slot_bytes).unwrap_or(0);
-            HYB_ROWS * ne * 4 + HYB_PAIRS * ne * 4 + HYB_PAIRS * 4 + RING * slot_b + TAB_N * 8
+            HYB_ROWS * ne * 4 + HYB_PAIRS * ne * 4 + HYB_PAIRS * 4 + promote_ring() * slot_b + TAB_N * 8
         } else { 0 };
         let res_pinned = pairs * 8 + 8 * 16 * 4 + 3 * hp.n_expert * 8 + 4 * self.output.n_out * 4
             + t * hcd * 4 + (4 << 20) + (5 * t * hp.n_used * 4 + 64) + GRP_BYTES * MAX_GRP
@@ -15570,6 +15633,10 @@ impl<'a> Model<'a> {
 
     fn r_moe_tab(&self, r: &Resident, il: usize, l: &Layer, gl: &GLayer, t: usize, pos: usize) {
         FEAT_MOE_TAB_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if il < 64 {
+            LAYER_PAIRS[il].fetch_add((t * self.hp.n_used) as u64, std::sync::atomic::Ordering::Relaxed);
+            LAYER_CALLS[il].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         use std::sync::atomic::Ordering::Relaxed;
         let hp = &self.hp;
         let g = self.gpu.as_ref().unwrap();
@@ -15731,6 +15798,11 @@ impl<'a> Model<'a> {
             }
         }
         prof_add(4, tu);
+        if il < 64 {
+            // the bell-off path's misses for MISS BY LAYER (the bell path counts them on the bell thread)
+            LAYER_MISS[il].fetch_add(cpu_pairs.len() as u64, Relaxed);
+            LAYER_MISS_EXPERTS[il].fetch_add(missed.len() as u64, Relaxed);
+        }
         if !cpu_pairs.is_empty() {
             let tc = Instant::now();
             let x = unsafe { std::slice::from_raw_parts(cm.hx as *const f32, t * ne) };
@@ -19971,6 +20043,24 @@ mod feature_audit_tests {
         assert!(inert.contains("INERT") && inert.contains("r_moe_tab") && inert.contains("QWEN4_TAB=0"), "{inert}");
         let active = pred_switch_status("8", false);
         assert!(active.contains("ACTIVE") && active.contains("8"), "{active}");
+    }
+
+    #[test]
+    fn the_promotion_ring_setting_is_bounded() {
+        assert_eq!(promote_ring_of(None), 16);
+        assert_eq!(promote_ring_of(Some("16")), 16);
+        assert_eq!(promote_ring_of(Some("1")), 4);
+        assert_eq!(promote_ring_of(Some("500")), 64);
+        assert_eq!(promote_ring_of(Some("x")), 16);
+    }
+
+    #[test]
+    fn miss_by_layer_reads_rates_and_cpu_experts() {
+        assert_eq!(miss_by_layer_of(&[0, 0], &[0, 0], &[0, 0], &[0, 0]), "");
+        let l = miss_by_layer_of(&[80, 0, 40], &[20, 0, 0], &[15, 0, 0], &[10, 0, 5]);
+        assert!(l.contains("all 16.7%") && l.contains(" 0:25.0%/1.50") && l.contains(" 2:0.0%/0.00") && !l.contains(" 1:"), "{l}");
+        assert_eq!(promoted_by_layer_of(&[0, 0]), "");
+        assert_eq!(promoted_by_layer_of(&[3, 0, 5]), "; PROMOTED BY LAYER 0:3 2:5");
     }
 
     #[test]
