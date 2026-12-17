@@ -153,6 +153,53 @@ fn promoted_by_layer_of(p: &[u64]) -> String {
     out
 }
 
+/// QWEN4_ROUTE_DUMP=<file> (diagnostic, issue 81 predictor study): for the first ROUTE_DUMP_STEPS decode steps, every trunk
+/// layer's attention input and MoE input (`r.mixed` after each hc mix, all rows of the step) and the drafter layer's MoE
+/// input, stored by copy kernels into mapped memory and written after the step's sync (no copy is queued, so the bell is
+/// untouched). `<file>.w` gets the 40 routers (F32, as in the GGUF). Records: `T pos0 t [layer][kind][row][ne]`,
+/// `M pos_target [ne]` (the position the drafter's next draft is for). Little-endian, f32.
+const ROUTE_DUMP_STEPS: usize = 300;
+struct RouteDump {
+    out: Mutex<std::io::BufWriter<std::fs::File>>,
+    h: usize, // pinned + mapped: [layer][2][8 rows][ne], then the drafter's [ne]
+    d: u64,
+    ne: usize, nl: usize,
+    steps: std::sync::atomic::AtomicUsize,
+    pend: Mutex<(Option<(u32, u32)>, Option<u32>)>, // a trunk step (pos0, t) and a drafter position not yet written
+}
+static ROUTE_DUMP: OnceLock<Option<RouteDump>> = OnceLock::new();
+
+impl RouteDump {
+    fn slot(&self, il: usize, kind: usize) -> u64 { self.d + (((il * 2 + kind) * 8) * self.ne * 4) as u64 }
+    fn mtp_slot(&self) -> u64 { self.d + ((self.nl * 2 * 8) * self.ne * 4) as u64 }
+    fn on(&self) -> bool { self.steps.load(std::sync::atomic::Ordering::Relaxed) < ROUTE_DUMP_STEPS }
+    /// Write what the finished steps left in the buffer (the caller has synced, or syncs here first).
+    fn flush(&self, g: &Gpu) {
+        let mut p = self.pend.lock().unwrap();
+        if p.0.is_none() && p.1.is_none() { return; }
+        let _ = g.cu.sync();
+        let mut o = self.out.lock().unwrap();
+        use std::io::Write;
+        let f = |i: usize| unsafe { std::slice::from_raw_parts((self.h as *const f32).add(i), self.ne) };
+        let mut put = |o: &mut std::io::BufWriter<std::fs::File>, v: &[f32]| {
+            let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+            let _ = o.write_all(b);
+        };
+        if let Some((pos0, t)) = p.0.take() {
+            let _ = o.write_all(b"T"); let _ = o.write_all(&pos0.to_le_bytes()); let _ = o.write_all(&t.to_le_bytes());
+            for il in 0..self.nl { for kind in 0..2 { for row in 0..t as usize {
+                put(&mut o, f(((il * 2 + kind) * 8 + row) * self.ne));
+            } } }
+            self.steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(pt) = p.1.take() {
+            let _ = o.write_all(b"M"); let _ = o.write_all(&pt.to_le_bytes());
+            put(&mut o, f(self.nl * 2 * 8 * self.ne));
+        }
+        let _ = o.flush();
+    }
+}
+
 /// Status of the prediction switch given the decode path and its value. Pure, so it is unit-tested.
 fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
     let n = value.trim().parse::<usize>().unwrap_or(0).min(16);
@@ -3736,6 +3783,7 @@ impl<'a> Model<'a> {
                     None => "INERT: empty or unknown value; engine kernel used".into(),
                 },
                 "QWEN4_BELL" => if bell_on() { "on".into() } else { "off".into() },
+                "QWEN4_ROUTE_DUMP" => format!("ACTIVE (diagnostic: the first {ROUTE_DUMP_STEPS} decode steps' hidden states and the routers are written; a line at the first step says where)"),
                 "QWEN4_PROMOTE_RING" => format!("ACTIVE: {} promotion entries (4 to 64; promoted and promote_full in FEATURE COUNTERS)", promote_ring()),
                 "QWEN4_TRACE" => if bell_on() {
                     "PARTIAL: with the bell on (the default) decode steps are not traced (the hook in r_moe_tab sits after the bell's return); prompt chunks only. MISS BY LAYER (every request) has the decode misses".into()
@@ -13458,6 +13506,38 @@ impl<'a> Model<'a> {
         self.rl(r.f.copy_f32, (((n + 255) / 256).min(256) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
     }
 
+    /// QWEN4_ROUTE_DUMP: the dump of this process (made on first use; None when the switch is unset or the file failed).
+    fn route_dump(&self) -> Option<&'static RouteDump> {
+        ROUTE_DUMP.get_or_init(|| {
+            let path = envv("QWEN4_ROUTE_DUMP")?;
+            let g = self.gpu.as_ref()?;
+            let (ne, nl) = (self.hp.n_embd, self.hp.n_layer);
+            let mk = || -> Result<RouteDump, String> {
+                let (h, d) = g.cu.alloc_pinned((nl * 2 * 8 + 1) * ne * 4)?;
+                let mut out = std::io::BufWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
+                use std::io::Write;
+                out.write_all(b"RDMP").and_then(|_| out.write_all(&1u32.to_le_bytes())).and_then(|_| out.write_all(&(ne as u32).to_le_bytes()))
+                    .and_then(|_| out.write_all(&(nl as u32).to_le_bytes())).map_err(|e| e.to_string())?;
+                let mut w = std::io::BufWriter::new(std::fs::File::create(format!("{path}.w")).map_err(|e| e.to_string())?);
+                for l in &self.layers[..nl] {
+                    if l.gate_inp.ty != GgmlType::F32 || l.gate_inp.data.len() != 256 * ne * 4 { return Err("a router is not 256 x n_embd F32".into()); }
+                    w.write_all(l.gate_inp.data).map_err(|e| e.to_string())?;
+                }
+                Ok(RouteDump { out: Mutex::new(out), h: h as usize, d: d as u64, ne, nl, steps: std::sync::atomic::AtomicUsize::new(0), pend: Mutex::new((None, None)) })
+            };
+            match mk() {
+                Ok(d) => { eprintln!("[qwen4] ROUTE DUMP: the first {ROUTE_DUMP_STEPS} decode steps' attention and MoE inputs and the drafter's MoE input to {path}, the routers to {path}.w"); Some(d) }
+                Err(e) => { eprintln!("[qwen4] ROUTE DUMP off: {e}"); None }
+            }
+        }).as_ref()
+    }
+
+    /// `r.mixed` (t rows) into the dump's slot of layer `il`, kind 0 = attention input, 1 = MoE input.
+    fn route_dump_store(&self, r: &Resident, dst: u64, src: u64, n: usize) {
+        let (mut a0, mut a1, mut a2) = (dst, src, n as i32);
+        self.rl(r.f.copy_f32, (((n + 255) / 256).min(64) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
+    }
+
     fn head_logits_n(&self, r: &Resident, nl: usize, nv: usize, argmax_only: bool) -> Result<Option<Vec<f32>>, String> {
         let g = self.gpu.as_ref().unwrap();
         let o = &self.output;
@@ -13573,6 +13653,13 @@ impl<'a> Model<'a> {
         self.r_attn(r, &ABufs::from_resident(r), l, gl, pos0, t)?;
         self.r_post_norm(r, &ABufs::from_resident(r), gl.hc_ffn_norm.ptr, t);
         self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_ffn, t);
+        // QWEN4_ROUTE_DUMP: the drafter's MoE input of its last row, for the position its next draft is for
+        let rd = if t <= 8 { self.route_dump().filter(|d| d.on()) } else { None };
+        if let Some(d) = rd {
+            d.flush(g);
+            self.route_dump_store(r, d.mtp_slot(), r.mixed.ptr + ((t - 1) * ne * 4) as u64, ne);
+            d.pend.lock().unwrap().1 = Some((pos0 + t) as u32);
+        }
         self.r_moe(r, hp.n_layer, l, gl, t, pos0);
         self.r_moe_post_norm(r, 0, t);
         st.mtp_pos = pos0 + t;
@@ -14218,6 +14305,7 @@ impl<'a> Model<'a> {
         gt_report();
         let dt = td.elapsed().as_secs_f32();
         if let Some(tr) = crate::qwen4_trace::get() { tr.flush(); } // the end of the request
+        if let (Some(d), Some(g)) = (ROUTE_DUMP.get().and_then(|d| d.as_ref()), self.gpu.as_ref()) { d.flush(g); }
         Ok((ids.len(), n, prefill_s, dt, stats))
     }
 
@@ -18493,6 +18581,9 @@ impl<'a> Model<'a> {
             let (mut a0, mut a1, mut a2) = (r.res.ptr, r.d_res, (t * hcd) as i32);
             self.rl(r.f.copy_f32, (((t * hcd + 255) / 256).min(64) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
         }
+        // QWEN4_ROUTE_DUMP: this step's hidden states (decode steps only), after the last step's are written
+        let rd = if t <= 8 { self.route_dump().filter(|d| d.on()) } else { None };
+        if let Some(d) = rd { d.flush(g); }
         // the PLE rows come from the SSD: read them on a helper thread while the GPU runs the first layer(s)
         std::thread::scope(|sc| -> Result<(), String> {
         let mut ple_job = if hp.ple_layer.is_some() && ple_reply.is_none() {
@@ -18528,6 +18619,7 @@ impl<'a> Model<'a> {
                 self.r_norm(r, &ABufs::from_resident(r), r.res.ptr, gl.hc_attn_norm.ptr, t);
             }
             self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_attn, t);
+            if let Some(d) = rd { self.route_dump_store(r, d.slot(il, 0), r.mixed.ptr, t * ne); }
             if hp.recr[il] {
                 self.r_gdn(r, &ABufs::from_resident(r), il, l, gl, t, snap);
             } else {
@@ -18535,6 +18627,7 @@ impl<'a> Model<'a> {
             }
             self.r_post_norm(r, &ABufs::from_resident(r), gl.hc_ffn_norm.ptr, t);
             self.r_hc_mix(r, &ABufs::from_resident(r), &l.hc_ffn, t);
+            if let Some(d) = rd { self.route_dump_store(r, d.slot(il, 1), r.mixed.ptr, t * ne); }
             self.gt_layer(il, GT_L1);
             let t0 = Instant::now();
             self.r_moe(r, il, l, gl, t, st.pos);
@@ -18547,6 +18640,7 @@ impl<'a> Model<'a> {
         Ok(())
         })?;
         st.pos += t;
+        if let Some(d) = rd { d.pend.lock().unwrap().0 = Some((df2_pos0 as u32, t as u32)); }
         if df2_host_capture && !snap { st.df2_taps.commit(df2_pos0, t, df2_pos0)?; }
         if self.mtp.is_some() {
             // trunk residuals feed the MTP head; by kernel, not a device-to-device copy, which would sit behind this step's

@@ -1039,6 +1039,16 @@ export const QWEN4_ENV_VARS: readonly Qwen4EnvVar[] = [
 
   /* ---------------- Diagnostics and benchmarks ---------------- */
   {
+    key: "QWEN4_ROUTE_DUMP",
+    label: "Dump hidden states for the expert-prediction study",
+    kind: "path",
+    group: DIAG,
+    placeholder: "D:\\route.bin",
+    unsetBehavior: "Unset or empty: nothing is written.",
+    explanation:
+      "A test for engine developers. For the first 300 generated steps the engine writes each layer's hidden state before attention and before the experts, the draft model's hidden state, and the 40 routers. A script then measures offline how well different methods predict which experts a layer will need. Large files (hundreds of MB) and slightly slower decoding while it writes.",
+  },
+  {
     key: "QWEN4_BELL_COPY_CHECK",
     label: "Check that the bell thread's copies get through",
     kind: "toggle",
