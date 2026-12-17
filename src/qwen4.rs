@@ -153,6 +153,12 @@ fn promoted_by_layer_of(p: &[u64]) -> String {
     out
 }
 
+/// The bell's stamp history: records of [seq, layer, rows, k, ids x 64] (as Q4_RH_N, Q4_RH_W in the router kernel).
+const RH_N: usize = 64;
+const RH_W: usize = 68;
+pub static BELL_STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);     // layer passes stamped
+pub static BELL_STAMP_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // records overwritten unread
+
 /// Status of the prediction switch given the decode path and its value. Pure, so it is unit-tested.
 fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
     let n = value.trim().parse::<usize>().unwrap_or(0).min(16);
@@ -168,8 +174,8 @@ fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
 pub fn feature_counters_line() -> String {
     use std::sync::atomic::Ordering as O;
     format!(
-        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; promoted={} promote_full={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
-        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed), FEAT_PROMOTED.load(O::Relaxed), FEAT_PROMOTE_FULL.load(O::Relaxed),
+        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; promoted={} promote_full={}; bell stamps={} stamp_lost={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
+        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed), FEAT_PROMOTED.load(O::Relaxed), FEAT_PROMOTE_FULL.load(O::Relaxed), BELL_STAMPS.load(O::Relaxed), BELL_STAMP_LOST.load(O::Relaxed),
         FEAT_PRED_RUNS.load(O::Relaxed), FEAT_PRED_PREFETCHES.load(O::Relaxed),
         FEAT_PRED_PREFETCHED_EXPERTS.load(O::Relaxed),
         FEAT_PRED_HITS.load(O::Relaxed), FEAT_PRED_TOTAL.load(O::Relaxed),
@@ -1233,6 +1239,8 @@ struct Bell {
     dev: u64,
     seq: GpuAlloc,
     mask: GpuAlloc,
+    rhist_dev: u64, // device address of the pinned stamp history (BellShared::rhist)
+    rseq: GpuAlloc, // its record number, written by the router
     combine: std::sync::atomic::AtomicBool, // the MoE just queued rang, fused: r_moe_post_norm launches the combine that waits
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>, // Drop: the thread ends after the ring it is on
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1247,7 +1255,9 @@ struct BellShared {
     scratch: std::sync::Arc<Mutex<crate::qwen4_cpu::Scratch>>,
     pending: std::sync::Arc<Mutex<Vec<(usize, usize)>>>,
     miss_cnt: std::sync::Arc<Mutex<(Vec<u8>, u64)>>,
-    touched: Mutex<Vec<(usize, Vec<usize>)>>, // a layer and the ids of all its pairs, in ring order
+    touched: Mutex<Vec<(usize, Vec<usize>)>>, // a layer and the ids of all its pairs, in routing order
+    rhist: usize, // pinned + mapped: the router's stamp history (RH_N records of RH_W words)
+    hist_on: std::sync::atomic::AtomicBool, // the router writes the history: stamps come from it, not from the rings
     cpu_experts: std::sync::Arc<std::sync::atomic::AtomicU64>,
     cpu_distinct: std::sync::Arc<std::sync::atomic::AtomicU64>, // the GPU timer's per-unit counter (merge of 7 Dec)
     fail: Mutex<Option<String>>, // why a ring was answered without its rows: the engine thread fails at its next hybrid layer
@@ -1689,18 +1699,20 @@ impl CpuMoe {
         // the bell's pinned struct is zeroed by alloc_pinned: ring 0, ack 0 (nothing rung, nothing answered)
         let bell = if bell_on() {
             let (h, d) = g.cu.alloc_pinned(std::mem::size_of::<Q4Bell>())?;
+            let (rh, rhd) = g.cu.alloc_pinned(RH_N * RH_W * 4)?; // zeroed: record 0, nothing to read
             let shared = std::sync::Arc::new(BellShared {
                 pool: std::sync::Arc::clone(&pool), scratch: std::sync::Arc::clone(&scratch), pending: std::sync::Arc::clone(&pending),
                 miss_cnt: std::sync::Arc::clone(&miss_cnt), cpu_experts: std::sync::Arc::clone(&cpu_experts),
                 cpu_distinct: std::sync::Arc::clone(&cpu_distinct),
-                touched: Mutex::new(Vec::new()), fail: Mutex::new(None),
+                touched: Mutex::new(Vec::new()), fail: Mutex::new(None), rhist: rh as usize, hist_on: AtomicBool::new(false),
                 hx: hx as usize, hout: hout as usize, hids: hids as usize,
                 layers: layers.iter().map(BellLayer::of).collect(), ne, ff, k,
                 copy_check: if bell_copy_check_on() { Some(BellCopyCheck::new(g)?) } else { None },
             });
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread = bell_thread(h as usize, std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop));
-            Some(Bell { host: h as usize, dev: d, seq: GpuAlloc::zero(&g.cu, 16)?, mask: GpuAlloc::zero(&g.cu, 8)?, combine: AtomicBool::new(false), stop, thread: Some(thread), shared })
+            Some(Bell { host: h as usize, dev: d, seq: GpuAlloc::zero(&g.cu, 16)?, mask: GpuAlloc::zero(&g.cu, 8)?, rhist_dev: rhd as u64, rseq: GpuAlloc::zero(&g.cu, 16)?,
+                combine: AtomicBool::new(false), stop, thread: Some(thread), shared })
         } else { None };
         let mut ents = Vec::new();
         for _ in 0..promote_ring() {
@@ -1956,6 +1968,35 @@ fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
 }
 
 impl BellShared {
+    /// The router's stamp records after `last`, into `touched` (every layer's routing, rung or not); the last record read.
+    fn drain_stamps(&self, mut last: u32) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let base = self.rhist as *const u32;
+        loop {
+            let next = last.wrapping_add(1);
+            let rec = unsafe { base.add((next as usize % RH_N) * RH_W) };
+            let rd = |i: usize| unsafe { std::ptr::read_volatile(rec.add(i)) };
+            let s0 = rd(0);
+            let seq_of = s0.wrapping_add(1) / 2; // the record number in the slot (odd: being written)
+            if s0 == next.wrapping_mul(2) {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let (layer, rows, k) = (rd(1) as usize, rd(2) as usize, rd(3) as usize);
+                let ids: Vec<usize> = (0..(rows * k).min(RH_W - 4)).map(|i| rd(4 + i) as usize).collect();
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                if rd(0) != s0 { return last; } // rewritten while read: we are a lap behind; the next call skips ahead
+                self.touched.lock().unwrap().push((layer, ids));
+                BELL_STAMPS.fetch_add(1, Relaxed);
+                last = next;
+            } else if seq_of > next && s0 != 0 {
+                BELL_STAMP_LOST.fetch_add((seq_of - next) as u64, Relaxed); // overwritten unread: resume at the slot's record
+                last = seq_of - 1;
+                if s0 & 1 == 1 { return last; }
+            } else {
+                return last; // not written yet
+            }
+        }
+    }
+
     /// Ring `r`: the jobs it lists (rows `s` of `hout`), then the ack the card waits for. Then what is not on the card's path:
     /// the LRU stamps (through `touched`) and the promotions, the bookkeeping of the engine thread's own decision.
     fn answer(&self, bell: *const Q4Bell, r: u32) {
@@ -2013,7 +2054,9 @@ impl BellShared {
             }
             (None, false) => il,
         };
-        self.touched.lock().unwrap().push((il, ids));
+        if !self.hist_on.load(Relaxed) {
+            self.touched.lock().unwrap().push((il, ids)); // the router writes no history (not the fused router): stamp from the ring
+        }
         if envv("QWEN4_NO_PROMOTE").is_none() {
             let mut missed: Vec<usize> = Vec::new();
             for &(e, _) in &jobs {
@@ -2038,8 +2081,10 @@ fn bell_thread(bell_addr: usize, sh: std::sync::Arc<BellShared>, stop: std::sync
         let bell = bell_addr as *const Q4Bell;
         if let Some(c) = &sh.copy_check { c.bind(); }
         let mut last = 0u32;
+        let mut stamp_last = 0u32;
         let mut idle_spins = 0u32;
         while !stop.load(Ordering::Acquire) {
+            if sh.hist_on.load(Ordering::Relaxed) { stamp_last = sh.drain_stamps(stamp_last); }
             let r = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*bell).ring)) };
             if r == last {
                 idle_spins += 1;
@@ -7921,10 +7966,13 @@ extern "C" __global__ void q4_kvc_fill(const int* __restrict__ mlist, const int*
 // Router: logits = W . x (F32 weights, exact) by every block; the last block to finish (atomic ticket) does
 // softmax / top-k (ties to the lower id) / renormalise and the shared-expert gate.
 // Every block also exports its slice of x, and the last block the ids, to host-mapped memory (hybrid MoE).
+#define Q4_RH_N 64
+#define Q4_RH_W 68
 extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* __restrict__ W, const float* __restrict__ x, int ne, int nx, int k, int t,
         float* __restrict__ logits, unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ wts,
         const float* __restrict__ gsh, float* __restrict__ sg, int* __restrict__ hid, float* __restrict__ hx,
-        const float* __restrict__ W2, float* __restrict__ logits2, int* __restrict__ pids, int npred) {
+        const float* __restrict__ W2, float* __restrict__ logits2, int* __restrict__ pids, int npred,
+        int layer, unsigned* __restrict__ rhist, unsigned* __restrict__ rseq) {
     __shared__ float part[32];
     __shared__ unsigned long long best[32];
     __shared__ int is_last;
@@ -8039,6 +8087,20 @@ extern "C" __global__ void __launch_bounds__(128) q4_router_fused(const float* _
         if (tid < k) wts[c * k + tid] /= tot;
         if (tid == 0) sg[c] = q4_sigmoid(d);
         __syncthreads();
+    }
+    if (rhist != nullptr && tid == 0) {
+        // the bell's stamp history (issue 81): every layer's routing, numbered, for the host's LRU stamps (a layer without a
+        // miss never rings, so the bell thread would not see its ids otherwise); odd while written (a seqlock)
+        unsigned sq = rseq[0] + 1u;
+        rseq[0] = sq;
+        volatile unsigned* h = rhist + (size_t)(sq % Q4_RH_N) * Q4_RH_W;
+        h[0] = 2u * sq - 1u;
+        __threadfence_system();
+        h[1] = (unsigned)layer; h[2] = (unsigned)t; h[3] = (unsigned)k;
+        for (int i = 0; i < t * k && i < Q4_RH_W - 4; ++i) h[4 + i] = (unsigned)ids[i];
+        __threadfence_system();
+        h[0] = 2u * sq;
+        __threadfence_system();
     }
 }
 
@@ -15678,8 +15740,14 @@ impl<'a> Model<'a> {
                 Some(x) => (self.layers[il + 1].gate_inp.dev, r.plog.ptr, xpf_pids(r, il + 1), x.npred as i32),
                 None => (0u64, 0u64, 0u64, 0i32),
             };
+            // the bell's stamp history: every layer's routing for the host's LRU stamps (bell on)
+            let (mut a18, mut a19, mut a20) = match cm.bell.as_ref() {
+                Some(b) => { b.shared.hist_on.store(true, Relaxed); (il as i32, b.rhist_dev, b.rseq.ptr) }
+                None => (il as i32, 0u64, 0u64),
+            };
             self.rl(r.f.router_fused, ((if guess.is_some() { 2 * nb1 } else { nb1 }) as u32, 1, 1), 128, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2), cp(&mut a3), cp(&mut a4), cp(&mut a5), cp(&mut a6), cp(&mut a7),
-                cp(&mut a8), cp(&mut a9), cp(&mut a10), cp(&mut a11), cp(&mut a12), cp(&mut a13), cp(&mut a14), cp(&mut a15), cp(&mut a16), cp(&mut a17)]);
+                cp(&mut a8), cp(&mut a9), cp(&mut a10), cp(&mut a11), cp(&mut a12), cp(&mut a13), cp(&mut a14), cp(&mut a15), cp(&mut a16), cp(&mut a17),
+                cp(&mut a18), cp(&mut a19), cp(&mut a20)]);
             if guess.is_some() { XPF_FUSED.fetch_add(1, Relaxed); }
         } else {
         self.rmv(&l.gate_inp, r.mixed.ptr, r.mq8.ptr, r.logits.ptr, t);
