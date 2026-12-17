@@ -98,6 +98,21 @@ pub static FEAT_PRED_PREFETCHES: std::sync::atomic::AtomicU64 = std::sync::atomi
 pub static FEAT_PRED_PREFETCHED_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FEAT_PRED_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static FEAT_PRED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FEAT_PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // experts promoted to VRAM
+
+// QWEN4_BELL_COPY_CHECK=1 (issue 145): one small copy a ring from the bell thread, which must land before the ack
+pub static BELL_COPY_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BELL_COPY_STALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BELL_COPY_SUM_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BELL_COPY_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long the bell thread waits for its check copy before it acks anyway (a stall is counted).
+const BELL_COPY_WAIT_US: u64 = 20_000;
+
+/// The check copy's part of the counter line; empty when no ring ran it.
+fn bell_copy_part(n: u64, stalls: u64, sum_us: u64, max_us: u64) -> String {
+    if n == 0 { return String::new(); }
+    format!("; BELL_COPY_CHECK copies={n} stalls={stalls} mean_us={:.0} max_us={max_us}", sum_us as f64 / n as f64)
+}
 
 /// Status of the prediction switch given the decode path and its value. Pure, so it is unit-tested.
 fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
@@ -114,13 +129,13 @@ fn pred_switch_status(value: &str, decode_is_tab: bool) -> String {
 pub fn feature_counters_line() -> String {
     use std::sync::atomic::Ordering as O;
     format!(
-        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
-        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed),
+        "FEATURE COUNTERS: moe paths r_moe_tab={} r_moe={}; promoted={}; PRED runs={} prefetch_calls={} prefetched_experts={} coverage={}/{}; CPU_DOT calls={}",
+        FEAT_MOE_TAB_CALLS.load(O::Relaxed), FEAT_MOE_PLAIN_CALLS.load(O::Relaxed), FEAT_PROMOTED.load(O::Relaxed),
         FEAT_PRED_RUNS.load(O::Relaxed), FEAT_PRED_PREFETCHES.load(O::Relaxed),
         FEAT_PRED_PREFETCHED_EXPERTS.load(O::Relaxed),
         FEAT_PRED_HITS.load(O::Relaxed), FEAT_PRED_TOTAL.load(O::Relaxed),
         crate::qwen4_cpu::CPU_DOT_CALLS.load(O::Relaxed),
-    )
+    ) + &bell_copy_part(BELL_COPY_N.load(O::Relaxed), BELL_COPY_STALLS.load(O::Relaxed), BELL_COPY_SUM_US.load(O::Relaxed), BELL_COPY_MAX_US.load(O::Relaxed))
 }
 
 /// Rows a call may carry on the hybrid paths: `HYB_ROWS`, less with `QWEN4_HYB_ROWS` (2 is the engine before the
@@ -1109,6 +1124,9 @@ struct RingEnt {
     key: (u16, u16),
     slot: usize,  // cache slot index (reserved)
     ev: usize,    // CUDA event after the DMA
+    // CUDA event recorded on the main stream when the slot was reserved, after its victim's table entry was cleared (and after
+    // every earlier eviction): the DMA is queued only once it has completed (issue 145), never as a GPU-side wait
+    free_ev: usize,
     bytes: usize,
     seq: u64,     // DMA issue order (one stream: completion is in this order)
 }
@@ -1177,7 +1195,59 @@ struct BellShared {
     hx: usize, hout: usize, hids: usize,
     layers: Vec<BellLayer>,
     ne: usize, ff: usize, k: usize,
+    copy_check: Option<BellCopyCheck>,
 }
+
+/// QWEN4_BELL_COPY_CHECK=1 (diagnostic, issue 145): the bell thread sends one 64 KB copy on its own stream as a ring comes in
+/// and needs it landed before the ack, the pattern of any design whose copies the card waits for. Bounded (BELL_COPY_WAIT_US):
+/// a copy still queued then is a stall, and the ack goes out anyway, so the check can never hang the engine.
+struct BellCopyCheck {
+    api: std::sync::Arc<crate::cu::CudaApi>,
+    ctx: usize,
+    stream: usize,
+    src: usize, // pinned
+    dst: GpuAlloc,
+}
+
+impl BellCopyCheck {
+    const BYTES: usize = 64 << 10;
+    fn new(g: &Gpu) -> Result<Self, String> {
+        let api = std::sync::Arc::clone(&g.cu.api);
+        let mut st: crate::cu::CuStream = std::ptr::null_mut();
+        unsafe { api.ck((api.cu_stream_create)(&mut st, 1), "bell check stream")? }; // non-blocking
+        let (src, _) = g.cu.alloc_pinned(Self::BYTES)?;
+        Ok(Self { api, ctx: g.cu.ctx as usize, stream: st as usize, src: src as usize, dst: GpuAlloc::zero(&g.cu, Self::BYTES)? })
+    }
+    fn bind(&self) {
+        unsafe { let _ = (self.api.cu_ctx_set_current)(self.ctx as crate::cu::CuContext); }
+    }
+    fn send(&self) -> Instant {
+        let st = self.stream as crate::cu::CuStream;
+        unsafe {
+            let _ = (self.api.cu_memcpy_htod_async)(self.dst.ptr, self.src as *const std::ffi::c_void, Self::BYTES, st);
+            let _ = (self.api.cu_stream_query)(st); // hand it to the driver now
+        }
+        Instant::now()
+    }
+    /// Wait (bounded) for the copy sent at `t0`; the counters take the wait.
+    fn wait(&self, t0: Instant) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let st = self.stream as crate::cu::CuStream;
+        let done = loop {
+            if unsafe { (self.api.cu_stream_query)(st) } == 0 { break true; }
+            if t0.elapsed().as_micros() as u64 > BELL_COPY_WAIT_US { break false; }
+            std::hint::spin_loop();
+        };
+        let us = t0.elapsed().as_micros() as u64;
+        BELL_COPY_N.fetch_add(1, Relaxed);
+        BELL_COPY_SUM_US.fetch_add(us, Relaxed);
+        BELL_COPY_MAX_US.fetch_max(us, Relaxed);
+        if !done { BELL_COPY_STALLS.fetch_add(1, Relaxed); }
+    }
+}
+
+/// The diagnostic copy check is asked for: QWEN4_BELL_COPY_CHECK set and not 0.
+fn bell_copy_check_on() -> bool { envv("QWEN4_BELL_COPY_CHECK").map(|v| v != "0").unwrap_or(false) }
 
 /// The three expert tensors of a layer, for the bell thread: the slices the engine thread's own job reads, with the borrow of
 /// the GGUF mapping let go. Sound while the thread runs: `CpuMoe` joins it (its Drop), and the mapping outlives the model.
@@ -1224,7 +1294,6 @@ pub struct CpuMoe {
     htab: usize,
     dirty: std::sync::atomic::AtomicBool, // the cache changed outside the hybrid path: rebuild the table
     ev_ids: usize,   // after the routing ids/activations download
-    ev_evict: usize, // after the last table update that evicted a slot: promotion DMAs wait for it
     pending: std::sync::Arc<Mutex<Vec<(usize, usize)>>>, // (layer, expert) misses queued for promotion
     mask: std::sync::atomic::AtomicU64,   // CPU-computed pairs of the current layer, for the fused combine: a bit a pair
     warm: Mutex<Option<Warm>>,            // asynchronous warm start after a prefill
@@ -1401,7 +1470,7 @@ impl CpuMoe {
             unsafe { g.cu.api.ck((g.cu.api.cu_event_create)(&mut ev, 2), "event")? };
             Ok(ev as usize)
         };
-        let (ev_ids, ev_evict) = (mk_ev()?, mk_ev()?);
+        let ev_ids = mk_ev()?;
         // behind an Arc where the bell thread shares them (QWEN4_BELL=1)
         let pool = std::sync::Arc::new(crate::qwen4_cpu::SpinPool::new(nt));
         let scratch = std::sync::Arc::new(Mutex::new(crate::qwen4_cpu::Scratch::new()));
@@ -1420,6 +1489,7 @@ impl CpuMoe {
                 touched: Mutex::new(Vec::new()), fail: Mutex::new(None),
                 hx: hx as usize, hout: hout as usize, hids: hids as usize,
                 layers: layers.iter().map(BellLayer::of).collect(), ne, ff, k,
+                copy_check: if bell_copy_check_on() { Some(BellCopyCheck::new(g)?) } else { None },
             });
             let stop = std::sync::Arc::new(AtomicBool::new(false));
             let thread = bell_thread(h as usize, std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop));
@@ -1428,8 +1498,10 @@ impl CpuMoe {
         let mut ents = Vec::new();
         for _ in 0..RING {
             let mut ev: crate::cu::CuEvent = std::ptr::null_mut();
+            let mut free_ev: crate::cu::CuEvent = std::ptr::null_mut();
             unsafe { g.cu.api.ck((g.cu.api.cu_event_create)(&mut ev, 2), "ring event")? }; // 2 = no timing
-            ents.push(RingEnt { st: RingSt::Free, key: (0, 0), slot: 0, ev: ev as usize, bytes: 0, seq: 0 });
+            unsafe { g.cu.api.ck((g.cu.api.cu_event_create)(&mut free_ev, 2), "ring free event")? };
+            ents.push(RingEnt { st: RingSt::Free, key: (0, 0), slot: 0, ev: ev as usize, free_ev: free_ev as usize, bytes: 0, seq: 0 });
         }
         let ready: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..RING).map(|_| AtomicBool::new(false)).collect());
         let (tx, rx) = mpsc::channel::<(usize, Vec<(usize, usize)>)>();
@@ -1457,7 +1529,7 @@ impl CpuMoe {
             st: Mutex::new(ents), ready, inflight: Mutex::new(std::collections::HashSet::new()), tx: Mutex::new(tx),
             cpu_experts, cpu_distinct, promoted: AtomicU64::new(0), seq: AtomicU64::new(1),
             miss_cnt,
-            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, ev_evict, pending, mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
+            dtab, htab: htab as usize, dirty: AtomicBool::new(true), ev_ids, pending, mask: std::sync::atomic::AtomicU64::new(0), warm: Mutex::new(None),
             bell,
         })
     }
@@ -1479,14 +1551,20 @@ impl CpuMoe {
             self.inflight.lock().unwrap().remove(&e.key);
             st[i].st = RingSt::Free;
             self.promoted.fetch_add(1, Ordering::Relaxed);
+            FEAT_PROMOTED.fetch_add(1, Ordering::Relaxed);
         }
         for i in 0..RING {
             let e = st[i];
             if e.st == RingSt::Copying && self.ready[i].load(Ordering::Acquire) {
+                // kernels queued before the victim's table entry was cleared may still read the slot: the DMA goes out once
+                // they are done, checked here and not waited for on the card. A copy waiting on the card would hold up every
+                // later copy of every stream (one in-order copy queue on this driver), so a copy the bell thread needs for a
+                // ring would wait for the combine that waits for that ring's ack: the deadlock of issue 145
+                if unsafe { (g.cu.api.cu_event_query)(e.free_ev as crate::cu::CuEvent) } != 0 {
+                    continue; // a later poll sends it
+                }
                 self.ready[i].store(false, Ordering::Relaxed);
                 let src = unsafe { std::slice::from_raw_parts((self.ring + i * self.slot_bytes) as *const u8, e.bytes) };
-                // kernels queued before the victim's table entry was cleared may still read the slot
-                unsafe { g.cu.api.ck((g.cu.api.cu_stream_wait_event)(g.cu.st_swap, self.ev_evict as crate::cu::CuEvent, 0), "evict wait").unwrap() };
                 g.cu.htod_async(c.base + (e.slot * c.slot_bytes) as u64, src, g.cu.st_swap).unwrap();
                 unsafe { g.cu.api.ck((g.cu.api.cu_event_record)(e.ev as crate::cu::CuEvent, g.cu.st_swap), "ring rec").unwrap() };
                 st[i].st = RingSt::Dma;
@@ -1510,9 +1588,11 @@ impl CpuMoe {
         let (slot, old) = c.reserve();
         if let Some(o) = old {
             self.tab_set(g, o, 0);
-            unsafe { g.cu.api.ck((g.cu.api.cu_event_record)(self.ev_evict as crate::cu::CuEvent, g.cu.st_main), "evict rec").unwrap() };
         }
-        st[i] = RingEnt { st: RingSt::Copying, key, slot, ev: st[i].ev, bytes, seq: 0 };
+        // after the victim's table entry is cleared, and recorded for every slot: a slot freed earlier without a DMA (a released
+        // reservation) may still be read by kernels queued before its own eviction, which this record comes after
+        unsafe { g.cu.api.ck((g.cu.api.cu_event_record)(st[i].free_ev as crate::cu::CuEvent, g.cu.st_main), "slot free rec").unwrap() };
+        st[i] = RingEnt { st: RingSt::Copying, key, slot, ev: st[i].ev, free_ev: st[i].free_ev, bytes, seq: 0 };
         inf.insert(key);
         let pieces: Vec<(usize, usize)> = parts.iter().map(|p| (p.as_ptr() as usize, p.len())).collect();
         self.tx.lock().unwrap().send((i, pieces)).unwrap();
@@ -1661,6 +1741,7 @@ impl BellShared {
     fn answer(&self, bell: *const Q4Bell, r: u32) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let t0 = Instant::now();
+        let check = self.copy_check.as_ref().map(|c| (c, c.send()));
         // il is read before the ack and kept: after the ack the card may be ringing the next layer into the same words
         let (b, mut ids, mut jobs, mut il) = (unsafe { &*bell }, Vec::new(), Vec::new(), 0usize);
         let failed = match bell_jobs(b, self.k, self.layers.len()) {
@@ -1687,6 +1768,7 @@ impl BellShared {
             Err(e) => Some(e),
         };
         prof_add(9, t0);
+        if let Some((c, ts)) = check { c.wait(ts); }
         // the card goes on as soon as this lands: the rows of `hout` are complete, or the ring was not one the host could answer
         std::sync::atomic::fence(Release);
         unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!((*bell.cast_mut()).ack), r) };
@@ -1727,6 +1809,7 @@ fn bell_thread(bell_addr: usize, sh: std::sync::Arc<BellShared>, stop: std::sync
     use std::sync::atomic::Ordering;
     std::thread::Builder::new().name("q4bell".into()).spawn(move || {
         let bell = bell_addr as *const Q4Bell;
+        if let Some(c) = &sh.copy_check { c.bind(); }
         let mut last = 0u32;
         let mut idle_spins = 0u32;
         while !stop.load(Ordering::Acquire) {
@@ -3426,6 +3509,11 @@ impl<'a> Model<'a> {
                     None => "INERT: empty or unknown value; engine kernel used".into(),
                 },
                 "QWEN4_BELL" => if bell_on() { "on".into() } else { "off".into() },
+                "QWEN4_BELL_COPY_CHECK" => match (bell_copy_check_on(), bell_on()) {
+                    (false, _) => "OFF".into(),
+                    (true, false) => "INERT: the bell is off (QWEN4_BELL=0), so no ring runs the check".into(),
+                    (true, true) => "ACTIVE (diagnostic: a 64 KB copy from the bell thread every ring, landed before the ack; BELL_COPY_CHECK counters)".into(),
+                },
                 _ => "set (no startup path check; confirm its feature counter is non-zero)".into(),
             };
             eprintln!("[qwen4] SWITCH AUDIT: {k}={v} -> {status}");
@@ -12079,6 +12167,7 @@ pub struct Resident {
     h_slots: usize, // pinned u64 [3][n_expert]: gate, up, down device pointers of the resident experts
     d_slots: GpuAlloc,
     h_logits: SPtr,
+    d_logits: u64, // device address of the mapped h_logits: the head's rows are stored there by a kernel (issue 145)
     h_res: SPtr,
     d_res: u64,   // device address of the mapped h_res
     h_ple: SPtr,  // pinned + mapped: PLE rows of this step
@@ -12504,7 +12593,7 @@ impl<'a> Model<'a> {
         };
         let (hids, _) = cu.alloc_pinned(pairs * 8 + 8 * 16 * 4)?;
         let (hsl, _) = cu.alloc_pinned(3 * hp.n_expert * 8)?;
-        let (hlog, _) = cu.alloc_pinned(4 * self.output.n_out * 4)?;
+        let (hlog, dlog) = cu.alloc_pinned(4 * self.output.n_out * 4)?;
         let (hres, dres) = cu.alloc_pinned(t * hcd * 4)?;
         let (hple, dple) = cu.alloc_pinned(4 << 20)?;
         let mut r = Resident {
@@ -12544,7 +12633,7 @@ impl<'a> Model<'a> {
             dsh: z(t * ne * 4)?,
             ple,
             out_logits: z(4 * self.output.n_out * 4 + 4 * 128 * 32 * 8 + 4 * 64 * 4 + 1024)?,
-            h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), h_res: SPtr(hres as *mut f32), d_res: dres as u64, h_ple: SPtr(hple as *mut f32), d_ple: dple as u64,
+            h_ids: SPtr(hids as *mut f32), h_slots: hsl as usize, d_slots: z(3 * hp.n_expert * 8)?, h_logits: SPtr(hlog as *mut f32), d_logits: dlog as u64, h_res: SPtr(hres as *mut f32), d_res: dres as u64, h_ple: SPtr(hple as *mut f32), d_ple: dple as u64,
         };
         let fname = |f: i32| ["f16", "fp8", "q8_0", "q4_0", "nvfp4c"][f as usize];
         eprintln!("[qwen4] --fast: GPU-resident forward, {} KV cells, K {} / V {} ({:.2} GB VRAM for KV + indexer, {:.2} GB K/V page-locked in host RAM{})",
@@ -12965,6 +13054,15 @@ impl<'a> Model<'a> {
 
     /// Logits over the first `nv` vocabulary rows only (MTP drafts: the verify pass scores the full vocabulary, so a
     /// draft restricted to frequent ids changes the acceptance rate, never the output)
+    /// `n` floats from `src` into the mapped `h_logits`, stored by a kernel on the main stream (bit for bit: a load and a
+    /// store, no arithmetic). Not a device-to-host copy: the head is often queued right behind a decode step whose combines
+    /// spin until the bell thread's ack, and on this driver a copy queued behind a spinning kernel holds up every later copy
+    /// of every stream, among them any the bell thread needs for that ack (issue 145).
+    fn to_host_logits(&self, r: &Resident, src: u64, n: usize) {
+        let (mut a0, mut a1, mut a2) = (r.d_logits, src, n as i32);
+        self.rl(r.f.copy_f32, (((n + 255) / 256).min(256) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
+    }
+
     fn head_logits_n(&self, r: &Resident, nl: usize, nv: usize, argmax_only: bool) -> Result<Option<Vec<f32>>, String> {
         let g = self.gpu.as_ref().unwrap();
         let o = &self.output;
@@ -12987,7 +13085,7 @@ impl<'a> Model<'a> {
             let (mut b0, mut b1, mut b2, mut b3) = (pv, pi, (G * TOPK) as i32, po);
             self.rl(r.f.topk2, (nl as u32, 1, 1), 256, &mut [cp(&mut b0), cp(&mut b1), cp(&mut b2), cp(&mut b3)]);
             self.gt_head_end();
-            g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, nl * 2 * TOPK * 4) }, po, g.cu.st_main)?;
+            self.to_host_logits(r, po, nl * 2 * TOPK);
             let tw = Instant::now();
             g.cu.sync()?;
             prof_add(2, tw);
@@ -12999,7 +13097,7 @@ impl<'a> Model<'a> {
             return Ok(Some(v));
         }
         self.gt_head_end();
-        g.cu.dtoh_async(unsafe { std::slice::from_raw_parts_mut(hl as *mut u8, nl * n * 4) }, r.out_logits.ptr, g.cu.st_main)?;
+        self.to_host_logits(r, r.out_logits.ptr, nl * n);
         let tw = Instant::now();
         g.cu.sync()?;
         prof_add(2, tw);
@@ -17961,7 +18059,10 @@ impl<'a> Model<'a> {
         st.pos += t;
         if df2_host_capture && !snap { st.df2_taps.commit(df2_pos0, t, df2_pos0)?; }
         if self.mtp.is_some() {
-            g.cu.dtod_async(r.hm.ptr, r.res.ptr, t * hcd * 4, g.cu.st_main)?; // trunk residuals feed the MTP head
+            // trunk residuals feed the MTP head; by kernel, not a device-to-device copy, which would sit behind this step's
+            // spinning combines in the copy queue (issue 145)
+            let (mut a0, mut a1, mut a2) = (r.hm.ptr, r.res.ptr, (t * hcd) as i32);
+            self.rl(r.f.copy_f32, (((t * hcd + 255) / 256).min(64) as u32, 1, 1), 256, &mut [cp(&mut a0), cp(&mut a1), cp(&mut a2)]);
         }
         if !want_logits {
             if df2_tap_stage.is_none() {
@@ -19439,10 +19540,17 @@ mod feature_audit_tests {
     }
 
     #[test]
+    fn bell_copy_part_is_empty_until_a_ring_ran_the_check() {
+        assert_eq!(bell_copy_part(0, 0, 0, 0), "");
+        let p = bell_copy_part(4, 1, 400, 250);
+        assert!(p.contains("copies=4") && p.contains("stalls=1") && p.contains("mean_us=100") && p.contains("max_us=250"), "{p}");
+    }
+
+    #[test]
     fn feature_counters_line_lists_paths_and_prediction() {
         let line = feature_counters_line();
         assert!(line.contains("FEATURE COUNTERS"), "{line}");
-        assert!(line.contains("moe paths r_moe_tab=") && line.contains("r_moe="), "{line}");
+        assert!(line.contains("moe paths r_moe_tab=") && line.contains("r_moe=") && line.contains("promoted="), "{line}");
         assert!(line.contains("PRED runs=") && line.contains("coverage="), "{line}");
         assert!(line.contains("CPU_DOT calls="), "{line}");
     }
