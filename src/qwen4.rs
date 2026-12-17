@@ -15784,6 +15784,11 @@ impl<'a> Model<'a> {
             }
         }
         prof_add(4, tu);
+        if il < 64 {
+            // the bell-off path's misses for MISS BY LAYER (the bell path counts them on the bell thread)
+            LAYER_MISS[il].fetch_add(cpu_pairs.len() as u64, Relaxed);
+            LAYER_MISS_EXPERTS[il].fetch_add(missed.len() as u64, Relaxed);
+        }
         if !cpu_pairs.is_empty() {
             let tc = Instant::now();
             let x = unsafe { std::slice::from_raw_parts(cm.hx as *const f32, t * ne) };
